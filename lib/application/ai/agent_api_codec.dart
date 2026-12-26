@@ -131,6 +131,47 @@ abstract final class AgentApiCodec {
         'additionalProperties': false,
       },
     },
+    const {
+      'name': 'list_hosts',
+      'description': 'List all saved services in PagaShell (SSH, Mosh, RDP, VNC, Telnet) with host_id, name, address, protocol, tags, hostKeyTrusted, hasSavedCredentials, supportsOps, and connectedSessionIds. Never returns passwords, private keys, fingerprints, or notes.',
+      'parameters': {
+        'type': 'object',
+        'properties': {
+          'query': {
+            'type': 'string',
+            'description': 'Optional case-insensitive filter on name, hostname, username, protocol, or tags.',
+          },
+        },
+        'additionalProperties': false,
+      },
+    },
+    const {
+      'name': 'open_service',
+      'description': 'Open or focus a configured service tab in PagaShell by host_id or exact name using stored credentials. Ready SSH or desktop sessions are automatically attached to this turn so you can use their session_id in subsequent tools.',
+      'parameters': {
+        'type': 'object',
+        'properties': {
+          'host_id': {
+            'type': 'string',
+            'description': 'Exact host_id from list_hosts.',
+          },
+          'name': {
+            'type': 'string',
+            'description': 'Exact saved service name when host_id is omitted.',
+          },
+          'kind': {
+            'type': 'string',
+            'enum': ['terminal', 'fileTransfer', 'remoteDesktop'],
+            'description': 'Optional workspace session kind.',
+          },
+          'reuse_existing': {
+            'type': 'boolean',
+            'description': 'Reuse and focus an existing matching session if available (default true).',
+          },
+        },
+        'additionalProperties': false,
+      },
+    },
     _tool(
       SshTool.status,
       'Read a resource snapshot from one referenced, ready SSH session. Specify session_id from workspace context; required when multiple sessions are referenced. Not available for RDP. No shell mutation.',

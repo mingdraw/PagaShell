@@ -78,7 +78,8 @@ fn ops_schema(include_session_id: bool, fields: Vec<(&str, Value)>, required: &[
 
 pub(crate) fn ops_instructions(remote_code_enabled: bool) -> String {
     let base = "PagaShell local MCP server for SSH server inspection and operations. \
-Start by calling list_sessions to find already-connected SSH sessions, or list_hosts and connect_host to open a saved SSH host whose host key is already trusted in PagaShell. \
+Start by calling list_sessions to find already-connected SSH sessions, or list_hosts (pass include_all: true to include Mosh/RDP/VNC/Telnet) and open_service/connect_host to open a saved service. \
+Use open_service to open or focus a workspace tab in PagaShell; use connect_host when you need an SSH session whose host key is already trusted (works headlessly too). \
 For maintenance and tuning, inspect_server_profile first, then check get_server_status, get_processes, get_network_ports, and relevant config files via read_remote_file. \
 Use edit_remote_file for exact configuration edits (automatic timestamped backups + SHA-256 verification + optional validation_command) and rollback_remote_file to revert. \
 Never pass passwords or private keys in commands or file edits; use sudo -n for noninteractive elevation.";
@@ -106,18 +107,37 @@ pub(crate) fn ops_list_tools(read_only: bool, remote_code_enabled: bool) -> Vec<
         },
         McpToolDefinition {
             name: "list_hosts".into(),
-            description: "List saved SSH hosts in PagaShell (excluding RDP/VNC) with host_id, name, address, tags, hostKeyTrusted and hasSavedCredentials. False means credentials are unconfirmed. With the app open, connect_host can request them on demand. Never returns passwords, private keys, or notes.".into(),
+            description: "List saved SSH hosts in PagaShell (or all protocols when include_all is true) with host_id, name, address, tags, hostKeyTrusted and hasSavedCredentials. False means credentials are unconfirmed. With the app open, connect_host or open_service can request them on demand. Never returns passwords, private keys, or notes.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
                         "description": "Optional case-insensitive filter on name, hostname, username, or tags."
+                    },
+                    "include_all": {
+                        "type": "boolean",
+                        "description": "Include all configured service protocols (SSH, Mosh, RDP, VNC, Telnet) instead of SSH-only hosts (default false)."
                     }
                 },
                 "additionalProperties": false
             }),
             annotations: READ_ONLY_LOCAL,
+        },
+        McpToolDefinition {
+            name: "open_service".into(),
+            description: "Open or focus a configured service tab in PagaShell (SSH, Mosh, RDP, VNC, Telnet, or SFTP fileTransfer) by host_id or exact name using stored credentials. Untrusted new host keys open a confirmation tab for the user; changed host keys are always rejected.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "host_id": { "type": "string", "description": "Exact host_id from list_hosts." },
+                    "name": { "type": "string", "description": "Exact saved service name when host_id is omitted." },
+                    "kind": { "type": "string", "enum": ["terminal", "fileTransfer", "remoteDesktop"], "description": "Optional workspace session kind." },
+                    "reuse_existing": { "type": "boolean", "description": "Reuse and focus an existing matching session if available (default true)." }
+                },
+                "additionalProperties": false
+            }),
+            annotations: CONNECT_ANNOTATION,
         },
         McpToolDefinition {
             name: "connect_host".into(),

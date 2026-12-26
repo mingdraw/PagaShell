@@ -16,6 +16,7 @@ fn intern_known_str(raw: String) -> Cow<'static, str> {
         "page" => Cow::Borrowed("page"),
         "rdp" => Cow::Borrowed("rdp"),
         "vnc" => Cow::Borrowed("vnc"),
+        "telnet" => Cow::Borrowed("telnet"),
         _ => Cow::Owned(raw),
     }
 }

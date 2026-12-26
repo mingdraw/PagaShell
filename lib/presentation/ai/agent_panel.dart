@@ -11,9 +11,13 @@ import '../../application/ai/agent_api_codec.dart';
 import '../../application/ai/agent_controller.dart';
 import '../../application/ai/ai_settings_controller.dart';
 import '../../application/ai/remote_code_schema.dart';
+import '../../application/hosts/host_controller.dart';
+import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
 import '../../domain/ai/agent_skill.dart';
 import '../../domain/ai/ai_model.dart';
+import '../../domain/entities/host.dart';
+import '../../domain/entities/host_tree_item.dart';
 import '../../domain/entities/settings_tab.dart';
 import '../components/app_copy_button.dart';
 import '../components/app_dialog.dart';
@@ -25,6 +29,8 @@ import '../components/app_panel_drill_down.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../settings/settings_page.dart';
+import '../shell/connect_flow.dart';
+import '../shell/widgets/host_tree_drag.dart';
 import '../theme/app_theme.dart';
 import 'agent_action_cards.dart';
 import 'agent_history_view.dart';
@@ -54,6 +60,10 @@ class AgentPanelState extends State<AgentPanel> {
   bool _bottomScheduled = false;
   bool _confirmingFullAccess = false;
   bool _showingHistory = false;
+  String? _openingHostName;
+  bool _openingHostKeyPending = false;
+  int _dropOpenRevision = 0;
+  Worker? _dropSessionWorker;
 
   void _showHistory() {
     _modelPopover.close();
@@ -138,6 +148,7 @@ class AgentPanelState extends State<AgentPanel> {
 
   @override
   void dispose() {
+    _dropSessionWorker?.dispose();
     _entries.dispose();
     _projectChanges.dispose();
     _scroll.removeListener(_onScroll);
@@ -188,6 +199,163 @@ class AgentPanelState extends State<AgentPanel> {
     } else {
       _focus.requestFocus();
     }
+  }
+
+  Host? _droppedHost(HostTreeItem item) {
+    if (item is! ServiceTerminalDrag ||
+        _agent.project != null ||
+        !Get.isRegistered<HostController>()) {
+      return null;
+    }
+    return Get.find<HostController>().byId(item.id);
+  }
+
+  void _attachSessionToInput(Session session) {
+    if (!mounted || !_agent.canReferenceSession(session)) return;
+    if (_input.sessions.any((item) => identical(item, session))) {
+      _focus.requestFocus();
+      return;
+    }
+    final hadText = _input.text.isNotEmpty;
+    final reference = AgentSessionInput.referenceForSession(
+      session,
+      _agent.selectableSessions,
+    );
+    _input.insertSession(session, reference, const TextRange.collapsed(0));
+    if (hadText) {
+      _input.selection = TextSelection.collapsed(offset: _input.text.length);
+    }
+    _focus.requestFocus();
+  }
+
+  void _watchOpeningSession(
+    SessionController sessions,
+    String sessionId,
+    String hostName,
+  ) {
+    final revision = ++_dropOpenRevision;
+    _dropSessionWorker?.dispose();
+    if (mounted) {
+      setState(() {
+        _openingHostName = hostName;
+        _openingHostKeyPending =
+            sessions.sessionById(sessionId)?.phase ==
+            SessionPhase.hostKeyPending;
+      });
+    }
+    void check() {
+      if (!mounted || revision != _dropOpenRevision) return;
+      final current = sessions.sessionById(sessionId);
+      if (current == null || !current.phase.isAlive) {
+        _dropSessionWorker?.dispose();
+        _dropSessionWorker = null;
+        setState(() {
+          _openingHostName = null;
+          _openingHostKeyPending = false;
+        });
+        if (current != null && _agent.canReferenceSession(current)) {
+          _attachSessionToInput(current);
+        }
+        return;
+      }
+      final pending = current.phase == SessionPhase.hostKeyPending;
+      if (pending != _openingHostKeyPending) {
+        setState(() => _openingHostKeyPending = pending);
+      }
+    }
+
+    _dropSessionWorker = ever(sessions.sessions, (_) => check());
+    check();
+  }
+
+  /// Open (or reuse/focus) a configured service and attach its `@session`
+  /// reference to the AI input box so the user can ask about or adjust it.
+  Future<void> openAndAttachHost(Host host) async {
+    if (_agent.project != null) {
+      AppNotice.error('请先退出临时项目对话');
+      return;
+    }
+    if (_showingHistory) _closeHistory();
+    if (!Get.isRegistered<SessionController>()) return;
+    final sessions = Get.find<SessionController>();
+    final effectiveHost = sessions.connectionHost(host);
+    final expectedKind = effectiveHost.isDesktop
+        ? SessionKind.remoteDesktop
+        : SessionKind.terminal;
+    bool matches(Session s) =>
+        s.host.id == effectiveHost.id &&
+        s.kind == expectedKind &&
+        (expectedKind != SessionKind.terminal ||
+            s.host.moshEnabled == effectiveHost.moshEnabled);
+    final ready = sessions.sessions.firstWhereOrNull(
+      (s) => matches(s) && s.phase == SessionPhase.ready,
+    );
+    if (ready != null) {
+      sessions.activate(ready.id);
+      _attachSessionToInput(ready);
+      return;
+    }
+    final alive = sessions.sessions.firstWhereOrNull(
+      (s) => matches(s) && s.phase.isAlive,
+    );
+    if (alive != null) {
+      sessions.activate(alive.id);
+      _watchOpeningSession(sessions, alive.id, host.name);
+      return;
+    }
+
+    final revision = ++_dropOpenRevision;
+    _dropSessionWorker?.dispose();
+    _dropSessionWorker = null;
+    if (mounted) {
+      setState(() {
+        _openingHostName = host.name;
+        _openingHostKeyPending = false;
+      });
+    }
+    final existingIds = {for (final s in sessions.sessions) s.id};
+    final worker = ever(sessions.sessions, (_) {
+      if (!mounted || revision != _dropOpenRevision) return;
+      final pending = sessions.sessions.any(
+        (s) =>
+            !existingIds.contains(s.id) &&
+            s.host.id == effectiveHost.id &&
+            s.phase == SessionPhase.hostKeyPending,
+      );
+      if (pending != _openingHostKeyPending) {
+        setState(() => _openingHostKeyPending = pending);
+      }
+    });
+    _dropSessionWorker = worker;
+    try {
+      await connectToHost(context, host);
+    } finally {
+      if (identical(_dropSessionWorker, worker)) {
+        worker.dispose();
+        _dropSessionWorker = null;
+      }
+      if (mounted && revision == _dropOpenRevision) {
+        setState(() {
+          _openingHostName = null;
+          _openingHostKeyPending = false;
+        });
+      }
+    }
+    if (!mounted || revision != _dropOpenRevision) return;
+    final opened =
+        sessions.sessions.firstWhereOrNull(
+          (s) =>
+              !existingIds.contains(s.id) &&
+              s.host.id == effectiveHost.id &&
+              _agent.canReferenceSession(s),
+        ) ??
+        switch (sessions.activeSession) {
+          final active?
+              when matches(active) && _agent.canReferenceSession(active) =>
+            active,
+          _ => null,
+        };
+    if (opened != null) _attachSessionToInput(opened);
   }
 
   void _send() {
@@ -271,19 +439,95 @@ class AgentPanelState extends State<AgentPanel> {
     return ColoredBox(
       key: const ValueKey('agent-panel'),
       color: AppTheme.shellSidebar(context),
-      child: AppPanelDrillDown(
-        panel: _conversation(settings, colors),
-        details: _showingHistory
-            ? AgentHistoryView(
-                agent: _agent,
-                onBack: _closeHistory,
-                onOpened: () => _closeHistory(clearDraft: true),
-                onNewChat: () {
-                  _agent.clear();
-                  _closeHistory(clearDraft: true);
-                },
-              )
-            : null,
+      child: DragTarget<HostTreeItem>(
+        key: const ValueKey('agent-service-drop'),
+        onWillAcceptWithDetails: (details) =>
+            _droppedHost(details.data) != null,
+        onAcceptWithDetails: (details) {
+          if (_droppedHost(details.data) case final host?) {
+            unawaited(openAndAttachHost(host));
+          }
+        },
+        builder: (context, candidates, _) {
+          final hovered = candidates.isEmpty
+              ? null
+              : _droppedHost(candidates.first!);
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              AppPanelDrillDown(
+                panel: _conversation(settings, colors),
+                details: _showingHistory
+                    ? AgentHistoryView(
+                        agent: _agent,
+                        onBack: _closeHistory,
+                        onOpened: () => _closeHistory(clearDraft: true),
+                        onNewChat: () {
+                          _agent.clear();
+                          _closeHistory(clearDraft: true);
+                        },
+                      )
+                    : null,
+              ),
+              if (hovered != null)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      key: const ValueKey('agent-service-drop-overlay'),
+                      decoration: BoxDecoration(
+                        color: colors.primary.withValues(alpha: 0.06),
+                        border: Border.all(color: colors.primary, width: 2),
+                      ),
+                      child: Center(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: AppTheme.surface(context),
+                              border: Border.all(
+                                color: colors.primary.withValues(alpha: 0.5),
+                              ),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  AppIcon(
+                                    AppIcons.forHost(hovered),
+                                    size: 15,
+                                    color: colors.primary,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Flexible(
+                                    child: Text(
+                                      '松开以打开「@name」并关联到对话'.trParams({
+                                        'name': hovered.name,
+                                      }),
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -467,6 +711,51 @@ class AgentPanelState extends State<AgentPanel> {
               ),
       ),
       _AgentRequestNotice(agent: _agent),
+      if (_openingHostName case final openingName?)
+        Container(
+          key: const ValueKey('agent-opening-host'),
+          margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: _openingHostKeyPending
+                ? AppTheme.serverStatusWarningColor.withValues(alpha: 0.08)
+                : AppTheme.surface(context),
+            border: Border.all(
+              color: _openingHostKeyPending
+                  ? AppTheme.serverStatusWarningColor.withValues(alpha: 0.35)
+                  : AppTheme.border(context),
+            ),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Row(
+            children: [
+              _openingHostKeyPending
+                  ? const AppIcon(
+                      AppIcons.shieldAlert,
+                      size: 14,
+                      color: AppTheme.serverStatusWarningColor,
+                    )
+                  : _AgentThinkingDots(color: colors.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  (_openingHostKeyPending
+                          ? '正在等待确认「@name」的主机指纹…'
+                          : '正在打开「@name」…')
+                      .trParams({'name': openingName}),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: _openingHostKeyPending
+                        ? AppTheme.serverStatusWarningColor
+                        : colors.foreground,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       Container(
         decoration: BoxDecoration(
           border: Border(top: BorderSide(color: AppTheme.border(context))),

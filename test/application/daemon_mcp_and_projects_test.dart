@@ -234,6 +234,49 @@ void main() {
       await daemon.dispose();
     });
 
+    test('ui.mcp_ops_call open_service 成功后在回复前立即同步会话列表', () async {
+      await setUpDeps();
+      final events = <String>[];
+      const host = Host(id: 'h-sync', name: 'sync-node', hostname: '10.0.0.88');
+      await hosts.save(host);
+      sessions.sessions.add(
+        Session(
+          id: 's-ready',
+          host: host,
+          phase: SessionPhase.ready,
+          engineSession: AgentSshFixture(),
+        ),
+      );
+      final daemon = InMemoryDaemonClient();
+      addTearDown(daemon.dispose);
+      await daemon.connect();
+      final controller = McpServerController(
+        aiSettings: aiSettings,
+        sessions: sessions,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        knownHosts: knownHosts,
+        daemon: daemon,
+        syncUiSessions: () async {
+          events.add('synced');
+          expect(daemon.callbackReplies, isEmpty);
+        },
+      )..onInit();
+      addTearDown(controller.onClose);
+      await controller.ready;
+
+      await daemon.sendCallback(42, 'ui.mcp_ops_call', {
+        'tool': 'open_service',
+        'arguments': {'host_id': 'h-sync'},
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(events, ['synced']);
+      final reply = daemon.callbackReplies.singleWhere((r) => r.id == 42);
+      expect(reply.result?['isError'], isFalse);
+      expect(reply.result?['text'], contains('s-ready'));
+    });
+
     test('交互终端转发保留只读拒绝和执行错误，统计只计本地服务回传的一条审计', () async {
       await setUpDeps(remoteCodeEnabled: true);
       final daemon = InMemoryDaemonClient();

@@ -272,6 +272,8 @@ void main() {
         unorderedEquals([
           'read_skill',
           'get_workspace_context',
+          'list_hosts',
+          'open_service',
           'get_server_status',
           'inspect_server_profile',
           'get_processes',

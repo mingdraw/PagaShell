@@ -609,7 +609,7 @@ impl OpsMcpManager {
         out
     }
 
-    async fn host_summaries(&self, query: Option<&str>) -> (usize, String) {
+    async fn host_summaries(&self, query: Option<&str>, include_all: bool) -> (usize, String) {
         // Serialize only the public fields. Do not materialize an intermediate
         // Value per host or expose notes, credentials or the host key itself.
         #[derive(Serialize)]
@@ -621,8 +621,14 @@ impl OpsMcpManager {
             #[serde(rename = "host_id")]
             host_id: &'a str,
             hostname: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mosh_enabled: Option<bool>,
             name: &'a str,
             port: u16,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            protocol: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            supports_ops: Option<bool>,
             tags: &'a [String],
             username: &'a str,
             via_gateway: bool,
@@ -646,7 +652,17 @@ impl OpsMcpManager {
         let sessions = state
             .ui_sessions
             .iter()
-            .filter(|s| is_ready_ui_ssh(s))
+            .filter(|s| {
+                if include_all {
+                    s.phase == "ready"
+                        && matches!(
+                            s.kind.as_str(),
+                            "terminal" | "remoteDesktop" | "fileTransfer"
+                        )
+                } else {
+                    is_ready_ui_ssh(s)
+                }
+            })
             .filter_map(|s| Some((s.host_id.as_deref()?, s.id.as_str())))
             .chain(
                 daemon_live
@@ -654,7 +670,7 @@ impl OpsMcpManager {
                     .map(|s| (s.host_id.as_str(), s.session_id.as_str())),
             );
         let revision = state.catalog_revision();
-        if q.is_none() {
+        if q.is_none() && !include_all {
             let catalog = self.host_catalog.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = catalog.as_ref() {
                 if cached.revision == revision && cached.same_sessions(sessions.clone()) {
@@ -665,16 +681,26 @@ impl OpsMcpManager {
         let mut hosts: Vec<&SyncedHost> = state
             .hosts
             .values()
-            .filter(|h| h.supports_ssh_channels())
+            .filter(|h| include_all || h.supports_ssh_channels())
             .filter(|h| match &q {
                 None => true,
                 Some(term) => {
+                    let protocol_terms = if include_all {
+                        if h.mosh_enabled {
+                            "ssh mosh"
+                        } else {
+                            h.service_type.as_ref()
+                        }
+                    } else {
+                        ""
+                    };
                     let hay = format!(
-                        "{} {} {} {}",
+                        "{} {} {} {} {}",
                         h.name,
                         h.hostname,
                         h.username,
-                        h.tags.join(" ")
+                        h.tags.join(" "),
+                        protocol_terms
                     )
                     .to_ascii_lowercase();
                     hay.contains(term)
@@ -692,25 +718,41 @@ impl OpsMcpManager {
         let catalog = Catalog {
             hosts: hosts
                 .into_iter()
-                .map(|h| HostSummary {
-                    host_id: &h.id,
-                    name: &h.name,
-                    hostname: &h.hostname,
-                    port: h.port,
-                    username: &h.username,
-                    tags: &h.tags,
-                    via_gateway: h.gateway_id.is_some(),
-                    has_saved_credentials: h
-                        .has_saved_credentials
-                        .unwrap_or_else(|| has_credentials_in_state(&state, h)),
-                    host_key_trusted: state.find_known_host("ssh", &h.hostname, h.port).is_some(),
-                    connected_session_ids: connected.get(h.id.as_str()).map_or(&[], Vec::as_slice),
+                .map(|h| {
+                    let host_key_trusted = match h.service_type.as_ref() {
+                        "ssh" => state.find_known_host("ssh", &h.hostname, h.port).is_some(),
+                        "rdp" => state.find_known_host("rdp", &h.hostname, h.port).is_some(),
+                        _ => false,
+                    };
+                    let has_saved_credentials = if h.service_type == "telnet" {
+                        true
+                    } else {
+                        h.has_saved_credentials
+                            .unwrap_or_else(|| has_credentials_in_state(&state, h))
+                    };
+                    HostSummary {
+                        host_id: &h.id,
+                        name: &h.name,
+                        hostname: &h.hostname,
+                        port: h.port,
+                        username: &h.username,
+                        protocol: include_all.then_some(h.service_type.as_ref()),
+                        mosh_enabled: (include_all && h.mosh_enabled).then_some(true),
+                        supports_ops: include_all.then_some(h.supports_ssh_channels()),
+                        tags: &h.tags,
+                        via_gateway: h.gateway_id.is_some(),
+                        has_saved_credentials,
+                        host_key_trusted,
+                        connected_session_ids: connected
+                            .get(h.id.as_str())
+                            .map_or(&[], Vec::as_slice),
+                    }
                 })
                 .collect(),
         };
         let text =
             serde_json::to_string(&catalog).expect("host summaries contain only JSON primitives");
-        if q.is_none() {
+        if q.is_none() && !include_all {
             let cached = CachedHostCatalog {
                 revision,
                 sessions: sessions
@@ -977,7 +1019,8 @@ impl OpsMcpManager {
             }
             "list_hosts" => {
                 let q = args_map.get("query").and_then(Value::as_str);
-                let (count, text) = self.host_summaries(q).await;
+                let include_all = args_map.get("include_all") == Some(&Value::Bool(true));
+                let (count, text) = self.host_summaries(q, include_all).await;
                 return finish(
                     self.clone(),
                     name,
@@ -988,7 +1031,81 @@ impl OpsMcpManager {
                         structured_content: None,
                     },
                     None,
-                    Some(format!("{count} SSH host(s)")),
+                    Some(if include_all {
+                        format!("{count} service(s)")
+                    } else {
+                        format!("{count} SSH host(s)")
+                    }),
+                )
+                .await;
+            }
+            "open_service" => {
+                let host_id = args_map
+                    .get("host_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let target_name = args_map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let (ui_attached, target_label) = if let Some(hub) = self.hub() {
+                    let state = hub.state.read().await;
+                    let label = if !host_id.is_empty() {
+                        state
+                            .hosts
+                            .get(host_id)
+                            .map(|h| {
+                                format!("{} · {}", h.name, h.display_address_with_user(&h.username))
+                            })
+                            .or_else(|| Some(host_id.to_owned()))
+                    } else if !target_name.is_empty() {
+                        Some(target_name.to_owned())
+                    } else {
+                        None
+                    };
+                    (state.ui_attached, label)
+                } else {
+                    (false, None)
+                };
+                if !ui_attached {
+                    return finish(
+                        self.clone(),
+                        name,
+                        target_label,
+                        McpToolResult {
+                            text: "PagaShell desktop UI is not open. Open PagaShell to launch interactive workspace tabs, or use connect_host for a headless SSH session.".into(),
+                            is_error: true,
+                            structured_content: None,
+                        },
+                        None,
+                        Some("ui unavailable".into()),
+                    )
+                    .await;
+                }
+                let (res, denied) = self
+                    .forward_to_ui(
+                        "open_service",
+                        Value::Object(args_map),
+                        None,
+                        client_session,
+                    )
+                    .await;
+                let note = if denied {
+                    "denied"
+                } else if res.is_error {
+                    "failed"
+                } else {
+                    "opened"
+                };
+                return finish(
+                    self.clone(),
+                    name,
+                    target_label,
+                    res,
+                    denied.then_some("denied"),
+                    Some(note.into()),
                 )
                 .await;
             }
@@ -2399,7 +2516,7 @@ impl McpDelegate for OpsMcpDelegate {
                 });
             }
             if uri == "pagashell://hosts" {
-                let (_, text) = mgr.host_summaries(None).await;
+                let (_, text) = mgr.host_summaries(None, false).await;
                 return Some(McpResourceContent {
                     uri,
                     mime_type: "application/json".into(),
@@ -2775,11 +2892,11 @@ mod tests {
             ..Default::default()
         };
         hub.state.write().await.apply_snapshot(snapshot("old"));
-        let first = manager.host_summaries(None).await;
+        let first = manager.host_summaries(None, false).await;
         assert_eq!(first.0, 1);
-        assert_eq!(manager.host_summaries(Some("  ")).await, first);
-        assert_eq!(manager.host_summaries(Some("no-match")).await.0, 0);
-        assert_eq!(manager.host_summaries(None).await, first);
+        assert_eq!(manager.host_summaries(Some("  "), false).await, first);
+        assert_eq!(manager.host_summaries(Some("no-match"), false).await.0, 0);
+        assert_eq!(manager.host_summaries(None, false).await, first);
         {
             let mut state = hub.state.write().await;
             state.record_known_host(SyncedKnownHost {
@@ -2791,7 +2908,7 @@ mod tests {
             });
         }
         let read = async || {
-            let (_, text) = manager.host_summaries(None).await;
+            let (_, text) = manager.host_summaries(None, false).await;
             assert!(!text.contains("private-"));
             serde_json::from_str::<Value>(&text).unwrap()["hosts"][0].clone()
         };
@@ -2856,7 +2973,7 @@ mod tests {
             hosts,
             ..Default::default()
         });
-        let (_, text) = manager.host_summaries(None).await;
+        let (_, text) = manager.host_summaries(None, false).await;
         let result = json!({"content":[{"type":"text","text":text}]});
         let encode = |r: &Value| client.delegate.encoded_result(r);
         let first = encode(&result).unwrap();
@@ -2877,7 +2994,7 @@ mod tests {
             .write()
             .await
             .apply_snapshot(DaemonSnapshot::default());
-        assert_eq!(manager.host_summaries(None).await.0, 0);
+        assert_eq!(manager.host_summaries(None, false).await.0, 0);
         assert!(encode(&result).is_none());
     }
 
@@ -2935,7 +3052,8 @@ mod tests {
             manager: mgr.clone(),
         };
         let ro_names: HashSet<String> = delegate.list_tools().into_iter().map(|t| t.name).collect();
-        assert_eq!(ro_names.len(), 13);
+        assert_eq!(ro_names.len(), 14);
+        assert!(ro_names.contains("open_service"));
         assert!(!ro_names.contains("edit_remote_file"));
         assert!(!ro_names.contains("read_remote_code"));
 
@@ -2948,7 +3066,7 @@ mod tests {
         mgr.set_access_mode("fullAccess".into()).await;
         let full_names: HashSet<String> =
             delegate.list_tools().into_iter().map(|t| t.name).collect();
-        assert_eq!(full_names.len(), 21);
+        assert_eq!(full_names.len(), 22);
 
         // Verify list_hosts never leaks note/secrets
         let res = delegate
@@ -2958,7 +3076,7 @@ mod tests {
         assert!(!res.text.contains("secret note"));
         assert!(res.text.contains("prod-api"));
         assert!(!res.text.contains("private-fingerprint"));
-        let (_, filtered) = mgr.host_summaries(Some("  DEPLOY  ")).await;
+        let (_, filtered) = mgr.host_summaries(Some("  DEPLOY  "), false).await;
         assert_eq!(filtered, res.text);
         let catalog: Value = serde_json::from_str(&filtered).unwrap();
         assert_eq!(catalog["hosts"][0]["host_id"], "h1");
@@ -2966,7 +3084,7 @@ mod tests {
         assert_eq!(catalog["hosts"][0]["hostKeyTrusted"], true);
         assert_eq!(catalog["hosts"][0]["hasSavedCredentials"], true);
         assert_eq!(
-            mgr.host_summaries(Some("unknown")).await,
+            mgr.host_summaries(Some("unknown"), false).await,
             (0, r#"{"hosts":[]}"#.into())
         );
 
@@ -3145,6 +3263,129 @@ mod tests {
             assert_eq!(snapshot["auditLogs"][0]["status"], expected);
         }
 
+        let _ = ui.request("daemon.shutdown", json!({})).await;
+    }
+
+    #[tokio::test]
+    async fn list_hosts_include_all_and_open_service_ui_forwarding() {
+        use crate::daemon::ipc_client::IpcClient;
+        use crate::daemon::protocol::{ClientRole, IpcMessage};
+
+        let (tx, _shutdown) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
+        {
+            let mut state = hub.state.write().await;
+            state.hosts.insert(
+                "ssh-1".into(),
+                SyncedHost {
+                    id: "ssh-1".into(),
+                    name: "api-ssh".into(),
+                    hostname: "10.0.0.1".into(),
+                    port: 22,
+                    username: "root".into(),
+                    service_type: "ssh".into(),
+                    gateway_type: "ssh".into(),
+                    note: "secret-note".into(),
+                    ..Default::default()
+                },
+            );
+            state.hosts.insert(
+                "rdp-1".into(),
+                SyncedHost {
+                    id: "rdp-1".into(),
+                    name: "win-rdp".into(),
+                    hostname: "10.0.0.2".into(),
+                    port: 3389,
+                    username: "admin".into(),
+                    service_type: "rdp".into(),
+                    gateway_type: "ssh".into(),
+                    ..Default::default()
+                },
+            );
+            state.hosts.insert(
+                "telnet-1".into(),
+                SyncedHost {
+                    id: "telnet-1".into(),
+                    name: "switch-telnet".into(),
+                    hostname: "10.0.0.3".into(),
+                    port: 23,
+                    service_type: "telnet".into(),
+                    gateway_type: "ssh".into(),
+                    ..Default::default()
+                },
+            );
+            state.record_known_host(crate::daemon::state::SyncedKnownHost {
+                protocol: "rdp".into(),
+                hostname: "10.0.0.2".into(),
+                port: 3389,
+                key_type: "x509".into(),
+                fingerprint: "rdp-fp".into(),
+            });
+            state.ui_sessions.push(SyncedUiSession {
+                id: "s-rdp".into(),
+                title: "win-rdp".into(),
+                kind: "remoteDesktop".into(),
+                phase: "ready".into(),
+                host_id: Some("rdp-1".into()),
+                ..Default::default()
+            });
+        }
+
+        let mgr = hub.ops_mcp.clone();
+        let (ssh_count, ssh_text) = mgr.host_summaries(None, false).await;
+        assert_eq!(ssh_count, 1);
+        assert!(!ssh_text.contains("win-rdp"));
+
+        let (all_count, all_text) = mgr.host_summaries(None, true).await;
+        assert_eq!(all_count, 3);
+        assert!(!all_text.contains("secret-note"));
+        assert!(!all_text.contains("rdp-fp"));
+        let all_json: Value = serde_json::from_str(&all_text).unwrap();
+        let hosts = all_json["hosts"].as_array().unwrap();
+        let rdp = hosts.iter().find(|h| h["host_id"] == "rdp-1").unwrap();
+        assert_eq!(rdp["protocol"], "rdp");
+        assert_eq!(rdp["supportsOps"], false);
+        assert_eq!(rdp["hostKeyTrusted"], true);
+        assert_eq!(rdp["connectedSessionIds"], json!(["s-rdp"]));
+        let telnet = hosts.iter().find(|h| h["host_id"] == "telnet-1").unwrap();
+        assert_eq!(telnet["protocol"], "telnet");
+        assert_eq!(telnet["hasSavedCredentials"], true);
+
+        let detached = mgr
+            .call_tool_inner("open_service".into(), json!({"host_id": "rdp-1"}), None)
+            .await;
+        assert!(detached.is_error);
+        assert!(detached.text.contains("desktop UI is not open"));
+
+        let (ui, mut rx_ui) = IpcClient::connect_local(&hub, ClientRole::Ui)
+            .await
+            .unwrap();
+        ui.request("ui.attach", json!({})).await.unwrap();
+        let call_task = tokio::spawn({
+            let mgr = mgr.clone();
+            async move {
+                mgr.call_tool_inner("open_service".into(), json!({"host_id": "rdp-1"}), None)
+                    .await
+            }
+        });
+        let (cb_id, cb_params) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match rx_ui.recv().await {
+                    Some(IpcMessage::Callback { id, params, .. }) => break (id, params),
+                    Some(_) => continue,
+                    None => panic!("ui disconnected"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cb_params["tool"], "open_service");
+        assert_eq!(cb_params["arguments"]["host_id"], "rdp-1");
+        let reply = json!({"text": r#"{"opened":true,"ready":true,"session_id":"s-rdp"}"#, "isError": false});
+        ui.reply_callback(cb_id, Some(reply), None).await.unwrap();
+        let res = call_task.await.unwrap();
+        assert!(!res.is_error);
+        assert!(res.text.contains("s-rdp"));
         let _ = ui.request("daemon.shutdown", json!({})).await;
     }
 }

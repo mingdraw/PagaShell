@@ -6,12 +6,16 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/ai_settings_controller.dart';
+import '../../application/hosts/host_controller.dart';
 import '../../application/settings/settings_controller.dart';
+import '../../domain/entities/host.dart';
+import '../../domain/entities/host_tree_item.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../navigation/app_notice.dart';
 import '../rdp/rdp_fullscreen_scope.dart';
 import '../shell/agent_sidebar_scope.dart';
+import '../shell/widgets/host_tree_drag.dart';
 import '../shell/widgets/settings_menu_button.dart';
 import '../shell/widgets/window_controls.dart';
 import '../shell/widgets/workspace_header_actions.dart';
@@ -20,17 +24,49 @@ import '../theme/app_theme.dart';
 import 'agent_panel.dart';
 
 class AgentToggleButton extends StatelessWidget {
-  const AgentToggleButton({this.expanded = false, super.key});
+  const AgentToggleButton({this.expanded = false, this.onDropHost, super.key});
   final bool expanded;
+  final ValueChanged<Host>? onDropHost;
+
+  Host? _resolveHost(HostTreeItem item) {
+    if (item is! ServiceTerminalDrag || !Get.isRegistered<HostController>()) {
+      return null;
+    }
+    return Get.find<HostController>().byId(item.id);
+  }
 
   @override
-  Widget build(BuildContext context) => AppIconButton(
-    key: const ValueKey('agent-toggle'),
-    semanticLabel: (expanded ? '收起 Agent' : 'AI Agent').tr,
-    tooltip: (expanded ? '收起 Agent' : '展开 Agent').tr,
-    icon: const AppIcon(AppIcons.bot, size: 16),
-    onPressed: () => toggleAgentPanel(),
-  );
+  Widget build(BuildContext context) {
+    final button = AppIconButton(
+      key: const ValueKey('agent-toggle'),
+      semanticLabel: (expanded ? '收起 Agent' : 'AI Agent').tr,
+      tooltip: (expanded ? '收起 Agent' : '展开 Agent').tr,
+      icon: const AppIcon(AppIcons.bot, size: 16),
+      onPressed: () => toggleAgentPanel(),
+    );
+    final dropHandler = onDropHost;
+    if (dropHandler == null) return button;
+    final colors = shadcn.Theme.of(context).colorScheme;
+    return DragTarget<HostTreeItem>(
+      key: const ValueKey('agent-toggle-service-drop'),
+      onWillAcceptWithDetails: (details) => _resolveHost(details.data) != null,
+      onAcceptWithDetails: (details) {
+        if (_resolveHost(details.data) case final host?) {
+          dropHandler(host);
+        }
+      },
+      builder: (context, candidates, _) => DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(6),
+          border: candidates.isEmpty
+              ? null
+              : Border.all(color: colors.primary, width: 1.5),
+        ),
+        child: button,
+      ),
+    );
+  }
 }
 
 void toggleAgentPanel() {
@@ -75,6 +111,26 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
     }
     await WidgetsBinding.instance.endOfFrame;
     if (mounted) _agentPanel.currentState?.quoteTerminalSelection(text);
+  }
+
+  void _handleDropHost(Host host) {
+    unawaited(_openAgentWithHost(host));
+  }
+
+  Future<void> _openAgentWithHost(Host host) async {
+    final settings = Get.find<AiSettingsController>();
+    try {
+      if (!settings.state.value.panelVisible) {
+        await settings.setPanel(visible: true);
+      }
+    } on Object {
+      AppNotice.error('AI 设置保存失败，请重试');
+      return;
+    }
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted) {
+      await _agentPanel.currentState?.openAndAttachHost(host);
+    }
   }
 
   Future<void> _saveSidebarWidth(double width) async {
@@ -272,7 +328,10 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
               children: [
                 if (ai != null)
                   WindowHeaderButton(
-                    child: AgentToggleButton(expanded: agentVisible),
+                    child: AgentToggleButton(
+                      expanded: agentVisible,
+                      onDropHost: _handleDropHost,
+                    ),
                   ),
                 trailingActions,
                 const WindowHeaderButton(child: SettingsMenuButton()),

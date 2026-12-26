@@ -270,6 +270,10 @@ class InMemoryBinding extends Bindings {
         settings: aiSettings,
         secretStore: secretStore,
         sessions: sessions,
+        hosts: Get.find<HostController>(),
+        gateways: Get.find<GatewayController>(),
+        identities: Get.find<IdentityController>(),
+        knownHosts: knownHosts,
         conversations: InMemoryAgentConversationRepository(),
       ),
     );

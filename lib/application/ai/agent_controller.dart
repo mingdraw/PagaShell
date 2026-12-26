@@ -13,9 +13,14 @@ import '../../domain/ai/ai_model.dart';
 import '../../domain/ai/command_classifier.dart';
 import '../../domain/projects/code_project.dart';
 import '../../domain/repositories/agent_conversation_repository.dart';
+import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/agent_ops.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/vault/secret_store.dart';
+import '../gateways/gateway_controller.dart';
+import '../hosts/host_controller.dart';
+import '../hosts/saved_host_connection.dart';
+import '../identities/identity_controller.dart';
 import '../network/app_connect.dart';
 import '../projects/code_projects_controller.dart';
 import '../projects/project_client.dart';
@@ -129,6 +134,10 @@ class AgentController extends GetxController {
     this._flushModelCalls,
     this._remoteCode,
     this.projects,
+    this._hosts,
+    this._gateways,
+    this._identities,
+    this._knownHosts,
   });
 
   final GetConnect _connect;
@@ -141,6 +150,10 @@ class AgentController extends GetxController {
   ({Stopwatch timer, AgentCallTrace trace})? _modelCall;
   final RemoteCodeTools? _remoteCode;
   final CodeProjectsController? projects;
+  final HostController? _hosts;
+  final GatewayController? _gateways;
+  final IdentityController? _identities;
+  final KnownHostRepository? _knownHosts;
   final _project = Rxn<ProjectClient>();
   ProjectClient? get project => _project.value;
   Worker watchProject(void Function() callback) =>
@@ -825,6 +838,7 @@ class AgentController extends GetxController {
         request.inFlightResults = 0;
         for (final call in turn.calls) {
           if (!_live(generation)) return;
+          final beforeCount = request.activeTargets.length;
           final result = await _tool(
             call,
             request.activeTargets,
@@ -834,6 +848,18 @@ class AgentController extends GetxController {
             checkCommand,
           );
           if (!_live(generation)) return;
+          if (request.activeTargets.length != beforeCount && client == null) {
+            _tools.activeTargets = List<Session>.unmodifiable(
+              request.activeTargets,
+            );
+            system = request.system = _system(
+              request.activeTargets,
+              mode,
+              request.activeLabels,
+            );
+            anthropicScope = request.anthropicScope =
+                '${AgentApiCodec.responsesScope(model)}#$system#${effort.name}#$_historyRevision';
+          }
           turns.add(
             AgentTurn('tool', _limitToolResult(result), toolCallId: call.id),
           );

@@ -51,6 +51,37 @@ class AgentSessionInput extends StatefulWidget {
     super.key,
   });
 
+  /// Compute the same disambiguated `@reference` label used by the mention
+  /// popover so drag-and-drop attaches identical inline references.
+  static String referenceForSession(
+    Session session,
+    List<Session> selectableSessions,
+  ) {
+    final titles = <String, int>{};
+    final counts = <String, int>{};
+    final desktop = '远程桌面'.tr;
+    final terminal = '终端'.tr;
+    String? matchedLabel;
+    int? matchedOrdinal;
+    for (final item in selectableSessions) {
+      final title = item.title;
+      final label =
+          '$title · ${item.kind == SessionKind.remoteDesktop ? desktop : terminal}';
+      titles[title] = (titles[title] ?? 0) + 1;
+      final ordinal = counts[label] = (counts[label] ?? 0) + 1;
+      if (identical(item, session) ||
+          (matchedLabel == null && item.id == session.id)) {
+        matchedLabel = label;
+        matchedOrdinal = ordinal;
+      }
+    }
+    if (matchedLabel == null || matchedOrdinal == null) return session.title;
+    if ((titles[session.title] ?? 0) <= 1) return session.title;
+    return (counts[matchedLabel] ?? 0) > 1
+        ? '$matchedLabel · $matchedOrdinal'
+        : matchedLabel;
+  }
+
   final AgentController agent;
   final AgentInputController controller;
   final FocusNode focusNode;

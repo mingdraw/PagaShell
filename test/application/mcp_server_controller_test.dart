@@ -1017,5 +1017,74 @@ void main() {
       expect(errRes.text, contains('Gateway has no saved credentials'));
       expect(sshEngine.connectCalls, callsBefore);
     });
+
+    test('list_hosts include_all 返回全部协议，open_service 复用会话并挂起未信任指纹', () async {
+      await hosts.save(
+        const Host(
+          id: 'h-telnet',
+          name: 'switch-telnet',
+          hostname: '10.0.0.60',
+          port: 23,
+          username: '',
+          serviceType: ServiceType.telnet,
+        ),
+      );
+      final defaultList = await executor.callTool('list_hosts', {});
+      expect(defaultList.text, isNot(contains('win-box')));
+      expect(defaultList.text, isNot(contains('switch-telnet')));
+
+      final allList = await executor.callTool('list_hosts', {
+        'include_all': true,
+      });
+      expect(allList.isError, isFalse);
+      expect(allList.text, isNot(contains('TOP-SECRET-NOTE')));
+      expect(allList.text, isNot(contains('prod-ssh-password')));
+      final allHosts = _asList(_asMap(jsonDecode(allList.text))['hosts'])
+          .map(_asMap)
+          .toList();
+      expect(allHosts.map((h) => h['protocol']).toSet(), {
+        'ssh',
+        'rdp',
+        'telnet',
+      });
+      final telnet = allHosts.singleWhere((h) => h['host_id'] == 'h-telnet');
+      expect(telnet['hasSavedCredentials'], isTrue);
+      expect(telnet['supportsOps'], isFalse);
+
+      final open1 = await executor.callTool('open_service', {
+        'host_id': 'h-prod',
+      });
+      expect(open1.isError, isFalse);
+      final opened = _asMap(jsonDecode(open1.text));
+      expect(opened['opened'], isTrue);
+      expect(opened['ready'], isTrue);
+      expect(opened['reused'], isFalse);
+
+      final open2 = await executor.callTool('open_service', {
+        'host_id': 'h-prod',
+      });
+      expect(_asMap(jsonDecode(open2.text))['reused'], isTrue);
+
+      final openSftp = await executor.callTool('open_service', {
+        'host_id': 'h-prod',
+        'kind': 'fileTransfer',
+      });
+      expect(_asMap(jsonDecode(openSftp.text))['kind'], 'fileTransfer');
+
+      final pending = await executor.callTool('open_service', {
+        'host_id': 'h-new',
+      });
+      expect(pending.isError, isFalse);
+      final pendingJson = _asMap(jsonDecode(pending.text));
+      expect(pendingJson['opened'], isTrue);
+      expect(pendingJson['ready'], isFalse);
+      expect(pendingJson['phase'], 'hostKeyPending');
+
+      final changed = await executor.callTool('open_service', {
+        'host_id': 'h-changed',
+      });
+      expect(changed.isError, isTrue);
+      expect(changed.text, contains('host_key_verification_failed'));
+    });
   });
 }

@@ -11,6 +11,7 @@ import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
+import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/network/app_connect.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/session/session.dart';
@@ -21,6 +22,7 @@ import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/ssh/agent_ops.dart';
+import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/ai/agent_action_cards.dart';
 import 'package:pagashell/presentation/ai/agent_input_controller.dart';
@@ -43,13 +45,63 @@ import 'support/shadcn_test_app.dart';
 import 'support/widget_capture.dart';
 
 class _Binding extends InMemoryBinding {
-  _Binding(this.connect);
+  _Binding(this.connect, {SshEngine? sshEngine})
+    : super(sshEngine: sshEngine ?? const _StubEngine());
   final GetConnect connect;
   @override
   void dependencies() {
     super.dependencies();
     Get.replace<GetConnect>(connect, tag: 'ai');
   }
+}
+
+class _StubEngine implements SshEngine {
+  const _StubEngine();
+  @override
+  Future<SshEngineSession> connect(
+    Host host,
+    SshCredentials credentials, {
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+    SshGateway? gateway,
+  }) => Future.error(const SshEngineException('stub engine'));
+}
+
+class _DragSshSession extends Fake
+    implements SshEngineSession, TerminalScreenSource {
+  final _frames = StreamController<TerminalFrame>.broadcast();
+
+  @override
+  Stream<TerminalFrame> startTerminalShell({
+    required int cols,
+    required int rows,
+    int scrollback = 10000,
+  }) => _frames.stream;
+
+  @override
+  Future<void> acknowledgeTerminalFrame(int frameId) async {}
+
+  @override
+  Future<void> resizeTerminal(int cols, int rows) async {}
+
+  @override
+  void write(String data) {}
+
+  @override
+  Future<void> close() async {
+    await _frames.close();
+  }
+}
+
+class _DragSshEngine implements SshEngine {
+  @override
+  Future<SshEngineSession> connect(
+    Host host,
+    SshCredentials credentials, {
+    HostKeyVerifier? verifyHostKey,
+    Future<void>? cancelled,
+    SshGateway? gateway,
+  }) async => _DragSshSession();
 }
 
 class _SshSession extends Fake implements SshEngineSession {
@@ -143,6 +195,7 @@ void main() {
     WidgetTester tester, {
     Size size = const Size(1280, 800),
     GetConnect? connect,
+    SshEngine? sshEngine,
     TargetPlatform platform = TargetPlatform.macOS,
   }) async {
     tester.view.physicalSize = size;
@@ -156,6 +209,7 @@ void main() {
         child: PagaShellApp(
           binding: _Binding(
             connect ?? FakeAiConnect((_) => openAiReply('Hello')),
+            sshEngine: sshEngine,
           ),
           platform: platform,
         ),
@@ -3898,6 +3952,111 @@ ss -lntp
     await tester.pumpAndSettle();
     expect(find.text('steered reply'), findsOneWidget);
     expect(agent.busy.value, isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('从侧栏拖拽已配置服务到 AI 对话框或折叠按钮自动打开会话并关联引用', (tester) async {
+    final connect = FakeAiConnect((_) => openAiReply('已检查服务。'));
+    await pump(
+      tester,
+      size: const Size(1280, 800),
+      connect: connect,
+      sshEngine: _DragSshEngine(),
+    );
+    await configure(tester);
+    final hosts = Get.find<HostController>();
+    final sessions = Get.find<SessionController>();
+    const sshHost = Host(
+      id: 'drag-ssh',
+      name: 'DragSSH',
+      hostname: 'drag.test',
+      username: 'ops',
+    );
+    await hosts.save(sshHost);
+    await hosts.savePassword(sshHost.id, 'drag-secret');
+    await tester.pumpAndSettle();
+
+    // 先在展开的 Agent 面板中准备一段草稿，再从侧栏拖入服务。
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    final input = find.byKey(const ValueKey('agent-input'));
+    await tester.enterText(input, '检查磁盘');
+    await tester.pump();
+    final controller =
+        tester.widget<AppTextFormField>(input).controller
+            as AgentInputController;
+
+    final hostRow = find.descendant(
+      of: find.byKey(const ValueKey('sidebar-viewport')),
+      matching: find.text('DragSSH'),
+    );
+    final dropZone = find.byKey(const ValueKey('agent-service-drop'));
+    expect(hostRow, findsOneWidget);
+    expect(dropZone, findsOneWidget);
+
+    final gesture = await tester.startGesture(tester.getCenter(hostRow));
+    await gesture.moveTo(tester.getCenter(dropZone));
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('agent-service-drop-overlay')),
+      findsOneWidget,
+    );
+    await gesture.up();
+    await tester.pumpAndSettle();
+
+    expect(
+      sessions.sessions.where((s) => s.host.id == 'drag-ssh'),
+      hasLength(1),
+    );
+    expect(sessions.activeSession?.host.id, 'drag-ssh');
+    expect(controller.text, '@DragSSH 检查磁盘');
+    expect(controller.sessions.single.host.id, 'drag-ssh');
+    expect(
+      controller.mentions.single.range.textInside(controller.text),
+      '@DragSSH',
+    );
+
+    // 再次拖入已打开的服务不会重复开标签，也不会重复插入相同引用。
+    final gesture2 = await tester.startGesture(tester.getCenter(hostRow));
+    await gesture2.moveTo(tester.getCenter(dropZone));
+    await tester.pump();
+    await gesture2.up();
+    await tester.pumpAndSettle();
+    expect(
+      sessions.sessions.where((s) => s.host.id == 'drag-ssh'),
+      hasLength(1),
+    );
+    expect(controller.mentions, hasLength(1));
+
+    // 发送后请求包含该会话上下文。
+    await tester.tap(find.byKey(const ValueKey('agent-send')));
+    await tester.pumpAndSettle();
+    expect(jsonEncode(connect.requests.single.body), contains('drag.test'));
+
+    // 收起 Agent 后，拖到顶部 Agent 按钮自动展开并重新关联已有会话。
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('agent-panel')).hitTestable(),
+      findsNothing,
+    );
+    final toggleDrop = find.byKey(const ValueKey('agent-toggle-service-drop'));
+    final gesture3 = await tester.startGesture(tester.getCenter(hostRow));
+    await gesture3.moveTo(tester.getCenter(toggleDrop));
+    await tester.pump();
+    await gesture3.up();
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('agent-panel')).hitTestable(),
+      findsOneWidget,
+    );
+    expect(
+      sessions.sessions.where((s) => s.host.id == 'drag-ssh'),
+      hasLength(1),
+    );
+    expect(controller.text, '@DragSSH ');
+    expect(controller.sessions.single.host.id, 'drag-ssh');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });

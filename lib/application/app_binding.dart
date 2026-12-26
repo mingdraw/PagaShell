@@ -490,6 +490,10 @@ class AppBinding extends Bindings {
         settings: aiSettings,
         secretStore: secretStore,
         sessions: sessions,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        knownHosts: knownHosts,
         conversations: DriftAgentConversationRepository(db, secretStore),
       ),
       fenix: true,
@@ -511,7 +515,7 @@ class AppBinding extends Bindings {
       permanent: true,
     );
     if (daemon != null && secretSync != null) {
-      Get.put<DaemonSyncService>(
+      final daemonSync = Get.put<DaemonSyncService>(
         DaemonSyncService(
           daemon: daemon,
           hostRepository: hostRepository,
@@ -533,6 +537,7 @@ class AppBinding extends Bindings {
         ),
         permanent: true,
       );
+      mcp.syncUiSessions = daemonSync.syncUiSessionsNow;
     }
   }
 }

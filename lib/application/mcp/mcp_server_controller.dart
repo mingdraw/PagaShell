@@ -25,6 +25,7 @@ class McpServerController extends GetxController {
     this._remoteCode,
     KnownHostRepository? knownHosts,
     this._daemon,
+    this.syncUiSessions,
   }) {
     _executor = McpToolExecutor(
       sessions: sessions,
@@ -43,6 +44,7 @@ class McpServerController extends GetxController {
   final AiSettingsController _aiSettings;
   final RemoteCodeTools? _remoteCode;
   final DaemonClient? _daemon;
+  Future<void> Function()? syncUiSessions;
   Worker? _codeWorker;
   late final McpToolExecutor _executor;
 
@@ -200,6 +202,10 @@ class McpServerController extends GetxController {
             tool,
             args,
           );
+          if ((tool == 'open_service' || tool == 'connect_host') &&
+              !result.isError) {
+            await syncUiSessions?.call();
+          }
           await daemon.replyCallback(
             callback.id,
             result: {

@@ -5,22 +5,18 @@ import 'package:get/get.dart';
 
 import '../../domain/ai/agent_skill.dart';
 import '../../domain/ai/command_classifier.dart';
-import '../../domain/entities/host.dart';
-import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/mcp/mcp_models.dart';
 import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/agent_ops.dart';
-import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/server_status.dart';
-import '../../domain/ssh/ssh_engine.dart';
-import '../../domain/vault/secret_store.dart';
 import '../ai/remote_code_schema.dart';
 import '../ai/remote_code_tools.dart';
 import '../ai/ssh_ops_tools.dart';
 import '../ai/ssh_tool_schema.dart';
 import '../gateways/gateway_controller.dart';
 import '../hosts/host_controller.dart';
+import '../hosts/saved_host_connection.dart';
 import '../identities/identity_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
@@ -109,7 +105,8 @@ class McpToolExecutor implements McpServerDelegate {
   @override
   String get instructions =>
       'PagaShell local MCP server for SSH server inspection and operations. '
-      'Start by calling list_sessions to find already-connected SSH sessions, or list_hosts and connect_host to open a saved SSH host whose host key is already trusted in PagaShell. '
+      'Start by calling list_sessions to find already-connected SSH sessions, or list_hosts (pass include_all: true to include Mosh/RDP/VNC/Telnet) and open_service/connect_host to open a saved service. '
+      'Use open_service to open or focus a workspace tab in PagaShell; use connect_host when you need an SSH session whose host key is already trusted (works headlessly too). '
       'For maintenance and tuning, inspect_server_profile first, then check get_server_status, get_processes, get_network_ports, and relevant config files via read_remote_file. '
       'Use edit_remote_file for exact configuration edits (automatic timestamped backups + SHA-256 verification + optional validation_command) and rollback_remote_file to revert. '
       'Never pass passwords or private keys in commands or file edits; use sudo -n for noninteractive elevation.'
@@ -188,7 +185,7 @@ class McpToolExecutor implements McpServerDelegate {
         ),
         const McpToolDefinition(
           name: 'list_hosts',
-          description: 'List saved SSH hosts in PagaShell (excluding RDP/VNC) with host_id, name, address, tags, hostKeyTrusted, and whether saved credentials exist. Never returns passwords, private keys, or notes.',
+          description: 'List saved SSH hosts in PagaShell (or all protocols when include_all is true) with host_id, name, address, tags, hostKeyTrusted, and whether saved credentials exist. Never returns passwords, private keys, or notes.',
           inputSchema: {
             'type': 'object',
             'properties': {
@@ -196,10 +193,43 @@ class McpToolExecutor implements McpServerDelegate {
                 'type': 'string',
                 'description': 'Optional case-insensitive filter on name, hostname, username, or tags.',
               },
+              'include_all': {
+                'type': 'boolean',
+                'description': 'Include all configured service protocols (SSH, Mosh, RDP, VNC, Telnet) instead of SSH-only hosts (default false).',
+              },
             },
             'additionalProperties': false,
           },
           annotations: _readOnlyAnnotation,
+        ),
+        const McpToolDefinition(
+          name: 'open_service',
+          description: 'Open or focus a configured service tab in PagaShell (SSH, Mosh, RDP, VNC, Telnet, or SFTP fileTransfer) by host_id or exact name using stored credentials. Untrusted new host keys open a confirmation tab for the user; changed host keys are always rejected.',
+          inputSchema: {
+            'type': 'object',
+            'properties': {
+              'host_id': {
+                'type': 'string',
+                'description': 'Exact host_id from list_hosts.',
+              },
+              'name': {
+                'type': 'string',
+                'description':
+                    'Exact saved service name when host_id is omitted.',
+              },
+              'kind': {
+                'type': 'string',
+                'enum': ['terminal', 'fileTransfer', 'remoteDesktop'],
+                'description': 'Optional workspace session kind.',
+              },
+              'reuse_existing': {
+                'type': 'boolean',
+                'description': 'Reuse and focus an existing matching session if available (default true).',
+              },
+            },
+            'additionalProperties': false,
+          },
+          annotations: _connectAnnotation,
         ),
         const McpToolDefinition(
           name: 'connect_host',
@@ -494,12 +524,25 @@ class McpToolExecutor implements McpServerDelegate {
 
         case 'list_hosts':
           final query = arguments['query'];
+          final includeAll = arguments['include_all'] == true;
           final list = await _hostSummaries(
             query: query is String ? query : null,
+            includeAll: includeAll,
           );
           return finish(
             McpToolResult(text: jsonEncode({'hosts': list})),
-            note: '${list.length} SSH host(s)',
+            note: includeAll
+                ? '${list.length} service(s)'
+                : '${list.length} SSH host(s)',
+          );
+
+        case 'open_service':
+          final outcome = await _openService(arguments);
+          targetLabel = outcome.target;
+          return finish(
+            outcome.result,
+            overrideStatus: outcome.denied ? McpAuditStatus.denied : null,
+            note: outcome.note,
           );
 
         case 'connect_host':
@@ -724,52 +767,132 @@ class McpToolExecutor implements McpServerDelegate {
     ];
   }
 
-  Future<List<Map<String, Object?>>> _hostSummaries({String? query}) async {
-    final sshHosts =
-        (await hosts.loadAll(query: query))
-            .where((host) => host.supportsSshChannels)
-            .toList()
-          ..sort((a, b) => a.name.compareTo(b.name));
+  Future<List<Map<String, Object?>>> _hostSummaries({
+    String? query,
+    bool includeAll = false,
+  }) => listSavedHostSummaries(
+    hosts: hosts,
+    sessions: sessions,
+    knownHosts: knownHosts,
+    query: query,
+    includeAll: includeAll,
+  );
 
-    if (sshHosts.isEmpty) return const [];
-
-    // 列表只展示 SSH 端点是否有记录。连接时仍由会话控制器核验实际指纹。
-    final keys = knownHosts;
-    final trusted = keys == null || sshHosts.length == 1
-        ? null
-        : {
-            for (final key in await keys.listAll())
-              if (key.protocol == ServerIdentityProtocol.ssh)
-                (key.hostname, key.port),
-          };
-    final connected = <String, List<String>>{};
-    for (final session in sessions.sessions.where(isReadySshSession)) {
-      (connected[session.host.id] ??= []).add(session.id);
+  Future<({McpToolResult result, String? target, String note, bool denied})>
+  _openService(Map<String, dynamic> arguments) async {
+    final rawHostId = arguments['host_id'];
+    final rawName = arguments['name'];
+    final rawKind = arguments['kind'];
+    if (rawKind != null && rawKind is! String) {
+      return (
+        result: const McpToolResult(
+          text: 'Invalid kind. Use terminal, fileTransfer, or remoteDesktop.',
+          isError: true,
+        ),
+        target: null,
+        note: 'invalid kind',
+        denied: false,
+      );
     }
-    return [
-      for (final host in sshHosts)
-        {
-          'host_id': host.id,
-          'name': host.name,
-          'hostname': host.hostname,
-          'port': host.port,
-          'username': host.username,
-          'tags': host.tags,
-          'viaGateway': host.gatewayId != null,
-          'hasSavedCredentials':
-              host.identityId != null ||
-              host.sshAuth != null ||
-              await hosts.passwordOf(host.id) != null,
-          'hostKeyTrusted': keys == null
-              ? null
-              : trusted?.contains((
-                      host.hostname.trim().toLowerCase(),
-                      host.port,
-                    )) ??
-                    await keys.find(host.hostname, host.port) != null,
-          'connectedSessionIds': connected[host.id] ?? const <String>[],
-        },
-    ];
+    final hostId = rawHostId is String ? rawHostId.trim() : '';
+    final name = rawName is String ? rawName.trim() : '';
+    final OpenSavedHostOutcome outcome;
+    try {
+      outcome = await openSavedHostSession(
+        sessions: sessions,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        hostId: hostId,
+        name: name,
+        kindName: rawKind as String?,
+        reuseExisting: arguments['reuse_existing'] != false,
+        sshOnly: false,
+        requireTrustedHostKey: false,
+      );
+    } on ArgumentError {
+      return (
+        result: const McpToolResult(
+          text: 'Invalid kind. Use terminal, fileTransfer, or remoteDesktop.',
+          isError: true,
+        ),
+        target: null,
+        note: 'invalid kind',
+        denied: false,
+      );
+    }
+    final host = outcome.host;
+    final target = host == null
+        ? (hostId.isNotEmpty ? hostId : (name.isNotEmpty ? name : null))
+        : '${host.name} · ${host.address}';
+    if (outcome.pendingHostKey && outcome.session != null && host != null) {
+      final session = outcome.session!;
+      return (
+        result: McpToolResult(
+          text: jsonEncode({
+            'opened': true,
+            'ready': false,
+            'session_id': session.id,
+            'host_id': host.id,
+            'name': host.name,
+            'hostname': host.hostname,
+            'port': host.port,
+            'protocol': host.serviceType.name,
+            'kind': session.kind.name,
+            'phase': session.phase.name,
+            'reused': outcome.reused,
+            'note': 'Session tab opened in PagaShell and is waiting for the user to confirm the host key fingerprint.',
+          }),
+        ),
+        target: target,
+        note: outcome.note,
+        denied: false,
+      );
+    }
+    if (!outcome.ok) {
+      return (
+        result: McpToolResult(
+          text: outcome.hostKeyRejected
+              ? jsonEncode({
+                  'opened': false,
+                  'connected': false,
+                  if (host != null) 'host_id': host.id,
+                  'error': outcome.error,
+                  'code': 'host_key_verification_failed',
+                })
+              : (outcome.error ?? 'Failed to open service.'),
+          isError: true,
+        ),
+        target: target,
+        note: outcome.note,
+        denied: outcome.denied,
+      );
+    }
+    final session = outcome.session!;
+    final connectedHost = host!;
+    return (
+      result: McpToolResult(
+        text: jsonEncode({
+          'opened': true,
+          'ready': true,
+          'session_id': session.id,
+          'host_id': connectedHost.id,
+          'name': connectedHost.name,
+          'hostname': connectedHost.hostname,
+          'port': connectedHost.port,
+          'username': session.loginUsername,
+          'protocol': connectedHost.serviceType.name,
+          if (connectedHost.moshEnabled) 'moshEnabled': true,
+          'kind': session.kind.name,
+          'phase': session.phase.name,
+          'reused': outcome.reused,
+          'supportsOps': isReadySshSession(session),
+        }),
+      ),
+      target: target,
+      note: outcome.note,
+      denied: false,
+    );
   }
 
   Future<({McpToolResult result, String? target, String note, bool denied})>
@@ -778,276 +901,58 @@ class McpToolExecutor implements McpServerDelegate {
     final rawName = arguments['name'];
     final hostId = rawHostId is String ? rawHostId.trim() : '';
     final name = rawName is String ? rawName.trim() : '';
-    final reuseExisting = arguments['reuse_existing'] != false;
-
-    if (hostId.isEmpty && name.isEmpty) {
-      return (
-        result: const McpToolResult(
-          text: 'Provide host_id or name from list_hosts.',
-          isError: true,
-        ),
-        target: null,
-        note: 'missing host_id/name',
-        denied: false,
-      );
-    }
-
-    final Host? saved;
-    if (hostId.isNotEmpty) {
-      saved = await hosts.findSaved(hostId);
-    } else {
-      final matches = (await hosts.loadAll(name: name))
-          .where((item) => item.supportsSshChannels)
-          .toList();
-      if (matches.length > 1) {
-        final ids = matches.map((item) => item.id).join(', ');
-        return (
-          result: McpToolResult(
-            text:
-                'Multiple saved SSH hosts share the name "$name" (host_ids: $ids). Specify host_id explicitly.',
-            isError: true,
-          ),
-          target: name,
-          note: 'ambiguous host name',
-          denied: false,
-        );
-      }
-      saved = matches.firstOrNull;
-    }
-
-    if (saved == null) {
-      return (
-        result: const McpToolResult(
-          text: 'Saved host not found. Call list_hosts first.',
-          isError: true,
-        ),
-        target: hostId.isNotEmpty ? hostId : name,
-        note: 'host not found',
-        denied: false,
-      );
-    }
-
-    final host = saved;
-    final target = '${host.name} · ${host.address}';
-    if (!host.supportsSshChannels) {
+    final outcome = await openSavedHostSession(
+      sessions: sessions,
+      hosts: hosts,
+      gateways: gateways,
+      identities: identities,
+      hostId: hostId,
+      name: name,
+      reuseExisting: arguments['reuse_existing'] != false,
+      sshOnly: true,
+      requireTrustedHostKey: true,
+    );
+    final host = outcome.host;
+    final target = host == null
+        ? (hostId.isNotEmpty ? hostId : (name.isNotEmpty ? name : null))
+        : '${host.name} · ${host.address}';
+    if (!outcome.ok) {
       return (
         result: McpToolResult(
-          text: host.moshEnabled
-              ? 'MCP SSH tools require a regular SSH connection. Mosh is enabled for this service.'
-              : 'RDP and VNC desktop services are not supported by MCP SSH tools.',
+          text: outcome.hostKeyRejected
+              ? jsonEncode({
+                  'connected': false,
+                  if (host != null) 'host_id': host.id,
+                  'error': outcome.error,
+                  'code': 'host_key_verification_failed',
+                })
+              : (outcome.error ?? 'SSH connection failed.'),
           isError: true,
         ),
         target: target,
-        note: host.moshEnabled
-            ? 'Mosh enabled'
-            : 'unsupported desktop protocol',
-        denied: true,
+        note: outcome.note,
+        denied: outcome.denied,
       );
     }
-
-    McpToolResult connected(Session session, {required bool reused}) =>
-        McpToolResult(
-          text: jsonEncode({
-            'session_id': session.id,
-            'host_id': host.id,
-            'name': host.name,
-            'hostname': host.hostname,
-            'port': host.port,
-            'username': session.loginUsername,
-            'reused': reused,
-            'phase': session.phase.name,
-          }),
-        );
-
-    if (reuseExisting) {
-      final existing = sessions.sessions.firstWhereOrNull(
-        (session) => session.host.id == host.id && isReadySshSession(session),
-      );
-      if (existing != null) {
-        return (
-          result: connected(existing, reused: true),
-          target: target,
-          note: 'reused ${existing.id}',
-          denied: false,
-        );
-      }
-    }
-
-    final prepared = await _prepareSavedConnection(host);
-    if (prepared.error != null) {
-      return (
-        result: McpToolResult(text: prepared.error!, isError: true),
-        target: target,
-        note: 'missing saved credentials',
-        denied: true,
-      );
-    }
-
-    final existingIds = sessions.sessions.map((s) => s.id).toSet();
-    final String openedId;
-    try {
-      openedId = await sessions
-          .open(
-            host,
-            prepared.credentials!,
-            kind: SessionKind.terminal,
-            gateway: prepared.gateway,
-            requireTrustedHostKey: true,
-          )
-          .timeout(const Duration(seconds: 30));
-    } on TimeoutException {
-      final created = sessions.sessions.firstWhereOrNull(
-        (s) => s.host.id == host.id && !existingIds.contains(s.id),
-      );
-      if (created != null) {
-        await sessions.close(created.id);
-      }
-      return (
-        result: const McpToolResult(
-          text: 'SSH connection timed out after 30 seconds.',
-          isError: true,
-        ),
-        target: target,
-        note: 'connection timeout',
-        denied: false,
-      );
-    } on SshEngineException catch (error) {
-      return (
-        result: McpToolResult(text: error.message, isError: true),
-        target: target,
-        note: error.message,
-        denied: false,
-      );
-    }
-
-    final session = sessions.sessionById(openedId);
-    if (session == null || !isReadySshSession(session)) {
-      final errorMessage = session?.error ?? 'SSH connection failed.';
-      final hostKeyRejected =
-          session?.hostKeyFailure != null || errorMessage.contains('主机指纹');
-      if (session != null) {
-        await sessions.close(session.id);
-      }
-      return (
-        result: McpToolResult(
-          text: jsonEncode({
-            'connected': false,
-            'host_id': host.id,
-            'error': errorMessage,
-            if (hostKeyRejected) 'code': 'host_key_verification_failed',
-          }),
-          isError: true,
-        ),
-        target: target,
-        note: hostKeyRejected ? 'host key rejected' : 'connection failed',
-        denied: hostKeyRejected,
-      );
-    }
-
+    final session = outcome.session!;
+    final connectedHost = host!;
     return (
-      result: connected(session, reused: false),
+      result: McpToolResult(
+        text: jsonEncode({
+          'session_id': session.id,
+          'host_id': connectedHost.id,
+          'name': connectedHost.name,
+          'hostname': connectedHost.hostname,
+          'port': connectedHost.port,
+          'username': session.loginUsername,
+          'reused': outcome.reused,
+          'phase': session.phase.name,
+        }),
+      ),
       target: target,
-      note: 'connected ${session.id}',
+      note: outcome.note,
       denied: false,
     );
-  }
-
-  Future<({SshCredentials? credentials, SshGateway? gateway, String? error})>
-  _prepareSavedConnection(Host host) async {
-    final credentials = await _resolveSavedCredentials(host, hosts);
-    if (credentials.error != null) {
-      return (credentials: null, gateway: null, error: credentials.error);
-    }
-
-    SshGateway? gateway;
-    if (host.gatewayId case final gatewayId?) {
-      final nodes = await gateways.loadChainNodes(gatewayId);
-      if (!nodes.containsKey(gatewayId)) {
-        return (
-          credentials: null,
-          gateway: null,
-          error: 'Configured gateway no longer exists in PagaShell.',
-        );
-      }
-      final List<Host> chain;
-      try {
-        chain = resolveGatewayChainById(gatewayId, nodes);
-      } on SshEngineException catch (error) {
-        return (credentials: null, gateway: null, error: error.message);
-      }
-      SshGateway? current;
-      for (final hop in chain) {
-        if (hop.gatewayType == GatewayType.page) {
-          final String? token;
-          try {
-            token = await gateways.passwordOf(hop.id);
-          } on SecretStoreException {
-            return (
-              credentials: null,
-              gateway: null,
-              error: 'Unable to read saved credentials from PagaShell vault. Unlock or re-save the credential in PagaShell.',
-            );
-          }
-          if (token == null || token.isEmpty) {
-            return (
-              credentials: null,
-              gateway: null,
-              error: 'Gateway Page access token is not saved in PagaShell.',
-            );
-          }
-          current = SshGateway.page(host: hop, token: token);
-        } else {
-          final gatewayCreds = await _resolveSavedCredentials(hop, gateways);
-          if (gatewayCreds.error != null) {
-            return (
-              credentials: null,
-              gateway: null,
-              error:
-                  'Gateway has no saved credentials in PagaShell: ${gatewayCreds.error}',
-            );
-          }
-          current = SshGateway(
-            host: hop,
-            credentials: gatewayCreds.value!,
-            gateway: current,
-          );
-        }
-      }
-      gateway = current;
-    }
-
-    return (credentials: credentials.value, gateway: gateway, error: null);
-  }
-
-  Future<({SshCredentials? value, String? error})> _resolveSavedCredentials(
-    Host host,
-    HostController hostController,
-  ) async {
-    try {
-      final bound = await identities.findSaved(host.identityId);
-      if (bound != null) {
-        if (!bound.supports(host.serviceType)) {
-          return (
-            value: null,
-            error: 'Bound credential type does not match SSH service. Fix the binding in PagaShell.',
-          );
-        }
-        final creds = await identities.credentialsOf(bound);
-        if (creds != null) return (value: creds, error: null);
-      }
-      final ownCredentials = await hostController.credentialsOf(host);
-      if (ownCredentials != null) return (value: ownCredentials, error: null);
-      return (
-        value: null,
-        error:
-            'No saved credentials found for "${host.name}". Set up SSH authentication in PagaShell first.',
-      );
-    } on SecretStoreException {
-      return (
-        value: null,
-        error: 'Unable to read saved credentials from PagaShell vault. Unlock or re-save the credential in PagaShell.',
-      );
-    }
   }
 
   Future<_ToolOutcome> _readRemoteFile(
