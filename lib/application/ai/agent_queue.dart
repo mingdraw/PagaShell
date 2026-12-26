@@ -319,7 +319,7 @@ extension _AgentQueueOperations on AgentController {
     if (!current()) return;
     _tools.activeTargets = List<Session>.unmodifiable(request.activeTargets);
     // 续跑复用同一条用户消息的秒表，排队和等待继续的时间不计入用时。
-    (request.currentEntry._turnTimer ??= Stopwatch()).start();
+    (request.currentEntry._turnTimer ??= _createTurnTimer()).start();
     request.currentEntry.requestState.value = AgentRequestState.running;
     if (!current()) return;
     error.value = null;

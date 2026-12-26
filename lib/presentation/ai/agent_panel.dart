@@ -1398,23 +1398,10 @@ class AgentPanelState extends State<AgentPanel> {
             rows.add(
               _AgentMessageRow.header(user, (
                 finished: finished,
+                running: state == AgentRequestState.running,
                 expanded: expanded,
                 toggleOwner: pending ? null : owner,
-                status: switch (state) {
-                  _ when user == paused => '等待继续'.tr,
-                  AgentRequestState.running
-                      when _agent.effectiveActivityPhase ==
-                          AgentActivityPhase.waitingForConfirmation =>
-                    '等待确认'.tr,
-                  AgentRequestState.running
-                      when executing != null ||
-                          (_agent.busy.value &&
-                              _agent.effectiveActivityPhase ==
-                                  AgentActivityPhase.executingCommand) =>
-                    '执行命令中'.tr,
-                  AgentRequestState.running => '思考中'.tr,
-                  _ => null,
-                },
+                status: user == paused ? '等待继续'.tr : null,
               )),
             );
           }
@@ -1434,29 +1421,6 @@ class AgentPanelState extends State<AgentPanel> {
     return rows;
   }
 
-  String _elapsedLabel(int? elapsed) {
-    // 旧对话没有整轮计时，不能用零散的工具耗时推算。
-    if (elapsed == null) return '执行过程'.tr;
-    if (elapsed < 1000) return '用时不足 1 秒'.tr;
-    final duration = Duration(milliseconds: elapsed);
-    final units = <String, String>{
-      'days': '${duration.inDays}',
-      'hours': '${duration.inHours % 24}',
-      'minutes': '${duration.inMinutes % 60}',
-      'seconds': '${duration.inSeconds % 60}',
-    };
-    if (duration.inDays > 0) {
-      return '用时 @days 天 @hours 小时 @minutes 分 @seconds 秒'.trParams(units);
-    }
-    if (duration.inHours > 0) {
-      return '用时 @hours 小时 @minutes 分 @seconds 秒'.trParams(units);
-    }
-    if (duration.inMinutes > 0) {
-      return '用时 @minutes 分 @seconds 秒'.trParams(units);
-    }
-    return '用时 @seconds 秒'.trParams(units);
-  }
-
   Widget _messageRow(_AgentMessageRow row) {
     final entry = row.group.first;
     if (row.header case final header?) {
@@ -1464,10 +1428,11 @@ class AgentPanelState extends State<AgentPanel> {
       return Padding(
         key: row.key,
         padding: EdgeInsets.only(bottom: header.expanded ? 4 : 8),
-        child: _AgentDisclosureButton(
-          key: const ValueKey('agent-process-toggle'),
+        child: _AgentProcessHeader(
+          entry: entry,
+          running: header.running,
           expanded: header.expanded,
-          label: header.status ?? _elapsedLabel(entry.turnElapsedMs),
+          status: header.status,
           onPressed: owner == null
               ? null
               : () => _toggleActivity(
@@ -2009,12 +1974,122 @@ class _AgentReply extends StatelessWidget {
   );
 }
 
+String _agentElapsedLabel(int? elapsed, {bool running = false}) {
+  // 旧对话没有整轮计时，不能用零散的工具耗时推算。
+  if (elapsed == null) {
+    return running ? '用时 @seconds 秒'.trParams({'seconds': '0'}) : '执行过程'.tr;
+  }
+  if (elapsed < 1000) {
+    return running ? '用时 @seconds 秒'.trParams({'seconds': '0'}) : '用时不足 1 秒'.tr;
+  }
+  final duration = Duration(milliseconds: elapsed);
+  final units = <String, String>{
+    'days': '${duration.inDays}',
+    'hours': '${duration.inHours % 24}',
+    'minutes': '${duration.inMinutes % 60}',
+    'seconds': '${duration.inSeconds % 60}',
+  };
+  if (duration.inDays > 0) {
+    return '用时 @days 天 @hours 小时 @minutes 分 @seconds 秒'.trParams(units);
+  }
+  if (duration.inHours > 0) {
+    return '用时 @hours 小时 @minutes 分 @seconds 秒'.trParams(units);
+  }
+  if (duration.inMinutes > 0) {
+    return '用时 @minutes 分 @seconds 秒'.trParams(units);
+  }
+  return '用时 @seconds 秒'.trParams(units);
+}
+
 typedef _AgentProcess = ({
   bool finished,
+  bool running,
   bool expanded,
   AgentEntry? toggleOwner,
   String? status,
 });
+
+class _AgentProcessHeader extends StatefulWidget {
+  const _AgentProcessHeader({
+    required this.entry,
+    required this.running,
+    required this.expanded,
+    required this.status,
+    required this.onPressed,
+  });
+
+  final AgentEntry entry;
+  final bool running;
+  final bool expanded;
+  final String? status;
+  final VoidCallback? onPressed;
+
+  @override
+  State<_AgentProcessHeader> createState() => _AgentProcessHeaderState();
+}
+
+class _AgentProcessHeaderState extends State<_AgentProcessHeader> {
+  Timer? _timer;
+
+  bool get _shouldTick =>
+      widget.running &&
+      widget.status == null &&
+      widget.entry.isTurnTimerRunning;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AgentProcessHeader oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_shouldTick) {
+      _cancelTimer();
+    } else if (_timer == null || oldWidget.entry != widget.entry) {
+      _syncTimer();
+    }
+  }
+
+  void _syncTimer() {
+    _cancelTimer();
+    if (!_shouldTick) return;
+    final elapsed = widget.entry.turnElapsedMs ?? 0;
+    final remainder = elapsed < 0 ? 0 : elapsed % 1000;
+    final delayMs = math.max(16, 1000 - remainder);
+    _timer = Timer(Duration(milliseconds: delayMs), _onTick);
+  }
+
+  void _onTick() {
+    _timer = null;
+    if (!mounted) return;
+    setState(() {});
+    _syncTimer();
+  }
+
+  void _cancelTimer() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  @override
+  void dispose() {
+    _cancelTimer();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => _AgentDisclosureButton(
+    key: const ValueKey('agent-process-toggle'),
+    expanded: widget.expanded,
+    tabularFigures: widget.status == null,
+    label:
+        widget.status ??
+        _agentElapsedLabel(widget.entry.turnElapsedMs, running: widget.running),
+    onPressed: widget.onPressed,
+  );
+}
 
 class _AgentMessageRow {
   _AgentMessageRow(this.group) : key = ObjectKey(group.first), header = null;
@@ -2033,12 +2108,14 @@ class _AgentDisclosureButton extends StatelessWidget {
     required this.expanded,
     required this.label,
     required this.onPressed,
+    this.tabularFigures = false,
     super.key,
   });
 
   final bool expanded;
   final String label;
   final VoidCallback? onPressed;
+  final bool tabularFigures;
 
   @override
   Widget build(BuildContext context) => Semantics(
@@ -2054,6 +2131,9 @@ class _AgentDisclosureButton extends StatelessWidget {
         style: TextStyle(
           fontSize: 12,
           color: shadcn.Theme.of(context).colorScheme.mutedForeground,
+          fontFeatures: tabularFigures
+              ? const [FontFeature.tabularFigures()]
+              : null,
         ),
       ),
     ),

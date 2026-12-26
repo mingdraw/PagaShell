@@ -94,6 +94,7 @@ class AgentEntry {
   final RxnString requestError;
   final int? _savedTurnElapsedMs;
   Stopwatch? _turnTimer;
+  bool get isTurnTimerRunning => _turnTimer?.isRunning ?? false;
   int? get turnElapsedMs =>
       _turnTimer?.elapsedMilliseconds ?? _savedTurnElapsedMs;
   final bool hadSessionReferences;
@@ -138,7 +139,8 @@ class AgentController extends GetxController {
     this._gateways,
     this._identities,
     this._knownHosts,
-  });
+    Stopwatch Function()? createTurnTimer,
+  }) : _createTurnTimer = createTurnTimer ?? Stopwatch.new;
 
   final GetConnect _connect;
   final AiSettingsController _settings;
@@ -154,6 +156,7 @@ class AgentController extends GetxController {
   final GatewayController? _gateways;
   final IdentityController? _identities;
   final KnownHostRepository? _knownHosts;
+  final Stopwatch Function() _createTurnTimer;
   final _project = Rxn<ProjectClient>();
   ProjectClient? get project => _project.value;
   Worker watchProject(void Function() callback) =>
@@ -678,7 +681,7 @@ class AgentController extends GetxController {
           steered.entry._steeredPending.value = false;
           if (i == batch.length - 1) {
             request.currentEntry = steered.entry;
-            (steered.entry._turnTimer ??= Stopwatch()).start();
+            (steered.entry._turnTimer ??= _createTurnTimer()).start();
             steered.entry.requestState.value = AgentRequestState.running;
           } else {
             steered.entry.requestState.value = AgentRequestState.completed;

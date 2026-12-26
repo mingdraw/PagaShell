@@ -45,13 +45,64 @@ import 'support/shadcn_test_app.dart';
 import 'support/widget_capture.dart';
 
 class _Binding extends InMemoryBinding {
-  _Binding(this.connect, {SshEngine? sshEngine})
+  _Binding(this.connect, {SshEngine? sshEngine, super.createAgentTurnTimer})
     : super(sshEngine: sshEngine ?? const _StubEngine());
   final GetConnect connect;
   @override
   void dependencies() {
     super.dependencies();
     Get.replace<GetConnect>(connect, tag: 'ai');
+  }
+}
+
+class _FakeStopwatch implements Stopwatch {
+  _FakeStopwatch(this._now);
+
+  final DateTime Function() _now;
+  DateTime? _startedAt;
+  Duration _accumulated = Duration.zero;
+
+  void advance(Duration delta) {
+    _accumulated += delta;
+  }
+
+  @override
+  int get frequency => 1000000;
+
+  @override
+  bool get isRunning => _startedAt != null;
+
+  @override
+  Duration get elapsed =>
+      _accumulated +
+      (_startedAt == null ? Duration.zero : _now().difference(_startedAt!));
+
+  @override
+  int get elapsedMicroseconds => elapsed.inMicroseconds;
+
+  @override
+  int get elapsedMilliseconds => elapsed.inMilliseconds;
+
+  @override
+  int get elapsedTicks => elapsed.inMicroseconds;
+
+  @override
+  void start() {
+    _startedAt ??= _now();
+  }
+
+  @override
+  void stop() {
+    if (_startedAt case final started?) {
+      _accumulated += _now().difference(started);
+      _startedAt = null;
+    }
+  }
+
+  @override
+  void reset() {
+    _accumulated = Duration.zero;
+    if (_startedAt != null) _startedAt = _now();
   }
 }
 
@@ -196,6 +247,7 @@ void main() {
     Size size = const Size(1280, 800),
     GetConnect? connect,
     SshEngine? sshEngine,
+    Stopwatch Function()? createTurnTimer,
     TargetPlatform platform = TargetPlatform.macOS,
   }) async {
     tester.view.physicalSize = size;
@@ -210,6 +262,7 @@ void main() {
           binding: _Binding(
             connect ?? FakeAiConnect((_) => openAiReply('Hello')),
             sshEngine: sshEngine,
+            createAgentTurnTimer: createTurnTimer,
           ),
           platform: platform,
         ),
@@ -1377,7 +1430,8 @@ ss -lntp
     final progress = find.text('已确认目标');
     expect(progress, findsOneWidget);
     expect(process, findsOneWidget);
-    expect(find.text('思考中'), findsOneWidget);
+    expect(find.text('用时 1 天 2 小时 3 分 4 秒'), findsOneWidget);
+    expect(find.text('思考中'), findsNothing);
     expect(toggle, findsNWidgets(2));
     expect(thought, findsNothing);
     expect(find.text('第一步'), findsNothing);
@@ -1441,7 +1495,8 @@ ss -lntp
     ]);
     await tester.pumpAndSettle();
     expect(process, findsNWidgets(2));
-    expect(find.text('思考中'), findsOneWidget);
+    expect(find.text('用时 1 分 5 秒'), findsOneWidget);
+    expect(find.text('思考中'), findsNothing);
     expect(find.text('用时 1 天 2 小时 3 分 4 秒'), findsOneWidget);
     expect(toggle, findsNWidgets(3));
     await tester.tap(toggle.last);
@@ -3250,9 +3305,16 @@ ss -lntp
     expect(
       find.descendant(
         of: find.byKey(const ValueKey('agent-process-toggle')),
-        matching: find.text('执行命令中'),
+        matching: find.textContaining('用时'),
       ),
       findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('agent-process-toggle')),
+        matching: find.text('执行命令中'),
+      ),
+      findsNothing,
     );
     expect(
       tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
@@ -3425,11 +3487,24 @@ ss -lntp
       final timeline = find.byKey(
         const ValueKey('agent-activity-timeline-toggle'),
       );
-      final thinking = find.descendant(
-        of: process,
-        matching: find.text(english ? 'Thinking' : '思考中'),
+      expect(
+        find.descendant(
+          of: process,
+          matching: find.textContaining(english ? 'Elapsed' : '用时'),
+        ),
+        findsOneWidget,
       );
-      expect(thinking, findsOneWidget);
+      expect(
+        find.descendant(
+          of: process,
+          matching: find.text(english ? 'Thinking' : '思考中'),
+        ),
+        findsNothing,
+      );
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
+        english ? 'Thinking' : '思考中',
+      );
       expect(timeline, findsOneWidget);
       await tester.tap(process);
       await tester.pump();
@@ -3440,11 +3515,20 @@ ss -lntp
       expect(ssh.execs, hasLength(1));
       // 新命令开始时显示取消入口，即使之前手动收起了过程记录。
       expect(timeline, findsOneWidget);
-      final executing = find.descendant(
-        of: process,
-        matching: find.text(english ? 'Running command' : '执行命令中'),
+      expect(
+        find.descendant(
+          of: process,
+          matching: find.textContaining(english ? 'Elapsed' : '用时'),
+        ),
+        findsOneWidget,
       );
-      expect(executing, findsOneWidget);
+      expect(
+        find.descendant(
+          of: process,
+          matching: find.text(english ? 'Running command' : '执行命令中'),
+        ),
+        findsNothing,
+      );
       expect(
         tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
         english ? 'Running command' : '执行命令中',
@@ -3458,7 +3542,17 @@ ss -lntp
       );
       await tester.tap(process);
       await tester.pump();
-      expect(executing, findsOneWidget);
+      expect(
+        find.descendant(
+          of: process,
+          matching: find.textContaining(english ? 'Elapsed' : '用时'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
+        english ? 'Running command' : '执行命令中',
+      );
       expect(find.byType(AgentCommandCard), findsNothing);
       await tester.tap(process);
       await tester.pump();
@@ -3495,8 +3589,24 @@ ss -lntp
         0,
       );
       expect(find.byType(AgentCommandCard), findsNothing);
-      expect(executing, findsNothing);
-      expect(thinking, findsOneWidget);
+      expect(
+        find.descendant(
+          of: process,
+          matching: find.text(english ? 'Running command' : '执行命令中'),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: process,
+          matching: find.text(english ? 'Thinking' : '思考中'),
+        ),
+        findsNothing,
+      );
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
+        english ? 'Thinking' : '思考中',
+      );
       await tester.tap(process);
       await tester.pump();
       expect(
@@ -3739,9 +3849,16 @@ ss -lntp
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('agent-process-toggle')),
-          matching: find.text('等待确认'),
+          matching: find.textContaining('用时'),
         ),
         findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('agent-process-toggle')),
+          matching: find.text('等待确认'),
+        ),
+        findsNothing,
       );
       expect(
         tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
@@ -4057,6 +4174,137 @@ ss -lntp
     );
     expect(controller.text, '@DragSSH ');
     expect(controller.sessions.single.host.id, 'drag-ssh');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Agent 思考过程头部实时显示用时（秒/分/时/天），结束后固定且不再显示状态机', (tester) async {
+    final timers = <_FakeStopwatch>[];
+    final longReply = Completer<Response<dynamic>>();
+    final shortReply = Completer<Response<dynamic>>();
+    var call = 0;
+    final connect = FakeAiConnect((_) {
+      return switch (++call) {
+        1 => openAiReply(
+          '',
+          calls: const [
+            {
+              'id': 'ctx-1',
+              'type': 'function',
+              'function': {'name': 'get_workspace_context', 'arguments': '{}'},
+            },
+          ],
+        ),
+        2 => longReply.future,
+        3 => openAiReply(
+          '',
+          calls: const [
+            {
+              'id': 'ctx-2',
+              'type': 'function',
+              'function': {'name': 'get_workspace_context', 'arguments': '{}'},
+            },
+          ],
+        ),
+        _ => shortReply.future,
+      };
+    });
+    await pump(
+      tester,
+      size: const Size(1280, 800),
+      connect: connect,
+      createTurnTimer: () {
+        final watch = _FakeStopwatch(tester.binding.clock.now);
+        timers.add(watch);
+        return watch;
+      },
+    );
+    await configure(tester);
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+
+    final agent = Get.find<AgentController>();
+    final process = find.byKey(const ValueKey('agent-process-toggle'));
+    final firstRun = agent.send('检查当前状态');
+    await tester.pump();
+    await tester.pump();
+
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('agent-activity'))).data,
+      '思考中',
+    );
+    expect(
+      find.descendant(of: process, matching: find.text('思考中')),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: process, matching: find.text('用时 0 秒')),
+      findsOneWidget,
+    );
+
+    await tester.pump(const Duration(seconds: 1));
+    expect(
+      find.descendant(of: process, matching: find.text('用时 1 秒')),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(seconds: 19));
+    expect(
+      find.descendant(of: process, matching: find.text('用时 20 秒')),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(seconds: 45));
+    expect(
+      find.descendant(of: process, matching: find.text('用时 1 分 5 秒')),
+      findsOneWidget,
+    );
+
+    timers.last.advance(const Duration(hours: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(
+      find.descendant(of: process, matching: find.text('用时 1 小时 1 分 6 秒')),
+      findsOneWidget,
+    );
+
+    timers.last.advance(const Duration(days: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(
+      find.descendant(of: process, matching: find.text('用时 1 天 1 小时 1 分 7 秒')),
+      findsOneWidget,
+    );
+
+    longReply.complete(openAiReply('长耗时检查完成。'));
+    await firstRun;
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: process, matching: find.text('用时 1 天 1 小时 1 分 7 秒')),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(seconds: 15));
+    expect(
+      find.descendant(of: process, matching: find.text('用时 1 天 1 小时 1 分 7 秒')),
+      findsOneWidget,
+    );
+
+    final secondRun = agent.send('快速确认');
+    await tester.pump();
+    await tester.pump();
+    expect(
+      find.descendant(of: process.last, matching: find.text('用时 0 秒')),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    shortReply.complete(openAiReply('已完成。'));
+    await secondRun;
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: process.last, matching: find.text('用时不足 1 秒')),
+      findsOneWidget,
+    );
+    await tester.pump(const Duration(seconds: 5));
+    expect(
+      find.descendant(of: process.last, matching: find.text('用时不足 1 秒')),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });

@@ -90,6 +90,7 @@ class InMemoryBinding extends Bindings {
     LocalFileRepository? localFiles,
     SecretStore? secretStore,
     this.daemon,
+    this.createAgentTurnTimer,
   }) : settingsRepository = settingsRepository ?? InMemorySettingsRepository(),
        appWindow = appWindow ?? FakeAppWindow(),
        systemTray =
@@ -117,6 +118,7 @@ class InMemoryBinding extends Bindings {
   final SystemTray systemTray;
   final SecretStore secretStore;
   final LocalFileRepository localFiles;
+  final Stopwatch Function()? createAgentTurnTimer;
 
   @override
   void dependencies() {
@@ -274,6 +276,7 @@ class InMemoryBinding extends Bindings {
         gateways: Get.find<GatewayController>(),
         identities: Get.find<IdentityController>(),
         knownHosts: knownHosts,
+        createTurnTimer: createAgentTurnTimer,
         conversations: InMemoryAgentConversationRepository(),
       ),
     );
