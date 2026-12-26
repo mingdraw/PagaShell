@@ -234,69 +234,76 @@ class _NetworkPortsPanelState
     return Padding(
       key: ValueKey('network-port-${port.identity}'),
       padding: const EdgeInsets.only(bottom: 6),
-      child: shadcn.Card(
-        theme: shadcn.CardTheme(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          filled: true,
-          fillColor: AppTheme.terminalBackground,
-          borderColor: AppTheme.terminalBorder,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: AppTheme.terminalBackground,
+          border: Border.all(color: AppTheme.terminalBorder),
           borderRadius: BorderRadius.circular(8),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                _portNumber(port),
-                const SizedBox(width: 8),
-                Text(
-                  port.protocol.name.toUpperCase(),
-                  style: panelSecondary.copyWith(
-                    color: port.protocol == NetworkPortProtocol.tcp
-                        ? AppTheme.serverStatusCpuColor
-                        : AppTheme.serverStatusMemoryColor,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(child: _processLink(controller, port, owners)),
-                const SizedBox(width: 4),
-                if (owners.isNotEmpty)
-                  SizedBox.square(
-                    dimension: 22,
-                    child: AppCopyButton(
-                      key: ValueKey('network-port-copy-pid-${port.identity}'),
-                      text: owners.map((owner) => owner.pid).toSet().join(','),
-                      semanticLabel: '复制进程 ID'.tr,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  _portNumber(port),
+                  const SizedBox(width: 8),
+                  Text(
+                    port.protocol.name.toUpperCase(),
+                    style: panelSecondary.copyWith(
+                      color: port.protocol == NetworkPortProtocol.tcp
+                          ? AppTheme.serverStatusCpuColor
+                          : AppTheme.serverStatusMemoryColor,
                     ),
                   ),
-                SizedBox.square(
-                  dimension: 22,
-                  child: port.processes.isEmpty
-                      ? _stopButton(controller, port)
-                      : Obx(() => _stopButton(controller, port)),
-                ),
-              ],
-            ),
-            for (final address in port.addresses)
-              Padding(
-                padding: const EdgeInsets.only(top: 5),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(address.ipv6 ? 'IPv6' : 'IPv4', style: panelSecondary),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: shadcn.SelectableText(
-                        address.endpoint(port.port),
-                        style: panelSecondary.copyWith(
-                          color: AppTheme.terminalForeground,
-                        ),
+                  const SizedBox(width: 8),
+                  Expanded(child: _processLink(controller, port, owners)),
+                  const SizedBox(width: 4),
+                  if (owners.isNotEmpty)
+                    SizedBox.square(
+                      dimension: 22,
+                      child: AppCopyButton(
+                        key: ValueKey('network-port-copy-pid-${port.identity}'),
+                        text: owners
+                            .map((owner) => owner.pid)
+                            .toSet()
+                            .join(','),
+                        semanticLabel: '复制进程 ID'.tr,
                       ),
                     ),
-                  ],
-                ),
+                  SizedBox.square(
+                    dimension: 22,
+                    child: port.processes.isEmpty
+                        ? _stopButton(controller, port)
+                        : Obx(() => _stopButton(controller, port)),
+                  ),
+                ],
               ),
-          ],
+              for (final address in port.addresses)
+                Padding(
+                  padding: const EdgeInsets.only(top: 5),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        address.ipv6 ? 'IPv6' : 'IPv4',
+                        style: panelSecondary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: shadcn.SelectableText(
+                          address.endpoint(port.port),
+                          style: panelSecondary.copyWith(
+                            color: AppTheme.terminalForeground,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );

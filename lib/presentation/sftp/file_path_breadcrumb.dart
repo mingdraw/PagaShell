@@ -10,7 +10,7 @@ import '../components/app_menu.dart';
 import '../theme/app_theme.dart';
 
 /// 远程路径使用 POSIX 规则；本地路径同时支持盘符和 UNC 共享根目录。
-class FilePathBreadcrumb extends StatelessWidget {
+class FilePathBreadcrumb extends StatefulWidget {
   const FilePathBreadcrumb({
     required this.path,
     required this.remote,
@@ -25,27 +25,72 @@ class FilePathBreadcrumb extends StatelessWidget {
   final VoidCallback? onTapEmpty;
 
   @override
+  State<FilePathBreadcrumb> createState() => _FilePathBreadcrumbState();
+}
+
+class _FilePathBreadcrumbState extends State<FilePathBreadcrumb> {
+  static final _windowsPrefix = RegExp(r'^[a-zA-Z]:[/\\]');
+  String? _cachedPath;
+  bool? _cachedRemote;
+  TextScaler? _cachedScaler;
+  TextDirection? _cachedDirection;
+  TextStyle? _cachedStyle;
+  bool? _cachedTapEmpty;
+  List<String> _cachedParts = const [];
+  p.Context? _cachedPaths;
+  List<double> _cachedWidths = const [];
+
+  @override
   Widget build(BuildContext context) {
-    final windows =
-        !remote &&
-        (RegExp(r'^[a-zA-Z]:[/\\]').hasMatch(path) ||
-            path.startsWith(r'\\') ||
-            path.startsWith('//'));
-    final paths = p.Context(style: windows ? p.Style.windows : p.Style.posix);
-    final parts = paths.split(path);
+    final path = widget.path;
+    final remote = widget.remote;
+    final onNavigate = widget.onNavigate;
+    final onTapEmpty = widget.onTapEmpty;
+    final style = DefaultTextStyle.of(context).style
+        .copyWith(fontSize: 12, fontWeight: FontWeight.w500);
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    final hasTapEmpty = onTapEmpty != null;
+    if (_cachedPath != path ||
+        _cachedRemote != remote ||
+        _cachedPaths == null) {
+      final windows =
+          !remote &&
+          (_windowsPrefix.hasMatch(path) ||
+              path.startsWith(r'\\') ||
+              path.startsWith('//'));
+      _cachedPaths = p.Context(
+        style: windows ? p.Style.windows : p.Style.posix,
+      );
+      _cachedParts = _cachedPaths!.split(path);
+      _cachedPath = path;
+      _cachedRemote = remote;
+      _cachedWidths = const [];
+    }
+    if (_cachedWidths.isEmpty ||
+        _cachedScaler != scaler ||
+        _cachedDirection != direction ||
+        _cachedStyle != style ||
+        _cachedTapEmpty != hasTapEmpty) {
+      _cachedScaler = scaler;
+      _cachedDirection = direction;
+      _cachedStyle = style;
+      _cachedTapEmpty = hasTapEmpty;
+      _cachedWidths = [
+        for (var index = 0; index < _cachedParts.length; index++)
+          _textWidth(_cachedParts[index], style, direction, scaler) +
+              (index == _cachedParts.length - 1 && !hasTapEmpty ? 0 : 8),
+      ];
+    }
+    final paths = _cachedPaths!;
+    final parts = _cachedParts;
     return Semantics(
       label: path,
       child: LayoutBuilder(
         builder: (context, constraints) {
           const separatorWidth = 20.0;
           const overflowWidth = 24.0;
-          final style = DefaultTextStyle.of(context).style
-              .copyWith(fontSize: 12, fontWeight: FontWeight.w500);
-          final widths = [
-            for (var index = 0; index < parts.length; index++)
-              _textWidth(context, parts[index], style) +
-                  (index == parts.length - 1 && onTapEmpty == null ? 0 : 8),
-          ];
+          final widths = List<double>.of(_cachedWidths);
           final visible = List.generate(parts.length, (index) => index);
           final hidden = <int>[];
           double requiredWidth() =>
@@ -112,7 +157,7 @@ class FilePathBreadcrumb extends StatelessWidget {
                     ? onTapEmpty
                     : onNavigate == null
                     ? null
-                    : () => onNavigate!(target),
+                    : () => onNavigate(target),
                 child: SizedBox(
                   width: math.max(0, widths[index] - 8),
                   child: label,
@@ -143,7 +188,7 @@ class FilePathBreadcrumb extends StatelessWidget {
                                     paths.joinAll(parts.take(index + 1)),
                                     parts[index],
                                   ),
-                              ], (target) => onNavigate!(target)),
+                              ], (target) => onNavigate(target)),
                             ),
                           ),
                     child: const AppIcon(AppIcons.ellipsis, size: 16),
@@ -198,11 +243,16 @@ class FilePathBreadcrumb extends StatelessWidget {
     );
   }
 
-  static double _textWidth(BuildContext context, String text, TextStyle style) {
+  static double _textWidth(
+    String text,
+    TextStyle style,
+    TextDirection direction,
+    TextScaler scaler,
+  ) {
     final painter = TextPainter(
       text: TextSpan(text: text, style: style),
-      textDirection: Directionality.of(context),
-      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: direction,
+      textScaler: scaler,
       maxLines: 1,
     )..layout();
     final width = painter.width.ceilToDouble();

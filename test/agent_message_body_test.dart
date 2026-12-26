@@ -194,4 +194,61 @@ void main() {
     expect(find.byType(Image), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('流式增量解析与完整非流式 Markdown 渲染文本一致', (tester) async {
+    const full = '''
+## 小节
+
+前文 **加粗** 与 `code`。
+
+- 第一项
+- 第二项
+
+| 名称 | 值 |
+| --- | --- |
+| cpu | 12% |
+
+```sh
+echo hi
+```
+
+结尾段落。
+''';
+    await tester.pumpWidget(
+      const ShadcnTestApp(
+        home: Center(
+          child: SizedBox(
+            width: 240,
+            height: 580,
+            child: SingleChildScrollView(
+              child: AgentMessageBody(full, streaming: true),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final streamingText = tester
+        .widgetList<RichText>(find.byType(RichText))
+        .map((w) => w.text.toPlainText())
+        .toList();
+    final streamingCode = tester
+        .widgetList<AgentCodeBlock>(find.byType(AgentCodeBlock))
+        .map((b) => '${b.language}:${b.code}')
+        .toList();
+
+    await pump(tester, full);
+    final completeText = tester
+        .widgetList<RichText>(find.byType(RichText))
+        .map((w) => w.text.toPlainText())
+        .toList();
+    final completeCode = tester
+        .widgetList<AgentCodeBlock>(find.byType(AgentCodeBlock))
+        .map((b) => '${b.language}:${b.code}')
+        .toList();
+
+    expect(streamingText, completeText);
+    expect(streamingCode, completeCode);
+    expect(tester.takeException(), isNull);
+  });
 }

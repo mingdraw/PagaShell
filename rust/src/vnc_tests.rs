@@ -1135,13 +1135,16 @@ fn wrapped_rows_survive_partial_copies_format_switches_detach_and_resize() {
     }
     assert_eq!(native.first_row, 4);
     let old = Arc::clone(&native.pixels);
-    let request = FrameRequest {
+    let mut request = FrameRequest {
         after: 2,
         texture_session: None,
+        #[cfg(any(windows, target_os = "macos"))]
+        native_bgra: false,
+        destination: None,
         reply: oneshot::channel().0,
     };
     let frame = native
-        .frame_for_request(&request, false, &mut ImageLease::default())
+        .frame_for_request(&mut request, false, &mut ImageLease::default())
         .frame;
     assert_eq!(frame.rgba, linear.frame(0).unwrap().rgba);
     assert!(frame.tiles.is_empty() && !native.used_texture && native.first_row == 0);

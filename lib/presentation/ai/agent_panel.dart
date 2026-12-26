@@ -1342,61 +1342,63 @@ class _AgentReply extends StatelessWidget {
   final ValueChanged<String>? onInsertToTerminal;
 
   @override
-  Widget build(BuildContext context) => Obx(() {
-    final text = entry.text;
-    final state = entry.requestState.value;
-    final colors = shadcn.Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              const Text(
-                'Agent',
-                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
-              ),
-              if (state == AgentRequestState.failed ||
-                  state == AgentRequestState.cancelled) ...[
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    '已中断'.tr,
-                    key: const ValueKey('agent-reply-interrupted'),
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: colors.mutedForeground,
+  Widget build(BuildContext context) => RepaintBoundary(
+    child: Obx(() {
+      final text = entry.text;
+      final state = entry.requestState.value;
+      final colors = shadcn.Theme.of(context).colorScheme;
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Text(
+                  'Agent',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                ),
+                if (state == AgentRequestState.failed ||
+                    state == AgentRequestState.cancelled) ...[
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      '已中断'.tr,
+                      key: const ValueKey('agent-reply-interrupted'),
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colors.mutedForeground,
+                      ),
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    overflow: TextOverflow.ellipsis,
                   ),
-                ),
+                ],
+                if (text.trim().isNotEmpty) ...[
+                  const Spacer(),
+                  AppCopyButton(
+                    text: text,
+                    size: 12,
+                    semanticLabel: '复制回复'.tr,
+                    resetOnTextChange: false,
+                  ),
+                ],
               ],
-              if (text.trim().isNotEmpty) ...[
-                const Spacer(),
-                AppCopyButton(
-                  text: text,
-                  size: 12,
-                  semanticLabel: '复制回复'.tr,
-                  resetOnTextChange: false,
-                ),
-              ],
-            ],
-          ),
-          const SizedBox(height: 4),
-          AgentMessageBody(
-            text,
-            key: const ValueKey('agent-reply-body'),
-            streaming: state == AgentRequestState.running,
-            // 可以查看和复制正在输出的代码，但不能把未完成的命令填入终端。
-            onInsertToTerminal: state == AgentRequestState.running
-                ? null
-                : onInsertToTerminal,
-          ),
-        ],
-      ),
-    );
-  });
+            ),
+            const SizedBox(height: 4),
+            AgentMessageBody(
+              text,
+              key: const ValueKey('agent-reply-body'),
+              streaming: state == AgentRequestState.running,
+              // 可以查看和复制正在输出的代码，但不能把未完成的命令填入终端。
+              onInsertToTerminal: state == AgentRequestState.running
+                  ? null
+                  : onInsertToTerminal,
+            ),
+          ],
+        ),
+      );
+    }),
+  );
 }
 
 typedef _AgentProcess = ({

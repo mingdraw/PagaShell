@@ -80,13 +80,53 @@ pub fn network_port_group(
         .collect()
 }
 
+fn format_u16_stack(mut value: u16, buf: &mut [u8; 5]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("")
+}
+
+fn contains_query(haystack: &str, query_lower: &str, ascii: bool) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if ascii {
+        let h = haystack.as_bytes();
+        let n = query_lower.as_bytes();
+        if h.len() < n.len() {
+            return false;
+        }
+        let first = n[0];
+        let limit = h.len() - n.len();
+        let mut i = 0;
+        while i <= limit {
+            if h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(query_lower)
+    }
+}
+
 pub fn network_port_matches(
     table: RustOpaque<PortTable>,
     protocol: Option<PortProtocol>,
     term: String,
 ) -> RowSelection {
     let query = term.trim().to_lowercase();
+    let ascii = query.is_ascii();
     let numeric = query.bytes().all(|b| b.is_ascii_digit());
+    let mut port_buf = [0u8; 5];
     table
         .rows
         .iter()
@@ -94,11 +134,11 @@ pub fn network_port_matches(
         .filter_map(|(i, row)| {
             (protocol.is_none_or(|p| p == row.protocol)
                 && (query.is_empty()
-                    || (numeric && row.port.to_string().contains(&query))
+                    || (numeric && format_u16_stack(row.port, &mut port_buf).contains(&query))
                     || row
                         .processes
                         .iter()
-                        .any(|owner| owner.name.to_lowercase().contains(&query))))
+                        .any(|owner| contains_query(&owner.name, &query, ascii))))
             .then_some(i as u32)
         })
         .collect()

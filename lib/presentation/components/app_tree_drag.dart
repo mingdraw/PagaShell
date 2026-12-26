@@ -83,6 +83,7 @@ class _AppTreeDraggableState<T extends Object>
                 ? constraints.maxHeight
                 : null,
             child: shadcn.SurfaceCard(
+              surfaceBlur: 0,
               theme: const shadcn.CardTheme(
                 padding: EdgeInsets.zero,
                 borderWidth: 0,

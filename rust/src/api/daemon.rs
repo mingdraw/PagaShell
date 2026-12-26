@@ -7,14 +7,13 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{bail, Context, Result};
-use serde_json::value::RawValue;
+use anyhow::{Context, Result};
 use tokio::sync::Mutex;
 
 use crate::{
     daemon::{
-        ipc_client::IpcClient,
-        protocol::{ClientRole, IpcError, IpcMessage, MAX_IPC_FRAME_BYTES},
+        ipc_server::LocalUiSession,
+        protocol::{IpcError, IpcMessage},
         runtime,
     },
     frb_generated::StreamSink,
@@ -22,7 +21,7 @@ use crate::{
 
 struct ActiveClientEntry {
     seq: u64,
-    client: Arc<IpcClient>,
+    session: Arc<LocalUiSession>,
     forward_abort: tokio::task::AbortHandle,
 }
 
@@ -36,51 +35,54 @@ pub async fn daemon_ensure_started() -> Result<u32> {
 }
 
 pub async fn daemon_connect(events: StreamSink<String>) -> Result<()> {
-    // Reserve the generation before dialing. A slow handshake must never
+    // Reserve the generation before dialing. A slow setup must never
     // replace a connection established after disconnect or a newer attempt.
     let seq = CLIENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     // FRB returns the stream to Dart and does not await the setup future.
     // Report a failed cold-start probe to the listener that handles reconnects.
-    let connection =
-        async { IpcClient::connect_local(&runtime::hub().await?, ClientRole::Ui).await };
-    let (client, mut incoming) = match connection.await {
-        Ok(connection) => connection,
+    let hub = match runtime::hub().await {
+        Ok(hub) => hub,
         Err(error) => {
             let _ = events.add_error(error);
             return Ok(());
         }
     };
+    let (session, mut incoming, hello_ok) = hub.open_local_ui_session().await;
     let hello_json = serde_json::to_string(&IpcMessage::HelloOk {
-        pid: client.hello_ok.pid,
-        version: client.hello_ok.version,
-        ui_already_attached: client.hello_ok.ui_already_attached,
+        pid: hello_ok.pid,
+        version: hello_ok.version,
+        ui_already_attached: hello_ok.ui_already_attached,
     })?;
-    let mut guard = ACTIVE_CLIENT.lock().await;
-    if CLIENT_SEQ.load(Ordering::Acquire) != seq || events.add(hello_json).is_err() {
-        client.close();
-        return Ok(());
-    }
-    if let Some(old) = guard.take() {
-        old.client.close();
-        old.forward_abort.abort();
-    }
-
-    let forward_handle = tokio::spawn(async move {
-        while let Some(msg) = incoming.recv().await {
-            if let Ok(json) = serde_json::to_string(&msg) {
-                if events.add(json).is_err() {
-                    break;
+    let previous = {
+        let mut guard = ACTIVE_CLIENT.lock().await;
+        if CLIENT_SEQ.load(Ordering::Acquire) != seq || events.add(hello_json).is_err() {
+            drop(guard);
+            session.close().await;
+            return Ok(());
+        }
+        let previous = guard.take();
+        let forward_handle = tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    if events.add(json).is_err() {
+                        break;
+                    }
                 }
             }
-        }
-        clear_client_if_seq(seq).await;
-    });
+            clear_client_if_seq(seq).await;
+        });
 
-    *guard = Some(ActiveClientEntry {
-        seq,
-        client,
-        forward_abort: forward_handle.abort_handle(),
-    });
+        *guard = Some(ActiveClientEntry {
+            seq,
+            session,
+            forward_abort: forward_handle.abort_handle(),
+        });
+        previous
+    };
+    if let Some(old) = previous {
+        old.forward_abort.abort();
+        old.session.close().await;
+    }
 
     Ok(())
 }
@@ -95,26 +97,22 @@ async fn clear_client_if_seq(seq: u64) {
         }
     };
     if let Some(entry) = entry {
-        entry.client.close();
+        entry.session.close().await;
     }
 }
 
 pub async fn daemon_request(method: String, params_json: String) -> Result<String> {
-    let client = ACTIVE_CLIENT
+    let session = ACTIVE_CLIENT
         .lock()
         .await
         .as_ref()
-        .map(|entry| entry.client.clone())
+        .map(|entry| entry.session.clone())
         .context("daemon_disconnected:尚未连接本地服务")?;
-    if params_json.len() > MAX_IPC_FRAME_BYTES || method.len() > MAX_IPC_FRAME_BYTES {
-        bail!("frame_too_large:IPC 请求超出大小限制");
-    }
     let raw = if params_json.trim().is_empty() {
         "{}"
     } else {
         &params_json
     };
-    let params: &RawValue = serde_json::from_str(raw).context("无效的 IPC 请求参数")?;
     let timeout = match method.as_str() {
         "projects.connect"
         | "projects.call"
@@ -133,13 +131,11 @@ pub async fn daemon_request(method: String, params_json: String) -> Result<Strin
         | "proxy.tun_install" => Duration::from_secs(180),
         _ => Duration::from_secs(30),
     };
-    let result = client
-        .request_with_timeout(&method, params, timeout)
-        .await?;
+    let result = session.request_json(&method, raw, timeout).await?;
     if method == "daemon.shutdown" {
         runtime::finish_shutdown().await;
     }
-    serde_json::to_string(&result).context("序列化 IPC 响应失败")
+    Ok(result)
 }
 
 pub async fn daemon_reply_callback(
@@ -148,11 +144,11 @@ pub async fn daemon_reply_callback(
     error_code: Option<String>,
     error_message: Option<String>,
 ) -> Result<()> {
-    let client = ACTIVE_CLIENT
+    let session = ACTIVE_CLIENT
         .lock()
         .await
         .as_ref()
-        .map(|entry| entry.client.clone())
+        .map(|entry| entry.session.clone())
         .context("daemon_disconnected:尚未连接本地服务")?;
     let result = match result_json {
         Some(raw) if !raw.trim().is_empty() => {
@@ -162,15 +158,18 @@ pub async fn daemon_reply_callback(
     };
     let error = error_code
         .map(|code| IpcError::new(code, error_message.unwrap_or_else(|| "操作失败".to_owned())));
-    client.reply_callback(id, result, error).await
+    session.reply_callback(id, result, error).await
 }
 
 pub async fn daemon_disconnect() -> Result<()> {
-    let mut guard = ACTIVE_CLIENT.lock().await;
-    CLIENT_SEQ.fetch_add(1, Ordering::AcqRel);
-    if let Some(entry) = guard.take() {
-        entry.client.close();
+    let entry = {
+        let mut guard = ACTIVE_CLIENT.lock().await;
+        CLIENT_SEQ.fetch_add(1, Ordering::AcqRel);
+        guard.take()
+    };
+    if let Some(entry) = entry {
         entry.forward_abort.abort();
+        entry.session.close().await;
     }
     Ok(())
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -80,6 +82,8 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
 
   @override
   void dispose() {
+    _caretTimer?.cancel();
+    _caretTimer = null;
     widget.focusNode.removeListener(_onFocusChange);
     _closeInputConnectionIfNeeded(notify: false);
     super.dispose();
@@ -124,6 +128,8 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
   Size? _sentEditableSize;
   Matrix4? _sentEditableTransform;
   Rect? _sentCaretRect;
+  Timer? _caretTimer;
+  static const _caretThrottle = Duration(milliseconds: 120);
 
   void setEditableRect(Size size, Matrix4 transform, Rect caretRect) {
     _editableSize = size;
@@ -132,7 +138,7 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
     _sendEditableRect();
   }
 
-  void _sendEditableRect() {
+  void _sendEditableRect({bool flushCaret = false}) {
     final size = _editableSize;
     final transform = _editableTransform;
     final caretRect = _caretRect;
@@ -143,13 +149,29 @@ class CustomTextEditState extends State<CustomTextEdit> with TextInputClient {
       return;
     }
 
-    if (size != _sentEditableSize || transform != _sentEditableTransform) {
+    final geometryChanged =
+        size != _sentEditableSize || transform != _sentEditableTransform;
+    if (geometryChanged) {
       _sentEditableSize = size;
       _sentEditableTransform = transform.clone();
       _connection?.setEditableSizeAndTransform(size, transform);
     }
 
     if (caretRect != _sentCaretRect) {
+      final immediate =
+          flushCaret ||
+          geometryChanged ||
+          _sentCaretRect == null ||
+          !_currentEditingState.composing.isCollapsed;
+      if (!immediate) {
+        _caretTimer ??= Timer(_caretThrottle, () {
+          _caretTimer = null;
+          _sendEditableRect(flushCaret: true);
+        });
+        return;
+      }
+      _caretTimer?.cancel();
+      _caretTimer = null;
       _sentCaretRect = caretRect;
       // Windows 通过 setComposingRect 定位候选框，macOS 使用 setCaretRect。
       _connection?.setComposingRect(caretRect);

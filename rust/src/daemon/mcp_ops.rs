@@ -109,7 +109,101 @@ struct CachedHostCatalog {
     sessions: Vec<(String, String)>,
     count: usize,
     text: String,
-    encoded: Option<(Value, Arc<RawValue>)>,
+    encoded: Option<(CatalogEnvelopeShell, Arc<RawValue>)>,
+}
+
+struct CatalogEnvelopeShell {
+    container_key: &'static str,
+    shell: Value,
+}
+
+impl CatalogEnvelopeShell {
+    fn from_result(result: &Value) -> Option<Self> {
+        let obj = result.as_object()?;
+        let container_key = if obj.contains_key("content") {
+            "content"
+        } else if obj.contains_key("contents") {
+            "contents"
+        } else {
+            return None;
+        };
+        let mut shell_map = Map::with_capacity(obj.len());
+        for (k, v) in obj {
+            if k == container_key {
+                let arr = v.as_array()?;
+                let first = arr.first()?.as_object()?;
+                let mut first_shell = Map::with_capacity(first.len());
+                for (ik, iv) in first {
+                    first_shell.insert(
+                        ik.clone(),
+                        if ik == "text" {
+                            Value::Null
+                        } else {
+                            iv.clone()
+                        },
+                    );
+                }
+                let mut arr_shell = Vec::with_capacity(arr.len());
+                arr_shell.push(Value::Object(first_shell));
+                arr_shell.extend(arr[1..].iter().cloned());
+                shell_map.insert(k.clone(), Value::Array(arr_shell));
+            } else {
+                shell_map.insert(k.clone(), v.clone());
+            }
+        }
+        Some(Self {
+            container_key,
+            shell: Value::Object(shell_map),
+        })
+    }
+
+    fn matches(&self, result: &Value) -> bool {
+        let (Some(obj), Some(shell_obj)) = (result.as_object(), self.shell.as_object()) else {
+            return false;
+        };
+        if obj.len() != shell_obj.len() {
+            return false;
+        }
+        for (k, v) in obj {
+            let Some(sv) = shell_obj.get(k) else {
+                return false;
+            };
+            if k == self.container_key {
+                let (Some(arr), Some(shell_arr)) = (v.as_array(), sv.as_array()) else {
+                    return false;
+                };
+                if arr.len() != shell_arr.len() || arr.is_empty() {
+                    return false;
+                }
+                let (Some(first), Some(first_shell)) =
+                    (arr[0].as_object(), shell_arr[0].as_object())
+                else {
+                    return false;
+                };
+                if first.len() != first_shell.len() {
+                    return false;
+                }
+                for (ik, iv) in first {
+                    let Some(siv) = first_shell.get(ik) else {
+                        return false;
+                    };
+                    if ik == "text" {
+                        if !siv.is_null() {
+                            return false;
+                        }
+                    } else if iv != siv {
+                        return false;
+                    }
+                }
+                if arr[1..] != shell_arr[1..] {
+                    return false;
+                }
+            } else if v != sv {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl CachedHostCatalog {
@@ -193,6 +287,34 @@ impl OpsMcpManager {
         }))
     }
 
+    pub(crate) async fn apply_snapshot_settings(&self, rc_enabled: bool, mode: String) {
+        let _op = self.op_lock.lock().await;
+        let normalized = normalize_access_mode(&mode);
+        let (mode_changed, rc_changed) = {
+            let mut rt = self.runtime.write().await;
+            let mode_changed = if rt.access_mode == normalized {
+                false
+            } else {
+                rt.access_mode = normalized;
+                true
+            };
+            let rc_changed = if rt.remote_code_enabled == rc_enabled {
+                false
+            } else {
+                rt.remote_code_enabled = rc_enabled;
+                true
+            };
+            (mode_changed, rc_changed)
+        };
+        if mode_changed || rc_changed {
+            self.invalidate_pending_code_requests();
+            if rc_changed {
+                self.code_cache.clear().await;
+            }
+            self.scope.notify_changed();
+        }
+    }
+
     pub(crate) async fn set_access_mode(&self, mode: String) -> Value {
         let _op = self.op_lock.lock().await;
         let normalized = normalize_access_mode(&mode);
@@ -247,7 +369,7 @@ impl OpsMcpManager {
         {
             let mut logs = self.audit_logs().await.lock().await;
             if matches!(
-                tokio::task::spawn_blocking(|| CallLog::Mcp.clear()).await,
+                tokio::task::spawn_blocking(|| CallLog::Mcp.clear_ordered()).await,
                 Ok(Ok(()))
             ) {
                 logs.clear();
@@ -261,6 +383,7 @@ impl OpsMcpManager {
     }
 
     pub(crate) async fn status_snapshot(&self) -> Value {
+        let _ = tokio::task::spawn_blocking(|| CallLog::Mcp.flush()).await;
         let rt = self.runtime.read().await;
         let audits: Vec<McpAuditEntry> = self
             .audit_logs()
@@ -288,6 +411,7 @@ impl OpsMcpManager {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         self.code_cache.clear().await;
+        let _ = tokio::task::spawn_blocking(|| CallLog::Mcp.flush()).await;
     }
 
     fn invalidate_pending_code_requests(&self) {
@@ -345,26 +469,20 @@ impl OpsMcpManager {
             summary: truncate_tool_output(&scrub_text(summary), 160),
         };
         {
-            // Serialize initial load, appends and clear. The full transcript
-            // never travels over the UI event channel.
+            // Serialize initial load, appends and clear without blocking on disk sync.
+            // The full transcript never travels over the UI event channel.
             let mut logs = self.audit_logs().await.lock().await;
             let audit = serde_json::to_value(&entry).unwrap_or_default();
-            let response = result.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                CallLog::Mcp.append(
-                    audit,
-                    json!({
-                        "scope": call.scope,
-                        "request": { "name": call.tool, "arguments": call.arguments },
-                        "response": {
-                            "isError": response.is_error,
-                            "text": response.text,
-                            "structuredContent": response.structured_content,
-                        }
-                    }),
-                )
-            })
-            .await;
+            let details = json!({
+                "scope": call.scope,
+                "request": { "name": call.tool, "arguments": call.arguments },
+                "response": {
+                    "isError": result.is_error,
+                    "text": result.text,
+                    "structuredContent": result.structured_content,
+                }
+            });
+            CallLog::Mcp.enqueue_append(audit, details);
             logs.push_front(entry.clone());
             logs.truncate(LIMIT);
         }
@@ -2218,12 +2336,13 @@ impl McpDelegate for OpsMcpDelegate {
             return None;
         }
         if let Some((previous, encoded)) = &catalog.encoded {
-            if previous == result {
+            if previous.matches(result) {
                 return Some(encoded.clone());
             }
         }
+        let shell = CatalogEnvelopeShell::from_result(result)?;
         let encoded = Arc::<RawValue>::from(to_raw_value(result).ok()?);
-        catalog.encoded = Some((result.clone(), encoded.clone()));
+        catalog.encoded = Some((shell, encoded.clone()));
         Some(encoded)
     }
 

@@ -253,6 +253,7 @@ Widget hostCardDragHandle({
     onDragEnd: (_) => onDragEnded(),
     onDraggableCanceled: (_, _) => onDragEnded(),
     feedback: shadcn.SurfaceCard(
+      surfaceBlur: 0,
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       child: Row(
         mainAxisSize: MainAxisSize.min,

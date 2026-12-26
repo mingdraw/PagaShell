@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 
 import '../domain/ai/agent_call_log.dart';
@@ -61,17 +63,30 @@ class CallSummary {
 
 /// 工作区只持有最近的统计摘要，完整日志由存储层分开滚动保存。
 class CallStatistics {
-  CallStatistics(this._mcp, {this._agentLog}) {
-    _pending = _restore();
+  CallStatistics(this._mcp, {this._agentLog, bool deferRestore = false}) {
+    if (deferRestore && _agentLog != null) {
+      final gate = _restoreGate = Completer<void>();
+      _pending = gate.future.then((_) => _restore());
+      WidgetsBinding.instance.addPostFrameCallback((_) => _startRestore());
+    } else {
+      _pending = _restore();
+    }
   }
 
   static const limit = McpServerController.maxAuditEntries;
   final McpServerController _mcp;
   final AgentCallLog? _agentLog;
   late Future<void> _pending;
+  Completer<void>? _restoreGate;
   final _agent = Rx<List<CallSample>>(const []);
 
   List<CallSample> get agent => _agent.value;
+
+  void _startRestore() {
+    if (_restoreGate case final gate? when !gate.isCompleted) {
+      gate.complete();
+    }
+  }
 
   Future<void> _restore() async {
     final log = _agentLog;
@@ -98,19 +113,44 @@ class CallStatistics {
     });
   }
 
-  Future<void> flush() => _pending;
+  Future<void> flush() {
+    _startRestore();
+    return _pending;
+  }
 
-  // 直接投影当前审计窗口，清空、重连或重放快照时不会重复累计。
-  List<CallSample> get mcp => [
-    for (final entry in _mcp.auditLogs.take(limit))
-      (
-        timestamp: entry.timestamp,
-        durationMs: entry.durationMs,
-        outcome: switch (entry.status) {
-          McpAuditStatus.success => CallOutcome.success,
-          McpAuditStatus.error => CallOutcome.failed,
-          McpAuditStatus.denied => CallOutcome.denied,
-        },
-      ),
-  ];
+  List<CallSample> _mcpCache = const [];
+  List<McpAuditEntry>? _mcpSource;
+  int _mcpLength = -1;
+  Object? _mcpFirst;
+  Object? _mcpLast;
+
+  // 直接投影当前审计窗口，清空、重连或重放快照时不会重复累计；窗口未变时复用列表。
+  List<CallSample> get mcp {
+    final logs = _mcp.auditLogs;
+    final len = logs.length;
+    final first = len > 0 ? logs.first : null;
+    final last = len > 0 ? logs.last : null;
+    if (identical(_mcpSource, logs) &&
+        len == _mcpLength &&
+        identical(first, _mcpFirst) &&
+        identical(last, _mcpLast)) {
+      return _mcpCache;
+    }
+    _mcpSource = logs;
+    _mcpLength = len;
+    _mcpFirst = first;
+    _mcpLast = last;
+    return _mcpCache = List.unmodifiable([
+      for (final entry in logs.take(limit))
+        (
+          timestamp: entry.timestamp,
+          durationMs: entry.durationMs,
+          outcome: switch (entry.status) {
+            McpAuditStatus.success => CallOutcome.success,
+            McpAuditStatus.error => CallOutcome.failed,
+            McpAuditStatus.denied => CallOutcome.denied,
+          },
+        ),
+    ]);
+  }
 }

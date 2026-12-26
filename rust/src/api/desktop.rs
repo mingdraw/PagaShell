@@ -283,7 +283,19 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
     let native = crate::desktop_texture::Presenter::for_session(session_id).is_some();
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let native = false;
-    let delivery = crate::desktop::frame_delivery(session_id, after_sequence, native).await?;
+    let mode = if !native {
+        crate::desktop_frame::SnapshotMode::FlutterAtlas
+    } else {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            crate::desktop_frame::SnapshotMode::NativeBorrow
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            crate::desktop_frame::SnapshotMode::NativePacked
+        }
+    };
+    let delivery = crate::desktop::frame_delivery(session_id, after_sequence, mode, None).await?;
     let frame = match delivery {
         None => None,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -302,9 +314,14 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
             }
             // The texture can disappear while a long poll is in progress.
             // A borrowed frame never contains a usable Flutter base.
-            crate::desktop::frame_delivery(session_id, 0, false)
-                .await?
-                .map(|d| d.frame)
+            crate::desktop::frame_delivery(
+                session_id,
+                0,
+                crate::desktop_frame::SnapshotMode::FlutterAtlas,
+                None,
+            )
+            .await?
+            .map(|d| d.frame)
         }
         Some(crate::desktop_frame::FrameDelivery { frame, gpu, .. }) => {
             #[cfg(any(windows, target_os = "macos"))]
@@ -313,8 +330,13 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
                     Ok(frame) => Ok(frame),
                     Err(()) => {
                         crate::desktop::disable_gpu(session_id).await;
-                        let Some(cpu) =
-                            crate::desktop::frame_delivery(session_id, 0, false).await?
+                        let Some(cpu) = crate::desktop::frame_delivery(
+                            session_id,
+                            0,
+                            crate::desktop_frame::SnapshotMode::FlutterAtlas,
+                            None,
+                        )
+                        .await?
                         else {
                             return Ok(None);
                         };
@@ -338,9 +360,14 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
                 Ok(frame) if !native || frame.texture_id.is_some() => Some(frame),
                 // The texture can be detached while the long poll is waiting.
                 // Never send a packed texture patch to Dart's tiled renderer.
-                _ => crate::desktop::frame_delivery(session_id, 0, false)
-                    .await?
-                    .map(|d| d.frame),
+                _ => crate::desktop::frame_delivery(
+                    session_id,
+                    0,
+                    crate::desktop_frame::SnapshotMode::FlutterAtlas,
+                    None,
+                )
+                .await?
+                .map(|d| d.frame),
             }
         }
     };

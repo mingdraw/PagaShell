@@ -36,6 +36,14 @@ impl VirtualDevice {
             iface_ingress_tx_avail,
         )
     }
+
+    pub(super) fn egress_full(&self) -> bool {
+        self.out_buf.capacity() == 0 && !self.out_buf.is_closed()
+    }
+
+    pub(super) async fn wait_egress_ready(&self) -> bool {
+        self.out_buf.reserve().await.is_ok()
+    }
 }
 
 impl Device for VirtualDevice {

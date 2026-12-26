@@ -11,7 +11,8 @@ use super::state::{DaemonState, SyncedHost, SyncedKnownHost};
 use crate::api::page::PageGateway;
 use crate::api::ssh::{
     ssh_authenticate, ssh_authenticate_agent, ssh_authenticate_private_key, ssh_disconnect,
-    ssh_handshake, ssh_handshake_via_gateway, ssh_handshake_via_page, SshHandshake,
+    ssh_handshake, ssh_handshake_addresses, ssh_handshake_via_gateway, ssh_handshake_via_page,
+    SshHandshake,
 };
 
 const MAX_GATEWAY_HOPS: usize = 5;
@@ -353,13 +354,26 @@ async fn perform_handshake(
             .await
             .map_err(|e| ConnectError::other("ssh_connect_failed", first_line(&e)));
     }
-    let addresses: Vec<&str> = if direct_addresses.is_empty() {
-        vec![endpoint.hostname.as_str()]
-    } else {
-        direct_addresses.iter().map(String::as_str).collect()
-    };
+    if direct_addresses.is_empty() {
+        return ssh_handshake(endpoint.hostname.clone(), endpoint.port)
+            .await
+            .map_err(|e| ConnectError::other("ssh_connect_failed", first_line(&e)));
+    }
+    let parsed: Vec<std::net::SocketAddr> = direct_addresses
+        .iter()
+        .filter_map(|raw| {
+            raw.parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| std::net::SocketAddr::new(ip, endpoint.port))
+        })
+        .collect();
+    if !parsed.is_empty() {
+        return ssh_handshake_addresses(endpoint.hostname.clone(), &parsed, endpoint.port)
+            .await
+            .map_err(|e| ConnectError::other("ssh_connect_failed", first_line(&e)));
+    }
     let mut last_err = None;
-    for addr in addresses {
+    for addr in direct_addresses {
         match ssh_handshake(addr.to_owned(), endpoint.port).await {
             Ok(h) => return Ok(h),
             Err(err) => last_err = Some(err),
@@ -717,7 +731,7 @@ fn resolve_endpoint_from_state(
                 hostname: host.hostname.clone(),
                 port: host.port,
                 username: username.clone(),
-                gateway_type: host.gateway_type.clone(),
+                gateway_type: host.gateway_type.as_ref().to_owned(),
                 auth: Some(auth),
                 page_gateway: None,
             },
@@ -751,7 +765,7 @@ fn resolve_endpoint_from_state(
             hostname: host.hostname.clone(),
             port: host.port,
             username: host.username.clone(),
-            gateway_type: host.gateway_type.clone(),
+            gateway_type: host.gateway_type.as_ref().to_owned(),
             auth: Some(auth),
             page_gateway: None,
         },

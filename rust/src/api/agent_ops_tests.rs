@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::api::ssh::{key_ops_exec, ssh_authenticate, ssh_disconnect, ssh_handshake};
 
 fn file_op(script: &str, arguments: &[&str], input: &[u8]) -> Output {
-    let remote_command = file_command(script, arguments, false);
+    let remote_command = file_command_raw(script, arguments, false);
     if !input.is_empty() {
         assert!(!remote_command.contains(&format!("'{}'", String::from_utf8_lossy(input))));
     }
@@ -817,7 +817,7 @@ async fn ssh_exec_delivers_stdin_streams_and_exit_and_cancels_only_its_channel()
 fn sudo_file_command_distinguishes_script_exit_1_from_sudo_rejection() {
     // Exercise the same non-root branch even on CI running as root.
     let run = |sudo: &str, script: &str| {
-        let cmd = file_command(script, &[], true).replace("/usr/bin/id -u", "printf 1000");
+        let cmd = file_command_raw(script, &[], true).replace("/usr/bin/id -u", "printf 1000");
         Command::new("/bin/sh")
             .args(["-c", &format!("sudo() {{ {sudo}; }}\n{cmd}")])
             .env("PATH", "")

@@ -535,6 +535,44 @@ Stream<SftpTransferProgress> _transferDirectory({
         yield progress(levelDirs.last.sourcePath);
       }
     }
+    // Pre-fetch existing remote target parent directories in parallel before
+    // file dispatch so merge/overwrite/resume runs do not serialize listDir.
+    final missingFileParents = <String>[];
+    final seenFileParents = <String>{};
+    for (final file in files) {
+      final parent = p.posix.dirname(file.destinationPath);
+      if (!targetDirectories.containsKey(parent) &&
+          seenFileParents.add(parent)) {
+        missingFileParents.add(parent);
+      }
+    }
+    for (
+      var i = 0;
+      i < missingFileParents.length;
+      i += _remoteScanConcurrency
+    ) {
+      cancellation.check();
+      final end = math.min(
+        i + _remoteScanConcurrency,
+        missingFileParents.length,
+      );
+      final batch = missingFileParents.sublist(i, end);
+      await cancellation.wait(
+        Future.wait([
+          for (final parent in batch)
+            () async {
+              try {
+                final list = await destination.listDir(parent);
+                targetDirectories[parent] = {
+                  for (final entry in list) entry.name: entry.isDir,
+                };
+              } on Object {
+                // Leave uncached so the sequential per-file path surfaces errors identically.
+              }
+            }(),
+        ]),
+      );
+    }
   }
 
   Stream<SftpTransferProgress> runFiles() {

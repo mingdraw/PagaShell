@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::frb_generated::StreamSink;
@@ -105,6 +106,13 @@ pub async fn ssh_run_docker_container_action(
     .await
 }
 
+static DOCKER_READ_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| server_status_command(include_str!("docker_read.sh")));
+static DOCKER_TERMINAL_PREPARE_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| server_status_command(include_str!("docker_terminal_prepare.sh")));
+static DOCKER_TERMINAL_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| server_status_command(include_str!("docker_terminal.sh")));
+
 const DOCKER_EXEC_POLICY: ReadOnlyExecPolicy = ReadOnlyExecPolicy {
     overall_timeout: Some(Duration::from_secs(8)),
     closed: "Docker 管理连接已关闭",
@@ -174,7 +182,7 @@ pub(super) fn docker_command(kind: DockerResourceKind, id: Option<&str>) -> Resu
     };
     Ok(format!(
         "{} paga-docker {resource} '{}'",
-        server_status_command(include_str!("docker_read.sh")),
+        *DOCKER_READ_SCRIPT,
         id.unwrap_or("")
     ))
 }
@@ -304,8 +312,7 @@ pub(super) async fn docker_terminal_command(session_id: u32, id: &str) -> Result
     validate_docker_id(DockerResourceKind::Container, id)?;
     let command = format!(
         "{} paga-docker-terminal '{}'",
-        server_status_command(include_str!("docker_terminal_prepare.sh")),
-        id
+        *DOCKER_TERMINAL_PREPARE_SCRIPT, id
     );
     let (output, code) =
         read_only_exec(session_id, command, &DOCKER_EXEC_POLICY, 16 * 1024).await?;
@@ -337,7 +344,7 @@ fn docker_terminal_launch_command(id: &str, output: &[u8]) -> Result<String> {
     }
     Ok(format!(
         "{} paga-docker-terminal {} {} {} {} {}",
-        server_status_command(include_str!("docker_terminal.sh")),
+        *DOCKER_TERMINAL_SCRIPT,
         shell_argument(id),
         shell_argument(fields[1]),
         shell_argument(fields[2]),

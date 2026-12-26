@@ -470,17 +470,28 @@ async fn run_frames(
                 screen.finish();
             },
             packet = output.recv(), if can_read && pending.is_none() => match packet {
-                Some(data) => pending = Some((data, 0)),
+                Some(data) => {
+                    if !data.is_empty() {
+                        screen.record_output(&data);
+                        pending = Some((data, 0));
+                    }
+                }
                 None => { eof = true; screen.finish(); }
             },
             _ = std::future::ready(()), if can_read && pending.is_some() => {
                 let (data, offset) = pending.as_mut().unwrap();
-                let end = (*offset + screen.parse_chunk_size()).min(data.len());
-                let reply = screen.feed(&data[*offset..end]);
-                parsed += end - *offset;
-                *offset = end;
-                if end == data.len() { pending = None; }
-                if !reply.is_empty() { let _ = local.input.try_send(reply); }
+                let chunk = screen.parse_chunk_size();
+                let mut processed = 0usize;
+                while *offset < data.len() && processed < 16 * 1024 && screen.accepts_input(parsed) {
+                    let end = (*offset + chunk).min(data.len());
+                    let reply = screen.feed_parsed(&data[*offset..end]);
+                    let step = end - *offset;
+                    parsed += step;
+                    processed += step;
+                    *offset = end;
+                    if !reply.is_empty() { let _ = local.input.try_send(reply); }
+                }
+                if *offset == data.len() { pending = None; }
             },
             result = sizes.changed(), if !eof => {
                 if result.is_err() { break; }
@@ -491,7 +502,11 @@ async fn run_frames(
                 #[cfg(unix)]
                 if let Some(master) = &master { resize_pty(master, size); }
             },
-            _ = pace.due(), if screen.pending() => {
+            _ = tokio::time::sleep(screen.sync_remaining().unwrap_or(Duration::ZERO)), if screen.synchronizing() => {
+                let reply = screen.expire_sync();
+                if !eof && !reply.is_empty() { let _ = local.input.try_send(reply); }
+            },
+            _ = pace.due(), if screen.pending() && !screen.synchronizing() => {
                 let reply = screen.expire_sync();
                 if !eof && !reply.is_empty() { let _ = local.input.try_send(reply); }
                 if !screen.flush(&mut pace) { break; }

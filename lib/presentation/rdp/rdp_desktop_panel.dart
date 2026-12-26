@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -79,9 +80,10 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   int _frameBindingGeneration = 0;
   Future<void> _visibilityWork = Future<void>.value();
   StreamSubscription<RdpNetworkStats>? _networkSub;
-  RdpNetworkStats? _networkStats;
+  final _networkStats = ValueNotifier<RdpNetworkStats?>(null);
   final _surface = RdpSurface();
   final _cursorPosition = ValueNotifier<Offset?>(null);
+  final _cursorVisible = ValueNotifier<bool>(false);
   final _nativeCursors = RdpWindowsCursorCache();
   final _cursorState = ValueNotifier(const _CursorState());
   late final RdpInputQueue _inputs;
@@ -500,17 +502,19 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _networkSub = null;
     final session = widget.session;
     if (session is! RdpNetworkSession) {
-      _networkStats = null;
+      _networkStats.value = null;
       _surface.setLowQuality(false);
       return;
     }
-    _networkStats = session.latestNetworkStats;
-    _surface.setLowQuality(_networkStats?.qualityTier == RdpQualityTier.low);
+    _networkStats.value = session.latestNetworkStats;
+    _surface.setLowQuality(
+      _networkStats.value?.qualityTier == RdpQualityTier.low,
+    );
     _networkSub = session.networkStats.listen((stats) {
       if (!mounted) return;
       _surface.setLowQuality(stats.qualityTier == RdpQualityTier.low);
-      if (_networkStats != stats) {
-        setState(() => _networkStats = stats);
+      if (_networkStats.value != stats) {
+        _networkStats.value = stats;
       }
     });
   }
@@ -834,6 +838,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     if (!_acceptsInput) return;
     _position = event.localPosition;
     _cursorPosition.value = _position;
+    if (!_cursorVisible.value) _cursorVisible.value = true;
     _move = _position;
     // Send the first position now, then sample only the latest move per tick.
     if (_moveTimer == null) _flushMove(pace: true);
@@ -1117,12 +1122,15 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         overflow: TextOverflow.ellipsis,
       ),
       if (widget.session is RdpNetworkSession)
-        RdpNetworkBadge(
-          stats: _networkStats,
-          compact: widget.fullscreen,
-          enabled: widget.active && !_failed,
-          onSelectQualityMode: _selectQualityMode,
-          onMenuVisibilityChanged: _menuVisibilityChanged,
+        ValueListenableBuilder<RdpNetworkStats?>(
+          valueListenable: _networkStats,
+          builder: (_, stats, _) => RdpNetworkBadge(
+            stats: stats,
+            compact: widget.fullscreen,
+            enabled: widget.active && !_failed,
+            onSelectQualityMode: _selectQualityMode,
+            onMenuVisibilityChanged: _menuVisibilityChanged,
+          ),
         ),
       if (widget.dynamicResolution)
         AppMenuButton<String>(
@@ -1281,6 +1289,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _cursorState.dispose();
     _nativeCursors.dispose();
     _cursorPosition.dispose();
+    _cursorVisible.dispose();
+    _networkStats.dispose();
     super.dispose();
   }
 
@@ -1444,12 +1454,14 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       child: Positioned.fill(
         child: RepaintBoundary(
           child: id != null
-              ? Texture(
-                  textureId: id,
-                  filterQuality:
-                      _networkStats?.qualityTier == RdpQualityTier.low
-                      ? ui.FilterQuality.none
-                      : ui.FilterQuality.low,
+              ? ValueListenableBuilder<RdpNetworkStats?>(
+                  valueListenable: _networkStats,
+                  builder: (_, stats, _) => Texture(
+                    textureId: id,
+                    filterQuality: stats?.qualityTier == RdpQualityTier.low
+                        ? ui.FilterQuality.none
+                        : ui.FilterQuality.low,
+                  ),
                 )
               : CustomPaint(
                   key: const ValueKey('rdp-desktop-image'),
@@ -1461,32 +1473,120 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       ),
       builder: (_, state, desktop) => MouseRegion(
         cursor: state.mouseCursor,
-        onEnter: (event) => _cursorPosition.value = event.localPosition,
-        onExit: (_) => _cursorPosition.value = null,
+        onEnter: (event) {
+          _cursorPosition.value = event.localPosition;
+          _cursorVisible.value = true;
+        },
+        onExit: (_) {
+          _cursorPosition.value = null;
+          _cursorVisible.value = false;
+        },
         child: Stack(
           children: [
             desktop!,
             if (state.image case final image?)
-              ValueListenableBuilder<Offset?>(
-                valueListenable: _cursorPosition,
-                child: IgnorePointer(
-                  child: RawImage(
-                    key: const ValueKey('rdp-cursor-image'),
-                    image: image,
+              ValueListenableBuilder<bool>(
+                valueListenable: _cursorVisible,
+                child: _CursorPositionLayer(
+                  position: _cursorPosition,
+                  hotspot: Offset(
+                    state.cursor!.hotspotX.toDouble(),
+                    state.cursor!.hotspotY.toDouble(),
+                  ),
+                  child: IgnorePointer(
+                    child: RawImage(
+                      key: const ValueKey('rdp-cursor-image'),
+                      image: image,
+                    ),
                   ),
                 ),
-                builder: (_, position, child) => position == null
-                    ? const SizedBox.shrink()
-                    : Positioned(
-                        left: position.dx - state.cursor!.hotspotX,
-                        top: position.dy - state.cursor!.hotspotY,
-                        child: child!,
-                      ),
+                builder: (_, visible, child) =>
+                    visible ? child! : const SizedBox.shrink(),
               ),
           ],
         ),
       ),
     );
+  }
+}
+
+/// Moves the software cursor solely during paint without triggering Stack layout.
+class _CursorPositionLayer extends SingleChildRenderObjectWidget {
+  const _CursorPositionLayer({
+    required this.position,
+    required this.hotspot,
+    super.child,
+  });
+
+  final ValueNotifier<Offset?> position;
+  final Offset hotspot;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderCursorPositionLayer(position, hotspot);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderCursorPositionLayer renderObject,
+  ) {
+    renderObject
+      ..position = position
+      ..hotspot = hotspot;
+  }
+}
+
+class _RenderCursorPositionLayer extends RenderProxyBox {
+  _RenderCursorPositionLayer(this._position, this._hotspot);
+
+  ValueNotifier<Offset?> _position;
+  Offset _hotspot;
+
+  set position(ValueNotifier<Offset?> value) {
+    if (identical(_position, value)) return;
+    if (attached) _position.removeListener(markNeedsPaint);
+    _position = value;
+    if (attached) _position.addListener(markNeedsPaint);
+    markNeedsPaint();
+  }
+
+  set hotspot(Offset value) {
+    if (_hotspot == value) return;
+    _hotspot = value;
+    markNeedsPaint();
+  }
+
+  @override
+  bool get isRepaintBoundary => true;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _position.addListener(markNeedsPaint);
+  }
+
+  @override
+  void detach() {
+    _position.removeListener(markNeedsPaint);
+    super.detach();
+  }
+
+  Offset get _offset {
+    final pos = _position.value;
+    return pos == null ? Offset.zero : pos - _hotspot;
+  }
+
+  @override
+  void applyPaintTransform(RenderObject child, Matrix4 transform) {
+    final delta = _offset;
+    transform.translateByDouble(delta.dx, delta.dy, 0, 1);
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final currentChild = child;
+    if (currentChild == null || _position.value == null) return;
+    context.paintChild(currentChild, offset + _offset);
   }
 }
 

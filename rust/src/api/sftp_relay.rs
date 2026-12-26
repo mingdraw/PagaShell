@@ -7,14 +7,14 @@ use tokio::time::Instant;
 
 // Bound both legs by total in-flight bytes so fast links saturate high-BDP
 // WAN paths (up to 16 MiB) while slow uplinks still back off promptly.
-pub(super) const MAX_WINDOW: usize = 64;
+pub(in crate::api::ssh) const MAX_WINDOW: usize = 64;
 const MAX_INFLIGHT_BYTES: usize = 16 * 1024 * 1024;
 const INITIAL_INFLIGHT_BYTES: usize = 2 * 1024 * 1024;
 const INITIAL_MIN_WINDOW: usize = 8;
 const MIN_WINDOW: usize = 2;
-const PIPE_BYTES: usize = 4 * 1024 * 1024;
-const MIN_PIPE_BLOCKS: usize = 4;
-const MAX_PIPE_BLOCKS: usize = 32;
+pub(in crate::api::ssh) const PIPE_BYTES: usize = 4 * 1024 * 1024;
+pub(in crate::api::ssh) const MIN_PIPE_BLOCKS: usize = 4;
+pub(in crate::api::ssh) const MAX_PIPE_BLOCKS: usize = 32;
 const GROW_RTT_MAX: Duration = Duration::from_millis(800);
 const SHRINK_RTT_MIN: Duration = Duration::from_secs(2);
 
@@ -79,13 +79,13 @@ struct Pending<'a, T> {
     reply: MaybeDone<BoxFuture<'a, Result<T>>>,
 }
 
-struct Window<'a, T> {
+pub(in crate::api::ssh) struct Window<'a, T> {
     pending: VecDeque<Pending<'a, T>>,
     ctrl: WindowControl,
 }
 
 impl<'a, T: Unpin> Window<'a, T> {
-    fn new(block_size: usize) -> Self {
+    pub(in crate::api::ssh) fn new(block_size: usize) -> Self {
         let ctrl = WindowControl::new(block_size);
         Self {
             pending: VecDeque::with_capacity(ctrl.cap),
@@ -93,11 +93,18 @@ impl<'a, T: Unpin> Window<'a, T> {
         }
     }
 
-    fn full(&self) -> bool {
+    pub(in crate::api::ssh) fn full(&self) -> bool {
         self.pending.len() >= self.ctrl.limit
     }
 
-    async fn submit(&mut self, request: impl Future<Output = Result<T>> + Send + 'a) {
+    pub(in crate::api::ssh) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(in crate::api::ssh) async fn submit(
+        &mut self,
+        request: impl Future<Output = Result<T>> + Send + 'a,
+    ) {
         let request: BoxFuture<'a, _> = Box::pin(request);
         let mut reply = maybe_done(request);
         // Dispatch once, in offset order. Never reissue an unacknowledged
@@ -110,7 +117,7 @@ impl<'a, T: Unpin> Window<'a, T> {
         });
     }
 
-    async fn next(&mut self, cancel: &CancellationToken) -> Result<T> {
+    pub(in crate::api::ssh) async fn next(&mut self, cancel: &CancellationToken) -> Result<T> {
         let front = self.pending.front_mut().expect("nonempty relay window");
         let deadline = *front
             .deadline
@@ -134,13 +141,13 @@ struct PendingWriteEntry {
     ack: PendingWrite,
 }
 
-struct WriteWindow {
+pub(in crate::api::ssh) struct WriteWindow {
     pending: VecDeque<PendingWriteEntry>,
     ctrl: WindowControl,
 }
 
 impl WriteWindow {
-    fn new(block_size: usize) -> Self {
+    pub(in crate::api::ssh) fn new(block_size: usize) -> Self {
         let ctrl = WindowControl::new(block_size);
         Self {
             pending: VecDeque::with_capacity(ctrl.cap),
@@ -148,11 +155,15 @@ impl WriteWindow {
         }
     }
 
-    fn full(&self) -> bool {
+    pub(in crate::api::ssh) fn full(&self) -> bool {
         self.pending.len() >= self.ctrl.limit
     }
 
-    fn submit(&mut self, ack: PendingWrite, end: u64) {
+    pub(in crate::api::ssh) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(in crate::api::ssh) fn submit(&mut self, ack: PendingWrite, end: u64) {
         self.pending.push_back(PendingWriteEntry {
             end,
             sent: Instant::now(),
@@ -161,7 +172,7 @@ impl WriteWindow {
         });
     }
 
-    async fn try_next(&mut self) -> Result<Option<u64>> {
+    pub(in crate::api::ssh) async fn try_next(&mut self) -> Result<Option<u64>> {
         if self.pending.is_empty() {
             return Ok(None);
         }
@@ -185,7 +196,7 @@ impl WriteWindow {
         Ok(Some(request.end))
     }
 
-    async fn next(&mut self, cancel: &CancellationToken) -> Result<u64> {
+    pub(in crate::api::ssh) async fn next(&mut self, cancel: &CancellationToken) -> Result<u64> {
         let front = self
             .pending
             .front_mut()
@@ -204,6 +215,16 @@ impl WriteWindow {
         result?;
         self.ctrl.on_reply(request.sent, self.pending.len());
         Ok(request.end)
+    }
+
+    pub(in crate::api::ssh) async fn drain_cleanup_then(self, then: impl Future<Output = ()>) {
+        transfer_cleanup(async {
+            for request in self.pending {
+                let _ = request.ack.await;
+            }
+            then.await;
+        })
+        .await;
     }
 }
 

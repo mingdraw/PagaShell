@@ -5,15 +5,13 @@ use std::sync::{Arc, LazyLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
-#[cfg(test)]
-use crate::api::desktop::DesktopFrame;
 use crate::api::desktop::{
-    DesktopCursor, DesktopHandshake, DesktopInputEvent, DesktopNetworkStats,
+    DesktopCursor, DesktopFrame, DesktopHandshake, DesktopInputEvent, DesktopNetworkStats,
 };
 use crate::desktop_audio::SessionAudio;
 use crate::desktop_clipboard::{Clipboard, Command as ClipboardCommand};
 use crate::desktop_display::{DisplayControl, PreparedResize, ResizeRequest};
-use crate::desktop_frame::{FrameDelivery, FrameEncoder, FrameRequest};
+use crate::desktop_frame::{FrameDelivery, FrameEncoder, FrameRequest, SnapshotMode};
 use crate::desktop_frame_flow::FrameFlow;
 use crate::desktop_graphics::{GraphicsChannel, GraphicsDecode};
 use crate::desktop_network::{
@@ -885,7 +883,8 @@ pub(crate) async fn frame_stream_end(id: u32) -> anyhow::Error {
 pub(crate) async fn frame_delivery(
     id: u32,
     after: u32,
-    native: bool,
+    mode: SnapshotMode,
+    destination: Option<Box<dyn crate::desktop_frame::FrameDestination>>,
 ) -> Result<Option<FrameDelivery>> {
     let entry = session(id).await?;
     let (reply, receiver) = oneshot::channel();
@@ -894,7 +893,8 @@ pub(crate) async fn frame_delivery(
             .frames
             .send(FrameRequest {
                 after,
-                native,
+                mode,
+                destination,
                 reply,
             })
             .await
@@ -916,7 +916,7 @@ pub(crate) async fn frame_delivery(
 
 #[cfg(test)]
 pub(crate) async fn frame(id: u32, after: u32) -> Result<Option<DesktopFrame>> {
-    Ok(frame_delivery(id, after, false)
+    Ok(frame_delivery(id, after, SnapshotMode::FlutterAtlas, None)
         .await?
         .map(|delivery| delivery.frame))
 }
@@ -1454,10 +1454,11 @@ impl ImageLease {
         encoder: &mut FrameEncoder,
         image: &Arc<ironrdp::session::image::DecodedImage>,
         after: u32,
-        native: bool,
+        mode: SnapshotMode,
+        mut destination: Option<Box<dyn crate::desktop_frame::FrameDestination>>,
     ) -> FrameDelivery {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if native && image.is_opaque_rgba() {
+        if mode == SnapshotMode::NativeBorrow && image.is_opaque_rgba() {
             return FrameDelivery {
                 frame: encoder.snapshot_source(image.width(), image.height(), after),
                 gpu: None,
@@ -1465,17 +1466,38 @@ impl ImageLease {
                     image: Arc::clone(image),
                     _release: self.begin(),
                 }),
+                published: false,
+                need_space: None,
             };
         }
-        FrameDelivery {
-            frame: if native {
-                encoder.snapshot_native(image, after)
-            } else {
-                encoder.snapshot(image, after)
+        let native = mode != SnapshotMode::FlutterAtlas;
+        match encoder.snapshot_into(image, after, native, destination.as_mut()) {
+            Ok((frame, published)) => FrameDelivery {
+                frame,
+                gpu: None,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                source: None,
+                published,
+                need_space: None,
             },
-            gpu: None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            source: None,
+            Err(required) => FrameDelivery {
+                frame: DesktopFrame {
+                    sequence: after,
+                    width: image.width(),
+                    height: image.height(),
+                    bitmap_width: 0,
+                    bitmap_height: 0,
+                    rgba: Vec::new(),
+                    tiles: Vec::new(),
+                    cursor: None,
+                    texture_id: None,
+                },
+                gpu: None,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                source: None,
+                published: false,
+                need_space: Some(required),
+            },
         }
     }
 
@@ -1640,7 +1662,7 @@ async fn run_stage(
                     gpu_base_delivered,
                     pending_gpu_frame.is_some(),
                     request.after,
-                    request.native,
+                    request.mode != SnapshotMode::FlutterAtlas,
                     encoder.ready(request.after),
                 )
             })
@@ -1814,6 +1836,8 @@ async fn run_stage(
                                 gpu: Some(gpu_frame),
                                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                                 source: None,
+                                published: false,
+                                need_space: None,
                             }
                         } else if gpu_compositing {
                             // A cursor-only frame can still use the already-populated
@@ -1824,13 +1848,22 @@ async fn run_stage(
                                 gpu: None,
                                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                                 source: None,
+                                published: false,
+                                need_space: None,
                             }
                         } else {
-                            lease.snapshot(&mut encoder, &image, request.after, request.native)
+                            lease.snapshot(
+                                &mut encoder,
+                                &image,
+                                request.after,
+                                request.mode,
+                                request.destination,
+                            )
                         };
                         let sequence = delivery.frame.sequence;
                         let delivered_gpu = delivery.gpu.is_some();
-                        if request.reply.send(delivery).is_ok() {
+                        let need_space = delivery.need_space.is_some();
+                        if request.reply.send(delivery).is_ok() && !need_space {
                             gpu_base_delivered |= delivered_gpu;
                             if delivered_gpu {
                                 gpu_redraw_requested = false;
@@ -3479,6 +3512,8 @@ mod tests {
                 gpu: None,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 source: None,
+                published: false,
+                need_space: None,
             })
             .is_ok());
         let latest = polling.await.unwrap().unwrap().unwrap();

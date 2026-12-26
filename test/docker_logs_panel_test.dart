@@ -86,4 +86,47 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('DockerLogsPanel 非激活态跳过渲染刷新，激活后立即呈现缓冲日志', (tester) async {
+    final logs = StreamController<String>();
+    final stream = logs.stream;
+    addTearDown(logs.close);
+    Widget buildPanel({required bool active}) => ShadcnTestApp(
+      theme: AppTheme.shadcnLight,
+      home: Center(
+        child: SizedBox(
+          width: 320,
+          height: 300,
+          child: DockerLogsPanel(
+            session: const Session(
+              id: 'log-inactive',
+              host: Host(id: 'host', name: 'Host', hostname: 'host.test'),
+              kind: SessionKind.containerLogs,
+              phase: SessionPhase.ready,
+              dockerTarget: DockerTerminalTarget(
+                id: '0123456789abcde',
+                name: 'worker',
+              ),
+            ),
+            active: active,
+            output: stream,
+            onEnded: (_, _) {},
+          ),
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(buildPanel(active: false));
+    logs.add('INFO buffered-while-hidden\n');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('INFO buffered-while-hidden'), findsNothing);
+
+    await tester.pumpWidget(buildPanel(active: true));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('INFO buffered-while-hidden'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
 }

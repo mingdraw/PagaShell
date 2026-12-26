@@ -83,8 +83,9 @@ void main() {
         cache.cluster(' \u0301', ParagraphCache.clusterStyle(fg, 0)),
         isNotNull,
       );
-      expect(cache.glyph(ParagraphCache.glyphKey(letter, fg, 0)), isNotNull);
-      expect(cache.glyph(ParagraphCache.glyphKey(letter, bg, 0)), isNotNull);
+      // 连续可打印等宽 ASCII 通过多段 Paragraph 批量绘制，不再逐格写入 ParagraphCache。
+      expect(cache.glyph(ParagraphCache.glyphKey(letter, fg, 0)), isNull);
+      expect(cache.glyph(ParagraphCache.glyphKey(letter, bg, 0)), isNull);
     }
   });
 

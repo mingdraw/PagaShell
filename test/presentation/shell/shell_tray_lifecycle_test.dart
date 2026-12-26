@@ -8,6 +8,7 @@ import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/infrastructure/daemon/daemon_system_tray.dart';
+import 'package:pagashell/presentation/shell/widgets/workspace.dart';
 
 import '../../support/fake_app_window.dart';
 import '../../support/fake_system_tray.dart';
@@ -201,5 +202,28 @@ void main() {
       findsNothing,
     );
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('隐藏到托盘时暂停工作区 Ticker 并在恢复后继续', (tester) async {
+    final env = await mountApp(tester);
+    final workspaceElement = tester.element(find.byType(Workspace));
+    expect(TickerMode.valuesOf(workspaceElement).enabled, isTrue);
+
+    expect(env.window.requestClose(), isFalse);
+    await settle(tester);
+    expect(env.window.calls, contains('hide'));
+    expect(
+      TickerMode.valuesOf(tester.element(find.byType(Workspace))).enabled,
+      isFalse,
+    );
+
+    env.services.emitEvent('ui.command', {
+      'action': SystemTrayController.actionShowWindow,
+    });
+    await settle(tester);
+    expect(
+      TickerMode.valuesOf(tester.element(find.byType(Workspace))).enabled,
+      isTrue,
+    );
   });
 }

@@ -85,20 +85,40 @@ impl<'a> ResumeCheck<'a> {
     }
 
     async fn compare_bytes(&mut self, local: &mut tokio::fs::File, offset: u64) -> Result<()> {
+        let queue_deadline = TRANSFER_STALL
+            .as_secs()
+            .saturating_mul(sftp_copy::relay::MAX_WINDOW as u64);
+        self.sftp.session.set_timeout(queue_deadline);
         // Cap read-ahead at the breakpoint so upload continues at exactly this byte.
         let mut reader = BufReader::with_capacity(TRANSFER_FILE_BUFFER, local.take(offset));
         let mut buf = vec![0; self.sftp.read_len as usize];
-        let reads = self.sftp.read_range(
-            self.cancel,
-            self.handle,
-            0,
-            offset,
-            VERIFY_MAX_CONCURRENT_READS,
-        );
-        tokio::pin!(reads);
-        let mut checked = 0;
-        while let Some(bytes) = reads.next().await {
-            let bytes = bytes.context("读取远程文件失败")?;
+        let mut window = sftp_copy::relay::Window::new(self.sftp.read_len as usize);
+        let mut next_offset = 0u64;
+        let mut checked = 0u64;
+        loop {
+            while next_offset < offset && !window.full() {
+                anyhow::ensure!(!self.cancel.is_cancelled(), "传输已取消");
+                let len = (offset - next_offset).min(u64::from(self.sftp.read_len)) as u32;
+                let sftp = self.sftp;
+                let handle = self.handle;
+                let req_offset = next_offset;
+                window
+                    .submit(async move {
+                        Ok((req_offset, len, sftp.read(handle, req_offset, len).await?))
+                    })
+                    .await;
+                next_offset += u64::from(len);
+            }
+            if window.is_empty() {
+                break;
+            }
+            let (req_offset, len, data) =
+                window.next(self.cancel).await.context("读取远程文件失败")?;
+            let bytes = self
+                .sftp
+                .finish_block(self.cancel, self.handle, req_offset, len, data)
+                .await
+                .context("读取远程文件失败")?;
             transfer_io(self.cancel, reader.read_exact(&mut buf[..bytes.len()]))
                 .await
                 .context("读取本地文件失败")?;

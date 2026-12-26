@@ -153,4 +153,40 @@ void main() {
       expect(tight.latencyLevel(110), 2);
     });
   });
+
+  testWidgets('deferRestore 在首帧前不读取历史，提前记录的新样本仍保持顺序', (tester) async {
+    final log = _History();
+    var readCount = 0;
+    final countingLog = _CountingHistory(log, () => readCount++);
+    final stats = CallStatistics(
+      _Mcp(),
+      agentLog: countingLog,
+      deferRestore: true,
+    );
+    stats.recordAgent(sample(99, CallOutcome.failed), trace());
+    expect(readCount, 0);
+    expect(log.writes, isEmpty);
+
+    log.initial.complete([sample(10), sample(20)]);
+    await stats.flush();
+    expect(readCount, 1);
+    expect(stats.agent.map((s) => s.durationMs), [99, 10, 20]);
+    expect(log.writes, [sample(99, CallOutcome.failed)]);
+  });
+}
+
+class _CountingHistory implements AgentCallLog {
+  _CountingHistory(this._delegate, this._onRead);
+  final _History _delegate;
+  final void Function() _onRead;
+
+  @override
+  Future<List<CallSample>> read() {
+    _onRead();
+    return _delegate.read();
+  }
+
+  @override
+  Future<void> append(CallSample sample, AgentCallTrace trace) =>
+      _delegate.append(sample, trace);
 }

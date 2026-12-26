@@ -256,4 +256,50 @@ END_FIREWALL
     expect(FirewallRuleInput.validateComment('bad"quote'), isNotNull);
     expect(FirewallRuleInput.validateComment('a' * 129), isNotNull);
   });
+
+  test('索引化监听器匹配准确覆盖单端口、列表、范围与 tcpUdp', () {
+    const raw = '''
+PAGA_FIREWALL_V1
+BACKEND ufw
+STATE active
+VERSION 0.36
+ZONE
+POLICY DENY
+SERVICE_ACTIONS enable,disable,reload
+---RULES---
+UFW_STATUS
+[ 1] 22/tcp                     ALLOW IN    Anywhere
+[ 2] 80,443/tcp                 ALLOW IN    Anywhere
+[ 3] 8000:8010/tcp              ALLOW IN    Anywhere
+[ 4] 53                         ALLOW IN    Anywhere
+[ 5] 5353/udp                   ALLOW IN    Anywhere
+---LISTENERS---
+SS4
+tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=10,fd=3))
+tcp LISTEN 0 128 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=20,fd=3))
+tcp LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=20,fd=4))
+tcp LISTEN 0 128 0.0.0.0:8005 0.0.0.0:* users:(("app",pid=30,fd=3))
+tcp LISTEN 0 128 0.0.0.0:8010 0.0.0.0:* users:(("metrics",pid=31,fd=3))
+tcp LISTEN 0 128 0.0.0.0:8011 0.0.0.0:* users:(("outside",pid=32,fd=3))
+tcp LISTEN 0 128 0.0.0.0:53 0.0.0.0:* users:(("dns-t",pid=40,fd=3))
+udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:(("dns-u",pid=41,fd=3))
+udp UNCONN 0 0 0.0.0.0:5353 0.0.0.0:* users:(("avahi",pid=50,fd=3))
+END_FIREWALL
+''';
+    final snap = parseFirewallSnapshot(raw);
+    expect(snap.rules[0].usedProcesses.map((p) => p.label), ['sshd (22)']);
+    expect(snap.rules[1].usedProcesses.map((p) => p.label), [
+      'nginx (80)',
+      'nginx (443)',
+    ]);
+    expect(snap.rules[2].usedProcesses.map((p) => p.label), [
+      'app (8005)',
+      'metrics (8010)',
+    ]);
+    expect(snap.rules[3].usedProcesses.map((p) => p.label), [
+      'dns-t (53)',
+      'dns-u (53)',
+    ]);
+    expect(snap.rules[4].usedProcesses.map((p) => p.label), ['avahi (5353)']);
+  });
 }

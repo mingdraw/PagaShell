@@ -521,7 +521,6 @@ void main() {
     expect(await settings.readMinimizeToTrayOnClose(), isFalse);
   });
 
-
   test('版本 2 升级保留主机和指纹，主题选择关闭重开后恢复', () async {
     final directory = await Directory.systemTemp.createTemp(
       'pagashell-settings-',
@@ -541,10 +540,13 @@ void main() {
     await old.customStatement('DROP TABLE app_settings');
     await old.customStatement('DROP TABLE identity_folders');
     await old.customStatement('DROP INDEX identity_names');
+    await old.customStatement('DROP INDEX identities_by_folder_order');
     await old.customStatement('ALTER TABLE identities DROP COLUMN folder_id');
     await old.customStatement('ALTER TABLE identities DROP COLUMN sort_order');
+    await old.customStatement('DROP INDEX folders_by_group_parent_order');
     await old.customStatement('ALTER TABLE folders DROP COLUMN is_gateway');
     await old.customStatement('DROP INDEX hosts_by_gateway');
+    await old.customStatement('DROP INDEX hosts_by_group_folder_order');
     await old.customStatement('ALTER TABLE hosts DROP COLUMN is_gateway');
     await old.customStatement('ALTER TABLE hosts DROP COLUMN gateway_id');
     await old.customStatement('DROP TABLE IF EXISTS forward_folders');

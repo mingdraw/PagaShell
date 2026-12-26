@@ -278,7 +278,7 @@ async fn direct_proxy_dials_the_same_addresses_it_used_for_ip_rules() {
     );
     router.dns.put(
         "direct.invalid".into(),
-        Arc::new([address.ip()]),
+        Ok(Arc::new([address.ip()])),
         Instant::now() + DNS_TTL,
     );
     // Only the cached addresses can reach this server. Resolving the original
@@ -759,7 +759,12 @@ async fn dns_cache_is_port_agnostic_evicts_lru_and_deduplicates_in_flight() {
     for i in 0..DNS_CACHE_LIMIT {
         cache.put(
             format!("host-{i}.invalid"),
-            Arc::new([IpAddr::V4(Ipv4Addr::new(192, 0, 2, (i % 250) as u8))]),
+            Ok(Arc::new([IpAddr::V4(Ipv4Addr::new(
+                192,
+                0,
+                2,
+                (i % 250) as u8,
+            ))])),
             expires,
         );
     }
@@ -783,7 +788,7 @@ async fn dns_cache_is_port_agnostic_evicts_lru_and_deduplicates_in_flight() {
 
     cache.put(
         "newest.invalid".into(),
-        Arc::new([IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))]),
+        Ok(Arc::new([IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))])),
         expires,
     );
     {
@@ -808,6 +813,23 @@ async fn dns_cache_is_port_agnostic_evicts_lru_and_deduplicates_in_flight() {
         first.iter().map(SocketAddr::ip).collect::<Vec<_>>(),
         second.iter().map(SocketAddr::ip).collect::<Vec<_>>(),
     );
+}
+
+#[tokio::test]
+async fn dns_cache_caches_negative_lookup_until_cleared_by_set_pinned() {
+    let cache = DnsCache::default();
+    let expires = Instant::now() + Duration::from_secs(5);
+    cache.put(
+        "missing.invalid".into(),
+        Err("nxdomain-cached".into()),
+        expires,
+    );
+    let err = cache.resolve("MISSING.INVALID.", 443).await.unwrap_err();
+    assert_eq!(err.to_string(), "nxdomain-cached");
+
+    cache.set_pinned(HashMap::new());
+    let state = cache.state.lock().unwrap();
+    assert!(!state.entries.contains_key("missing.invalid"));
 }
 
 #[tokio::test]
@@ -1192,12 +1214,12 @@ async fn proxy_chains_http_connect_and_socks_to_http_upstream_with_bypass_and_lo
     ));
     proxy.router.dns.put(
         "printer.local".into(),
-        Arc::new([IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))]),
+        Ok(Arc::new([IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))])),
         Instant::now() + DNS_TTL,
     );
     proxy.router.dns.put(
         "intranet".into(),
-        Arc::new([IpAddr::V4(Ipv4Addr::new(192, 168, 1, 51))]),
+        Ok(Arc::new([IpAddr::V4(Ipv4Addr::new(192, 168, 1, 51))])),
         Instant::now() + DNS_TTL,
     );
     assert!(matches!(

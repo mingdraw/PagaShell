@@ -1,40 +1,64 @@
 //! Local IPC client shared by FRB bindings and unit tests.
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
-use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
+#[cfg(test)]
+use anyhow::anyhow;
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+#[cfg(test)]
 use serde_json::Value;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot},
     task::AbortHandle,
 };
 
-use super::{
-    ipc_server::{open_ui_stream, DaemonHub},
-    protocol::{
-        encode_frame, read_frame, write_frame, ClientRole, IpcError, IpcMessage,
-        IPC_PROTOCOL_VERSION,
-    },
+#[cfg(test)]
+use super::ipc_server::{open_ui_stream, DaemonHub};
+#[cfg(test)]
+use super::protocol::encode_frame;
+use super::protocol::{
+    read_frame, read_raw_frame, write_frame, ClientRole, IpcError, IpcMessage, IPC_PROTOCOL_VERSION,
 };
+#[cfg(test)]
+use serde::Serialize;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-type PendingReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, IpcError>>>>>;
+type PendingReplies = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Box<RawValue>, IpcError>>>>>;
+
+#[derive(Deserialize)]
+struct RawEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    result: Option<Box<RawValue>>,
+    #[serde(default)]
+    error: Option<IpcError>,
+}
+
+enum IncomingSink {
+    Typed(mpsc::Sender<IpcMessage>),
+}
 
 pub(crate) struct IpcClient {
+    #[cfg(test)]
     tx: mpsc::Sender<Vec<u8>>,
     pending: PendingReplies,
+    #[cfg(test)]
     next_id: AtomicU64,
+    #[cfg(test)]
     closed: AtomicBool,
     writer_abort: AbortHandle,
     reader_abort: AbortHandle,
@@ -68,6 +92,7 @@ pub(crate) struct HelloMetadata {
 }
 
 impl IpcClient {
+    #[cfg(test)]
     pub(crate) async fn connect_local(
         hub: &Arc<DaemonHub>,
         role: ClientRole,
@@ -127,7 +152,24 @@ impl IpcClient {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (incoming_tx, incoming_rx) = mpsc::channel::<IpcMessage>(128);
+        let client =
+            Self::handshake_stream_with(stream, token, role, IncomingSink::Typed(incoming_tx))
+                .await?;
+        Ok((client, incoming_rx))
+    }
+
+    async fn handshake_stream_with<S>(
+        stream: S,
+        token: &str,
+        role: ClientRole,
+        incoming_sink: IncomingSink,
+    ) -> Result<Arc<Self>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut reader = BufReader::with_capacity(8192, reader);
         write_frame(
             &mut writer,
             &IpcMessage::Hello {
@@ -155,8 +197,7 @@ impl IpcClient {
             _ => bail!("本地服务拒绝了连接或令牌无效"),
         };
 
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
-        let (incoming_tx, incoming_rx) = mpsc::channel::<IpcMessage>(128);
+        let (_tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
         let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
 
         let pending_writer = pending.clone();
@@ -172,9 +213,13 @@ impl IpcClient {
 
         let pending_reader = pending.clone();
         let reader_handle = tokio::spawn(async move {
-            while let Ok(Some(msg)) = read_frame(&mut reader).await {
-                match msg {
-                    IpcMessage::Response { id, result, error } => {
+            while let Ok(Some(payload)) = read_raw_frame(&mut reader).await {
+                let Ok(env) = serde_json::from_slice::<RawEnvelope>(&payload) else {
+                    continue;
+                };
+                match env.kind.as_str() {
+                    "response" => {
+                        let Some(id) = env.id else { continue };
                         let waiter = {
                             pending_reader
                                 .lock()
@@ -182,38 +227,49 @@ impl IpcClient {
                                 .remove(&id)
                         };
                         if let Some(waiter) = waiter {
-                            let res = match error {
+                            let res = match env.error {
                                 Some(err) => Err(err),
-                                None => Ok(result.unwrap_or(Value::Null)),
+                                None => Ok(env.result.unwrap_or_else(|| {
+                                    RawValue::from_string("null".to_owned())
+                                        .expect("valid null json")
+                                })),
                             };
                             let _ = waiter.send(res);
                         }
                     }
-                    other @ (IpcMessage::Event { .. } | IpcMessage::Callback { .. }) => {
-                        let _ = incoming_tx.send(other).await;
-                    }
+                    "event" | "callback" => match &incoming_sink {
+                        IncomingSink::Typed(sink) => {
+                            if let Ok(
+                                msg @ (IpcMessage::Event { .. } | IpcMessage::Callback { .. }),
+                            ) = serde_json::from_slice::<IpcMessage>(&payload)
+                            {
+                                let _ = sink.send(msg).await;
+                            }
+                        }
+                    },
                     _ => {}
                 }
             }
             drain_pending_with_disconnect(&pending_reader);
         });
 
-        Ok((
-            Arc::new(Self {
-                tx,
-                pending,
-                next_id: AtomicU64::new(1),
-                closed: AtomicBool::new(false),
-                writer_abort: writer_handle.abort_handle(),
-                reader_abort: reader_handle.abort_handle(),
-                hello_ok,
-            }),
-            incoming_rx,
-        ))
+        Ok(Arc::new(Self {
+            #[cfg(test)]
+            tx: _tx,
+            pending,
+            #[cfg(test)]
+            next_id: AtomicU64::new(1),
+            #[cfg(test)]
+            closed: AtomicBool::new(false),
+            writer_abort: writer_handle.abort_handle(),
+            reader_abort: reader_handle.abort_handle(),
+            hello_ok,
+        }))
     }
 
     /// 主动中止读写任务并拒绝所有在途请求，确保接收端立刻感知断开。
     pub(crate) fn close(&self) {
+        #[cfg(test)]
         self.closed.store(true, Ordering::SeqCst);
         self.writer_abort.abort();
         self.reader_abort.abort();
@@ -226,12 +282,26 @@ impl IpcClient {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn request_with_timeout(
         &self,
         method: &str,
         params: impl Serialize,
         timeout: Duration,
     ) -> Result<Value> {
+        let raw = self
+            .request_raw_with_timeout(method, params, timeout)
+            .await?;
+        serde_json::from_str(raw.get()).context("解析 IPC 响应失败")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn request_raw_with_timeout(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        timeout: Duration,
+    ) -> Result<Box<RawValue>> {
         if self.closed.load(Ordering::SeqCst) {
             bail!("daemon_disconnected:本地服务连接已关闭");
         }
@@ -286,6 +356,7 @@ impl IpcClient {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn reply_callback(
         &self,
         id: u64,

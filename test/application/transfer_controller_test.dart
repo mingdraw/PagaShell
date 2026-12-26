@@ -1756,5 +1756,66 @@ void main() {
       expect(controller.tasksOf('s1').length, 1);
       expect(controller.tasksOf('s2').single.fileName, 'b');
     });
+
+    test('高频 transferred 进度按节流窗口更新，已完成任务按上限裁剪', () async {
+      final task = controller.startDownload(
+        sessionId: 's1',
+        engineSession: session,
+        remotePath: '/dir/a',
+        localPath: '/tmp/a',
+      );
+      session.progress.add(
+        const SftpTransferProgress(
+          transferred: 10,
+          total: 100,
+          currentPath: '/dir/first',
+        ),
+      );
+      await pump();
+      expect(task.transferred.value, 10);
+      expect(task.currentPath.value, '/dir/first');
+
+      session.progress.add(
+        const SftpTransferProgress(
+          transferred: 20,
+          total: 100,
+          currentPath: '/dir/second',
+        ),
+      );
+      await pump();
+      // transferred is throttled until the progress interval ticks, while currentPath stays live.
+      expect(task.transferred.value, 10);
+      expect(task.currentPath.value, '/dir/second');
+      session.progress.add(
+        const SftpTransferProgress(transferred: 100, total: 100),
+      );
+      await session.progress.close();
+      await pump();
+      expect(task.transferred.value, 100);
+      expect(task.status.value, TransferStatus.done);
+
+      final extraSessions = <_FakeTransferSession>[];
+      for (
+        var i = 0;
+        i < TransferController.maxRetainedFinishedPerSession + 5;
+        i++
+      ) {
+        final s = _FakeTransferSession();
+        extraSessions.add(s);
+        controller.startDownload(
+          sessionId: 's1',
+          engineSession: s,
+          remotePath: '/dir/f$i',
+          localPath: '/tmp/f$i',
+        );
+        s.progress.add(const SftpTransferProgress(transferred: 1, total: 1));
+        unawaited(s.progress.close());
+      }
+      await pump();
+      expect(
+        controller.tasksOf('s1').length,
+        TransferController.maxRetainedFinishedPerSession,
+      );
+    });
   });
 }

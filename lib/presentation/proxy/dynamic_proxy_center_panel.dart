@@ -25,6 +25,7 @@ import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/session_presentation.dart';
 import '../shell/widgets/reorderable_host_card.dart';
+import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import 'clash_extension_dialog.dart';
 import 'proxy_options.dart';
@@ -44,8 +45,10 @@ class DynamicProxyCenterPanel extends StatefulWidget {
       _DynamicProxyCenterPanelState();
 }
 
-class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
+class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
+    with WorkspaceVisibilityObserver<DynamicProxyCenterPanel> {
   late final GlobalDynamicProxyController _controller;
+  bool _observingTraffic = false;
   final _httpPort = TextEditingController();
   final _socksPort = TextEditingController();
   final _scroll = ScrollController();
@@ -75,11 +78,29 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
       _expandedGateways.add(_controller.orderedGateways.first.id);
     }
     unawaited(_controller.refreshTunInstallation());
+    _syncTrafficObserver();
+  }
+
+  void _syncTrafficObserver() {
+    final shouldObserve = widget.active && workspaceVisible;
+    if (shouldObserve == _observingTraffic) return;
+    _observingTraffic = shouldObserve;
+    if (shouldObserve) {
+      _controller.attachTrafficObserver();
+    } else {
+      _controller.detachTrafficObserver();
+    }
+  }
+
+  @override
+  void onWorkspaceVisibilityChanged() {
+    _syncTrafficObserver();
   }
 
   @override
   void didUpdateWidget(covariant DynamicProxyCenterPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _syncTrafficObserver();
     if (widget.active && !oldWidget.active) {
       unawaited(_controller.refreshTunInstallation());
     }
@@ -87,6 +108,10 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel> {
 
   @override
   void dispose() {
+    if (_observingTraffic) {
+      _observingTraffic = false;
+      _controller.detachTrafficObserver();
+    }
     _addGatewayPopover.close();
     _portSaveTimer?.cancel();
     _configWorker?.dispose();
@@ -1094,6 +1119,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 320),
             child: shadcn.SurfaceCard(
+              surfaceBlur: 0,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               child: Row(
                 mainAxisSize: MainAxisSize.min,

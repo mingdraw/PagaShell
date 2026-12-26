@@ -7,7 +7,7 @@ mod direct;
 pub(super) use direct::Link;
 
 #[path = "sftp_relay.rs"]
-mod relay;
+pub(super) mod relay;
 
 #[derive(Clone)]
 pub(super) struct Peer {

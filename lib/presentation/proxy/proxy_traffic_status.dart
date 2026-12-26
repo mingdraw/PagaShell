@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../domain/proxy/dynamic_proxy_engine.dart';
+import '../shell/workspace_visibility.dart';
 
 class ProxyTrafficStatus extends StatefulWidget {
   const ProxyTrafficStatus({
@@ -22,7 +23,8 @@ class ProxyTrafficStatus extends StatefulWidget {
   State<ProxyTrafficStatus> createState() => _ProxyTrafficStatusState();
 }
 
-class _ProxyTrafficStatusState extends State<ProxyTrafficStatus> {
+class _ProxyTrafficStatusState extends State<ProxyTrafficStatus>
+    with WorkspaceVisibilityObserver<ProxyTrafficStatus> {
   final _clock = Stopwatch()..start();
   Timer? _timer;
   ProxyTraffic? _last;
@@ -32,10 +34,19 @@ class _ProxyTrafficStatusState extends State<ProxyTrafficStatus> {
   bool _sampling = false;
   int _generation = 0;
 
+  bool get _polling => widget.active && workspaceVisible;
+
   @override
   void initState() {
     super.initState();
     unawaited(_sample());
+  }
+
+  @override
+  void onWorkspaceVisibilityChanged() {
+    _generation++;
+    _timer?.cancel();
+    if (_polling) unawaited(_sample());
   }
 
   @override
@@ -44,12 +55,12 @@ class _ProxyTrafficStatusState extends State<ProxyTrafficStatus> {
     if (oldWidget.active != widget.active) {
       _generation++;
       _timer?.cancel();
-      if (widget.active) unawaited(_sample());
+      if (_polling) unawaited(_sample());
     }
   }
 
   Future<void> _sample() async {
-    if (!widget.active || _sampling) return;
+    if (!_polling || _sampling) return;
     _sampling = true;
     final generation = _generation;
     try {
@@ -75,7 +86,7 @@ class _ProxyTrafficStatusState extends State<ProxyTrafficStatus> {
       // Keep the last successful statistics and the rate baseline.
     } finally {
       _sampling = false;
-      if (mounted && widget.active) {
+      if (mounted && _polling) {
         _timer = Timer(const Duration(seconds: 1), () => unawaited(_sample()));
       }
     }

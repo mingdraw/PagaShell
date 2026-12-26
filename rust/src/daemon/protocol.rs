@@ -89,9 +89,9 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<O
     read_packet(reader).await
 }
 
-pub(crate) async fn read_packet<T: DeserializeOwned, R: AsyncRead + Unpin>(
+pub(crate) async fn read_raw_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<Option<T>> {
+) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -108,6 +108,15 @@ pub(crate) async fn read_packet<T: DeserializeOwned, R: AsyncRead + Unpin>(
         .read_exact(&mut payload)
         .await
         .context("读取 IPC 帧内容失败")?;
+    Ok(Some(payload))
+}
+
+pub(crate) async fn read_packet<T: DeserializeOwned, R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<T>> {
+    let Some(payload) = read_raw_frame(reader).await? else {
+        return Ok(None);
+    };
     let msg = serde_json::from_slice::<T>(&payload).map_err(|e| anyhow!("解析 IPC 帧失败: {e}"))?;
     Ok(Some(msg))
 }

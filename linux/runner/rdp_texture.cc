@@ -102,7 +102,7 @@ struct TilePatch {
   uint16_t y = 0;
   uint16_t width = 0;
   uint16_t height = 0;
-  std::vector<uint8_t> rgba;
+  size_t offset = 0;
 };
 
 struct GlFramePatch {
@@ -110,6 +110,7 @@ struct GlFramePatch {
   uint16_t height = 0;
   bool full = false;
   std::vector<uint8_t> full_rgba;
+  std::vector<uint8_t> tile_pixels;
   std::vector<TilePatch> tiles;
 };
 
@@ -218,13 +219,17 @@ gboolean PopulateGl(FlTextureGL* texture, uint32_t* target, uint32_t* name,
     int32_t alignment = 4;
     gl.get_integer(kGlUnpackAlignment, &alignment);
     gl.pixel_storei(kGlUnpackAlignment, 1);
+    bool allocated = false;
     for (const auto& patch : batch) {
       if (patch.full) {
         if (state.gl_width != patch.width || state.gl_height != patch.height) {
+          // Drain unrelated prior GL errors before checking our allocation.
+          while (gl.get_error() != 0) {}
           gl.tex_image_2d(kGlTexture2d, 0, kGlRgba, patch.width, patch.height,
                           0, kGlRgba, kGlUnsignedByte, patch.full_rgba.data());
           state.gl_width = patch.width;
           state.gl_height = patch.height;
+          allocated = true;
         } else {
           gl.tex_sub_image_2d(kGlTexture2d, 0, 0, 0, patch.width, patch.height,
                               kGlRgba, kGlUnsignedByte, patch.full_rgba.data());
@@ -233,12 +238,12 @@ gboolean PopulateGl(FlTextureGL* texture, uint32_t* target, uint32_t* name,
         for (const auto& tile : patch.tiles) {
           gl.tex_sub_image_2d(kGlTexture2d, 0, tile.x, tile.y, tile.width,
                               tile.height, kGlRgba, kGlUnsignedByte,
-                              tile.rgba.data());
+                              patch.tile_pixels.data() + tile.offset);
         }
       }
     }
     gl.pixel_storei(kGlUnpackAlignment, alignment);
-    if (gl.get_error() != 0) {
+    if (allocated && gl.get_error() != 0) {
       FailGl(state);
       g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "RDP GL upload failed");
       return FALSE;
@@ -339,7 +344,14 @@ bool SubmitGl(void* context, const PagaRdpFrameView* frame) {
       state.pending.clear();
     } else {
       patch.tiles.reserve(frame->tile_count);
+      size_t total_bytes = 0;
+      for (size_t i = 0; i < frame->tile_count; ++i) {
+        const auto& tile = frame->tiles[i];
+        total_bytes += size_t{tile.width} * tile.height * 4;
+      }
+      patch.tile_pixels.resize(total_bytes);
       const size_t src_stride = PagaRdpFrameSourceStride(frame);
+      size_t offset = 0;
       for (size_t i = 0; i < frame->tile_count; ++i) {
         const auto& tile = frame->tiles[i];
         TilePatch packed;
@@ -347,15 +359,16 @@ bool SubmitGl(void* context, const PagaRdpFrameView* frame) {
         packed.y = tile.y;
         packed.width = tile.width;
         packed.height = tile.height;
+        packed.offset = offset;
         const size_t row_bytes = size_t{tile.width} * 4;
-        packed.rgba.resize(row_bytes * tile.height);
         for (size_t row = 0; row < tile.height; ++row) {
-          std::memcpy(packed.rgba.data() + row * row_bytes,
+          std::memcpy(patch.tile_pixels.data() + offset + row * row_bytes,
                       frame->rgba + (tile.source_y + row) * src_stride +
                           tile.source_x * 4,
                       row_bytes);
         }
-        patch.tiles.push_back(std::move(packed));
+        offset += row_bytes * tile.height;
+        patch.tiles.push_back(packed);
       }
     }
     state.logical_width = frame->width;

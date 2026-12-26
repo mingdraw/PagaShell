@@ -2117,3 +2117,85 @@ VNC 拉取一次只发一个在途刷新请求，每次响应后才会发下一�
 以 16 毫秒为一帧模拟展开，工具栏、已打开的侧板和底部抽屉的内容构建回调分别从 15 次降至 1 次。在 Windows 默认键位下连续匹配 10,000 个无修饰键的 `X` 按下事件，原工作区逐项检查耗时 17.516 毫秒，当前工作区和终端共用的匹配函数耗时 0.753 毫秒，均命中 0 次。
 
 运行 `flutter test --no-pub --dart-define=PAGASHELL_BENCH_SSH_TOOLS=true test/terminal_tool_performance_test.dart` 可复测定时任务、防火墙和按键匹配。这份测试在常规运行时只断言动画构建次数。上表进程一列记录的是迁移前的 Dart 筛选结果，当前进程表通过 [Rust 运维面板基准](daemon-performance.md#运维面板) 复测。以上结果受 JIT 和机器负载影响，未测量实际显示帧率、网络吞吐或远端命令耗时。
+
+## 2026-12-26 单进程架构全面性能优化
+
+基线为单进程架构提交 `6f30bbd`（Flutter 界面、原生系统托盘与 Rust 后台服务共享同一进程和 FRB Tokio 运行时）。以下对照均在同一台 Apple M4 Max（14 核、36 GiB RAM、macOS 26.7.3 Build `25G342`）上串行执行，无并发编译或负载；工具链为 Flutter 3.50.2、Dart 3.14.2、Rust 1.100.1。
+
+本轮除将此前网络、SFTP、终端、渲染、UI、数据库和后端热路径优化整合至单进程基线上外，还针对新单进程架构新增了以下改动：
+
+- **进程内直连会话 `LocalUiSession`**：[ipc_server.rs](../rust/src/daemon/ipc_server.rs) 与 [daemon.rs](../rust/src/api/daemon.rs) 绕开原先进程内 `tokio::io::duplex` 双向管道、分帧头与重复 JSON 编解码，直接调用 `DaemonHub`；外部 Unix 套接字 / 命名管道仅保留给第二个实例唤醒与经认证的 MCP 命令。
+- **消除 `sync.snapshot` 冗余工作与分配**：合并 `OpsMcpManager::apply_snapshot_settings`（避免每次快照两次刷盘 `CallLog::Mcp`）、新增 `sync_from_snapshot` / `on_snapshot_updated_for_snapshot` 将每次快照触发的 `refresh_tray` 收敛为 1 次、跳过空客户端下的 `reconcile_hosts`、使用 `.take()` 避免克隆设置子树，`sync.ui_delta` 改为强类型反序列化。
+- **`DaemonState` 与 `KnownHosts` 降分配**：`gateway_type` / `service_type` / `protocol` 改用 `Cow<'static, str>` 并驻留常用协议字面量，移除未读字段 `proxy_config_json` 默认 `"{}"` 分配，`apply_snapshot` 复用现有 `HashMap` 容量，`KnownHosts::lookup` 对小写主机名实现零堆分配查询。
+- **外部 MCP stdio 零拷贝回写与 64 KiB 中继**：`CachedHostCatalog` 以轻量信封壳 `CatalogEnvelopeShell` 校验元数据而不再克隆或重扫大文本；[stdio.rs](../rust/src/daemon/mcp/stdio.rs) 采用 64 KiB `FramedRead` 与分散写 `send_encoded`；[command.rs](../rust/src/daemon/mcp/command.rs) 采用 64 KiB `BufReader` + `copy_buf`。
+- **并行冷启动与后台托盘节能**：[main.dart](../lib/main.dart) 在 `RustLib.init()` 完成后于启动并行元组内直接发起 `connectForLaunch()`；[global_port_forward_controller.dart](../lib/application/forward/global_port_forward_controller.dart) 直接复用 `forward.sync_config` 返回值，省去初始化时多余的 `forward.status`；[shell_page.dart](../lib/presentation/shell/shell_page.dart) 在隐藏到托盘或最小化时通过 `TickerMode(enabled: visible)` 暂停工作区全部 Flutter `Ticker`。
+
+### 进程内服务与外部 MCP stdio（Release，4,096 台主机 / 64 个会话）
+
+使用 `test/performance/daemon_sync_benchmark.dart` 串行交替运行两轮（`base_r1` → `opt_r1` → `base_r2` → `opt_r2`），每轮使用独立临时运行目录。完整同步采样 5 次（预热 2 次），交互与 stdio 采样 21 次（预热 2 次）。单位均为微秒（`µs`），表中同时列出两轮值（`r1 / r2`）。
+
+| 指标 | 基线 `6f30bbd` p50 | 优化后 p50 | 基线 p95 | 优化后 p95 | 说明 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `full`（1.16 MiB 快照） | 17,383 / 16,728 | 12,573 / 11,990 | 20,415 / 18,522 | 17,376 / 17,551 | p50 约快 1.39× |
+| `preference_rpc` | 117 / 122 | 101 / 96 | 148 / 160 | 172 / 116 | p50 降低约 18% |
+| `preference_total` | 165 / 163 | 146 / 136 | 203 / 207 | 223 / 171 | p50 降低约 14% |
+| `focus_rpc` | 270 / 246 | 254 / 251 | 329 / 331 | 325 / 310 | 基本持平 |
+| `focus_total` | 319 / 296 | 308 / 300 | 403 / 399 | 380 / 429 | 基本持平 |
+| `stdio_list_hosts` | 17,707 / 15,865 | 2,346 / 2,386 | 20,321 / 17,437 | 3,757 / 3,530 | p50 约快 7.1×（异步审计日志写入 + 零拷贝输出） |
+| `stdio_hosts_resource` | 2,194 / 3,191 | 2,042 / 2,044 | 3,681 / 3,359 | 3,609 / 3,379 | p50 稳定于 2.04 ms，较两轮均值快约 24% |
+
+两版 `idle_2s` 均为 `snapshots=0`、`reads=0`；交互阶段 `reads=0`；载荷大小不变（`sync.snapshot=1,163,149` B、`sync.ui_sessions=10,746` B、`sync.ui_delta=106` B、`focus=24` B）。
+
+### Rust 主机目录与连接准备（Release，`daemon_catalog_cost`）
+
+每档规模预热 2 轮、采样 21 轮。`ssh_prepare` 为每批 64 次本地查找与连接链构造的均值，不含网络握手。
+
+| 主机数 | 操作 | 基线 `6f30bbd` p50 / p95 | 优化后 p50 / p95 | p50 倍数 |
+| ---: | --- | ---: | ---: | ---: |
+| 32 | `apply_snapshot` | 14.46 / 14.71 µs | 5.71 / 5.92 µs | 2.53× |
+| 32 | `mcp_hosts` | 17.17 / 19.75 µs | 6.83 / 9.17 µs | 2.51× |
+| 32 | `ssh_prepare` | 921 / 944 ns | 391 / 421 ns | 2.36× |
+| 512 | `apply_snapshot` | 154.08 / 194.33 µs | 85.71 / 96.46 µs | 1.80× |
+| 512 | `mcp_hosts` | 186.13 / 220.25 µs | 98.71 / 126.17 µs | 1.89× |
+| 512 | `ssh_prepare` | 594 / 797 ns | 382 / 435 ns | 1.55× |
+| 4,096 | `apply_snapshot` | 895.63 / 1,031.79 µs | 755.00 / 966.38 µs | 1.19× |
+| 4,096 | `mcp_hosts` | 959.29 / 1,111.63 µs | 900.83 / 1,078.04 µs | 1.06× |
+| 4,096 | `ssh_prepare` | 412 / 522 ns | 464 / 606 ns | 0.89×（+52 ns） |
+
+### 运维面板与服务器状态（Release 原生库 + Flutter Test）
+
+使用 `test/performance/operations_benchmark.dart` 与 `test/performance/status_benchmark.dart` 串行运行。
+
+| 场景 | 基线 `6f30bbd` p50 / p95（µs） | 优化后 p50 / p95（µs） | p50 倍数 |
+| --- | ---: | ---: | ---: |
+| `process_panel`（4,096 进程） | 1,685 / 1,811 | 1,679 / 1,856 | 1.00× |
+| `network_ports`（8,192 → 4,096） | 2,797 / 2,993 | 2,751 / 2,823 | 1.02× |
+| `process_first_page` | 76 / 104 | 69 / 120 | 1.10× |
+| `ports_first_page` | 155 / 230 | 155 / 267 | 1.00× |
+| `process_search_first_page` | 384 / 437 | 230 / 286 | 1.67× |
+| `ports_search_first_page` | 406 / 419 | 235 / 273 | 1.73× |
+| `process_all_pages` | 1,624 / 1,812 | 1,592 / 1,839 | 1.02× |
+| `ports_all_pages` | 2,215 / 2,442 | 2,164 / 2,487 | 1.02× |
+| `status_first`（16 核/盘） | 269 / 739 | 287 / 753 | 0.94× |
+| `status_refresh`（16 核/盘） | 124 / 178 | 130 / 191 | 0.95× |
+| `status_first`（512 核/盘） | 1,327 / 1,706 | 1,383 / 1,805 | 0.96× |
+| `status_refresh`（512 核/盘） | 239 / 290 | 237 / 274 | 1.01× |
+
+### 其他子系统基准（合成负载，对比 `6f30bbd`）
+
+| 层次 | 场景与规模 | 基线 `6f30bbd` | 优化后 | 倍数 |
+| --- | --- | ---: | ---: | ---: |
+| Rust Release | `sftp_16m_2ms_delay` 上传（3 次中位数） | 242.91 ms | 196.53 ms | 1.24× |
+| Rust Release | `sftp_16m_2ms_delay` 下载（3 次中位数） | 198.72 ms | 197.70 ms | 1.01× |
+| Rust Release | `ops_parsers_1m_clean` `scrub_agent_output`（1,048,590 B，15 次中位数） | 3,773.0 µs | 3,206.0 µs | 1.18× |
+| Rust Release | `ops_parsers_1m_clean` `contains_sensitive_output`（1,048,590 B，15 次中位数） | 3,709.7 µs | 3,158.0 µs | 1.17× |
+| Rust Release | `terminal_10m_ansi_16k_chunks`（10,485,834 B，5 次中位数） | 89.34 ms | 93.14 ms | 0.96×（+3.80 ms） |
+| Dart JIT | `firewall_parser_500x500`（15 次中位数 / p95） | 16,817 / 24,481 µs | 8,014 / 15,531 µs | 2.10× |
+| Dart JIT | `secret_store_missing_1000`（总耗时 / 钥匙串读取次数） | 101,326 µs / 1,000 次 | 38,367 µs / 10 次 | 2.64×（读取 -99%） |
+| Dart JIT | `markdown_streaming_100_chunks`（6,978 B，100 次增量 `pump`） | 5,084 ms | 2,351 ms | 2.16× |
+
+### 测量边界与平台说明
+
+- 以上基准均采用本机合成数据与回环/内存通道，未测量真实广域网带宽、远端 SSH 服务器延迟、系统钥匙串弹窗或物理显示器合成帧率；Dart 子系统基准在 Flutter test JIT 模式下运行，仅用于相对回归对比。
+- `terminal_10m_ansi_16k_chunks` 的纯 Rust 解析+组帧中位数较 `6f30bbd` 增加 3.80 ms（约 +4.3%），源于 DEC 2026 `sync_deadline()` 的真实到期检查；`ssh_prepare` 在 4,096 主机与 `status_first` 存在微秒级小幅波动，均如实保留。
+- 全部编译、测试与基准仅在 **macOS arm64（Apple M4 Max）** 上验证；[rdp_texture.cc](../linux/runner/rdp_texture.cc) 与 [windows_handles.rs](../rust/src/desktop_worker/windows_handles.rs) 的改动未在 Linux / Windows 宿主环境编译或实测，需在对应平台 CI 上回归验证。

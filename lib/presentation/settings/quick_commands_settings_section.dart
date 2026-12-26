@@ -801,6 +801,7 @@ class _QuickCommandsSettingsSectionState
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: isGroup ? 280 : 320),
                 child: shadcn.SurfaceCard(
+                  surfaceBlur: 0,
                   theme: shadcn.CardTheme(
                     padding: EdgeInsets.symmetric(
                       horizontal: isGroup ? 12 : 10,

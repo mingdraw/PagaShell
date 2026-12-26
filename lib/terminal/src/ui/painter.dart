@@ -38,6 +38,8 @@ class TerminalPainter {
   ParagraphStyle get paragraphStyle => _paragraphStyle;
 
   /// Size of each character in the terminal.
+  double _rawCharWidth = 0;
+  final List<bool> _canBatchAscii = [false, false, false, false];
   late var _cellSize = _measureCharSize();
 
   /// 已排版字形，按 [_textStyle] 与 [_textScaler] 在终端之间共享。
@@ -126,24 +128,53 @@ class TerminalPainter {
   }
 
   Size _measureCharSize() {
-    const test = 'mmmmmmmmmm';
+    const testM = 'mmmmmmmmmm';
+    const testI = 'iiiiiiiiii';
+
+    double measure(String text, {bool bold = false, bool italic = false}) {
+      final textStyle = _textStyle.toTextStyle(bold: bold, italic: italic);
+      final builder = ParagraphBuilder(_paragraphStyle);
+      builder.pushStyle(textStyle.getTextStyle(textScaler: _textScaler));
+      builder.addText(text);
+      final paragraph = builder.build();
+      paragraph.layout(const ParagraphConstraints(width: double.infinity));
+      final width = paragraph.maxIntrinsicWidth / text.length;
+      paragraph.dispose();
+      return width;
+    }
 
     final textStyle = _textStyle.toTextStyle();
     final builder = ParagraphBuilder(_paragraphStyle);
     builder.pushStyle(textStyle.getTextStyle(textScaler: _textScaler));
-    builder.addText(test);
+    builder.addText(testM);
 
     final paragraph = builder.build();
     paragraph.layout(const ParagraphConstraints(width: double.infinity));
 
-    final rawWidth = paragraph.maxIntrinsicWidth / test.length;
+    final rawWidth = paragraph.maxIntrinsicWidth / testM.length;
+    final height = paragraph.height;
+    paragraph.dispose();
+
+    _rawCharWidth = rawWidth;
+    for (var idx = 0; idx < 4; idx++) {
+      final bold = idx & 1 != 0;
+      final italic = idx & 2 != 0;
+      if (rawWidth <= 0) {
+        _canBatchAscii[idx] = false;
+      } else {
+        final wM = idx == 0
+            ? rawWidth
+            : measure(testM, bold: bold, italic: italic);
+        final wI = measure(testI, bold: bold, italic: italic);
+        _canBatchAscii[idx] =
+            (wM - rawWidth).abs() <= 1e-3 && (wI - rawWidth).abs() <= 1e-3;
+      }
+    }
+
     final snappedWidth = rawWidth > 0
         ? math.max(1 / _devicePixelRatio, snapToPhysicalPixel(rawWidth))
         : rawWidth;
-    final result = Size(snappedWidth, _ceilToPhysicalPixel(paragraph.height));
-
-    paragraph.dispose();
-    return result;
+    return Size(snappedWidth, _ceilToPhysicalPixel(height));
   }
 
   /// The size of each character in the terminal.
@@ -243,20 +274,188 @@ class TerminalPainter {
     }
 
     final stored = line.storedColumns;
+    final asciiRun = StringBuffer();
+    var runStart = -1;
+    var runCount = 0;
+    ParagraphBuilder? runBuilder;
+    var activeFg = 0;
+    var activeStyleFlags = -1;
+    var hasActiveSpan = false;
+    double? cachedDy;
+
+    void flushSingleCell(CellData single, int charCode, int column, int end) {
+      final nerd = single.text == null && _isNerdGlyph(charCode);
+      final paragraph = _paragraph(single, charCode, nerd);
+      final x = _colX(offset.dx, column);
+      if (nerd) {
+        final clampedEnd = math.min(end, line.length);
+        final right =
+            end - column == 1 &&
+                clampedEnd < line.length &&
+                line.isBlankCell(clampedEnd)
+            ? clampedEnd + 1
+            : clampedEnd;
+        _paintNerdGlyph(
+          canvas,
+          paragraph,
+          Rect.fromLTRB(
+            x,
+            offset.dy,
+            _colX(offset.dx, clampedEnd),
+            offset.dy + _cellSize.height,
+          ),
+          _colX(offset.dx, right),
+        );
+        return;
+      }
+      final dy = snapToPhysicalPixel(
+        ((_cellSize.height - paragraph.height) * 0.5).clamp(
+          0.0,
+          _cellSize.height,
+        ),
+      );
+      canvas.drawParagraph(
+        paragraph,
+        Offset(x, snapToPhysicalPixel(offset.dy + dy)),
+      );
+    }
+
+    void pushRunStyle(int fg, int styleFlags) {
+      final builder = runBuilder!;
+      if (hasActiveSpan) builder.pop();
+      final style = _textStyle.toTextStyle(
+        color: Color(fg),
+        bold: styleFlags & ParagraphCache.bold != 0,
+        italic: styleFlags & ParagraphCache.italic != 0,
+        underline: styleFlags & ParagraphCache.underline != 0,
+        strikethrough: styleFlags & ParagraphCache.strikethrough != 0,
+      );
+      builder.pushStyle(
+        style
+            .copyWith(letterSpacing: _cellSize.width - _rawCharWidth)
+            .getTextStyle(textScaler: _textScaler),
+      );
+      activeFg = fg;
+      activeStyleFlags = styleFlags;
+      hasActiveSpan = true;
+    }
+
+    void flushAsciiRun() {
+      if (runCount == 0) return;
+      final builder = runBuilder!;
+      final text = asciiRun.toString();
+      asciiRun.clear();
+      if (text.isNotEmpty) builder.addText(text);
+      if (runCount == 1) {
+        final single = CellData.empty();
+        line.getCellData(runStart, single);
+        final code = single.content & CellContent.codepointMask;
+        runCount = 0;
+        runBuilder = null;
+        hasActiveSpan = false;
+        activeStyleFlags = -1;
+        flushSingleCell(single, code, runStart, runStart + 1);
+        return;
+      }
+      if (hasActiveSpan) builder.pop();
+      final paragraph = builder.build();
+      paragraph.layout(const ParagraphConstraints(width: double.infinity));
+      final dy = cachedDy ??= snapToPhysicalPixel(
+        ((_cellSize.height - paragraph.height) * 0.5).clamp(
+          0.0,
+          _cellSize.height,
+        ),
+      );
+      canvas.drawParagraph(
+        paragraph,
+        Offset(_colX(offset.dx, runStart), snapToPhysicalPixel(offset.dy + dy)),
+      );
+      paragraph.dispose();
+      runCount = 0;
+      runBuilder = null;
+      hasActiveSpan = false;
+      activeStyleFlags = -1;
+    }
+
     for (var i = 0; i < stored;) {
       line.getCellData(i, cellData);
       final span = cellData.content >> CellContent.widthShift == 2 ? 2 : 1;
       final charCode = cellData.content & CellContent.codepointMask;
       final column = i;
       i += span;
-      if (charCode == 0 || cellData.flags & CellFlags.invisible != 0) continue;
-      // 普通空格只需背景。保留组合字符以及带下划线或删除线的空格。
-      if (charCode == 0x20 &&
-          cellData.text == null &&
-          cellData.flags & (CellFlags.underline | CellFlags.strikethrough) ==
-              0) {
+      if (charCode == 0 || cellData.flags & CellFlags.invisible != 0) {
+        flushAsciiRun();
         continue;
       }
+      final styleFlags =
+          (cellData.flags & CellFlags.bold != 0 ? ParagraphCache.bold : 0) |
+          (cellData.flags & CellFlags.italic != 0 ? ParagraphCache.italic : 0) |
+          (cellData.flags & CellFlags.underline != 0
+              ? ParagraphCache.underline
+              : 0) |
+          (cellData.flags & CellFlags.strikethrough != 0
+              ? ParagraphCache.strikethrough
+              : 0);
+      final isPlainSpace =
+          charCode == 0x20 &&
+          cellData.text == null &&
+          styleFlags &
+                  (ParagraphCache.underline | ParagraphCache.strikethrough) ==
+              0;
+      // 普通空格只在运行段内部随批次推进，行首/段间空格直接跳过以缩短绘制跨度。
+      if (isPlainSpace && runCount == 0) {
+        continue;
+      }
+      final isStyledSpace =
+          charCode == 0x20 &&
+          cellData.text == null &&
+          styleFlags &
+                  (ParagraphCache.underline | ParagraphCache.strikethrough) !=
+              0;
+      final canBatch =
+          span == 1 &&
+          cellData.text == null &&
+          charCode >= 0x20 &&
+          charCode <= 0x7E &&
+          !isStyledSpace &&
+          _canBatchAscii[styleFlags & 3] &&
+          !(isPlainSpace &&
+              activeStyleFlags &
+                      (ParagraphCache.underline |
+                          ParagraphCache.strikethrough) !=
+                  0);
+      if (canBatch) {
+        if (isPlainSpace && runCount > 0) {
+          asciiRun.writeCharCode(0x20);
+          runCount++;
+          continue;
+        }
+        final fg = _effectiveForegroundArgb(cellData);
+        if (runCount == 0) {
+          runStart = column;
+          runBuilder = ParagraphBuilder(_paragraphStyle);
+          pushRunStyle(fg, styleFlags);
+        } else if (fg != activeFg || styleFlags != activeStyleFlags) {
+          final buffered = asciiRun.toString();
+          asciiRun.clear();
+          if (buffered.isNotEmpty) runBuilder!.addText(buffered);
+          pushRunStyle(fg, styleFlags);
+        }
+        // Replace underlined/struck spaces with NBSP so SkParagraph renders the line.
+        asciiRun.writeCharCode(
+          charCode == 0x20 &&
+                  styleFlags &
+                          (ParagraphCache.underline |
+                              ParagraphCache.strikethrough) !=
+                      0
+              ? 0xA0
+              : charCode,
+        );
+        runCount++;
+        continue;
+      }
+      flushAsciiRun();
+      if (isPlainSpace) continue;
       final x = _colX(offset.dx, column);
       if (span == 1 &&
           cellData.text == null &&
@@ -278,37 +477,9 @@ class TerminalPainter {
         _paintCellDecorations(canvas, rect, cellData);
         continue;
       }
-      final nerd = cellData.text == null && _isNerdGlyph(charCode);
-      final paragraph = _paragraph(cellData, charCode, nerd);
-      if (nerd) {
-        final end = math.min(i, line.length);
-        final right = span == 1 && i < line.length && line.isBlankCell(i)
-            ? i + 1
-            : end;
-        _paintNerdGlyph(
-          canvas,
-          paragraph,
-          Rect.fromLTRB(
-            x,
-            offset.dy,
-            _colX(offset.dx, end),
-            offset.dy + _cellSize.height,
-          ),
-          _colX(offset.dx, right),
-        );
-        continue;
-      }
-      final dy = snapToPhysicalPixel(
-        ((_cellSize.height - paragraph.height) * 0.5).clamp(
-          0.0,
-          _cellSize.height,
-        ),
-      );
-      canvas.drawParagraph(
-        paragraph,
-        Offset(x, snapToPhysicalPixel(offset.dy + dy)),
-      );
+      flushSingleCell(cellData, charCode, column, i);
     }
+    flushAsciiRun();
   }
 
   /// 返回该行是否包含实心 Powerline 字形，普通输出行可零开销跳过第二遍扫描。
@@ -318,15 +489,15 @@ class TerminalPainter {
     BufferLine line,
     CellData cellData,
   ) {
-    Color? runColor;
+    int? runArgb;
     var runStart = 0;
     var runEnd = 0;
     var hasSolidPowerline = false;
 
     void flush() {
-      final color = runColor;
-      if (color == null) return;
-      _backgroundPaint.color = color;
+      final argb = runArgb;
+      if (argb == null) return;
+      _backgroundPaint.color = Color(argb);
       canvas.drawRect(
         Rect.fromLTRB(
           _colX(offset.dx, runStart),
@@ -350,10 +521,10 @@ class TerminalPainter {
           )) {
         hasSolidPowerline = true;
       }
-      final color = cellBackgroundColor(cellData);
-      if (color != runColor || i != runEnd) {
+      final argb = _cellBackgroundArgb(cellData);
+      if (argb != runArgb || i != runEnd) {
         flush();
-        runColor = color;
+        runArgb = argb;
         runStart = i;
       }
       runEnd = i + span;
@@ -432,6 +603,17 @@ class TerminalPainter {
         joinRight: joinRight,
       );
     }
+  }
+
+  @pragma('vm:prefer-inline')
+  int? _cellBackgroundArgb(CellData cellData) {
+    if (cellData.flags & CellFlags.inverse != 0) {
+      return _colorValue(cellData.foreground, _foreground);
+    }
+    if (cellData.background & CellColor.typeMask == CellColor.normal) {
+      return null;
+    }
+    return _colorValue(cellData.background, _background);
   }
 
   /// The effective background color of a cell, or `null` when the cell uses

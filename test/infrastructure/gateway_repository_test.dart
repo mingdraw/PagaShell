@@ -215,8 +215,10 @@ void main() {
         identityId: 'saved-identity',
       ),
     );
+    await old.customStatement('DROP INDEX folders_by_group_parent_order');
     await old.customStatement('ALTER TABLE folders DROP COLUMN is_gateway');
     await old.customStatement('DROP INDEX hosts_by_gateway');
+    await old.customStatement('DROP INDEX hosts_by_group_folder_order');
     await old.customStatement('ALTER TABLE hosts DROP COLUMN is_gateway');
     await old.customStatement('ALTER TABLE hosts DROP COLUMN gateway_id');
     await old.customStatement('DROP TABLE IF EXISTS forward_folders');

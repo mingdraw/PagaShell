@@ -40,6 +40,7 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 const UPSTREAM_DNS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const UPSTREAM_CONNECT_MAX_HEADER: usize = 16 * 1024;
 const DNS_TTL: Duration = Duration::from_secs(30);
+const DNS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const DNS_CACHE_LIMIT: usize = 256;
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 const HTTP_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
@@ -1045,7 +1046,7 @@ impl RoutingTable {
 }
 
 struct DnsEntry {
-    ips: Arc<[IpAddr]>,
+    result: std::result::Result<Arc<[IpAddr]>, String>,
     expires: Instant,
     last_used: u64,
 }
@@ -1086,6 +1087,11 @@ fn with_port(ips: &[IpAddr], port: u16) -> Arc<[SocketAddr]> {
 impl DnsCache {
     fn set_pinned(&self, pinned: HashMap<String, Vec<IpAddr>>) {
         *self.pinned.write().unwrap() = pinned;
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .retain(|_, entry| entry.result.is_ok());
     }
 
     fn has_pinned(&self) -> bool {
@@ -1096,7 +1102,12 @@ impl DnsCache {
         self.pinned.read().unwrap().get(key).cloned()
     }
 
-    fn put(&self, key: String, ips: Arc<[IpAddr]>, expires: Instant) {
+    fn put(
+        &self,
+        key: String,
+        result: std::result::Result<Arc<[IpAddr]>, String>,
+        expires: Instant,
+    ) {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         state.entries.retain(|_, entry| entry.expires > now);
@@ -1115,7 +1126,7 @@ impl DnsCache {
         state.entries.insert(
             key,
             DnsEntry {
-                ips,
+                result,
                 expires,
                 last_used,
             },
@@ -1136,7 +1147,10 @@ impl DnsCache {
                     if entry.expires > now {
                         state.tick += 1;
                         entry.last_used = state.tick;
-                        return Ok(with_port(&entry.ips, port));
+                        return match &entry.result {
+                            Ok(ips) => Ok(with_port(ips, port)),
+                            Err(message) => Err(anyhow::Error::msg(message.clone())),
+                        };
                     }
                     state.entries.remove(&key);
                 }
@@ -1179,12 +1193,13 @@ impl DnsCache {
                         });
                     match lookup {
                         Ok(ips) => {
-                            self.put(key, ips.clone(), Instant::now() + DNS_TTL);
+                            self.put(key, Ok(ips.clone()), Instant::now() + DNS_TTL);
                             let _ = tx.send(Some(Ok(ips.clone())));
                             return Ok(with_port(&ips, port));
                         }
                         Err(error) => {
                             let message = error.to_string();
+                            self.put(key, Err(message.clone()), Instant::now() + DNS_NEGATIVE_TTL);
                             let _ = tx.send(Some(Err(message)));
                             return Err(error);
                         }
@@ -1981,7 +1996,7 @@ async fn spawn_proxy_listeners(
     let running_router = router.clone();
     let task = tokio::spawn(async move {
         let tracker = TaskTracker::new();
-        let slots = Arc::new(Semaphore::new(256));
+        let slots = Arc::new(Semaphore::new(1024));
         let mut acceptors = JoinSet::new();
         for (listener, protocols) in listeners {
             let router = router.clone();
@@ -2215,16 +2230,18 @@ async fn serve(
     lease: Arc<OwnedSemaphorePermit>,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
-    let mut first = [0];
-    let count = timeout(HEADER_TIMEOUT, socket.peek(&mut first)).await??;
-    if count == 0 {
-        return Ok(());
+    if protocols == SOCKS {
+        return socks(socket, router).await;
     }
-    if first[0] == 5 {
-        if protocols & SOCKS == 0 {
+    if protocols & SOCKS != 0 {
+        let mut first = [0];
+        let count = timeout(HEADER_TIMEOUT, socket.peek(&mut first)).await??;
+        if count == 0 {
             return Ok(());
         }
-        return socks(socket, router).await;
+        if first[0] == 5 {
+            return socks(socket, router).await;
+        }
     }
     if protocols & (HTTP | HTTPS) == 0 {
         return Ok(());

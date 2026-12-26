@@ -455,7 +455,11 @@ class AppBinding extends Bindings {
       permanent: true,
     );
     final calls = Get.put(
-      CallStatistics(mcp, agentLog: const RustAgentCallLog()),
+      CallStatistics(
+        mcp,
+        agentLog: const RustAgentCallLog(),
+        deferRestore: true,
+      ),
       permanent: true,
     );
     final codeProjects = Get.put(

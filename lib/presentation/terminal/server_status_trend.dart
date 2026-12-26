@@ -36,7 +36,13 @@ class _ServerStatusTrendState extends State<ServerStatusTrend> {
   static const _chartHeight = 46.0;
   static const _horizontalPad = 5.0;
   static const _figures = [FontFeature.tabularFigures()];
-  int? _hoveredIndex;
+  final _hoveredIndex = ValueNotifier<int?>(null);
+
+  @override
+  void dispose() {
+    _hoveredIndex.dispose();
+    super.dispose();
+  }
 
   List<List<double?>> _trimmedSeries() {
     if (widget.series.isEmpty) return const [];
@@ -67,8 +73,8 @@ class _ServerStatusTrendState extends State<ServerStatusTrend> {
       1.0,
     );
     final index = (ratio * (count - 1)).round().clamp(0, count - 1);
-    if (index != _hoveredIndex) {
-      setState(() => _hoveredIndex = index);
+    if (index != _hoveredIndex.value) {
+      _hoveredIndex.value = index;
     }
   }
 
@@ -140,7 +146,6 @@ class _ServerStatusTrendState extends State<ServerStatusTrend> {
         )
         .fold<double>(0.0, math.max);
     final scaleMax = widget.upperBound ?? observedMax;
-    final activeHover = _hoveredIndex?.clamp(0, sampleCount - 1);
     return Padding(
       padding: const EdgeInsets.only(top: 10),
       child: Semantics(
@@ -152,9 +157,15 @@ class _ServerStatusTrendState extends State<ServerStatusTrend> {
             Row(
               children: [
                 Expanded(
-                  child: activeHover == null
-                      ? _trendTitle()
-                      : _hoverReadout(series, activeHover),
+                  child: ValueListenableBuilder<int?>(
+                    valueListenable: _hoveredIndex,
+                    builder: (_, hovered, _) {
+                      final activeHover = hovered?.clamp(0, sampleCount - 1);
+                      return activeHover == null
+                          ? _trendTitle()
+                          : _hoverReadout(series, activeHover);
+                    },
+                  ),
                 ),
                 if (widget.peakLabel case final label?) ...[
                   const SizedBox(width: 8),
@@ -196,16 +207,21 @@ class _ServerStatusTrendState extends State<ServerStatusTrend> {
                       sampleCount,
                     ),
                     onExit: (_) {
-                      if (_hoveredIndex != null) {
-                        setState(() => _hoveredIndex = null);
+                      if (_hoveredIndex.value != null) {
+                        _hoveredIndex.value = null;
                       }
                     },
-                    child: CustomPaint(
-                      painter: _TrendPainter(
-                        series: series,
-                        colors: widget.colors,
-                        scaleMax: scaleMax,
-                        hoveredIndex: activeHover,
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<int?>(
+                        valueListenable: _hoveredIndex,
+                        builder: (_, hovered, _) => CustomPaint(
+                          painter: _TrendPainter(
+                            series: series,
+                            colors: widget.colors,
+                            scaleMax: scaleMax,
+                            hoveredIndex: hovered?.clamp(0, sampleCount - 1),
+                          ),
+                        ),
                       ),
                     ),
                   ),

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use subtle::ConstantTimeEq;
@@ -22,12 +22,13 @@ use super::{
     forward::{
         HostKeyRecordPayload, PortForwardManager, SyncedForwardPort, SyncedGlobalPortForwardConfig,
     },
+    ipc_client::HelloMetadata,
     mcp_ops::OpsMcpManager,
     paths::DaemonPaths,
     projects::ProjectsManager,
     protocol::{
         read_frame, read_packet, write_frame, ClientRole, IpcError, IpcMessage,
-        IPC_PROTOCOL_VERSION,
+        IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES,
     },
     proxy::{
         map_proxy_ipc_error, DynamicProxyManager, SyncedGlobalDynamicProxyConfig, SyncedProxyRule,
@@ -82,6 +83,100 @@ impl Drop for PendingUiCallback {
     }
 }
 
+fn deserialize_optional_session_id<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiDeltaParams {
+    #[serde(default, deserialize_with = "deserialize_optional_session_id")]
+    active_session_id: Option<Option<String>>,
+    #[serde(default)]
+    preferences: Option<TrayPreferences>,
+}
+
+/// Direct in-process UI session bypassing duplex framing and duplicate JSON passes.
+pub(crate) struct LocalUiSession {
+    hub: Arc<DaemonHub>,
+    conn_id: u64,
+    tx: mpsc::Sender<IpcMessage>,
+    conn_cancel: CancellationToken,
+    ui_lifecycle_lock: Mutex<()>,
+    closed: AtomicBool,
+}
+
+impl LocalUiSession {
+    pub(crate) async fn request_json(
+        &self,
+        method: &str,
+        raw_params: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        if self.closed.load(Ordering::Acquire) {
+            bail!("daemon_disconnected:本地服务连接已关闭");
+        }
+        if raw_params.len() > MAX_IPC_FRAME_BYTES || method.len() > MAX_IPC_FRAME_BYTES {
+            bail!("frame_too_large:IPC 请求超出大小限制");
+        }
+        let is_ui_lifecycle = matches!(method, "ui.attach" | "ui.set_visible");
+        let value = tokio::time::timeout(timeout, async {
+            let _ui_lifecycle = if is_ui_lifecycle {
+                Some(self.ui_lifecycle_lock.lock().await)
+            } else {
+                None
+            };
+            if self.closed.load(Ordering::Acquire) || self.conn_cancel.is_cancelled() {
+                bail!("daemon_disconnected:本地服务连接已断开");
+            }
+            tokio::select! {
+                biased;
+                _ = self.conn_cancel.cancelled() => bail!("daemon_disconnected:本地服务连接已断开"),
+                res = self.hub.handle_request(
+                    self.conn_id,
+                    ClientRole::Ui,
+                    &self.tx,
+                    &self.conn_cancel,
+                    method,
+                    raw_params,
+                ) => res.map_err(|err| anyhow!("{}:{}", err.code, err.message)),
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("daemon_timeout:请求本地服务超时"))??;
+        serde_json::to_string(&value).context("序列化 IPC 响应失败")
+    }
+
+    pub(crate) async fn reply_callback(
+        &self,
+        id: u64,
+        result: Option<Value>,
+        error: Option<IpcError>,
+    ) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            bail!("daemon_disconnected:本地服务连接已关闭");
+        }
+        self.hub
+            .handle_callback_reply(self.conn_id, id, result, error)
+            .await;
+        Ok(())
+    }
+
+    pub(crate) async fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.conn_cancel.cancel();
+        let _ui_lifecycle = self.ui_lifecycle_lock.lock().await;
+        self.hub.detach_ui(self.conn_id).await;
+    }
+}
+
 pub(crate) struct DaemonHub {
     pub state: RwLock<DaemonState>,
     last_tray: Mutex<Option<(u64, TrayMenuState)>>,
@@ -128,6 +223,35 @@ impl DaemonHub {
                 shutdown_tx: Mutex::new(Some(shutdown_tx)),
             }
         })
+    }
+
+    pub(crate) async fn open_local_ui_session(
+        self: &Arc<Self>,
+    ) -> (
+        Arc<LocalUiSession>,
+        mpsc::Receiver<IpcMessage>,
+        HelloMetadata,
+    ) {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let ui_already_attached = self.ui_conn.lock().await.is_some();
+        if ui_already_attached {
+            self.send_event_to_ui("ui.focus", json!({})).await;
+        }
+        let (tx, rx) = mpsc::channel::<IpcMessage>(128);
+        let session = Arc::new(LocalUiSession {
+            hub: self.clone(),
+            conn_id,
+            tx,
+            conn_cancel: CancellationToken::new(),
+            ui_lifecycle_lock: Mutex::new(()),
+            closed: AtomicBool::new(false),
+        });
+        let hello = HelloMetadata {
+            pid: std::process::id(),
+            version: IPC_PROTOCOL_VERSION,
+            ui_already_attached,
+        };
+        (session, rx, hello)
     }
 
     pub(crate) async fn refresh_tray(&self) {
@@ -477,61 +601,46 @@ impl DaemonHub {
     ) -> Result<Value, IpcError> {
         match method {
             "sync.snapshot" => {
-                let snapshot: DaemonSnapshot = serde_json::from_str(raw)
+                let mut snapshot: DaemonSnapshot = serde_json::from_str(raw)
                     .map_err(|_| IpcError::new("invalid_params", "无效快照"))?;
                 let rc_enabled = snapshot.settings.experimental_remote_code;
-                let code_projects_val = snapshot.settings.code_projects.clone();
-                let forward_cfg_val = snapshot.settings.port_forward_config.clone();
-                let x11_ids = snapshot.settings.x11_service_ids.clone();
-                let mcp_cfg = snapshot.settings.mcp_config.clone();
+                let code_projects_val = snapshot.settings.code_projects.take();
+                let forward_cfg_val = snapshot.settings.port_forward_config.take();
+                let x11_ids = std::mem::take(&mut snapshot.settings.x11_service_ids);
+                let mcp_cfg = snapshot.settings.mcp_config.take();
                 self.sync_state(conn_id, conn_cancel)
                     .await?
                     .apply_snapshot(snapshot);
-                self.ops_mcp.set_remote_code_enabled(rc_enabled).await;
-                self.apply_mcp_config(mcp_cfg).await;
+                let mcp_mode = resolve_mcp_access_mode(mcp_cfg.as_ref());
+                self.ops_mcp
+                    .apply_snapshot_settings(rc_enabled, mcp_mode)
+                    .await;
                 if let Some(Value::Array(items)) = code_projects_val {
                     let parsed: Vec<SyncedCodeProject> = items
                         .into_iter()
                         .filter_map(|v| serde_json::from_value(v).ok())
                         .collect();
-                    self.projects.sync(rc_enabled, parsed).await;
+                    self.projects.sync_from_snapshot(rc_enabled, parsed).await;
                 } else {
                     self.projects.set_enabled(rc_enabled).await;
                     self.projects.reconcile_hosts().await;
                 }
-                if let Some(cfg_val) = forward_cfg_val {
-                    if let Ok(parsed) =
-                        serde_json::from_value::<SyncedGlobalPortForwardConfig>(cfg_val)
-                    {
-                        self.forward.sync_config(parsed).await;
-                    } else {
-                        self.forward.refresh_tray_summary().await;
-                    }
-                } else {
-                    self.forward.refresh_tray_summary().await;
-                }
-                self.x11.sync_config(x11_ids).await;
-                self.proxy.on_snapshot_updated().await;
+                let forward_cfg = forward_cfg_val
+                    .and_then(|v| serde_json::from_value::<SyncedGlobalPortForwardConfig>(v).ok());
+                self.forward.sync_from_snapshot(self, forward_cfg).await;
+                self.x11.sync_from_snapshot(self, x11_ids).await;
+                self.proxy.on_snapshot_updated_for_snapshot(self).await;
                 self.workspace_ready
                     .store(!self.is_shutting_down(), Ordering::Release);
                 self.refresh_tray().await;
                 Ok(json!({ "ok": true }))
             }
             "sync.ui_delta" => {
-                let params: Value = serde_json::from_str(raw)
+                let UiDeltaParams {
+                    active_session_id: active,
+                    preferences,
+                } = serde_json::from_str(raw)
                     .map_err(|_| IpcError::new("invalid_params", "无效的 UI 变更"))?;
-                // Absent means no focus change. Explicit null selects the workbench.
-                let active = match params.get("activeSessionId") {
-                    None => None,
-                    Some(Value::Null) => Some(None),
-                    Some(Value::String(id)) => Some(Some(id.as_str())),
-                    Some(_) => return Err(IpcError::new("invalid_params", "无效的会话 ID")),
-                };
-                let preferences: Option<TrayPreferences> = params
-                    .get("preferences")
-                    .map(|value| serde_json::from_value(value.clone()))
-                    .transpose()
-                    .map_err(|_| IpcError::new("invalid_params", "无效的托盘设置"))?;
                 let (refresh, language_changed) = {
                     let ui = self.ui_conn.lock().await;
                     if conn_cancel.is_cancelled()
@@ -540,9 +649,11 @@ impl DaemonHub {
                         return Ok(json!({ "ok": false }));
                     }
                     let mut state = self.state.write().await;
-                    if let Some(id) = active {
+                    if let Some(id) = active.as_ref() {
+                        let target = id.as_deref();
                         for session in &mut state.ui_sessions {
-                            session.active = Some(session.id.as_str()) == id;
+                            session.active = session.id.as_str() == target.unwrap_or_default()
+                                && target.is_some();
                         }
                     }
                     let language_changed = preferences
@@ -1141,22 +1252,6 @@ impl DaemonHub {
         }
     }
 
-    async fn apply_mcp_config(&self, mcp_cfg: Option<Value>) {
-        // Legacy grants required a separate HTTP secret. A local command must
-        // receive its own explicit grant before it can expose write tools.
-        let mode = mcp_cfg
-            .as_ref()
-            .and_then(Value::as_object)
-            .filter(|cfg| {
-                !["enabled", "port", "tokenSecretRef"]
-                    .iter()
-                    .any(|key| cfg.contains_key(*key))
-            })
-            .and_then(|cfg| cfg.get("accessMode")?.as_str())
-            .unwrap_or("readOnly");
-        self.ops_mcp.set_access_mode(mode.to_owned()).await;
-    }
-
     async fn handle_callback_reply(
         &self,
         conn_id: u64,
@@ -1420,10 +1515,26 @@ impl CurrentUserSecurityDescriptor {
 
 /// The UI command channel never leaves this process. External endpoints accept
 /// only authenticated MCP and an activation handshake from a second launch.
+#[cfg(test)]
 pub(super) fn open_ui_stream(hub: Arc<DaemonHub>) -> tokio::io::DuplexStream {
     let (ui, services) = tokio::io::duplex(64 * 1024);
     tokio::spawn(handle_client_stream(hub, None, services));
     ui
+}
+
+fn resolve_mcp_access_mode(mcp_cfg: Option<&Value>) -> String {
+    // Legacy grants required a separate HTTP secret. A local command must
+    // receive its own explicit grant before it can expose write tools.
+    mcp_cfg
+        .and_then(Value::as_object)
+        .filter(|cfg| {
+            !["enabled", "port", "tokenSecretRef"]
+                .iter()
+                .any(|key| cfg.contains_key(*key))
+        })
+        .and_then(|cfg| cfg.get("accessMode")?.as_str())
+        .unwrap_or("readOnly")
+        .to_owned()
 }
 
 async fn handle_client_stream<S>(hub: Arc<DaemonHub>, external_token: Option<String>, stream: S)
@@ -2211,5 +2322,165 @@ mod tests {
         .expect("UI remained attached after disconnect");
         assert!(hub.state.read().await.ui_sessions.is_empty());
         let _ = ctl.request("daemon.shutdown", json!({})).await;
+    }
+
+    #[tokio::test]
+    async fn local_ui_session_deduplicates_tray_state_validates_delta_and_closes_cleanly() {
+        let (tx, _shutdown) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
+        let (session, mut incoming, hello) = hub.open_local_ui_session().await;
+        assert_eq!(hello.pid, std::process::id());
+        assert!(!hello.ui_already_attached);
+
+        let attached: Value = serde_json::from_str(
+            &session
+                .request_json(
+                    "ui.attach",
+                    r#"{"trayUpdates":true}"#,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(attached["attached"], true);
+        assert_eq!(attached["uiDelta"], true);
+        // Drain initial tray.state emitted by ui.attach.
+        let Some(IpcMessage::Event { event, .. }) = incoming.recv().await else {
+            panic!("missing initial tray state");
+        };
+        assert_eq!(event, "tray.state");
+
+        // Snapshot updates forward/x11/proxy/projects/mcp and must emit tray.state only once.
+        let snapshot = json!({
+            "settings": {
+                "languageCode": "zh_CN",
+                "experimentalRemoteCode": true,
+                "portForwardConfig": {
+                    "schemaVersion": 2,
+                    "services": [{
+                        "hostId": "h1",
+                        "ports": [{ "localPort": 15432, "targetPort": 5432 }]
+                    }]
+                },
+                "x11ServiceIds": ["h1"],
+                "mcpConfig": { "accessMode": "fullAccess" },
+                "codeProjects": []
+            },
+            "hosts": [{
+                "id": "h1",
+                "name": "App",
+                "hostname": "10.0.0.1",
+                "port": 22,
+                "username": "ops"
+            }],
+            "uiSessions": [{
+                "id": "s1",
+                "title": "App",
+                "kind": "terminal",
+                "phase": "ready"
+            }]
+        });
+        session
+            .request_json(
+                "sync.snapshot",
+                &snapshot.to_string(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let mut tray_updates = 0usize;
+        while let Ok(msg) = incoming.try_recv() {
+            if matches!(msg, IpcMessage::Event { ref event, .. } if event == "tray.state") {
+                tray_updates += 1;
+            }
+        }
+        assert_eq!(tray_updates, 1);
+
+        // Typed sync.ui_delta handles focus, explicit null, preferences, and rejects invalid IDs.
+        session
+            .request_json(
+                "sync.ui_delta",
+                r#"{"activeSessionId":"s1"}"#,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(hub.state.read().await.ui_sessions[0].active);
+        session
+            .request_json(
+                "sync.ui_delta",
+                r#"{"activeSessionId":null}"#,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(!hub.state.read().await.ui_sessions[0].active);
+        session
+            .request_json(
+                "sync.ui_delta",
+                r#"{"preferences":{"languageCode":"en_US","minimizeToTrayOnClose":true,"savingMinimizeToTrayOnClose":false}}"#,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hub.state.read().await.settings.language_code, "en_US");
+        assert!(session
+            .request_json(
+                "sync.ui_delta",
+                r#"{"activeSessionId":123}"#,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .starts_with("invalid_params:"));
+
+        // Oversize requests fail before dispatching.
+        let oversize = format!(r#"{{"x":"{}"}}"#, "a".repeat(MAX_IPC_FRAME_BYTES));
+        assert!(session
+            .request_json("daemon.ping", &oversize, Duration::from_secs(5))
+            .await
+            .unwrap_err()
+            .to_string()
+            .starts_with("frame_too_large:"));
+
+        // Reverse callback round-trip works without duplex framing.
+        let hub_cb = hub.clone();
+        let cb_task = tokio::spawn(async move {
+            hub_cb
+                .call_ui_callback(
+                    "project.review",
+                    json!({ "ok": true }),
+                    false,
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let cb_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(IpcMessage::Callback { id, method, .. }) = incoming.recv().await {
+                    assert_eq!(method, "project.review");
+                    return id;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        session
+            .reply_callback(cb_id, Some(json!({ "approved": true })), None)
+            .await
+            .unwrap();
+        assert_eq!(cb_task.await.unwrap().unwrap()["approved"], true);
+
+        // Closing detaches the UI and rejects subsequent calls.
+        session.close().await;
+        assert!(!hub.state.read().await.ui_attached);
+        assert!(session
+            .request_json("daemon.ping", "{}", Duration::from_secs(5))
+            .await
+            .unwrap_err()
+            .to_string()
+            .starts_with("daemon_disconnected:"));
     }
 }

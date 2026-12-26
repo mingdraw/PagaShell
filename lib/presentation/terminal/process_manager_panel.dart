@@ -222,134 +222,135 @@ class _ProcessManagerPanelState
     return Padding(
       key: ValueKey('process-card-${process.pid}'),
       padding: const EdgeInsets.only(bottom: 6),
-      child: shadcn.Card(
-        theme: shadcn.CardTheme(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          filled: true,
-          fillColor: AppTheme.terminalBackground,
-          borderColor: AppTheme.terminalBorder,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: AppTheme.terminalBackground,
+          border: Border.all(color: AppTheme.terminalBorder),
           borderRadius: BorderRadius.circular(8),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Text(
-                  '#$rank',
-                  style: panelSecondary.copyWith(
-                    color: AppTheme.serverStatusCpuColor,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    '#$rank',
+                    style: panelSecondary.copyWith(
+                      color: AppTheme.serverStatusCpuColor,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: shadcn.Tooltip(
-                    tooltip: (context) =>
-                        AppTheme.tooltip(context, child: Text(process.name)),
-                    child: Text(
-                      name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: shadcn.Tooltip(
+                      tooltip: (context) =>
+                          AppTheme.tooltip(context, child: Text(process.name)),
+                      child: Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 4),
-                SizedBox.square(
-                  dimension: 22,
-                  child: AppIconButton(
-                    key: ValueKey('process-details-${process.pid}'),
-                    semanticLabel: '进程详情'.tr,
-                    tooltip: '进程详情'.tr,
-                    density: shadcn.ButtonDensity.compact,
-                    icon: const AppIcon(AppIcons.info, size: 14),
-                    onPressed: () =>
-                        unawaited(_requestDetails(controller, process)),
-                  ),
-                ),
-                const SizedBox(width: 2),
-                SizedBox.square(
-                  dimension: 22,
-                  child: AppIconButton(
-                    key: ValueKey('process-terminate-${process.pid}'),
-                    semanticLabel: (busy ? '结束中…' : '结束进程').tr,
-                    tooltip: (busy ? '结束中…' : '结束进程').tr,
-                    density: shadcn.ButtonDensity.compact,
-                    onPressed:
-                        !process.canTerminate ||
-                            busy ||
-                            _confirming.contains(process.identity)
-                        ? null
-                        : () => unawaited(
-                            _requestTermination(controller, process),
-                          ),
-                    icon: AppIcon(
-                      busy ? AppIcons.hourglass : AppIcons.square,
-                      size: 13,
-                      color:
-                          process.canTerminate &&
-                              !busy &&
-                              !_confirming.contains(process.identity)
-                          ? StatusColors.failed
-                          : AppTheme.terminalMutedForeground,
+                  const SizedBox(width: 4),
+                  SizedBox.square(
+                    dimension: 22,
+                    child: AppIconButton(
+                      key: ValueKey('process-details-${process.pid}'),
+                      semanticLabel: '进程详情'.tr,
+                      tooltip: '进程详情'.tr,
+                      density: shadcn.ButtonDensity.compact,
+                      icon: const AppIcon(AppIcons.info, size: 14),
+                      onPressed: () =>
+                          unawaited(_requestDetails(controller, process)),
                     ),
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 2),
-            Row(
-              children: [
-                Flexible(
-                  child: Text(
-                    'PID ${process.pid} · ${process.user}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: panelSecondary,
+                  const SizedBox(width: 2),
+                  SizedBox.square(
+                    dimension: 22,
+                    child: AppIconButton(
+                      key: ValueKey('process-terminate-${process.pid}'),
+                      semanticLabel: (busy ? '结束中…' : '结束进程').tr,
+                      tooltip: (busy ? '结束中…' : '结束进程').tr,
+                      density: shadcn.ButtonDensity.compact,
+                      onPressed:
+                          !process.canTerminate ||
+                              busy ||
+                              _confirming.contains(process.identity)
+                          ? null
+                          : () => unawaited(
+                              _requestTermination(controller, process),
+                            ),
+                      icon: AppIcon(
+                        busy ? AppIcons.hourglass : AppIcons.square,
+                        size: 13,
+                        color:
+                            process.canTerminate &&
+                                !busy &&
+                                !_confirming.contains(process.identity)
+                            ? StatusColors.failed
+                            : AppTheme.terminalMutedForeground,
+                      ),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 3),
-                SizedBox.square(
-                  dimension: 22,
-                  child: AppCopyButton(
-                    key: ValueKey('process-copy-pid-${process.pid}'),
-                    text: '${process.pid}',
-                    size: 12,
-                    semanticLabel: '复制进程 ID'.tr,
+                ],
+              ),
+              const SizedBox(height: 2),
+              Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      'PID ${process.pid} · ${process.user}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: panelSecondary,
+                    ),
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Row(
-              key: ValueKey('process-metrics-${process.pid}'),
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Flexible(
-                  child: _metric(
-                    'CPU',
-                    usage.cpuPercent,
-                    AppIcons.cpu,
-                    AppTheme.serverStatusCpuColor,
+                  const SizedBox(width: 3),
+                  SizedBox.square(
+                    dimension: 22,
+                    child: AppCopyButton(
+                      key: ValueKey('process-copy-pid-${process.pid}'),
+                      text: '${process.pid}',
+                      size: 12,
+                      semanticLabel: '复制进程 ID'.tr,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  flex: 2,
-                  child: _metric(
-                    '内存'.tr,
-                    usage.memoryPercent,
-                    AppIcons.memoryStick,
-                    AppTheme.serverStatusMemoryColor,
-                    detail: _bytes(process.memoryBytes),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                key: ValueKey('process-metrics-${process.pid}'),
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Flexible(
+                    child: _metric(
+                      'CPU',
+                      usage.cpuPercent,
+                      AppIcons.cpu,
+                      AppTheme.serverStatusCpuColor,
+                    ),
                   ),
-                ),
-              ],
-            ),
-          ],
+                  const SizedBox(width: 8),
+                  Flexible(
+                    flex: 2,
+                    child: _metric(
+                      '内存'.tr,
+                      usage.memoryPercent,
+                      AppIcons.memoryStick,
+                      AppTheme.serverStatusMemoryColor,
+                      detail: _bytes(process.memoryBytes),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );

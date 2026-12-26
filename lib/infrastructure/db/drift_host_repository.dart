@@ -103,19 +103,25 @@ class DriftHostRepository implements HostRepository, ServiceBatchWriter {
         ..orderBy([(h) => OrderingTerm.asc(h.rowId)]);
     }
     if (query.isNotEmpty) {
-      // SQLite lower 只处理 ASCII。字节数与字符数不同的行（含 Unicode
-      // 或 NUL）交给 Host.searchText 判断，避免漏掉大小写或跨字段匹配。
+      // SQLite lower 只处理 ASCII。仅在查询包含非 ASCII 字符时交给
+      // Host.searchText 做 Unicode 大小写兜底，避免 ASCII 搜索触发全表 BLOB 转换。
       const text =
           "(name || ' ' || hostname || ' ' || username || ' ' || replace(tags, char(10), ' '))";
+      final contains = FunctionCallExpression<int>('instr', [
+        const CustomExpression<String>('lower($text)'),
+        Variable(query),
+      ]).isBiggerThanValue(0);
+      final nonAscii = query.codeUnits.any((c) => c > 127);
       rows.where(
         (_) =>
-            const CustomExpression<bool>(
-              'length(CAST($text AS BLOB)) != length($text)',
-            ) |
-            FunctionCallExpression<int>('instr', [
-              const CustomExpression<String>('lower($text)'),
-              Variable(query),
-            ]).isBiggerThanValue(0),
+            (nonAscii
+                ? const CustomExpression<bool>(
+                    'length(CAST($text AS BLOB)) != length($text)',
+                  )
+                : const CustomExpression<bool>(
+                    "instr(CAST($text AS BLOB), X'00') > 0",
+                  )) |
+            contains,
       );
     }
     final hosts = (await rows.get()).map(_toEntity);

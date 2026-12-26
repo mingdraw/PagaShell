@@ -1664,3 +1664,69 @@ async fn resume_rejects_local_file_changes_during_prefix_verification() {
         assert_eq!(state.writes.load(Ordering::Relaxed), 0);
     }
 }
+
+#[tokio::test]
+async fn upload_body_sends_full_chunks_without_runt_packets() {
+    let chunk = 261120usize;
+    let bytes = payload(chunk * 4);
+    let (stream, state) = transfer_fixture(
+        Options {
+            openssh_limits: true,
+            ..Options::default()
+        },
+        Vec::new(),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("full-chunks.bin");
+    tokio::fs::write(&local, &bytes).await.unwrap();
+    let sftp = TransferSftp::new(stream).await.unwrap();
+    assert_eq!(sftp.write_len as usize, chunk);
+    transfer_upload(
+        &sftp,
+        &CancellationToken::new(),
+        local.to_str().unwrap(),
+        "remote.bin",
+        false,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.max_write.load(Ordering::Relaxed), chunk);
+    assert_eq!(state.writes.load(Ordering::Relaxed), 4);
+    assert_eq!(*state.bytes.lock().unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn pooled_open_retry_surfaces_errors_for_fresh_or_unowned_channels() {
+    let (stream, _) = transfer_fixture(
+        Options {
+            fail_open: true,
+            ..Options::default()
+        },
+        Vec::new(),
+    )
+    .await;
+    let mut sftp = TransferSftp::new(stream).await.unwrap();
+    let err = open_download_retry_reused(&mut sftp, "file", 10, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("打开远程文件失败") || err.to_string().contains("Permission"));
+
+    let (stream2, _) = transfer_fixture(
+        Options {
+            fail_open: true,
+            ..Options::default()
+        },
+        Vec::new(),
+    )
+    .await;
+    let mut reused = TransferSftp::new(stream2).await.unwrap();
+    reused.reused = true;
+    reused.ssh_session = None;
+    assert!(
+        open_upload_retry_reused(&mut reused, "file", false, 10, &CancellationToken::new())
+            .await
+            .is_err()
+    );
+}

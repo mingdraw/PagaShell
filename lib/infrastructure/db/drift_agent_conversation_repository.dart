@@ -55,9 +55,14 @@ class DriftAgentConversationRepository implements AgentConversationRepository {
     return _key = key;
   }
 
+  bool _backfillDone = false;
+
   @override
   Future<List<AgentConversationSummary>> readSummaries() async {
-    await _backfillSummaries();
+    if (!_backfillDone) {
+      await _backfillSummaries();
+      _backfillDone = true;
+    }
     final rows = await (_db.select(
       _db.appSettings,
     )..where((_) => _keyRange(summaryPrefix))).get();

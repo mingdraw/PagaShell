@@ -51,9 +51,33 @@ Future<void> main() async {
 
   final isDesktop = Platform.isMacOS || Platform.isWindows || Platform.isLinux;
   // 启动初始化互不依赖，并行执行以缩短首帧前的等待。
-  final (_, homeDirectory, documentsDirectory, supportDirectory, _) = await (
-    // 加载 Rust 引擎动态库并初始化 FFI 桥。
-    RustLib.init(),
+  Future<DaemonClient?> startDaemonAfterRustInit() async {
+    await RustLib.init();
+    if (!isDesktop) return null;
+    final client = RustDaemonClient();
+    try {
+      // 重复启动只唤醒原窗口，所有业务请求都留在本进程。
+      if (!await client.connectForLaunch()) {
+        await client.dispose();
+        exit(0);
+      }
+      return client;
+    } on DaemonException {
+      // 本机通信目录不可用时仍可使用直接接入引擎的桌面功能。
+      await client.dispose();
+      return null;
+    }
+  }
+
+  final (
+    daemonClient,
+    homeDirectory,
+    documentsDirectory,
+    supportDirectory,
+    _,
+  ) = await (
+    // 加载 Rust 引擎动态库并初始化 FFI 桥与进程内本地服务。
+    startDaemonAfterRustInit(),
     // 沙盒内 HOME 是容器目录；由系统账号记录取得真实用户目录。
     Platform.isMacOS
         ? const MethodChannel('pagashell/files')
@@ -85,22 +109,6 @@ Future<void> main() async {
     documentsDirectory: documentsDirectory,
     supportDirectory: supportDirectory,
   );
-
-  DaemonClient? daemonClient;
-  if (isDesktop) {
-    final client = RustDaemonClient();
-    try {
-      // 重复启动只唤醒原窗口，所有业务请求都留在本进程。
-      if (!await client.connectForLaunch()) {
-        await client.dispose();
-        exit(0);
-      }
-      daemonClient = client;
-    } on DaemonException {
-      // 本机通信目录不可用时仍可使用直接接入引擎的桌面功能。
-      await client.dispose();
-    }
-  }
 
   if (!Platform.isWindows) {
     window?.show();

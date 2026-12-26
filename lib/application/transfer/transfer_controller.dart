@@ -421,6 +421,7 @@ class TransferController extends GetxController {
   /// 进度写入 Rx 的最小间隔。引擎每 512KB 上报一次，高吞吐时可达每秒数百次，
   /// 逐条写入会让绑定进度的 Obx 跟着重建；首个事件立即生效，之后合并到该间隔。
   static const progressInterval = Duration(milliseconds: 200);
+  static const maxRetainedFinishedPerSession = 500;
   static const _recoveryDelays = [
     Duration(seconds: 1),
     Duration(seconds: 3),
@@ -527,9 +528,9 @@ class TransferController extends GetxController {
   }
 
   void _onProgress(TransferTask task, SftpTransferProgress progress) {
+    // Rust 已对校验事件节流，不能让它们覆盖待提交的传输进度或参与测速。
     if (progress.route case final route?) task.route.value = route;
     if (progress.currentPath case final path?) task.currentPath.value = path;
-    // Rust 已对校验事件节流，不能让它们覆盖待提交的传输进度或参与测速。
     if (progress.verifying) {
       task.verification.value = progress;
       task.verifyingResume.value = true;
@@ -927,6 +928,7 @@ class TransferController extends GetxController {
       if (e is DirectoryTransferCancelled) {
         task.status.value = TransferStatus.cancelled;
         _requests.remove(task.id);
+        _trimFinished(task.sessionId);
       } else {
         if (e is SshEngineException && e.isConnectionClosed) {
           // Only a fixed right connection owns the entire tab's queue.
@@ -954,6 +956,7 @@ class TransferController extends GetxController {
       if (task.status.value == TransferStatus.running) {
         task._didTransfer = request.directory?.state.hasCopiedEntries ?? true;
         task.status.value = TransferStatus.done;
+        _trimFinished(task.sessionId);
       }
       _finishRate(task);
       if (_sourceReleases.containsKey(task.id)) {
@@ -1401,6 +1404,34 @@ class TransferController extends GetxController {
     _disconnectedSessions.remove(sessionId);
     _limiters.remove(sessionId);
     _closingSessions.remove(sessionId);
+  }
+
+  void _trimFinished(String sessionId) {
+    if (_disposed || !_hasTasks(sessionId)) return;
+    var retained = 0;
+    Set<String>? evict;
+    for (final task in tasks) {
+      if (task.sessionId != sessionId) continue;
+      final status = task.status.value;
+      if ((status != TransferStatus.done &&
+              status != TransferStatus.cancelled) ||
+          task.retrying.value ||
+          _cleanup.containsKey(task.id)) {
+        continue;
+      }
+      retained++;
+      if (retained > maxRetainedFinishedPerSession) {
+        (evict ??= {}).add(task.id);
+      }
+    }
+    if (evict == null) return;
+    final ids = evict;
+    tasks.removeWhere((task) {
+      if (!ids.contains(task.id)) return false;
+      _requests.remove(task.id);
+      _cleanup.remove(task.id);
+      return true;
+    });
   }
 
   /// 清掉已结束的任务，保留仍可重试的失败项（包括等待重连的任务）。

@@ -77,6 +77,44 @@ pub fn process_by_pid(table: RustOpaque<ProcessTable>, pid: u32) -> Option<Proce
     table.lookup(pid).cloned()
 }
 
+fn format_u32_stack(mut value: u32, buf: &mut [u8; 10]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("")
+}
+
+fn contains_query(haystack: &str, query_lower: &str, ascii: bool) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if ascii {
+        let h = haystack.as_bytes();
+        let n = query_lower.as_bytes();
+        if h.len() < n.len() {
+            return false;
+        }
+        let first = n[0];
+        let limit = h.len() - n.len();
+        let mut i = 0;
+        while i <= limit {
+            if h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(query_lower)
+    }
+}
+
 /// Filter on the bridge worker pool. Matching row indexes stay in Rust.
 pub fn process_matches(
     table: RustOpaque<ProcessTable>,
@@ -84,16 +122,18 @@ pub fn process_matches(
     term: String,
 ) -> RowSelection {
     let query = term.trim().to_lowercase();
+    let ascii = query.is_ascii();
     let numeric = query.bytes().all(|c| c.is_ascii_digit());
+    let mut pid_buf = [0u8; 10];
     table
         .order(by_memory)
         .iter()
         .copied()
         .filter(|&index| {
             let row = &table.rows[index as usize];
-            row.name.to_lowercase().contains(&query)
-                || row.user.to_lowercase().contains(&query)
-                || (numeric && row.pid.to_string().contains(&query))
+            contains_query(&row.name, &query, ascii)
+                || contains_query(&row.user, &query, ascii)
+                || (numeric && format_u32_stack(row.pid, &mut pid_buf).contains(&query))
         })
         .collect()
 }

@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Result};
@@ -174,8 +175,15 @@ fn service_action_name(action: FirewallServiceActionKind) -> &'static str {
     }
 }
 
+static FIREWALL_READ_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| server_status_command(include_str!("firewall_read.sh")));
+static FIREWALL_SERVICE_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| server_status_command(include_str!("firewall_service.sh")));
+static FIREWALL_MUTATE_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| server_status_command(include_str!("firewall_mutate.sh")));
+
 pub(super) fn firewall_read_command() -> String {
-    server_status_command(include_str!("firewall_read.sh"))
+    FIREWALL_READ_SCRIPT.clone()
 }
 
 pub(super) fn firewall_service_command(
@@ -188,7 +196,7 @@ pub(super) fn firewall_service_command(
     );
     Ok(format!(
         "{} paga-firewall-svc {} {}",
-        server_status_command(include_str!("firewall_service.sh")),
+        *FIREWALL_SERVICE_SCRIPT,
         shell_argument(backend_name(backend)),
         shell_argument(service_action_name(action)),
     ))
@@ -258,7 +266,7 @@ pub(super) fn firewall_add_command(
     }
     Ok(format!(
         "{} paga-firewall-mut {}",
-        server_status_command(include_str!("firewall_mutate.sh")),
+        *FIREWALL_MUTATE_SCRIPT,
         args.join(" ")
     ))
 }
@@ -270,7 +278,7 @@ pub(super) fn firewall_delete_command(
     validate_existing_raw(backend, existing_raw)?;
     Ok(format!(
         "{} paga-firewall-mut {} {} {}",
-        server_status_command(include_str!("firewall_mutate.sh")),
+        *FIREWALL_MUTATE_SCRIPT,
         shell_argument("delete"),
         shell_argument(backend_name(backend)),
         shell_argument(existing_raw)

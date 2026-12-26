@@ -57,7 +57,7 @@ class AgentWorkspace extends StatefulWidget {
 class _AgentWorkspaceState extends State<AgentWorkspace> {
   final _agentPanel = GlobalKey<AgentPanelState>();
   bool _panelMounted = false;
-  bool _overHeader = false;
+  final _overHeader = ValueNotifier<bool>(false);
 
   void _quoteTerminalSelection(String text) {
     unawaited(_openAgentWithQuote(text));
@@ -123,6 +123,12 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
         ),
       ),
     );
+  }
+
+  @override
+  void dispose() {
+    _overHeader.dispose();
+    super.dispose();
   }
 
   @override
@@ -240,8 +246,8 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
           child: MouseRegion(
             opaque: false,
             hitTestBehavior: HitTestBehavior.translucent,
-            onEnter: (_) => setState(() => _overHeader = true),
-            onExit: (_) => setState(() => _overHeader = false),
+            onEnter: (_) => _overHeader.value = true,
+            onExit: (_) => _overHeader.value = false,
           ),
         ),
         if (!fullscreen) ...[

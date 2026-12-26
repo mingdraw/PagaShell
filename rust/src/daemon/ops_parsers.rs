@@ -1,4 +1,5 @@
 //! Pure-Rust command classification, secret scrubbing, path checks, diffs, and playbooks.
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -715,36 +716,68 @@ pub(crate) fn is_agent_validation_command(command: &str) -> bool {
     is_validator_words(sliced)
 }
 
-fn is_sensitive_key_suffix(key_lower: &str) -> bool {
-    const EXACT_OR_SUFFIX: &[&str] = &[
-        "password",
-        "passwd",
-        "requirepass",
-        "masterauth",
-        "api_key",
-        "api-key",
-        "apikey",
-        "access_token",
-        "access-token",
-        "refresh_token",
-        "refresh-token",
-        "client_secret",
-        "client-secret",
-        "secret_key",
-        "secret-key",
-        "authorization",
+fn eq_ci_prefix(bytes: &[u8], prefix_lower: &[u8]) -> bool {
+    bytes.len() >= prefix_lower.len()
+        && bytes[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower)
+}
+
+fn eq_ci_suffix(bytes: &[u8], suffix_lower: &[u8]) -> bool {
+    bytes.len() >= suffix_lower.len()
+        && bytes[bytes.len() - suffix_lower.len()..].eq_ignore_ascii_case(suffix_lower)
+}
+
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle_lower.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_sensitive_key_suffix(key: &[u8]) -> bool {
+    const EXACT_OR_SUFFIX: &[&[u8]] = &[
+        b"password",
+        b"passwd",
+        b"requirepass",
+        b"masterauth",
+        b"api_key",
+        b"api-key",
+        b"apikey",
+        b"access_token",
+        b"access-token",
+        b"refresh_token",
+        b"refresh-token",
+        b"client_secret",
+        b"client-secret",
+        b"secret_key",
+        b"secret-key",
+        b"authorization",
     ];
-    EXACT_OR_SUFFIX.iter().any(|s| key_lower.ends_with(s))
+    EXACT_OR_SUFFIX.iter().any(|s| eq_ci_suffix(key, s))
 }
 
 fn has_sudo_prompt_phrase(val: &str) -> bool {
-    let lower = val.to_ascii_lowercase();
-    for phrase in ["is required", "is needed", "required", "prompt"] {
-        if lower.starts_with(phrase)
-            && lower
-                .as_bytes()
-                .get(phrase.len())
-                .is_none_or(|b| !is_word_char(*b))
+    let bytes = val.as_bytes();
+    for phrase in [
+        b"is required".as_slice(),
+        b"is needed".as_slice(),
+        b"required".as_slice(),
+        b"prompt".as_slice(),
+    ] {
+        if eq_ci_prefix(bytes, phrase) && bytes.get(phrase.len()).is_none_or(|b| !is_word_char(*b))
         {
             return true;
         }
@@ -765,8 +798,7 @@ fn find_sensitive_assignment_in_line(line: &str) -> Option<(usize, usize)> {
                 i += 1;
             }
             let ident_end = i;
-            let key = &line[start..ident_end];
-            if is_sensitive_key_suffix(&key.to_ascii_lowercase()) {
+            if is_sensitive_key_suffix(&bytes[start..ident_end]) {
                 let mut j = ident_end;
                 if matches!(bytes.get(j), Some(b'"' | b'\'')) {
                     j += 1;
@@ -800,36 +832,41 @@ fn find_sensitive_assignment_in_line(line: &str) -> Option<(usize, usize)> {
 }
 
 fn find_private_key_span(text: &str) -> Option<(usize, usize)> {
-    let lower = text.to_ascii_lowercase();
-    let start = lower.find("-----begin ")?;
-    let line_end = lower[start..]
-        .find(['\r', '\n'])
-        .map_or(lower.len(), |p| start + p);
-    let header = &lower[start..line_end];
-    if !header.ends_with("private key-----") && !header.ends_with("private key block-----") {
+    let bytes = text.as_bytes();
+    let start = find_ascii_ci(bytes, b"-----begin ")?;
+    let line_end = bytes[start..]
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .map_or(bytes.len(), |p| start + p);
+    let header = &bytes[start..line_end];
+    if !eq_ci_suffix(header, b"private key-----")
+        && !eq_ci_suffix(header, b"private key block-----")
+    {
         return None;
     }
-    if let Some(end_rel) = lower[line_end..].find("-----end ") {
+    if let Some(end_rel) = find_ascii_ci(&bytes[line_end..], b"-----end ") {
         let end_start = line_end + end_rel;
-        let end_line_end = lower[end_start..]
-            .find(['\r', '\n'])
-            .map_or(lower.len(), |p| end_start + p);
-        let footer = &lower[end_start..end_line_end];
-        if footer.ends_with("private key-----") || footer.ends_with("private key block-----") {
+        let end_line_end = bytes[end_start..]
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+            .map_or(bytes.len(), |p| end_start + p);
+        let footer = &bytes[end_start..end_line_end];
+        if eq_ci_suffix(footer, b"private key-----")
+            || eq_ci_suffix(footer, b"private key block-----")
+        {
             return Some((start, end_line_end));
         }
     }
     Some((start, text.len()))
 }
 
-fn scrub_url_passwords(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut pos = 0;
+fn find_next_url_password(text: &str, mut pos: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
     while let Some(rel) = text[pos..].find("://") {
         let scheme_end = pos + rel;
         let mut scheme_start = scheme_end;
         while scheme_start > pos {
-            let b = text.as_bytes()[scheme_start - 1];
+            let b = bytes[scheme_start - 1];
             if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-') {
                 scheme_start -= 1;
             } else {
@@ -837,77 +874,116 @@ fn scrub_url_passwords(text: &str) -> String {
             }
         }
         let authority_start = scheme_end + 3;
-        if scheme_start == scheme_end || text[authority_start..].is_empty() {
-            out.push_str(&text[pos..authority_start]);
+        if scheme_start == scheme_end || authority_start >= bytes.len() {
             pos = authority_start;
             continue;
         }
         // Look up to whitespace or '/' for `@`, then `:` before it.
         let auth_end = text[authority_start..]
             .find(['/', ' ', '\t', '\r', '\n'])
-            .map_or(text.len(), |p| authority_start + p);
+            .map_or(bytes.len(), |p| authority_start + p);
         let auth = &text[authority_start..auth_end];
         if let Some(at_rel) = auth.find('@') {
             if let Some(colon_rel) = auth[..at_rel].find(':') {
                 if colon_rel > 0 && at_rel > colon_rel + 1 {
-                    let prefix_end = authority_start + colon_rel + 1;
-                    let at_abs = authority_start + at_rel;
-                    out.push_str(&text[pos..prefix_end]);
-                    out.push_str("[redacted]");
-                    pos = at_abs;
-                    continue;
+                    return Some((authority_start + colon_rel + 1, authority_start + at_rel));
                 }
             }
         }
-        out.push_str(&text[pos..authority_start]);
         pos = authority_start;
     }
-    out.push_str(&text[pos..]);
-    out
+    None
 }
 
-pub(crate) fn scrub_agent_output(text: &str) -> String {
-    // 1. Replace private key blocks
-    let mut pk_redacted = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some((s, e)) = find_private_key_span(rest) {
-        pk_redacted.push_str(&rest[..s]);
-        pk_redacted.push_str("[private key removed]");
-        rest = &rest[e..];
+fn scrub_url_passwords_cow(text: &str) -> Cow<'_, str> {
+    let Some((first_start, first_end)) = find_next_url_password(text, 0) else {
+        return Cow::Borrowed(text);
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..first_start]);
+    out.push_str("[redacted]");
+    let mut pos = first_end;
+    while let Some((start, end)) = find_next_url_password(text, pos) {
+        out.push_str(&text[pos..start]);
+        out.push_str("[redacted]");
+        pos = end;
     }
-    pk_redacted.push_str(rest);
+    out.push_str(&text[pos..]);
+    Cow::Owned(out)
+}
 
-    // 2. Line-by-line sensitive assignments
-    let mut assign_redacted = String::with_capacity(pk_redacted.len());
-    for chunk in pk_redacted.split_inclusive('\n') {
+pub(crate) fn scrub_agent_output_cow(text: &str) -> Cow<'_, str> {
+    // 1. Replace private key blocks only when present.
+    let pk_redacted: Cow<'_, str> = if let Some((s, e)) = find_private_key_span(text) {
+        let mut out = String::with_capacity(text.len());
+        out.push_str(&text[..s]);
+        out.push_str("[private key removed]");
+        let mut rest = &text[e..];
+        while let Some((ns, ne)) = find_private_key_span(rest) {
+            out.push_str(&rest[..ns]);
+            out.push_str("[private key removed]");
+            rest = &rest[ne..];
+        }
+        out.push_str(rest);
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    };
+
+    // 2. Line-by-line sensitive assignments, allocating only on first hit.
+    let src = pk_redacted.as_ref();
+    let mut assign_out: Option<String> = None;
+    let mut offset = 0usize;
+    for chunk in src.split_inclusive('\n') {
         let (line, nl) = if let Some(stripped) = chunk.strip_suffix('\n') {
             (stripped, "\n")
         } else {
             (chunk, "")
         };
-        if let Some((val_start, val_end)) = find_sensitive_assignment_in_line(line) {
-            let val = &line[val_start..val_end];
-            if has_sudo_prompt_phrase(val) {
-                assign_redacted.push_str(line);
-            } else {
-                assign_redacted.push_str(&line[..val_start]);
-                assign_redacted.push_str("[redacted]");
+        if let Some((val_start, _val_end)) = find_sensitive_assignment_in_line(line) {
+            let val = &line[val_start..];
+            if !has_sudo_prompt_phrase(val) {
+                let buf = assign_out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(src.len());
+                    s.push_str(&src[..offset]);
+                    s
+                });
+                buf.push_str(&line[..val_start]);
+                buf.push_str("[redacted]");
+                buf.push_str(nl);
+                offset += chunk.len();
+                continue;
             }
-        } else {
-            assign_redacted.push_str(line);
         }
-        assign_redacted.push_str(nl);
+        if let Some(buf) = assign_out.as_mut() {
+            buf.push_str(chunk);
+        }
+        offset += chunk.len();
     }
+    let assign_redacted: Cow<'_, str> = match assign_out {
+        Some(buf) => Cow::Owned(buf),
+        None => pk_redacted,
+    };
 
     // 3. URL credentials
-    scrub_url_passwords(&assign_redacted)
+    match assign_redacted {
+        Cow::Borrowed(s) => scrub_url_passwords_cow(s),
+        Cow::Owned(s) => match scrub_url_passwords_cow(&s) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(clean) => Cow::Owned(clean),
+        },
+    }
+}
+
+pub(crate) fn scrub_agent_output(text: &str) -> String {
+    scrub_agent_output_cow(text).into_owned()
 }
 
 pub(crate) fn contains_sensitive_output(text: &str) -> bool {
     if find_private_key_span(text).is_some() {
         return true;
     }
-    if scrub_url_passwords(text) != text {
+    if find_next_url_password(text, 0).is_some() {
         return true;
     }
     for line in text.lines() {
@@ -1554,5 +1630,18 @@ mod tests {
 
         let overlap = apply_text_file_edits("中中中\n", &[("中中".into(), "乙".into())]);
         assert!(overlap.is_err());
+    }
+
+    #[test]
+    fn scrub_agent_output_cow_borrows_clean_text_and_redacts_secrets() {
+        let clean = "INFO server listening on http://example.com:8080/health\nsudo: a password is required\n";
+        assert!(matches!(scrub_agent_output_cow(clean), Cow::Borrowed(_)));
+        assert!(!contains_sensitive_output(clean));
+
+        let sensitive = "API_KEY=secret-value-123\n";
+        let scrubbed = scrub_agent_output_cow(sensitive);
+        assert!(matches!(scrubbed, Cow::Owned(_)));
+        assert!(!scrubbed.contains("secret-value-123"));
+        assert!(contains_sensitive_output(sensitive));
     }
 }

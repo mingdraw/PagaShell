@@ -358,13 +358,17 @@ pub async fn ssh_exec_stream(
     stream_operation(session_id, exec_id, command, &[], timeout_secs, sink).await
 }
 
-fn code_query_command() -> String {
+static CODE_QUERY_COMMAND: LazyLock<String> = LazyLock::new(|| {
     // A fixed, isolated interpreter never imports modules from the project.
     // Paths and search patterns travel as JSON on stdin, never as shell text.
     format!(
         "PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin; export PATH; exec python3 -I -B -S -X utf8 -c {}",
         shell_word(&include_str!("agent_code_query.py").replace("\r\n", "\n"))
     )
+});
+
+fn code_query_command() -> String {
+    CODE_QUERY_COMMAND.clone()
 }
 
 pub async fn ssh_code_query_stream(
@@ -585,10 +589,13 @@ async fn capture_operation(
     out
 }
 
+static AGENT_PROFILE_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| server_status_command(include_str!("agent_profile.sh")));
+
 pub async fn ssh_read_server_profile(session_id: u32) -> Result<String> {
     let (bytes, code) = read_only_exec(
         session_id,
-        server_status_command(include_str!("agent_profile.sh")),
+        AGENT_PROFILE_SCRIPT.clone(),
         &PROFILE_POLICY,
         512 * 1024,
     )
@@ -809,31 +816,89 @@ fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-fn file_command(script: &str, arguments: &[&str], sudo: bool) -> String {
-    let script = [include_str!("agent_file_common.sh"), script]
+#[derive(Clone, Copy)]
+enum AgentFileScript {
+    Read,
+    Write,
+    Restore,
+}
+
+fn build_escaped_file_script(script: &str, sudo: bool) -> String {
+    let combined = [include_str!("agent_file_common.sh"), script]
         .join("\n")
         .replace("\r\n", "\n");
+    if sudo {
+        // Isolate inner script exit status 1 from sudo -n's own exit 1 (auth required).
+        let wrapped =
+            format!("( {combined}\n); _rc=$?; [ \"$_rc\" -ne 1 ] || exit 74; exit \"$_rc\"");
+        shell_word(&wrapped)
+    } else {
+        shell_word(&combined)
+    }
+}
+
+fn escaped_file_script(script: AgentFileScript, sudo: bool) -> &'static str {
+    static READ: LazyLock<(String, String)> = LazyLock::new(|| {
+        let s = include_str!("agent_read_file.sh");
+        (
+            build_escaped_file_script(s, false),
+            build_escaped_file_script(s, true),
+        )
+    });
+    static WRITE: LazyLock<(String, String)> = LazyLock::new(|| {
+        let s = include_str!("agent_write_file.sh");
+        (
+            build_escaped_file_script(s, false),
+            build_escaped_file_script(s, true),
+        )
+    });
+    static RESTORE: LazyLock<(String, String)> = LazyLock::new(|| {
+        let s = include_str!("agent_restore_file.sh");
+        (
+            build_escaped_file_script(s, false),
+            build_escaped_file_script(s, true),
+        )
+    });
+    let pair = match script {
+        AgentFileScript::Read => &*READ,
+        AgentFileScript::Write => &*WRITE,
+        AgentFileScript::Restore => &*RESTORE,
+    };
+    if sudo {
+        &pair.1
+    } else {
+        &pair.0
+    }
+}
+
+fn format_file_command(escaped: &str, arguments: &[&str], sudo: bool) -> String {
     let args = arguments
         .iter()
         .map(|s| shell_word(s))
         .collect::<Vec<_>>()
         .join(" ");
     if sudo {
-        // Isolate inner script exit status 1 from sudo -n's own exit 1 (auth required).
-        let wrapped =
-            format!("( {script}\n); _rc=$?; [ \"$_rc\" -ne 1 ] || exit 74; exit \"$_rc\"");
-        let command = format!("/bin/sh -c {} pagashell 1 {args}", shell_word(&wrapped));
+        let command = format!("/bin/sh -c {escaped} pagashell 1 {args}");
         format!(
             "if [ \"$(/usr/bin/id -u)\" = 0 ]; then {command}; else sudo -n -- {command}; rc=$?; [ \"$rc\" -ne 1 ] || exit 77; exit \"$rc\"; fi"
         )
     } else {
-        format!("/bin/sh -c {} pagashell 0 {args}", shell_word(&script))
+        format!("/bin/sh -c {escaped} pagashell 0 {args}")
     }
+}
+
+fn file_command(script: AgentFileScript, arguments: &[&str], sudo: bool) -> String {
+    format_file_command(escaped_file_script(script, sudo), arguments, sudo)
+}
+
+#[cfg(test)]
+fn file_command_raw(script: &str, arguments: &[&str], sudo: bool) -> String {
+    format_file_command(&build_escaped_file_script(script, sudo), arguments, sudo)
 }
 
 async fn run_file_command(
     session_id: u32,
-    script: &str,
+    script: AgentFileScript,
     arguments: &[&str],
     use_sudo: bool,
     input: &[u8],
@@ -893,7 +958,7 @@ pub async fn ssh_read_remote_text(
     }
     let bytes = run_file_command(
         session_id,
-        include_str!("agent_read_file.sh"),
+        AgentFileScript::Read,
         &[&path, known_sha256.as_deref().unwrap_or("")],
         use_sudo,
         &[],
@@ -953,7 +1018,7 @@ pub async fn ssh_write_remote_text(
     let new_sha256 = hash(&content);
     run_file_command(
         session_id,
-        include_str!("agent_write_file.sh"),
+        AgentFileScript::Write,
         &[
             &request.path,
             request.expected_sha256.as_deref().unwrap_or(""),
@@ -1001,7 +1066,7 @@ pub async fn ssh_restore_remote_backup(
     };
     run_file_command(
         session_id,
-        include_str!("agent_restore_file.sh"),
+        AgentFileScript::Restore,
         &[&path, &expected_current_sha256, &suffix, &original],
         use_sudo,
         &[],

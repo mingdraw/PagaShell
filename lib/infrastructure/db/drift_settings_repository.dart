@@ -35,6 +35,10 @@ class DriftSettingsRepository
   final AppDatabase _db;
   final bool _isMacOS;
   final Map<String, String>? _snapshot;
+  Map<String, String>? _readCache;
+  DateTime? _readCacheAt;
+  static const _readCacheTtl = Duration(seconds: 2);
+  static const _experimentalCodeProjectsKey = 'experimental_code_projects';
   static const _terminalFontSizeUnitPt = 'pt';
   static const _themeModeKey = 'theme_mode';
   static const _glassStyleKey = 'glass_style';
@@ -129,6 +133,7 @@ class DriftSettingsRepository
   // large conversation bodies. Fetch only the preferences this repository reads.
   static final _snapshotKeys = {
     ..._experimentalKeys.values,
+    _experimentalCodeProjectsKey,
     _themeModeKey,
     _glassStyleKey,
     _languageCodeKey,
@@ -168,16 +173,37 @@ class DriftSettingsRepository
       // Individual readers retain their existing error and fallback behavior.
       return read(this);
     }
-    return read(
-      DriftSettingsRepository._withSnapshot(_db, _isMacOS, {
-        for (final row in rows) row.key: row.value,
-      }),
-    );
+    final map = {for (final row in rows) row.key: row.value};
+    _readCache = Map.of(map);
+    _readCacheAt = DateTime.now();
+    return read(DriftSettingsRepository._withSnapshot(_db, _isMacOS, map));
+  }
+
+  void _invalidateReadCache() {
+    _readCache = null;
+    _readCacheAt = null;
+  }
+
+  Future<void> _putSetting(String key, String value) async {
+    _invalidateReadCache();
+    await _db
+        .into(_db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(key: key, value: value),
+        );
   }
 
   Future<String?> _readSetting(String key) async {
     final snapshot = _snapshot;
     if (snapshot != null && _snapshotKeys.contains(key)) return snapshot[key];
+    final cache = _readCache;
+    final cacheAt = _readCacheAt;
+    if (cache != null && cacheAt != null && _snapshotKeys.contains(key)) {
+      if (DateTime.now().difference(cacheAt) < _readCacheTtl) {
+        return cache[key];
+      }
+      _invalidateReadCache();
+    }
     final row = await (_db.select(
       _db.appSettings,
     )..where((setting) => setting.key.equals(key))).getSingleOrNull();
@@ -196,14 +222,8 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<void> saveWindowPlacement(WindowPlacement placement) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _windowPlacementKey,
-          value: jsonEncode(placement.toJson()),
-        ),
-      );
+  Future<void> saveWindowPlacement(WindowPlacement placement) =>
+      _putSetting(_windowPlacementKey, jsonEncode(placement.toJson()));
 
   @override
   Future<bool> readExperimentalFeature(ExperimentalFeature feature) async {
@@ -228,28 +248,16 @@ class DriftSettingsRepository
       await _readSetting(_closeTerminalOnDisconnectKey) == 'true';
 
   @override
-  Future<void> saveCloseTerminalOnDisconnect(bool enabled) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _closeTerminalOnDisconnectKey,
-          value: enabled.toString(),
-        ),
-      );
+  Future<void> saveCloseTerminalOnDisconnect(bool enabled) =>
+      _putSetting(_closeTerminalOnDisconnectKey, enabled.toString());
 
   @override
   Future<bool> readMinimizeToTrayOnClose() async =>
       await _readSetting(_minimizeToTrayOnCloseKey) == 'true';
 
   @override
-  Future<void> saveMinimizeToTrayOnClose(bool enabled) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _minimizeToTrayOnCloseKey,
-          value: enabled.toString(),
-        ),
-      );
+  Future<void> saveMinimizeToTrayOnClose(bool enabled) =>
+      _putSetting(_minimizeToTrayOnCloseKey, enabled.toString());
 
   @override
   Future<bool> readAutomaticUpdates() async {
@@ -297,32 +305,20 @@ class DriftSettingsRepository
   Future<String?> readSshAgentEndpoint() => _readSetting(_sshAgentEndpointKey);
 
   @override
-  Future<void> saveSshAgentEndpoint(String endpoint) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(key: _sshAgentEndpointKey, value: endpoint),
-      );
+  Future<void> saveSshAgentEndpoint(String endpoint) =>
+      _putSetting(_sshAgentEndpointKey, endpoint);
 
   Future<bool?> _readFlag(String key) async {
     final saved = await _readSetting(key);
     return saved == null ? null : saved == 'true';
   }
 
-  Future<void> _saveFlag(String key, bool enabled) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(key: key, value: enabled.toString()),
-      );
+  Future<void> _saveFlag(String key, bool enabled) =>
+      _putSetting(key, enabled.toString());
 
   @override
-  Future<void> saveAutomaticUpdates(bool enabled) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _automaticUpdatesKey,
-          value: enabled.toString(),
-        ),
-      );
+  Future<void> saveAutomaticUpdates(bool enabled) =>
+      _putSetting(_automaticUpdatesKey, enabled.toString());
 
   @override
   Future<AppThemeMode> readThemeMode() async {
@@ -334,11 +330,8 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<void> saveThemeMode(AppThemeMode mode) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(key: _themeModeKey, value: mode.name),
-      );
+  Future<void> saveThemeMode(AppThemeMode mode) =>
+      _putSetting(_themeModeKey, mode.name);
 
   @override
   Future<GlassStyle> readGlassStyle() async {
@@ -352,24 +345,15 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<void> saveGlassStyle(GlassStyle style) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _glassStyleKey,
-          value: jsonEncode(style),
-        ),
-      );
+  Future<void> saveGlassStyle(GlassStyle style) =>
+      _putSetting(_glassStyleKey, jsonEncode(style));
 
   @override
   Future<String?> readLanguageCode() => _readSetting(_languageCodeKey);
 
   @override
-  Future<void> saveLanguageCode(String code) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(key: _languageCodeKey, value: code),
-      );
+  Future<void> saveLanguageCode(String code) =>
+      _putSetting(_languageCodeKey, code);
 
   @override
   Future<SidebarState> readSidebarState() async {
@@ -427,32 +411,27 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<void> saveSidebarState(SidebarState state) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _sidebarStateKey,
-          value: jsonEncode({
-            'visible': state.visible,
-            'width': state.width,
-            'terminalSidePanelWidth': ?state.terminalSidePanelWidth,
-            'terminalBottomPanelHeight': ?state.terminalBottomPanelHeight,
-            if (state.savedTerminalFontSize case final size?) ...{
-              'terminalFontSize': size,
-              'terminalFontSizeUnit': _terminalFontSizeUnitPt,
-            },
-            'sections': {
-              for (final entry in state.sections.entries)
-                entry.key.name: entry.value,
-            },
-            'folders': {
-              for (final entry in state.folders.entries)
-                entry.key.name: entry.value.toList(),
-            },
-            'recentHosts': state.recentHostIds,
-          }),
-        ),
-      );
+  Future<void> saveSidebarState(SidebarState state) => _putSetting(
+    _sidebarStateKey,
+    jsonEncode({
+      'visible': state.visible,
+      'width': state.width,
+      'terminalSidePanelWidth': ?state.terminalSidePanelWidth,
+      'terminalBottomPanelHeight': ?state.terminalBottomPanelHeight,
+      if (state.savedTerminalFontSize case final size?) ...{
+        'terminalFontSize': size,
+        'terminalFontSizeUnit': _terminalFontSizeUnitPt,
+      },
+      'sections': {
+        for (final entry in state.sections.entries) entry.key.name: entry.value,
+      },
+      'folders': {
+        for (final entry in state.folders.entries)
+          entry.key.name: entry.value.toList(),
+      },
+      'recentHosts': state.recentHostIds,
+    }),
+  );
 
   @override
   Future<List<String>> readRecentLocalDirectories() async {
@@ -467,14 +446,8 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<void> saveRecentLocalDirectories(List<String> directories) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _recentLocalDirectoriesKey,
-          value: jsonEncode(directories),
-        ),
-      );
+  Future<void> saveRecentLocalDirectories(List<String> directories) =>
+      _putSetting(_recentLocalDirectoriesKey, jsonEncode(directories));
 
   @override
   Future<TerminalAppearance?> readTerminalAppearance() async {
@@ -518,19 +491,16 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<void> saveTerminalAppearance(TerminalAppearance appearance) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _terminalAppearanceKey,
-          value: jsonEncode({
-            'fontFamily': appearance.fontFamily,
-            'fontWeight': appearance.fontWeight.value,
-            'lineHeight': appearance.lineHeight,
-            'colorSchemeId': appearance.colorSchemeId.name,
-            'cursorStyle': appearance.cursorStyle.name,
-          }),
-        ),
+  Future<void> saveTerminalAppearance(TerminalAppearance appearance) =>
+      _putSetting(
+        _terminalAppearanceKey,
+        jsonEncode({
+          'fontFamily': appearance.fontFamily,
+          'fontWeight': appearance.fontWeight.value,
+          'lineHeight': appearance.lineHeight,
+          'colorSchemeId': appearance.colorSchemeId.name,
+          'cursorStyle': appearance.cursorStyle.name,
+        }),
       );
 
   @override
@@ -571,21 +541,17 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<void> saveProxySettings(AppProxySettings settings) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _proxySettingsKey,
-          value: jsonEncode({
-            'mode': settings.mode.name,
-            'protocol': settings.protocol.name,
-            'address': settings.address,
-            'username': settings.username,
-            'passwordSecretRef': settings.passwordSecretRef,
-            'pendingSecretDeletes': settings.pendingSecretDeletes,
-          }),
-        ),
-      );
+  Future<void> saveProxySettings(AppProxySettings settings) => _putSetting(
+    _proxySettingsKey,
+    jsonEncode({
+      'mode': settings.mode.name,
+      'protocol': settings.protocol.name,
+      'address': settings.address,
+      'username': settings.username,
+      'passwordSecretRef': settings.passwordSecretRef,
+      'pendingSecretDeletes': settings.pendingSecretDeletes,
+    }),
+  );
 
   @override
   Future<List<QuickCommandCategory>> readCustomQuickCommandGroups() async {
@@ -608,14 +574,10 @@ class DriftSettingsRepository
   @override
   Future<void> saveCustomQuickCommandGroups(
     List<QuickCommandCategory> groups,
-  ) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _customQuickCommandsKey,
-          value: jsonEncode([for (final group in groups) group.toJson()]),
-        ),
-      );
+  ) => _putSetting(
+    _customQuickCommandsKey,
+    jsonEncode([for (final group in groups) group.toJson()]),
+  );
 
   @override
   Future<Map<String, ShortcutChord>> readShortcutOverrides() async {
@@ -637,17 +599,13 @@ class DriftSettingsRepository
 
   @override
   Future<void> saveShortcutOverrides(Map<String, ShortcutChord> overrides) =>
-      _db
-          .into(_db.appSettings)
-          .insertOnConflictUpdate(
-            AppSettingsCompanion.insert(
-              key: _shortcutOverridesKey,
-              value: jsonEncode({
-                for (final entry in overrides.entries)
-                  entry.key: entry.value.toJson(),
-              }),
-            ),
-          );
+      _putSetting(
+        _shortcutOverridesKey,
+        jsonEncode({
+          for (final entry in overrides.entries)
+            entry.key: entry.value.toJson(),
+        }),
+      );
 
   @override
   Future<GlobalDynamicProxyConfig?> readGlobalDynamicProxyConfig() async {
@@ -667,14 +625,7 @@ class DriftSettingsRepository
   @override
   Future<void> saveGlobalDynamicProxyConfig(GlobalDynamicProxyConfig config) {
     config.validate();
-    return _db
-        .into(_db.appSettings)
-        .insertOnConflictUpdate(
-          AppSettingsCompanion.insert(
-            key: _globalDynamicProxyKey,
-            value: jsonEncode(config.toJson()),
-          ),
-        );
+    return _putSetting(_globalDynamicProxyKey, jsonEncode(config.toJson()));
   }
 
   @override
@@ -695,14 +646,7 @@ class DriftSettingsRepository
   @override
   Future<void> saveGlobalPortForwardConfig(GlobalPortForwardConfig config) {
     config.validate();
-    return _db
-        .into(_db.appSettings)
-        .insertOnConflictUpdate(
-          AppSettingsCompanion.insert(
-            key: _globalPortForwardKey,
-            value: jsonEncode(config.toJson()),
-          ),
-        );
+    return _putSetting(_globalPortForwardKey, jsonEncode(config.toJson()));
   }
 
   @override
@@ -725,14 +669,8 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<void> saveX11ServiceIds(List<String> ids) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _x11ServiceIdsKey,
-          value: jsonEncode(ids),
-        ),
-      );
+  Future<void> saveX11ServiceIds(List<String> ids) =>
+      _putSetting(_x11ServiceIdsKey, jsonEncode(ids));
 
   @override
   Future<HostLabelCatalog> readHostLabelCatalog() async {
@@ -747,12 +685,6 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<void> saveHostLabelCatalog(HostLabelCatalog catalog) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _hostLabelCatalogKey,
-          value: jsonEncode(catalog.toJson()),
-        ),
-      );
+  Future<void> saveHostLabelCatalog(HostLabelCatalog catalog) =>
+      _putSetting(_hostLabelCatalogKey, jsonEncode(catalog.toJson()));
 }

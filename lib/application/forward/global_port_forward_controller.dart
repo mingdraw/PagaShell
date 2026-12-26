@@ -316,8 +316,10 @@ class GlobalPortForwardController extends GetxController {
       }
       if (_daemon case final daemon?) {
         try {
-          await daemon.request('forward.sync_config', config.value.toJson());
-          final status = await daemon.request('forward.status');
+          final status = await daemon.request(
+            'forward.sync_config',
+            config.value.toJson(),
+          );
           if (!_disposed) _applyDaemonState(status);
         } on Object {
           // Daemon may not be attached in standalone mode or during early startup.

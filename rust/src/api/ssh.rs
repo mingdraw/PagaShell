@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use super::processes::{
     decode_process_details, parse_processes, ProcessInformation, ProcessSample, ProcessTable,
 };
-use super::server_status::{parse_status, StatusBaseline, StatusSample};
+use super::server_status::{parse_status_with_storage_hint, StatusBaseline, StatusSample};
 use super::terminal::TerminalFrame;
 use crate::frb_generated::{RustOpaque, StreamSink};
 use crate::ssh_x11;
@@ -217,9 +217,8 @@ const TRANSFER_MAX_ADVERTISED_CHUNK: u64 = 256 * 1024;
 const TRANSFER_FILE_BUFFER: usize = 1024 * 1024;
 // 保持有界的写入流水线；较高 RTT 下允许最多约 2 MiB 的数据等待确认。
 const TRANSFER_MAX_CONCURRENT_WRITES: usize = 16;
+#[cfg(test)]
 const TRANSFER_MAX_CONCURRENT_READS: usize = 16;
-// A verification window is short lived, limited to 64 requests and 8 MiB per file.
-const VERIFY_MAX_CONCURRENT_READS: usize = 64;
 // A conservative fallback for servers which do not advertise a read limit.
 const SFTP_DEFAULT_READ_LEN: u32 = 32 * 1024;
 const TRANSFER_SFTP_POOL_MAX: usize = 3;
@@ -611,12 +610,32 @@ fn hardware_aes_available() -> bool {
     }
 }
 
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) async fn ssh_handshake_addresses(
+    host: String,
+    addresses: &[SocketAddr],
+    port: u16,
+) -> Result<SshHandshake> {
+    handshake_inner(host, port, None, None, false, Some(addresses)).await
+}
+
 async fn handshake(
     host: String,
     port: u16,
     gateway_id: Option<u32>,
     page_gateway: Option<crate::api::page::PageGateway>,
     for_mosh: bool,
+) -> Result<SshHandshake> {
+    handshake_inner(host, port, gateway_id, page_gateway, for_mosh, None).await
+}
+
+async fn handshake_inner(
+    host: String,
+    port: u16,
+    gateway_id: Option<u32>,
+    page_gateway: Option<crate::api::page::PageGateway>,
+    for_mosh: bool,
+    direct_addresses: Option<&[SocketAddr]>,
 ) -> Result<SshHandshake> {
     let using_page = page_gateway.is_some();
     let mut mosh_peer = None;
@@ -677,7 +696,18 @@ async fn handshake(
                 .await
                 .context("无法建立 Mosh 的 SSH 连接")
         } else {
-            client::connect(config, (host.as_str(), port), handler)
+            let addresses = match direct_addresses {
+                Some(addrs) if !addrs.is_empty() => addrs.to_vec(),
+                _ => tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map_err(anyhow::Error::from)?
+                    .collect(),
+            };
+            let stream = crate::proxy::connect_happy_eyeballs(&addresses)
+                .await
+                .map_err(anyhow::Error::from)?;
+            stream.set_nodelay(true).map_err(anyhow::Error::from)?;
+            client::connect_stream(config, stream, handler)
                 .await
                 .map_err(anyhow::Error::from)
         }
@@ -1475,7 +1505,10 @@ async fn start_shell_program(
                             let length = data.len().min(8192 - startup_diagnostic.len());
                             startup_diagnostic.extend_from_slice(&data[..length]);
                         }
-                        if !data.is_empty() { pending_packet = Some((data, 0usize)); }
+                        if !data.is_empty() {
+                            output.record_output(&data);
+                            pending_packet = Some((data, 0usize));
+                        }
                     }
                     Some(ChannelMsg::Close) | None => {
                         x11_lease.take();
@@ -1492,13 +1525,17 @@ async fn start_shell_program(
                 },
                 _ = tokio::task::consume_budget(), if !channel_closed && pending_packet.is_some() => {
                     let (data, offset) = pending_packet.as_mut().unwrap();
-                    let end = (*offset + output.parse_chunk_size()).min(data.len());
-                    let replies = output.feed(&data[*offset..end]);
-                    *offset = end;
-                    if end == data.len() { pending_packet = None; }
+                    let batch_end = (*offset + 16 * 1024).min(data.len());
+                    let replies = output.feed_parsed(&data[*offset..batch_end]);
+                    *offset = batch_end;
+                    if batch_end == data.len() { pending_packet = None; }
                     if !replies.is_empty() { outbound.push_back(ShellCmd::Data(replies)); }
                 }
-                _ = pacer.due(), if output.pending() => {
+                _ = tokio::time::sleep(output.sync_remaining().unwrap_or(Duration::ZERO)), if output.synchronizing() => {
+                    let replies = output.expire_sync();
+                    if !channel_closed && !replies.is_empty() { outbound.push_back(ShellCmd::Data(replies)); }
+                }
+                _ = pacer.due(), if output.pending() && !output.synchronizing() => {
                     let replies = output.expire_sync();
                     if !channel_closed && !replies.is_empty() { outbound.push_back(ShellCmd::Data(replies)); }
                     if !output.flush(&mut pacer) { break; }
@@ -1579,8 +1616,33 @@ pub async fn ssh_read_status_sample(
     session_id: u32,
     previous: Option<RustOpaque<StatusBaseline>>,
 ) -> Result<StatusSample> {
-    let output = ssh_read_server_status(session_id).await?;
-    parse_status(&output, Some(session_id), previous.as_deref())
+    let cache = SESSIONS
+        .lock()
+        .await
+        .get(&session_id)
+        .ok_or_else(|| anyhow!("会话不存在: {session_id}"))?
+        .status_cache
+        .clone();
+    let mut cache = cache.lock().await;
+    let plan = cache.plan(tokio::time::Instant::now());
+    let command = status_sample_command(plan);
+    let (output, code) = read_only_exec(session_id, command, &STATUS_POLICY, STATUS_LIMIT).await?;
+    anyhow::ensure!(code == 0, "无法获取服务状态，请检查远端系统及读取权限");
+    let output = String::from_utf8(output).map_err(|_| anyhow!("服务状态输出格式无效"))?;
+    let skip_storage = !plan.1
+        && cache.storage.is_some()
+        && previous
+            .as_deref()
+            .is_some_and(|p| p.matches_storage_version(session_id, cache.storage_version));
+    let (merged, version) =
+        cache.merge_for_sample(output, plan, tokio::time::Instant::now(), skip_storage)?;
+    parse_status_with_storage_hint(
+        &merged,
+        Some(session_id),
+        previous.as_deref(),
+        version,
+        skip_storage,
+    )
 }
 
 /// 用独立、无 PTY 的 exec 通道执行固定只读采集脚本，不影响交互终端。
@@ -1630,6 +1692,7 @@ const STATUS_POLICY: ReadOnlyExecPolicy = ReadOnlyExecPolicy {
 struct StatusSampleCache {
     system: Option<String>,
     storage: Option<(tokio::time::Instant, String)>,
+    storage_version: u64,
 }
 
 impl StatusSampleCache {
@@ -1648,9 +1711,20 @@ impl StatusSampleCache {
         plan: (bool, bool),
         now: tokio::time::Instant,
     ) -> Result<String> {
+        self.merge_for_sample(output, plan, now, false)
+            .map(|(merged, _)| merged)
+    }
+
+    fn merge_for_sample(
+        &mut self,
+        output: String,
+        plan: (bool, bool),
+        now: tokio::time::Instant,
+        skip_storage: bool,
+    ) -> Result<(String, Option<u64>)> {
         const END: &str = "PAGASHELL_STATUS_END";
         let Some(sample) = output.trim_end().strip_suffix(END) else {
-            return Ok(output);
+            return Ok((output, None));
         };
         if plan.0 {
             self.system = Some(status_sections(
@@ -1677,15 +1751,17 @@ impl StatusSampleCache {
                     ],
                 ),
             ));
+            self.storage_version = self.storage_version.wrapping_add(1).max(1);
         }
+        let version = self.storage.is_some().then_some(self.storage_version);
         if plan.0 && plan.1 {
-            return Ok(output);
+            return Ok((output, version));
         }
         let mut merged = sample.to_owned();
         if !plan.0 {
             merged.push_str(self.system.as_deref().unwrap_or_default());
         }
-        if !plan.1 {
+        if !plan.1 && !skip_storage {
             if let Some((_, storage)) = &self.storage {
                 merged.push_str(storage);
             }
@@ -1693,7 +1769,7 @@ impl StatusSampleCache {
         merged.push_str(END);
         merged.push('\n');
         anyhow::ensure!(merged.len() <= STATUS_LIMIT, STATUS_POLICY.too_large);
-        Ok(merged)
+        Ok((merged, version))
     }
 }
 
@@ -1744,16 +1820,15 @@ pub(crate) fn server_status_command(script: &str) -> String {
     format!("sh -c '{script}'")
 }
 
+static PROCESSES_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| server_status_command(include_str!("processes.sh")));
+
 /// 列举进程，不分配 PTY，也不读取进程的命令行参数。
 pub async fn ssh_read_processes(
     session_id: u32,
     previous: Option<RustOpaque<ProcessTable>>,
 ) -> Result<ProcessSample> {
-    let (output, code) = process_exec(
-        session_id,
-        server_status_command(include_str!("processes.sh")),
-    )
-    .await?;
+    let (output, code) = process_exec(session_id, PROCESSES_SCRIPT.clone()).await?;
     if code != 0 {
         return Err(anyhow!("无法读取进程列表，请检查远端系统及权限"));
     }
@@ -2959,16 +3034,31 @@ fn remove_dir_recursive<'a>(
     path: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(async move {
+        let base = path.trim_end_matches('/');
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
         for entry in sftp.read_dir(path).await.context("读取目录失败")? {
-            let child = format!("{}/{}", path.trim_end_matches('/'), entry.file_name());
+            let child = format!("{}/{}", base, entry.file_name());
             if entry.metadata().is_dir() {
-                remove_dir_recursive(sftp, &child).await?;
+                dirs.push(child);
             } else {
-                sftp.remove_file(&child)
-                    .await
-                    .with_context(|| format!("删除失败: {child}"))?;
+                files.push(child);
             }
         }
+        stream::iter(files)
+            .map(|child| async move {
+                sftp.remove_file(&child)
+                    .await
+                    .with_context(|| format!("删除失败: {child}"))
+            })
+            .buffer_unordered(16)
+            .try_collect::<Vec<()>>()
+            .await?;
+        stream::iter(dirs)
+            .map(|child| async move { remove_dir_recursive(sftp, &child).await })
+            .buffer_unordered(4)
+            .try_collect::<Vec<()>>()
+            .await?;
         sftp.remove_dir(path).await.context("删除目录失败")?;
         Ok(())
     })
@@ -2997,9 +3087,9 @@ pub async fn sftp_download(
 ) {
     let cancel = register_transfer(transfer_id).await;
     let result = async {
-        let sftp = TransferSftp::connect(session_id, &cancel).await?;
-        transfer_download(
-            &sftp,
+        let mut sftp = TransferSftp::acquire(session_id, &cancel).await?;
+        let outcome = download_inner(
+            &mut sftp,
             &cancel,
             &remote_path,
             &local_path,
@@ -3008,7 +3098,13 @@ pub async fn sftp_download(
                 let _ = progress.add(event);
             },
         )
-        .await
+        .await;
+        if outcome.is_ok() {
+            sftp.release().await;
+        } else {
+            let _ = sftp.session.close_session();
+        }
+        outcome
     }
     .await;
     finish_transfer(session_id, transfer_id, progress, result).await;
@@ -3190,6 +3286,7 @@ impl TransferSftp {
         Ok(data)
     }
 
+    #[cfg(test)]
     fn read_range<'a>(
         &'a self,
         cancel: &'a CancellationToken,
@@ -3208,6 +3305,107 @@ impl TransferSftp {
     }
 }
 
+async fn open_download_once(
+    session: &RawSftpSession,
+    remote_path: &str,
+    cancel: &CancellationToken,
+) -> Result<(FileAttributes, SftpHandle)> {
+    let (meta_res, open_res) = tokio::join!(
+        transfer_io(cancel, session.stat(remote_path)),
+        transfer_io(
+            cancel,
+            session.open(remote_path, OpenFlags::READ, FileAttributes::empty()),
+        ),
+    );
+    match (meta_res, open_res) {
+        (Ok(meta), Ok(opened)) => Ok((meta.attrs, opened.handle)),
+        (Err(error), Ok(opened)) => {
+            if !sftp_channel_failed(&error) {
+                transfer_cleanup(session.close(&opened.handle)).await;
+            }
+            Err(error).context("读取远程文件信息失败")
+        }
+        (Ok(_), Err(error)) => Err(error).context("打开远程文件失败"),
+        (Err(error), Err(_)) => Err(error).context("读取远程文件信息失败"),
+    }
+}
+
+async fn open_download_retry_reused(
+    sftp: &mut TransferSftp,
+    remote_path: &str,
+    queue_deadline: u64,
+    cancel: &CancellationToken,
+) -> Result<(FileAttributes, SftpHandle)> {
+    let first = open_download_once(&sftp.session, remote_path, cancel).await;
+    match first {
+        Ok(pair) => Ok(pair),
+        Err(error) if sftp.reused && !cancel.is_cancelled() && sftp_channel_failed(&error) => {
+            let Some(id) = sftp.ssh_session else {
+                return Err(error);
+            };
+            let _ = sftp.session.close_session();
+            *sftp = TransferSftp::connect(id, cancel).await?;
+            sftp.session.set_timeout(queue_deadline);
+            open_download_once(&sftp.session, remote_path, cancel).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn open_upload_once(
+    session: &RawSftpSession,
+    remote_path: &str,
+    resume: bool,
+    cancel: &CancellationToken,
+) -> Result<SftpHandle> {
+    let open = |flags| session.open(remote_path, flags, FileAttributes::empty());
+    if resume {
+        match transfer_io(cancel, open(OpenFlags::READ | OpenFlags::WRITE)).await {
+            Ok(file) => Ok(file.handle),
+            Err(error) if is_missing_remote_file(&error) => transfer_io(
+                cancel,
+                open(OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE),
+            )
+            .await
+            .map(|file| file.handle)
+            .context("创建远程文件失败"),
+            Err(error) => Err(error).context("打开远程文件失败"),
+        }
+    } else {
+        transfer_io(
+            cancel,
+            open(OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE),
+        )
+        .await
+        .map(|file| file.handle)
+        .context("创建远程文件失败")
+    }
+}
+
+async fn open_upload_retry_reused(
+    sftp: &mut TransferSftp,
+    remote_path: &str,
+    resume: bool,
+    queue_deadline: u64,
+    cancel: &CancellationToken,
+) -> Result<SftpHandle> {
+    let first = open_upload_once(&sftp.session, remote_path, resume, cancel).await;
+    match first {
+        Ok(handle) => Ok(handle),
+        Err(error) if sftp.reused && !cancel.is_cancelled() && sftp_channel_failed(&error) => {
+            let Some(id) = sftp.ssh_session else {
+                return Err(error);
+            };
+            let _ = sftp.session.close_session();
+            *sftp = TransferSftp::connect(id, cancel).await?;
+            sftp.session.set_timeout(queue_deadline);
+            open_upload_once(&sftp.session, remote_path, resume, cancel).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
 async fn transfer_download(
     sftp: &TransferSftp,
     cancel: &CancellationToken,
@@ -3216,32 +3414,84 @@ async fn transfer_download(
     resume: bool,
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
-    let result = download_inner(sftp, cancel, remote_path, local_path, resume, progress).await;
+    let queue_deadline = TRANSFER_STALL
+        .as_secs()
+        .saturating_mul(sftp_copy::relay::MAX_WINDOW as u64);
+    sftp.session.set_timeout(queue_deadline);
+    let result = async {
+        let (meta_res, open_res) = tokio::join!(
+            transfer_io(cancel, sftp.session.stat(remote_path)),
+            transfer_io(
+                cancel,
+                sftp.session
+                    .open(remote_path, OpenFlags::READ, FileAttributes::empty()),
+            ),
+        );
+        let (meta, remote) = match (meta_res, open_res) {
+            (Ok(meta), Ok(opened)) => (meta.attrs, opened.handle),
+            (Err(error), Ok(opened)) => {
+                transfer_cleanup(sftp.session.close(&opened.handle)).await;
+                return Err(error).context("读取远程文件信息失败");
+            }
+            (Ok(_), Err(error)) => return Err(error).context("打开远程文件失败"),
+            (Err(error), Err(_)) => return Err(error).context("读取远程文件信息失败"),
+        };
+        download_body(
+            sftp,
+            cancel,
+            remote_path,
+            local_path,
+            resume,
+            meta,
+            remote,
+            progress,
+        )
+        .await
+    }
+    .await;
     let _ = sftp.session.close_session();
     result
 }
 
 async fn download_inner(
-    sftp: &TransferSftp,
+    sftp: &mut TransferSftp,
     cancel: &CancellationToken,
     remote_path: &str,
     local_path: &str,
     resume: bool,
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
-    let meta = transfer_io(cancel, sftp.session.stat(remote_path))
-        .await
-        .context("读取远程文件信息失败")?
-        .attrs;
-    let total = meta.size.unwrap_or(0);
-    let remote = transfer_io(
+    let queue_deadline = TRANSFER_STALL
+        .as_secs()
+        .saturating_mul(sftp_copy::relay::MAX_WINDOW as u64);
+    sftp.session.set_timeout(queue_deadline);
+    let (meta, remote) =
+        open_download_retry_reused(sftp, remote_path, queue_deadline, cancel).await?;
+    download_body(
+        sftp,
         cancel,
-        sftp.session
-            .open(remote_path, OpenFlags::READ, FileAttributes::empty()),
+        remote_path,
+        local_path,
+        resume,
+        meta,
+        remote,
+        progress,
     )
     .await
-    .context("打开远程文件失败")?
-    .handle;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_body(
+    sftp: &TransferSftp,
+    cancel: &CancellationToken,
+    remote_path: &str,
+    local_path: &str,
+    resume: bool,
+    meta: FileAttributes,
+    remote: SftpHandle,
+    progress: &(impl Fn(TransferProgress) + Sync),
+) -> Result<()> {
+    let total = meta.size.unwrap_or(0);
     let mut local = if resume {
         match tokio::fs::OpenOptions::new()
             .read(true)
@@ -3296,73 +3546,142 @@ async fn download_inner(
         0
     };
 
-    // If the server did not supply the size, read until EOF as before. Otherwise
-    // keep a fixed request window and yield contiguous ranges in file order.
-    let remote = &remote;
-    let reads = match meta.size {
-        Some(end) => futures_util::future::Either::Left(sftp.read_range(
-            cancel,
-            remote,
-            transferred,
-            end,
-            TRANSFER_MAX_CONCURRENT_READS,
-        )),
-        None => futures_util::future::Either::Right(stream::try_unfold(
-            transferred,
-            |offset| async move {
-                let bytes = transfer_io(cancel, sftp.read(remote, offset, sftp.read_len)).await?;
-                let next = offset + bytes.len() as u64;
-                Ok((!bytes.is_empty()).then_some((bytes, next)))
-            },
-        )),
-    };
-    tokio::pin!(reads);
+    let start = transferred;
+    let remote_ref = &remote;
     let mut local = BufWriter::with_capacity(TRANSFER_FILE_BUFFER, local);
-    let mut last_emit = transferred;
-    let mut last_emit_at = tokio::time::Instant::now();
-    let transfer_result: Result<()> = async {
-        loop {
-            if cancel.is_cancelled() {
-                return Err(anyhow!("传输已取消"));
-            }
-            let Some(bytes) = reads.next().await else {
-                break;
+    let transfer_result: Result<()> = match meta.size {
+        Some(end) => {
+            let pipe_blocks = (sftp_copy::relay::PIPE_BYTES / (sftp.read_len as usize).max(1))
+                .clamp(
+                    sftp_copy::relay::MIN_PIPE_BLOCKS,
+                    sftp_copy::relay::MAX_PIPE_BLOCKS,
+                );
+            let (tx, mut rx) = mpsc::channel(pipe_blocks);
+            let read_task = async {
+                let tx = tx;
+                let mut window = sftp_copy::relay::Window::new(sftp.read_len as usize);
+                let mut next_offset = start;
+                loop {
+                    while next_offset < end && !window.full() {
+                        anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
+                        let len = (end - next_offset).min(u64::from(sftp.read_len)) as u32;
+                        let req_offset = next_offset;
+                        window
+                            .submit(async move {
+                                Ok((
+                                    req_offset,
+                                    len,
+                                    sftp.read(remote_ref, req_offset, len).await?,
+                                ))
+                            })
+                            .await;
+                        next_offset += u64::from(len);
+                    }
+                    if window.is_empty() {
+                        break;
+                    }
+                    let (req_offset, len, data) =
+                        window.next(cancel).await.context("读取远程文件失败")?;
+                    while next_offset < end && !window.full() {
+                        anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
+                        let len = (end - next_offset).min(u64::from(sftp.read_len)) as u32;
+                        let req_offset = next_offset;
+                        window
+                            .submit(async move {
+                                Ok((
+                                    req_offset,
+                                    len,
+                                    sftp.read(remote_ref, req_offset, len).await?,
+                                ))
+                            })
+                            .await;
+                        next_offset += u64::from(len);
+                    }
+                    let bytes = sftp
+                        .finish_block(cancel, remote_ref, req_offset, len, data)
+                        .await
+                        .context("读取远程文件失败")?;
+                    if tx.send(bytes).await.is_err() {
+                        break;
+                    }
+                }
+                drop(tx);
+                Ok::<_, anyhow::Error>(())
             };
-            let bytes = bytes.context("读取远程文件失败")?;
-            local.write_all(&bytes).await.context("写入本地文件失败")?;
-            transferred += bytes.len() as u64;
-            if transferred - last_emit >= PROGRESS_EMIT_EVERY
-                || last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
-            {
-                last_emit = transferred;
-                last_emit_at = tokio::time::Instant::now();
-                progress(TransferProgress {
-                    route: None,
-                    transferred,
-                    total,
-                    verifying: false,
-                    completed: false,
-                });
+            let write_task = async {
+                let mut last_emit = start;
+                let mut last_emit_at = tokio::time::Instant::now();
+                while let Some(bytes) = rx.recv().await {
+                    if cancel.is_cancelled() {
+                        drop(rx);
+                        return Err(anyhow!("传输已取消"));
+                    }
+                    local.write_all(&bytes).await.context("写入本地文件失败")?;
+                    transferred += bytes.len() as u64;
+                    if last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
+                        || (last_emit == start && transferred - last_emit >= PROGRESS_EMIT_EVERY)
+                    {
+                        last_emit = transferred;
+                        last_emit_at = tokio::time::Instant::now();
+                        progress(TransferProgress {
+                            route: None,
+                            transferred,
+                            total,
+                            verifying: false,
+                            completed: false,
+                        });
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (read_res, write_res) = tokio::join!(read_task, write_task);
+            read_res.and(write_res)
+        }
+        None => {
+            let mut last_emit = start;
+            let mut last_emit_at = tokio::time::Instant::now();
+            loop {
+                if cancel.is_cancelled() {
+                    break Err(anyhow!("传输已取消"));
+                }
+                let bytes = transfer_io(cancel, sftp.read(remote_ref, transferred, sftp.read_len))
+                    .await
+                    .context("读取远程文件失败")?;
+                if bytes.is_empty() {
+                    break Ok(());
+                }
+                local.write_all(&bytes).await.context("写入本地文件失败")?;
+                transferred += bytes.len() as u64;
+                if last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
+                    || (last_emit == start && transferred - last_emit >= PROGRESS_EMIT_EVERY)
+                {
+                    last_emit = transferred;
+                    last_emit_at = tokio::time::Instant::now();
+                    progress(TransferProgress {
+                        route: None,
+                        transferred,
+                        total,
+                        verifying: false,
+                        completed: false,
+                    });
+                }
             }
         }
-        Ok(())
-    }
-    .await;
+    };
     // Preserve the buffered prefix even when a remote read fails or the
     // transfer is canceled. A retry uses the actual file length.
     let flush_result = local.flush().await.context("写入本地文件失败");
     transfer_result?;
     flush_result?;
-    let source_after = transfer_io(cancel, sftp.session.stat(remote_path))
-        .await
-        .context("读取远程文件信息失败")?
-        .attrs;
+    let (stat_res, close_res) = tokio::join!(
+        transfer_io(cancel, sftp.session.stat(remote_path)),
+        transfer_io(cancel, sftp.session.close(remote_ref)),
+    );
+    let source_after = stat_res.context("读取远程文件信息失败")?.attrs;
     if (meta.size.is_some() && transferred != total) || remote_changed(&meta, &source_after) {
         return Err(anyhow!("远程文件已变化，下载未完成"));
     }
-    transfer_io(cancel, sftp.session.close(remote))
-        .await
-        .context("关闭远程文件失败")?;
+    close_res.context("关闭远程文件失败")?;
     progress(TransferProgress {
         route: None,
         transferred,
@@ -3392,9 +3711,9 @@ pub async fn sftp_upload(
             .get(&session_id)
             .context(SSH_CONNECTION_CLOSED)?
             .check_write_target(&remote_path)?;
-        let sftp = TransferSftp::connect(session_id, &cancel).await?;
-        transfer_upload(
-            &sftp,
+        let mut sftp = TransferSftp::acquire(session_id, &cancel).await?;
+        let outcome = upload_inner(
+            &mut sftp,
             &cancel,
             &local_path,
             &remote_path,
@@ -3403,12 +3722,19 @@ pub async fn sftp_upload(
                 let _ = progress.add(event);
             },
         )
-        .await
+        .await;
+        if outcome.is_ok() {
+            sftp.release().await;
+        } else {
+            let _ = sftp.session.close_session();
+        }
+        outcome
     }
     .await;
     finish_transfer(session_id, transfer_id, progress, result).await;
 }
 
+#[cfg(test)]
 async fn transfer_upload(
     sftp: &TransferSftp,
     cancel: &CancellationToken,
@@ -3417,51 +3743,103 @@ async fn transfer_upload(
     resume: bool,
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
-    let result = upload_inner(sftp, cancel, local_path, remote_path, resume, progress).await;
+    let queue_deadline = TRANSFER_STALL
+        .as_secs()
+        .saturating_mul(sftp_copy::relay::MAX_WINDOW as u64);
+    sftp.session.set_timeout(queue_deadline);
+    let result = async {
+        let local = tokio::fs::File::open(local_path)
+            .await
+            .context("打开本地文件失败")?;
+        let source_before = local.metadata().await.context("读取本地文件信息失败")?;
+        let open = |flags| {
+            sftp.session
+                .open(remote_path, flags, FileAttributes::empty())
+        };
+        let remote = if resume {
+            match transfer_io(cancel, open(OpenFlags::READ | OpenFlags::WRITE)).await {
+                Ok(file) => file,
+                Err(error) if is_missing_remote_file(&error) => transfer_io(
+                    cancel,
+                    open(
+                        OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                    ),
+                )
+                .await
+                .context("创建远程文件失败")?,
+                Err(error) => return Err(error).context("打开远程文件失败"),
+            }
+        } else {
+            transfer_io(
+                cancel,
+                open(OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE),
+            )
+            .await
+            .context("创建远程文件失败")?
+        }
+        .handle;
+        upload_body(
+            sftp,
+            cancel,
+            remote_path,
+            local,
+            source_before,
+            remote,
+            resume,
+            progress,
+        )
+        .await
+    }
+    .await;
     // 包括断线重连触发的取消：只释放资源，不删除已写入的目标文件。
     let _ = sftp.session.close_session();
     result
 }
 
 async fn upload_inner(
-    sftp: &TransferSftp,
+    sftp: &mut TransferSftp,
     cancel: &CancellationToken,
     local_path: &str,
     remote_path: &str,
     resume: bool,
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
-    let mut local = tokio::fs::File::open(local_path)
+    let queue_deadline = TRANSFER_STALL
+        .as_secs()
+        .saturating_mul(sftp_copy::relay::MAX_WINDOW as u64);
+    sftp.session.set_timeout(queue_deadline);
+    let local = tokio::fs::File::open(local_path)
         .await
         .context("打开本地文件失败")?;
     let source_before = local.metadata().await.context("读取本地文件信息失败")?;
-    let total = source_before.len();
-    let open = |flags| {
-        sftp.session
-            .open(remote_path, flags, FileAttributes::empty())
-    };
-    let remote = if resume {
-        match transfer_io(cancel, open(OpenFlags::READ | OpenFlags::WRITE)).await {
-            Ok(file) => file,
-            Err(error) if is_missing_remote_file(&error) => transfer_io(
-                cancel,
-                open(OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE),
-            )
-            .await
-            .context("创建远程文件失败")?,
-            Err(error) => return Err(error).context("打开远程文件失败"),
-        }
-    } else {
-        transfer_io(
-            cancel,
-            open(OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE),
-        )
-        .await
-        .context("创建远程文件失败")?
-    }
-    .handle;
+    let remote =
+        open_upload_retry_reused(sftp, remote_path, resume, queue_deadline, cancel).await?;
+    upload_body(
+        sftp,
+        cancel,
+        remote_path,
+        local,
+        source_before,
+        remote,
+        resume,
+        progress,
+    )
+    .await
+}
 
-    let mut transferred = if resume {
+#[allow(clippy::too_many_arguments)]
+async fn upload_body(
+    sftp: &TransferSftp,
+    cancel: &CancellationToken,
+    remote_path: &str,
+    mut local: tokio::fs::File,
+    source_before: std::fs::Metadata,
+    remote: SftpHandle,
+    resume: bool,
+    progress: &(impl Fn(TransferProgress) + Sync),
+) -> Result<()> {
+    let total = source_before.len();
+    let start = if resume {
         let target_before = transfer_io(cancel, sftp.session.stat(remote_path))
             .await
             .context("读取远程文件信息失败")?
@@ -3503,72 +3881,154 @@ async fn upload_inner(
             .saturating_sub(25 + remote.as_bytes().len() as u64),
     ) as usize;
     anyhow::ensure!(chunk > 0, "SFTP 子系统数据包限制过小");
-    let mut local = BufReader::with_capacity(TRANSFER_FILE_BUFFER, local);
-    let mut pending = VecDeque::with_capacity(TRANSFER_MAX_CONCURRENT_WRITES);
-    let written = async {
-        let mut buf = vec![0u8; chunk];
-        let mut last_emit = transferred;
-        let mut last_emit_at = tokio::time::Instant::now();
+    let pipe_blocks = (sftp_copy::relay::PIPE_BYTES / chunk.max(1)).clamp(
+        sftp_copy::relay::MIN_PIPE_BLOCKS,
+        sftp_copy::relay::MAX_PIPE_BLOCKS,
+    );
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(pipe_blocks);
+    let mut reader = BufReader::with_capacity(TRANSFER_FILE_BUFFER, local);
+    let read_file = async {
+        let tx = tx;
         loop {
             if cancel.is_cancelled() {
                 return Err(anyhow!("传输已取消"));
             }
-            let n = local.read(&mut buf).await.context("读取本地文件失败")?;
-            if n == 0 {
+            // Assemble full `chunk`-sized blocks so BufReader remainder never emits runt WRITEs.
+            let mut buf = vec![0u8; chunk];
+            let mut filled = 0usize;
+            while filled < chunk {
+                if cancel.is_cancelled() {
+                    return Err(anyhow!("传输已取消"));
+                }
+                let n = reader
+                    .read(&mut buf[filled..])
+                    .await
+                    .context("读取本地文件失败")?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
                 break;
             }
-            if pending.len() == TRANSFER_MAX_CONCURRENT_WRITES {
-                wait_for_write(cancel, &mut pending).await?;
+            buf.truncate(filled);
+            if tx.send(buf).await.is_err() {
+                break;
             }
+        }
+        drop(tx);
+        Ok::<_, anyhow::Error>(reader.into_inner())
+    };
+    let mut writes = sftp_copy::relay::WriteWindow::new(chunk);
+    let write_remote = async {
+        let mut sent = start;
+        let mut last_emit = start;
+        let mut last_emit_at = tokio::time::Instant::now();
+        let mut eof = false;
+        let mut block = Vec::<u8>::new();
+        let mut pos = 0usize;
+        while !eof || pos < block.len() || !writes.is_empty() {
             anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
-            // Poll once to dispatch in file order, retaining the confirmation for flush.
-            let mut write = Box::pin(sftp.session.write(&remote, transferred, buf[..n].to_vec()));
-            match futures_util::poll!(&mut write) {
-                std::task::Poll::Ready(result) => {
-                    result.context("写入远程文件失败")?;
+            while writes
+                .try_next()
+                .await
+                .context("写入远程文件失败")?
+                .is_some()
+            {}
+            while !writes.full() {
+                while pos >= block.len() {
+                    match rx.try_recv() {
+                        Ok(data) => {
+                            block = data;
+                            pos = 0;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            eof = true;
+                            break;
+                        }
+                    }
                 }
-                std::task::Poll::Pending => pending.push_back(write),
+                if pos >= block.len() {
+                    break;
+                }
+                anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
+                let take = (block.len() - pos).min(chunk);
+                let end = sent + take as u64;
+                let ack = sftp
+                    .session
+                    .write_nowait(remote.as_bytes(), sent, &block[pos..pos + take])
+                    .context("写入远程文件失败")?;
+                writes.submit(ack, end);
+                sent = end;
+                pos += take;
+                if sent > last_emit
+                    && (last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
+                        || (last_emit == start && sent - last_emit >= PROGRESS_EMIT_EVERY))
+                {
+                    last_emit = sent;
+                    last_emit_at = tokio::time::Instant::now();
+                    progress(TransferProgress {
+                        route: None,
+                        transferred: sent,
+                        total,
+                        verifying: false,
+                        completed: false,
+                    });
+                }
             }
-            transferred += n as u64;
-            if transferred - last_emit >= PROGRESS_EMIT_EVERY
-                || last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
-            {
-                last_emit = transferred;
-                last_emit_at = tokio::time::Instant::now();
-                progress(TransferProgress {
-                    route: None,
-                    transferred,
-                    total,
-                    verifying: false,
-                    completed: false,
-                });
+            if eof && pos >= block.len() && writes.is_empty() {
+                break;
+            }
+            if pos >= block.len() && !eof && !writes.full() {
+                if writes.is_empty() {
+                    match rx.recv().await {
+                        Some(data) => {
+                            block = data;
+                            pos = 0;
+                        }
+                        None => eof = true,
+                    }
+                } else {
+                    tokio::select! {
+                        ack = writes.next(cancel) => {
+                            ack.context("写入远程文件失败")?;
+                        }
+                        data = rx.recv() => {
+                            match data {
+                                Some(data) => {
+                                    block = data;
+                                    pos = 0;
+                                }
+                                None => eof = true,
+                            }
+                        }
+                    }
+                }
+            } else if !writes.is_empty() {
+                writes.next(cancel).await.context("写入远程文件失败")?;
             }
         }
-        while !pending.is_empty() {
-            wait_for_write(cancel, &mut pending).await?;
+        Ok::<_, anyhow::Error>(sent)
+    };
+    let joined = tokio::try_join!(read_file, write_remote);
+    let (local, transferred) = match joined {
+        Ok(pair) => pair,
+        Err(error) => {
+            // Do not let a retry race outstanding writes, including a cancelled ACK wait.
+            writes
+                .drain_cleanup_then(async {
+                    let _ = sftp.session.close(&remote).await;
+                })
+                .await;
+            return Err(error);
         }
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
-    if let Err(error) = written {
-        // Do not let a retry race outstanding writes, including a cancelled ACK wait.
-        transfer_cleanup(async {
-            for ack in pending {
-                let _ = ack.await;
-            }
-            let _ = sftp.session.close(&remote).await;
-        })
-        .await;
-        return Err(error);
-    }
+    };
     transfer_io(cancel, sftp.session.close(&remote))
         .await
         .context("关闭远程文件失败")?;
-    let source_after = local
-        .get_ref()
-        .metadata()
-        .await
-        .context("读取本地文件信息失败")?;
+    let source_after = local.metadata().await.context("读取本地文件信息失败")?;
     if transferred != total || local_changed(&source_before, &source_after) {
         return Err(anyhow!("本地文件已变化，上传未完成"));
     }
@@ -3579,18 +4039,6 @@ async fn upload_inner(
         verifying: false,
         completed: true,
     });
-    Ok(())
-}
-
-async fn wait_for_write<T>(
-    cancel: &CancellationToken,
-    pending: &mut VecDeque<Pin<Box<impl Future<Output = Result<T, SftpError>>>>>,
-) -> Result<()> {
-    let ack = pending.front_mut().expect("pending SFTP write");
-    // Keep the future in the queue on interruption, remove it before propagating its result.
-    let result = transfer_io(cancel, async { Ok::<_, anyhow::Error>(ack.await) }).await?;
-    pending.pop_front();
-    result.context("写入远程文件失败")?;
     Ok(())
 }
 

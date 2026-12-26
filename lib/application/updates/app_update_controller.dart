@@ -44,7 +44,8 @@ class AppUpdateController extends GetxController {
   bool _promptOpen = false;
   String? _offeredVersion;
   PendingUpdate? _pending;
-  late final Future<void> ready = _loadInstalled();
+  Future<void>? _ready;
+  Future<void> get ready => _ready ??= _loadInstalled();
 
   /// ShellPage supplies the existing save/close/proxy-restore/native-exit path.
   Future<bool> Function(Future<void> Function() commit)? exitForUpdate;
@@ -53,12 +54,6 @@ class AppUpdateController extends GetxController {
   bool get canCancel =>
       phase.value == UpdatePhase.downloading ||
       phase.value == UpdatePhase.verifying;
-
-  @override
-  void onInit() {
-    super.onInit();
-    unawaited(ready);
-  }
 
   Future<void> _loadInstalled() async {
     try {

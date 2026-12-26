@@ -108,7 +108,7 @@ extension _AgentHistoryOperations on AgentController {
     if (project != null || entries.isEmpty || isClosed) return;
     if (deferred) {
       _storage.savePending = true;
-      _storage.saveDebounce ??= Timer(const Duration(milliseconds: 500), () {
+      _storage.saveDebounce ??= Timer(const Duration(milliseconds: 2000), () {
         _storage.saveDebounce = null;
         if (!isClosed && _storage.savePending) {
           _storage.savePending = false;

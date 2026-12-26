@@ -415,6 +415,29 @@ impl PortForwardManager {
         self.refresh_tray_and_emit().await;
     }
 
+    pub(crate) async fn sync_from_snapshot(
+        &self,
+        hub: &DaemonHub,
+        config: Option<SyncedGlobalPortForwardConfig>,
+    ) {
+        let changed = if let Some(cfg) = config {
+            let mut inner = self.inner.write().await;
+            if inner.config == cfg {
+                false
+            } else {
+                inner.config = cfg;
+                true
+            }
+        } else {
+            false
+        };
+        self.update_tray_summary(hub).await;
+        if changed {
+            let snap = self.status_snapshot().await;
+            hub.send_event_to_ui("forward.state", snap).await;
+        }
+    }
+
     pub(crate) async fn status_snapshot(&self) -> Value {
         let inner = self.inner.read().await;
         Self::snapshot(&inner)
@@ -802,9 +825,7 @@ impl PortForwardManager {
                 .map(|(id, _)| id.clone())
                 .collect()
         };
-        for id in ids {
-            self.stop_one(&id, command_id).await;
-        }
+        futures_util::future::join_all(ids.iter().map(|id| self.stop_one(id, command_id))).await;
         self.status_snapshot().await
     }
 

@@ -42,8 +42,18 @@ class AppIcon extends StatelessWidget {
     return floored / devicePixelRatio;
   }
 
+  static bool _cacheSized = false;
+  static void _ensureSvgCacheCapacity() {
+    if (_cacheSized) return;
+    _cacheSized = true;
+    if (svg.cache.maximumSize < 1024) {
+      svg.cache.maximumSize = 1024;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    _ensureSvgCacheCapacity();
     final theme = IconTheme.of(context);
     final dimension = size ?? theme.size ?? 24;
     final foreground =

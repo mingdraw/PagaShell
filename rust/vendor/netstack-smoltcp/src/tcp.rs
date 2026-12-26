@@ -354,7 +354,15 @@ impl TcpListenerRunner {
             // cooperative `yield_now()` keeps the re-poll just as prompt while
             // letting `handle_packet` make progress. The timed-park path and the
             // 5 ms idle fallback are unchanged, so there is no missed-wake risk.
-            if iface_ingress_tx_avail.load(Ordering::Acquire) {
+            if device.egress_full() {
+                if !device.wait_egress_ready().await {
+                    let _ = tokio::time::timeout(
+                        tokio::time::Duration::from_millis(5),
+                        notify.notified(),
+                    )
+                    .await;
+                }
+            } else if iface_ingress_tx_avail.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             } else {
                 let next_duration = iface

@@ -333,7 +333,36 @@ impl FrameReader {
     }
 }
 
-pub(super) struct FrameWriter(View);
+pub(super) struct FrameWriter(Arc<std::sync::Mutex<View>>);
+
+struct SharedFrameDestination {
+    view: Arc<std::sync::Mutex<View>>,
+    capacity: usize,
+}
+
+impl crate::desktop_frame::FrameDestination for SharedFrameDestination {
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn publish_with(
+        &mut self,
+        len: usize,
+        sequence: u32,
+        write: &mut dyn FnMut(&mut [u8]),
+    ) -> bool {
+        if len > self.capacity {
+            return false;
+        }
+        let guard = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        if len > 0 {
+            let slice = unsafe { std::slice::from_raw_parts_mut(guard.pixels(), len) };
+            write(slice);
+            guard.sequence().store(sequence, Ordering::Release);
+        }
+        true
+    }
+}
 
 impl FrameWriter {
     pub(super) fn accept(offer: MapOffer) -> Result<Self> {
@@ -348,20 +377,29 @@ impl FrameWriter {
         );
         let view = View::new(mapping.as_raw_handle(), FILE_MAP_WRITE, capacity)?;
         // A view owns a mapping reference independently of the transferred handle.
-        Ok(Self(view))
+        Ok(Self(Arc::new(std::sync::Mutex::new(view))))
     }
 
     pub(super) fn capacity(&self) -> usize {
-        self.0.capacity
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).capacity
+    }
+
+    pub(super) fn destination(&self) -> Box<dyn crate::desktop_frame::FrameDestination> {
+        let capacity = self.capacity();
+        Box::new(SharedFrameDestination {
+            view: Arc::clone(&self.0),
+            capacity,
+        })
     }
 
     pub(super) fn publish(&mut self, bytes: &[u8], sequence: u32) {
-        assert!(bytes.len() <= self.0.capacity);
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(bytes.len() <= guard.capacity);
         if !bytes.is_empty() {
             // No other worker task writes this view. The parent waits for the
             // matching reply before accessing these bytes.
-            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.0.pixels(), bytes.len()) };
-            self.0.sequence().store(sequence, Ordering::Release);
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), guard.pixels(), bytes.len()) };
+            guard.sequence().store(sequence, Ordering::Release);
         }
     }
 }
@@ -373,8 +411,9 @@ mod tests {
     #[test]
     fn mapping_reads_only_the_published_frame_and_preserves_previous_readers() {
         let read = FrameReader::new(1024).unwrap();
-        let mut write =
-            FrameWriter(View::new(read.mapping.as_raw_handle(), FILE_MAP_WRITE, 1024).unwrap());
+        let mut write = FrameWriter(Arc::new(std::sync::Mutex::new(
+            View::new(read.mapping.as_raw_handle(), FILE_MAP_WRITE, 1024).unwrap(),
+        )));
         assert!(read.pixels(4, 1).is_err());
         write.publish(&[1, 2, 3, 255], 1);
         let first = read.pixels(4, 1).unwrap().to_vec();

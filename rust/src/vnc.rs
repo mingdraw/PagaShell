@@ -339,16 +339,19 @@ struct FrameReply {
         crate::desktop_texture::Presenter,
         crate::desktop_texture::Source,
     )>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     is_bgra: bool,
+    published: bool,
+    need_space: Option<usize>,
 }
 
 struct FrameRequest {
     after: u32,
     reply: oneshot::Sender<FrameReply>,
     texture_session: Option<u32>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     native_bgra: bool,
+    destination: Option<Box<dyn crate::desktop_frame::FrameDestination>>,
 }
 
 enum InputCommand {
@@ -793,40 +796,62 @@ impl Framebuffer {
         self.width > 0 && self.encoder.ready(after)
     }
 
-    fn frame(&mut self, after: u32) -> Option<DesktopFrame> {
+    fn frame_into(
+        &mut self,
+        after: u32,
+        destination: Option<&mut Box<dyn crate::desktop_frame::FrameDestination>>,
+    ) -> Option<Result<(DesktopFrame, bool), usize>> {
         self.ready(after).then(|| {
             if self.first_row != 0 {
                 let start = usize::from(self.first_row) * usize::from(self.width) * 4;
                 Arc::make_mut(&mut self.pixels).rotate_left(start);
                 self.first_row = 0;
             }
-            self.encoder.snapshot_opaque(
+            self.encoder.snapshot_opaque_into(
                 self.width,
                 self.height,
                 &self.pixels,
                 after,
                 FRAMEBUFFER_LAYOUT,
+                destination,
             )
         })
     }
 
-    #[cfg(windows)]
-    fn frame_native(&mut self, after: u32) -> Option<(DesktopFrame, bool)> {
+    #[cfg(test)]
+    fn frame(&mut self, after: u32) -> Option<DesktopFrame> {
+        self.frame_into(after, None)
+            .map(|res| res.expect("owned allocation").0)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn frame_native_into(
+        &mut self,
+        after: u32,
+        destination: Option<&mut Box<dyn crate::desktop_frame::FrameDestination>>,
+    ) -> Option<Result<(DesktopFrame, bool, bool), usize>> {
         self.ready(after).then(|| {
-            let (frame, layout) = self.encoder.snapshot_native_opaque(
-                self.width,
-                self.height,
-                &self.pixels,
-                after,
-                FRAMEBUFFER_LAYOUT,
-            );
-            (frame, layout == OpaquePixels::Bgra)
+            if self.first_row != 0 {
+                let start = usize::from(self.first_row) * usize::from(self.width) * 4;
+                Arc::make_mut(&mut self.pixels).rotate_left(start);
+                self.first_row = 0;
+            }
+            self.encoder
+                .snapshot_native_opaque_into(
+                    self.width,
+                    self.height,
+                    &self.pixels,
+                    after,
+                    FRAMEBUFFER_LAYOUT,
+                    destination,
+                )
+                .map(|(frame, layout, published)| (frame, layout == OpaquePixels::Bgra, published))
         })
     }
 
     fn frame_for_request(
         &mut self,
-        request: &FrameRequest,
+        request: &mut FrameRequest,
         trace: bool,
         lease: &mut ImageLease,
     ) -> FrameReply {
@@ -849,6 +874,10 @@ impl Framebuffer {
                 return FrameReply {
                     frame,
                     source: Some((presenter, source)),
+                    #[cfg(target_os = "macos")]
+                    is_bgra: false,
+                    published: false,
+                    need_space: None,
                 };
             }
             // Switching back to Flutter always requires a complete CPU base.
@@ -861,21 +890,88 @@ impl Framebuffer {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = (request.texture_session, lease);
         let start = trace.then(Instant::now);
-        #[cfg(windows)]
-        let reply = if request.native_bgra {
-            let (frame, is_bgra) = self.frame_native(after).expect("ready VNC framebuffer");
-            FrameReply { frame, is_bgra }
-        } else {
-            FrameReply {
-                frame: self.frame(after).expect("ready VNC framebuffer"),
-                is_bgra: false,
+        let mut destination = request.destination.as_ref().map(|_| ());
+        let _ = &mut destination;
+        let empty_frame = |after, width, height| DesktopFrame {
+            sequence: after,
+            width,
+            height,
+            bitmap_width: 0,
+            bitmap_height: 0,
+            rgba: Vec::new(),
+            tiles: Vec::new(),
+            cursor: None,
+            texture_id: None,
+        };
+        let mut dest = request.destination.take();
+        #[cfg(any(windows, target_os = "macos"))]
+        let reply = {
+            if request.native_bgra {
+                let res = match self.frame_native_into(after, dest.as_mut()) {
+                    Some(v) => v,
+                    None => unreachable!("ready VNC framebuffer"),
+                };
+                match res {
+                    Ok((frame, is_bgra, published)) => FrameReply {
+                        frame,
+                        #[cfg(target_os = "macos")]
+                        source: None,
+                        is_bgra,
+                        published,
+                        need_space: None,
+                    },
+                    Err(required) => FrameReply {
+                        frame: empty_frame(after, self.width, self.height),
+                        #[cfg(target_os = "macos")]
+                        source: None,
+                        is_bgra: false,
+                        published: false,
+                        need_space: Some(required),
+                    },
+                }
+            } else {
+                match self
+                    .frame_into(after, dest.as_mut())
+                    .expect("ready VNC framebuffer")
+                {
+                    Ok((frame, published)) => FrameReply {
+                        frame,
+                        #[cfg(target_os = "macos")]
+                        source: None,
+                        is_bgra: false,
+                        published,
+                        need_space: None,
+                    },
+                    Err(required) => FrameReply {
+                        frame: empty_frame(after, self.width, self.height),
+                        #[cfg(target_os = "macos")]
+                        source: None,
+                        is_bgra: false,
+                        published: false,
+                        need_space: Some(required),
+                    },
+                }
             }
         };
-        #[cfg(not(windows))]
-        let reply = FrameReply {
-            frame: self.frame(after).expect("ready VNC framebuffer"),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            source: None,
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let reply = match self
+            .frame_into(after, dest.as_mut())
+            .expect("ready VNC framebuffer")
+        {
+            Ok((frame, published)) => FrameReply {
+                frame,
+                #[cfg(target_os = "linux")]
+                source: None,
+                published,
+                need_space: None,
+            },
+            Err(required) => FrameReply {
+                frame: empty_frame(after, self.width, self.height),
+                #[cfg(target_os = "linux")]
+                source: None,
+                published: false,
+                need_space: Some(required),
+            },
         };
         trace_snapshot(start);
         reply
@@ -1474,9 +1570,9 @@ async fn run(
                     || (refresh.has_base && !refresh.update_dirty)
                     || partial.is_some_and(|deadline| deadline <= now))
             {
-                let request = pending.take().expect("ready VNC frame request");
+                let mut request = pending.take().expect("ready VNC frame request");
                 if !request.reply.is_closed() {
-                    let frame = image.frame_for_request(&request, refresh.trace, &mut lease);
+                    let frame = image.frame_for_request(&mut request, refresh.trace, &mut lease);
                     refresh.delivered();
                     if request.reply.send(frame).is_ok() {
                         tracker.record_frame_delivered();
@@ -1926,15 +2022,37 @@ pub(crate) async fn clipboard_event(id: u32, after: u32) -> Result<Option<Deskto
         .unwrap_or(Ok(None))
 }
 
+#[cfg(test)]
 pub(crate) async fn frame(id: u32, after: u32) -> Result<Option<DesktopFrame>> {
     request_frame(id, after, None).await
 }
 
-#[cfg(windows)]
-pub(crate) async fn frame_native(id: u32, after: u32) -> Result<Option<(DesktopFrame, bool)>> {
-    request_frame_reply(id, after, None, true)
+pub(crate) async fn frame_into(
+    id: u32,
+    after: u32,
+    destination: Option<Box<dyn crate::desktop_frame::FrameDestination>>,
+) -> Result<Option<(DesktopFrame, bool, Option<usize>)>> {
+    request_frame_reply(
+        id,
+        after,
+        None,
+        #[cfg(any(windows, target_os = "macos"))]
+        false,
+        destination,
+    )
+    .await
+    .map(|reply| reply.map(|item| (item.frame, item.published, item.need_space)))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) async fn frame_native_into(
+    id: u32,
+    after: u32,
+    destination: Option<Box<dyn crate::desktop_frame::FrameDestination>>,
+) -> Result<Option<(DesktopFrame, bool, bool, Option<usize>)>> {
+    request_frame_reply(id, after, None, true, destination)
         .await
-        .map(|reply| reply.map(|item| (item.frame, item.is_bgra)))
+        .map(|reply| reply.map(|item| (item.frame, item.is_bgra, item.published, item.need_space)))
 }
 
 pub(crate) async fn request_frame(
@@ -1946,8 +2064,9 @@ pub(crate) async fn request_frame(
         id,
         after,
         texture_session,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         false,
+        None,
     )
     .await?;
     let Some(reply) = reply else { return Ok(None) };
@@ -1960,7 +2079,16 @@ pub(crate) async fn request_frame(
         {
             return Ok(Some(frame));
         }
-        return Ok(request_frame_reply(id, 0, None).await?.map(|r| r.frame));
+        return Ok(request_frame_reply(
+            id,
+            0,
+            None,
+            #[cfg(target_os = "macos")]
+            false,
+            None,
+        )
+        .await?
+        .map(|r| r.frame));
     }
     Ok(Some(reply.frame))
 }
@@ -1969,7 +2097,8 @@ async fn request_frame_reply(
     id: u32,
     after: u32,
     texture_session: Option<u32>,
-    #[cfg(windows)] native_bgra: bool,
+    #[cfg(any(windows, target_os = "macos"))] native_bgra: bool,
+    destination: Option<Box<dyn crate::desktop_frame::FrameDestination>>,
 ) -> Result<Option<FrameReply>> {
     let session = get(id).await?;
     let wait = async {
@@ -1980,8 +2109,9 @@ async fn request_frame_reply(
                 after,
                 reply,
                 texture_session,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 native_bgra,
+                destination,
             })
             .await
             .map_err(|_| anyhow!("VNC 连接已断开，请重新连接"))?;

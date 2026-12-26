@@ -23,6 +23,12 @@ class _AppUpdateSectionState extends State<AppUpdateSection> {
   final _updates = Get.find<AppUpdateController>();
   String? _saveError;
 
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_updates.ready);
+  }
+
   Future<void> _setAutomaticUpdates(bool value) async {
     setState(() => _saveError = null);
     try {

@@ -349,255 +349,260 @@ class _DockerManagerPanelState
     return Padding(
       key: ValueKey('docker-card-${resource.identity}'),
       padding: const EdgeInsets.only(bottom: 6),
-      child: shadcn.Card(
-        theme: shadcn.CardTheme(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          filled: true,
-          fillColor: AppTheme.terminalBackground,
-          borderColor: AppTheme.terminalBorder,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: AppTheme.terminalBackground,
+          border: Border.all(color: AppTheme.terminalBorder),
           borderRadius: BorderRadius.circular(8),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                if (resource.kind == DockerResourceKind.container ||
-                    resource.kind == DockerResourceKind.compose) ...[
-                  Container(
-                    width: 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: resource.fields[DockerField.state] == 'running'
-                          ? AppTheme.serverStatusCpuColor
-                          : AppTheme.terminalMutedForeground,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                ],
-                Expanded(
-                  child: shadcn.Tooltip(
-                    tooltip: (context) =>
-                        AppTheme.tooltip(context, child: Text(resource.name)),
-                    child: Text(
-                      resource.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 4),
-                if (resource.kind == DockerResourceKind.compose) ...[
-                  _cardButton(
-                    stoppable ? 'stop' : 'start',
-                    resource,
-                    stoppable ? '停止编排' : '启动编排',
-                    stoppable ? AppIcons.square : AppIcons.play,
-                    available && controller.canMutateCompose
-                        ? () => unawaited(
-                            stoppable
-                                ? _requestComposeAction(
-                                    controller,
-                                    resource,
-                                    DockerComposeAction.stop,
-                                  )
-                                : _performComposeAction(
-                                    controller,
-                                    resource,
-                                    DockerComposeAction.start,
-                                  ),
-                          )
-                        : null,
-                    color: stoppable ? StatusColors.failed : StatusColors.ready,
-                  ),
-                  const SizedBox(width: 2),
-                ],
-                if (resource.kind == DockerResourceKind.container) ...[
-                  _cardButton(
-                    powerAction.name,
-                    resource,
-                    stoppable ? '停止容器' : '启动容器',
-                    stoppable ? AppIcons.square : AppIcons.play,
-                    available &&
-                            controller.canMutate &&
-                            !const {
-                              'dead',
-                              'removing',
-                            }.contains(resource.fields[DockerField.state])
-                        ? () => unawaited(
-                            stoppable
-                                ? _requestAction(
-                                    controller,
-                                    resource,
-                                    powerAction,
-                                  )
-                                : _performAction(
-                                    controller,
-                                    resource,
-                                    powerAction,
-                                  ),
-                          )
-                        : null,
-                    color: stoppable ? StatusColors.failed : StatusColors.ready,
-                  ),
-                  const SizedBox(width: 2),
-                ],
-                _cardButton(
-                  'details',
-                  resource,
-                  '查看 Docker 详情',
-                  AppIcons.info,
-                  available
-                      ? () => unawaited(_requestDetails(controller, resource))
-                      : null,
-                ),
-                if (resource.kind == DockerResourceKind.image &&
-                    resource.imageInUse == false) ...[
-                  const SizedBox(width: 2),
-                  _cardButton(
-                    'delete-image',
-                    resource,
-                    '删除镜像',
-                    AppIcons.trash2,
-                    available && controller.canMutateImages
-                        ? () => unawaited(
-                            _requestImageAction(
-                              controller,
-                              DockerImageAction.delete,
-                              image: resource,
-                            ),
-                          )
-                        : null,
-                  ),
-                ],
-                if (resource.kind == DockerResourceKind.container) ...[
-                  const SizedBox(width: 2),
-                  SizedBox.square(
-                    dimension: 22,
-                    child: AppMenuButton<String>(
-                      key: ValueKey('docker-more-${resource.identity}'),
-                      semanticLabel: '更多容器操作'.tr,
-                      tooltip: '更多容器操作'.tr,
-                      density: shadcn.ButtonDensity.compact,
-                      icon: const AppIcon(AppIcons.ellipsis, size: 14),
-                      enabled:
-                          available && !_opening.contains(resource.identity),
-                      items: [
-                        ('container-terminal', '终端'.tr),
-                        if (widget.onOpenLogs != null)
-                          ('container-logs', '查看实时日志'.tr),
-                        ('container-upgrade', '升级'.tr),
-                        ('delete', '删除'.tr),
-                      ],
-                      icons: const {'container-logs': AppIcons.fileText},
-                      disabledValues: {
-                        if (!running || widget.onOpenTerminal == null)
-                          'container-terminal',
-                        if (!controller.canMutate) ...[
-                          'container-upgrade',
-                          'delete',
-                        ],
-                      },
-                      onSelected: (action) {
-                        if (action == 'container-terminal') {
-                          unawaited(_requestTerminal(resource));
-                        } else if (action == 'container-logs') {
-                          unawaited(_showLogs(resource));
-                        } else {
-                          unawaited(
-                            _requestAction(
-                              controller,
-                              resource,
-                              action == 'delete'
-                                  ? DockerContainerAction.delete
-                                  : DockerContainerAction.upgrade,
-                            ),
-                          );
-                        }
-                      },
-                    ),
-                  ),
-                ],
-                if (resource.kind == DockerResourceKind.compose) ...[
-                  const SizedBox(width: 2),
-                  SizedBox.square(
-                    dimension: 22,
-                    child: AppMenuButton<DockerComposeAction>(
-                      key: ValueKey('docker-more-${resource.identity}'),
-                      semanticLabel: '更多编排操作'.tr,
-                      tooltip: '更多编排操作'.tr,
-                      density: shadcn.ButtonDensity.compact,
-                      icon: const AppIcon(AppIcons.ellipsis, size: 14),
-                      enabled: available && controller.canMutateCompose,
-                      items: [
-                        (DockerComposeAction.rebuild, '重建'.tr),
-                        (DockerComposeAction.delete, '删除'.tr),
-                      ],
-                      destructiveValues: const {DockerComposeAction.delete},
-                      icons: const {
-                        DockerComposeAction.rebuild: AppIcons.rotateCw,
-                      },
-                      onSelected: (action) => unawaited(
-                        _requestComposeAction(controller, resource, action),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-            if (resource.kind == DockerResourceKind.image)
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
               Row(
                 children: [
+                  if (resource.kind == DockerResourceKind.container ||
+                      resource.kind == DockerResourceKind.compose) ...[
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: resource.fields[DockerField.state] == 'running'
+                            ? AppTheme.serverStatusCpuColor
+                            : AppTheme.terminalMutedForeground,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
                   Expanded(
-                    child: Text(resource.shortId, style: _secondaryStyle),
-                  ),
-                  Text(
-                    DockerField.usage.display(
-                      resource.fields[DockerField.usage] ?? 'unknown',
+                    child: shadcn.Tooltip(
+                      tooltip: (context) =>
+                          AppTheme.tooltip(context, child: Text(resource.name)),
+                      child: Text(
+                        resource.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     ),
-                    key: ValueKey('docker-image-usage-${resource.identity}'),
-                    style: _secondaryStyle.copyWith(
-                      color: resource.imageInUse == true
-                          ? AppTheme.serverStatusCpuColor
-                          : AppTheme.terminalMutedForeground,
-                    ),
                   ),
+                  const SizedBox(width: 4),
+                  if (resource.kind == DockerResourceKind.compose) ...[
+                    _cardButton(
+                      stoppable ? 'stop' : 'start',
+                      resource,
+                      stoppable ? '停止编排' : '启动编排',
+                      stoppable ? AppIcons.square : AppIcons.play,
+                      available && controller.canMutateCompose
+                          ? () => unawaited(
+                              stoppable
+                                  ? _requestComposeAction(
+                                      controller,
+                                      resource,
+                                      DockerComposeAction.stop,
+                                    )
+                                  : _performComposeAction(
+                                      controller,
+                                      resource,
+                                      DockerComposeAction.start,
+                                    ),
+                            )
+                          : null,
+                      color: stoppable
+                          ? StatusColors.failed
+                          : StatusColors.ready,
+                    ),
+                    const SizedBox(width: 2),
+                  ],
+                  if (resource.kind == DockerResourceKind.container) ...[
+                    _cardButton(
+                      powerAction.name,
+                      resource,
+                      stoppable ? '停止容器' : '启动容器',
+                      stoppable ? AppIcons.square : AppIcons.play,
+                      available &&
+                              controller.canMutate &&
+                              !const {
+                                'dead',
+                                'removing',
+                              }.contains(resource.fields[DockerField.state])
+                          ? () => unawaited(
+                              stoppable
+                                  ? _requestAction(
+                                      controller,
+                                      resource,
+                                      powerAction,
+                                    )
+                                  : _performAction(
+                                      controller,
+                                      resource,
+                                      powerAction,
+                                    ),
+                            )
+                          : null,
+                      color: stoppable
+                          ? StatusColors.failed
+                          : StatusColors.ready,
+                    ),
+                    const SizedBox(width: 2),
+                  ],
+                  _cardButton(
+                    'details',
+                    resource,
+                    '查看 Docker 详情',
+                    AppIcons.info,
+                    available
+                        ? () => unawaited(_requestDetails(controller, resource))
+                        : null,
+                  ),
+                  if (resource.kind == DockerResourceKind.image &&
+                      resource.imageInUse == false) ...[
+                    const SizedBox(width: 2),
+                    _cardButton(
+                      'delete-image',
+                      resource,
+                      '删除镜像',
+                      AppIcons.trash2,
+                      available && controller.canMutateImages
+                          ? () => unawaited(
+                              _requestImageAction(
+                                controller,
+                                DockerImageAction.delete,
+                                image: resource,
+                              ),
+                            )
+                          : null,
+                    ),
+                  ],
+                  if (resource.kind == DockerResourceKind.container) ...[
+                    const SizedBox(width: 2),
+                    SizedBox.square(
+                      dimension: 22,
+                      child: AppMenuButton<String>(
+                        key: ValueKey('docker-more-${resource.identity}'),
+                        semanticLabel: '更多容器操作'.tr,
+                        tooltip: '更多容器操作'.tr,
+                        density: shadcn.ButtonDensity.compact,
+                        icon: const AppIcon(AppIcons.ellipsis, size: 14),
+                        enabled:
+                            available && !_opening.contains(resource.identity),
+                        items: [
+                          ('container-terminal', '终端'.tr),
+                          if (widget.onOpenLogs != null)
+                            ('container-logs', '查看实时日志'.tr),
+                          ('container-upgrade', '升级'.tr),
+                          ('delete', '删除'.tr),
+                        ],
+                        icons: const {'container-logs': AppIcons.fileText},
+                        disabledValues: {
+                          if (!running || widget.onOpenTerminal == null)
+                            'container-terminal',
+                          if (!controller.canMutate) ...[
+                            'container-upgrade',
+                            'delete',
+                          ],
+                        },
+                        onSelected: (action) {
+                          if (action == 'container-terminal') {
+                            unawaited(_requestTerminal(resource));
+                          } else if (action == 'container-logs') {
+                            unawaited(_showLogs(resource));
+                          } else {
+                            unawaited(
+                              _requestAction(
+                                controller,
+                                resource,
+                                action == 'delete'
+                                    ? DockerContainerAction.delete
+                                    : DockerContainerAction.upgrade,
+                              ),
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                  ],
+                  if (resource.kind == DockerResourceKind.compose) ...[
+                    const SizedBox(width: 2),
+                    SizedBox.square(
+                      dimension: 22,
+                      child: AppMenuButton<DockerComposeAction>(
+                        key: ValueKey('docker-more-${resource.identity}'),
+                        semanticLabel: '更多编排操作'.tr,
+                        tooltip: '更多编排操作'.tr,
+                        density: shadcn.ButtonDensity.compact,
+                        icon: const AppIcon(AppIcons.ellipsis, size: 14),
+                        enabled: available && controller.canMutateCompose,
+                        items: [
+                          (DockerComposeAction.rebuild, '重建'.tr),
+                          (DockerComposeAction.delete, '删除'.tr),
+                        ],
+                        destructiveValues: const {DockerComposeAction.delete},
+                        icons: const {
+                          DockerComposeAction.rebuild: AppIcons.rotateCw,
+                        },
+                        onSelected: (action) => unawaited(
+                          _requestComposeAction(controller, resource, action),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              )
-            else if (resource.kind != DockerResourceKind.volume &&
-                resource.kind != DockerResourceKind.compose)
-              Text(resource.shortId, style: _secondaryStyle),
-            if (pending?.resourceId == resource.identity)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  (pending?.composeAction != null
-                          ? '正在执行编排操作…'
-                          : pending?.imageAction != null
-                          ? '正在处理 Docker 镜像…'
-                          : '正在执行容器操作…')
-                      .tr,
-                  style: _secondaryStyle,
-                ),
               ),
-            for (final field in fields)
-              if (resource.fields[field] case final value?
-                  when value.isNotEmpty || field == DockerField.tags)
+              if (resource.kind == DockerResourceKind.image)
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(resource.shortId, style: _secondaryStyle),
+                    ),
+                    Text(
+                      DockerField.usage.display(
+                        resource.fields[DockerField.usage] ?? 'unknown',
+                      ),
+                      key: ValueKey('docker-image-usage-${resource.identity}'),
+                      style: _secondaryStyle.copyWith(
+                        color: resource.imageInUse == true
+                            ? AppTheme.serverStatusCpuColor
+                            : AppTheme.terminalMutedForeground,
+                      ),
+                    ),
+                  ],
+                )
+              else if (resource.kind != DockerResourceKind.volume &&
+                  resource.kind != DockerResourceKind.compose)
+                Text(resource.shortId, style: _secondaryStyle),
+              if (pending?.resourceId == resource.identity)
                 Padding(
                   padding: const EdgeInsets.only(top: 4),
                   child: Text(
-                    '${field.label} · ${field.display(value)}',
-                    maxLines: field == DockerField.tags ? 2 : 1,
-                    overflow: TextOverflow.ellipsis,
+                    (pending?.composeAction != null
+                            ? '正在执行编排操作…'
+                            : pending?.imageAction != null
+                            ? '正在处理 Docker 镜像…'
+                            : '正在执行容器操作…')
+                        .tr,
                     style: _secondaryStyle,
                   ),
                 ),
-          ],
+              for (final field in fields)
+                if (resource.fields[field] case final value?
+                    when value.isNotEmpty || field == DockerField.tags)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '${field.label} · ${field.display(value)}',
+                      maxLines: field == DockerField.tags ? 2 : 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: _secondaryStyle,
+                    ),
+                  ),
+            ],
+          ),
         ),
       ),
     );

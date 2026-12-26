@@ -1,10 +1,14 @@
 //! One atomic JSON file per completed call. Only the first line is needed
 //! when rebuilding the workbench, regardless of the size of the transcript.
 use std::{
+    borrow::Cow,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, LazyLock, Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,12 +16,42 @@ use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::daemon::ops_parsers::scrub_agent_output;
+use crate::daemon::ops_parsers::scrub_agent_output_cow;
 
 pub(crate) const LIMIT: usize = 50;
 const PREFIX: &str = "{\"audit\":";
 const MAX_HEADER: u64 = 32 * 1024;
 static WRITER: Mutex<()> = Mutex::new(());
+
+enum McpLogCmd {
+    Append { audit: Value, details: Value },
+    Flush(mpsc::SyncSender<()>),
+    Clear(mpsc::SyncSender<io::Result<()>>),
+}
+
+static MCP_LOG_DIRTY: AtomicBool = AtomicBool::new(false);
+
+static MCP_LOG_TX: LazyLock<mpsc::Sender<McpLogCmd>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<McpLogCmd>();
+    let _ = std::thread::Builder::new()
+        .name("pagashell-call-log".into())
+        .spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    McpLogCmd::Append { audit, details } => {
+                        let _ = CallLog::Mcp.append(audit, details);
+                    }
+                    McpLogCmd::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                    McpLogCmd::Clear(ack) => {
+                        let _ = ack.send(CallLog::Mcp.clear());
+                    }
+                }
+            }
+        });
+    tx
+});
 
 #[derive(Clone, Copy)]
 pub(crate) enum CallLog {
@@ -101,6 +135,55 @@ impl CallLog {
             self.append_in(&dir, audit, details)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn enqueue_append(self, audit: Value, details: Value) {
+        if Self::directory().is_none() {
+            return;
+        }
+        match self {
+            Self::Mcp => {
+                MCP_LOG_DIRTY.store(true, Ordering::Release);
+                let _ = MCP_LOG_TX.send(McpLogCmd::Append { audit, details });
+            }
+            Self::Agent => {
+                let _ = self.append(audit, details);
+            }
+        }
+    }
+
+    pub(crate) fn flush(self) {
+        if Self::directory().is_none() {
+            return;
+        }
+        if matches!(self, Self::Mcp) {
+            if !MCP_LOG_DIRTY.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if MCP_LOG_TX.send(McpLogCmd::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+
+    pub(crate) fn clear_ordered(self) -> io::Result<()> {
+        if Self::directory().is_none() {
+            return Ok(());
+        }
+        match self {
+            Self::Mcp => {
+                MCP_LOG_DIRTY.store(false, Ordering::Release);
+                let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                MCP_LOG_TX
+                    .send(McpLogCmd::Clear(ack_tx))
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "log writer closed"))?;
+                ack_rx
+                    .recv()
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "log writer closed"))?
+            }
+            Self::Agent => self.clear(),
+        }
     }
 
     fn append_in(self, dir: &Path, mut audit: Value, mut details: Value) -> io::Result<()> {
@@ -252,10 +335,12 @@ fn scrub(value: &mut Value, depth: u8) -> bool {
                     return true;
                 }
             }
-            let clean = scrub_text(text);
-            if clean != *text {
-                *text = clean;
-                changed = true;
+            let clean = scrub_text_cow(text);
+            if let Cow::Owned(clean) = clean {
+                if clean != *text {
+                    *text = clean;
+                    changed = true;
+                }
             }
         }
         _ => {}
@@ -263,7 +348,7 @@ fn scrub(value: &mut Value, depth: u8) -> bool {
     changed
 }
 
-pub(crate) fn scrub_text(text: &str) -> String {
+pub(crate) fn scrub_text_cow(text: &str) -> Cow<'_, str> {
     static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r#"(?ix)
@@ -275,9 +360,17 @@ pub(crate) fn scrub_text(text: &str) -> String {
         | data:[^\s,]*;base64,[a-z0-9+/=]+
         "#).expect("valid call log redaction pattern")
     });
-    PATTERN
-        .replace_all(&scrub_agent_output(text), REDACTED)
-        .into_owned()
+    match scrub_agent_output_cow(text) {
+        Cow::Borrowed(s) => PATTERN.replace_all(s, REDACTED),
+        Cow::Owned(s) => match PATTERN.replace_all(&s, REDACTED) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(clean) => Cow::Owned(clean),
+        },
+    }
+}
+
+pub(crate) fn scrub_text(text: &str) -> String {
+    scrub_text_cow(text).into_owned()
 }
 
 #[cfg(test)]
@@ -411,5 +504,17 @@ mod tests {
             .append_in(&dir, json!({}), json!({}))
             .is_err());
         assert!(fs::read_dir(target.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn scrub_text_cow_borrows_clean_input_and_redacts_tokens() {
+        let clean = "normal log line without secrets 12345";
+        assert!(matches!(scrub_text_cow(clean), Cow::Borrowed(_)));
+
+        let dirty = "Authorization: Bearer super_secret_token_999";
+        let redacted = scrub_text_cow(dirty);
+        assert!(matches!(redacted, Cow::Owned(_)));
+        assert!(!redacted.contains("super_secret_token_999"));
+        assert!(redacted.contains(REDACTED));
     }
 }

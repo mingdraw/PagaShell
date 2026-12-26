@@ -254,3 +254,22 @@ async fn closing_a_full_scope_interrupts_a_stalled_writer() {
     assert!(!scope.has_clients());
     assert!(scope.connect(delegate).is_none());
 }
+
+#[tokio::test]
+async fn send_encoded_streams_valid_json_rpc_for_large_payload() {
+    let payload_text = "x".repeat(70 * 1024);
+    let body = json!({"content":[{"type":"text","text":payload_text}]});
+    let raw = serde_json::value::to_raw_value(&body).unwrap();
+    let (mut writer, reader) = duplex(4096);
+    let write_task = tokio::spawn(async move {
+        send_encoded(&mut writer, &json!("req-7"), &raw)
+            .await
+            .unwrap();
+    });
+    let mut client = BufReader::new(reader);
+    let response = receive(&mut client).await;
+    write_task.await.unwrap();
+    assert_eq!(response["id"], "req-7");
+    assert_eq!(response["jsonrpc"], "2.0");
+    assert_eq!(response["result"], body);
+}

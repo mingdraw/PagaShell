@@ -106,7 +106,7 @@ FirewallSnapshot parseFirewallSnapshot(String raw) {
 
     final ruleLines = lines.sublist(rulesMarker + 1, listenersMarker);
     final listenerLines = lines.sublist(listenersMarker + 1, lines.length - 1);
-    final listeners = _parseListeners(listenerLines);
+    final listeners = _ListenerIndex.from(_parseListeners(listenerLines));
 
     final rules = switch (backend) {
       FirewallBackend.firewalld => _parseFirewalld(ruleLines, zone, listeners),
@@ -192,38 +192,108 @@ List<_Listener> _parseListeners(List<String> lines) {
   return result;
 }
 
+class _ProtocolListeners {
+  _ProtocolListeners(this.byPort, this.sortedPorts);
+
+  final Map<int, List<_Listener>> byPort;
+  final List<int> sortedPorts;
+
+  int lowerBound(int target) {
+    var lo = 0;
+    var hi = sortedPorts.length;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (sortedPorts[mid] < target) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+}
+
+class _ListenerIndex {
+  factory _ListenerIndex.from(List<_Listener> listeners) {
+    final tcp = <int, List<_Listener>>{};
+    final udp = <int, List<_Listener>>{};
+    final all = <int, List<_Listener>>{};
+    for (final listener in listeners) {
+      if (listener.name.isEmpty) continue;
+      (all[listener.port] ??= []).add(listener);
+      if (listener.protocol == FirewallProtocol.tcp) {
+        (tcp[listener.port] ??= []).add(listener);
+      } else if (listener.protocol == FirewallProtocol.udp) {
+        (udp[listener.port] ??= []).add(listener);
+      }
+    }
+    _ProtocolListeners build(Map<int, List<_Listener>> map) =>
+        _ProtocolListeners(map, map.keys.toList()..sort());
+    return _ListenerIndex._(build(tcp), build(udp), build(all));
+  }
+
+  _ListenerIndex._(this.tcp, this.udp, this.all);
+
+  final _ProtocolListeners tcp;
+  final _ProtocolListeners udp;
+  final _ProtocolListeners all;
+
+  bool get isEmpty => all.sortedPorts.isEmpty;
+
+  _ProtocolListeners forProtocol(FirewallProtocol protocol) =>
+      switch (protocol) {
+        FirewallProtocol.tcp => tcp,
+        FirewallProtocol.udp => udp,
+        FirewallProtocol.tcpUdp => all,
+      };
+}
+
 List<FirewallUsedProcess> _matchListeners(
   FirewallProtocol protocol,
   String portSpec,
-  List<_Listener> listeners,
+  _ListenerIndex listeners,
 ) {
   if (listeners.isEmpty) return const [];
-  final probe = FirewallRule(
-    id: '',
-    backend: FirewallBackend.iptables,
-    action: FirewallAction.allow,
-    protocol: protocol,
-    port: portSpec,
-    source: '',
-    family: FirewallAddressFamily.any,
-  );
+  final bucket = listeners.forProtocol(protocol);
+  if (bucket.sortedPorts.isEmpty) return const [];
   final seen = <String, FirewallUsedProcess>{};
-  for (final listener in listeners) {
-    if (protocol != FirewallProtocol.tcpUdp && listener.protocol != protocol) {
-      continue;
+  void addPort(int port) {
+    final items = bucket.byPort[port];
+    if (items == null) return;
+    for (final listener in items) {
+      final key = '${listener.name}:${listener.port}';
+      seen.putIfAbsent(
+        key,
+        () => FirewallUsedProcess(
+          port: listener.port,
+          name: listener.name,
+          pid: listener.pid,
+        ),
+      );
     }
-    if (!probe.coversPort(listener.port)) continue;
-    if (listener.name.isEmpty) continue;
-    final key = '${listener.name}:${listener.port}';
-    seen.putIfAbsent(
-      key,
-      () => FirewallUsedProcess(
-        port: listener.port,
-        name: listener.name,
-        pid: listener.pid,
-      ),
-    );
   }
+
+  for (final segment in portSpec.split(',')) {
+    final token = segment.trim();
+    if (token.isEmpty) continue;
+    final dash = token.indexOf('-');
+    if (dash > 0) {
+      final start = int.tryParse(token.substring(0, dash));
+      final end = int.tryParse(token.substring(dash + 1));
+      if (start != null && end != null && start <= end) {
+        final ports = bucket.sortedPorts;
+        for (var i = bucket.lowerBound(start); i < ports.length; i++) {
+          final port = ports[i];
+          if (port > end) break;
+          addPort(port);
+        }
+      }
+    } else {
+      final single = int.tryParse(token);
+      if (single != null) addPort(single);
+    }
+  }
+  if (seen.isEmpty) return const [];
   final matched = seen.values.toList()
     ..sort(
       (a, b) => a.port == b.port
@@ -236,7 +306,7 @@ List<FirewallUsedProcess> _matchListeners(
 List<FirewallRule> _parseFirewalld(
   List<String> lines,
   String zone,
-  List<_Listener> listeners,
+  _ListenerIndex listeners,
 ) {
   final rules = <FirewallRule>[];
   var section = '';
@@ -319,7 +389,7 @@ List<FirewallRule> _parseFirewalld(
   return rules;
 }
 
-List<FirewallRule> _parseUfw(List<String> lines, List<_Listener> listeners) {
+List<FirewallRule> _parseUfw(List<String> lines, _ListenerIndex listeners) {
   final rules = <FirewallRule>[];
   var inStatus = false;
   for (final rawLine in lines) {
@@ -410,7 +480,7 @@ List<FirewallRule> _parseUfw(List<String> lines, List<_Listener> listeners) {
 
 ({List<FirewallRule> rules, String policy}) _parseNftables(
   List<String> lines,
-  List<_Listener> listeners,
+  _ListenerIndex listeners,
 ) {
   final rules = <FirewallRule>[];
   var inRuleset = false;
@@ -569,7 +639,7 @@ String _normalizeNftSet(String raw) {
 
 List<FirewallRule> _parseIptables(
   List<String> lines,
-  List<_Listener> listeners,
+  _ListenerIndex listeners,
 ) {
   final rules = <FirewallRule>[];
   var isV6 = false;

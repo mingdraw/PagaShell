@@ -1812,6 +1812,7 @@ void main() {
       const SftpTransferProgress(transferred: 5, total: 20),
     );
     await tester.pump();
+    await tester.pump();
     expect(tester.widget<Text>(path).data, '/local/downloads/b.txt');
     engine.attempts.first.add(
       const SftpTransferProgress(transferred: 10, total: 10),

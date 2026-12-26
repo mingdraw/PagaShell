@@ -1875,7 +1875,10 @@ class _HostTileState extends State<_HostTile> {
                         (g) => g.id == host.id,
                       );
                   final proxyRuntime = proxyActive
-                      ? globalProxy.runtimeOf(host.id)
+                      ? globalProxy.runtimeOf(
+                          host.id,
+                          includeTrafficUpdates: false,
+                        )
                       : null;
                   return activityRow(
                     summary,

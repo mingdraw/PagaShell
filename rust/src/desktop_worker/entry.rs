@@ -45,11 +45,12 @@ pub extern "system" fn pagashell_rdp_worker_main() -> isize {
     crate::worker_process::run(async { serve(tokio::io::stdin(), tokio::io::stdout()).await })
 }
 
-async fn serve<R, W>(mut input: R, mut output: W) -> Result<()>
+async fn serve<R, W>(input: R, mut output: W) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let mut input = tokio::io::BufReader::with_capacity(8192, input);
     let first = wire::read_request(&mut input).await?;
     let session = match first.body {
         Request::Prepare {
@@ -355,29 +356,51 @@ async fn invoke(
             if let Some(offer) = mapping {
                 target.mapping = Some(FrameWriter::accept(offer)?);
             }
-            let (mut frame, gpu, is_bgra) = match session {
+            let destination = target.mapping.as_ref().map(FrameWriter::destination);
+            let (mut frame, gpu, is_bgra, published, need_space) = match session {
                 SessionKind::Rdp(session_id) => {
+                    let mode = if native {
+                        crate::desktop_frame::SnapshotMode::NativePacked
+                    } else {
+                        crate::desktop_frame::SnapshotMode::FlutterAtlas
+                    };
                     let Some(delivery) =
-                        desktop::frame_delivery(session_id, after, native && cfg!(windows)).await?
+                        desktop::frame_delivery(session_id, after, mode, destination).await?
                     else {
                         return Ok(Reply::Frame(None));
                     };
-                    (delivery.frame, delivery.gpu, false)
+                    (
+                        delivery.frame,
+                        delivery.gpu,
+                        false,
+                        delivery.published,
+                        delivery.need_space,
+                    )
                 }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 SessionKind::Vnc(session_id) if native => {
-                    let Some((frame, is_bgra)) = vnc::frame_native(session_id, after).await? else {
+                    let Some((frame, is_bgra, published, need_space)) =
+                        vnc::frame_native_into(session_id, after, destination).await?
+                    else {
                         return Ok(Reply::Frame(None));
                     };
-                    (frame, None, is_bgra)
+                    (frame, None, is_bgra, published, need_space)
                 }
                 SessionKind::Vnc(session_id) => {
-                    let Some(frame) = vnc::frame(session_id, after).await? else {
+                    let Some((frame, published, need_space)) =
+                        vnc::frame_into(session_id, after, destination).await?
+                    else {
                         return Ok(Reply::Frame(None));
                     };
-                    (frame, None, false)
+                    (frame, None, false, published, need_space)
                 }
             };
+            if let Some(required) = need_space {
+                if required > MAX_FRAME_BYTES {
+                    bail!("桌面会话进程画面超限");
+                }
+                return Ok(Reply::NeedFrameSpace(required as u32));
+            }
             #[cfg(unix)]
             if gpu.is_some() {
                 bail!("桌面会话进程画面无效");
@@ -407,22 +430,24 @@ async fn invoke(
                 }
                 return Ok(Reply::Frame(None));
             }
-            if !frame.rgba.is_empty() {
+            if published || !frame.rgba.is_empty() {
                 // A fresh CPU frame after fallback no longer uses the GPU ring.
                 target.gpu = None;
             }
-            let target = target
-                .mapping
-                .as_mut()
-                .ok_or_else(|| anyhow!("桌面会话进程缺少帧缓冲"))?;
-            if frame.rgba.len() > target.capacity() {
-                if frame.rgba.len() > MAX_FRAME_BYTES {
-                    bail!("桌面会话进程画面超限");
+            if !published {
+                let target = target
+                    .mapping
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("桌面会话进程缺少帧缓冲"))?;
+                if frame.rgba.len() > target.capacity() {
+                    if frame.rgba.len() > MAX_FRAME_BYTES {
+                        bail!("桌面会话进程画面超限");
+                    }
+                    return Ok(Reply::NeedFrameSpace(frame.rgba.len() as u32));
                 }
-                return Ok(Reply::NeedFrameSpace(frame.rgba.len() as u32));
+                let pixels = std::mem::take(&mut frame.rgba);
+                target.publish(&pixels, frame.sequence);
             }
-            let pixels = std::mem::take(&mut frame.rgba);
-            target.publish(&pixels, frame.sequence);
             return Ok(if is_bgra {
                 Reply::BgraFrame(frame)
             } else {

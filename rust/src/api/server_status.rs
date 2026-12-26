@@ -151,6 +151,14 @@ pub struct StatusBaseline {
     uptime: f64,
     counters: Counters,
     storage: Arc<storage::Source>,
+    storage_version: Option<u64>,
+}
+
+impl StatusBaseline {
+    #[frb(ignore)]
+    pub(crate) fn matches_storage_version(&self, session_id: u32, version: u64) -> bool {
+        self.session_id == Some(session_id) && self.storage_version == Some(version)
+    }
 }
 
 #[frb(ignore)]
@@ -187,6 +195,17 @@ pub(crate) fn parse_status(
     output: &str,
     session_id: Option<u32>,
     previous: Option<&StatusBaseline>,
+) -> Result<StatusSample> {
+    parse_status_with_storage_hint(output, session_id, previous, None, false)
+}
+
+#[frb(ignore)]
+pub(crate) fn parse_status_with_storage_hint(
+    output: &str,
+    session_id: Option<u32>,
+    previous: Option<&StatusBaseline>,
+    storage_version: Option<u64>,
+    reuse_storage: bool,
 ) -> Result<StatusSample> {
     let mut sections = Sections::new();
     let mut current = None;
@@ -245,7 +264,15 @@ pub(crate) fn parse_status(
     let disks = counters
         .disks
         .rates(before.map(|p| &p.counters.disks), elapsed);
-    let (key, storage) = storage::read(&sections, mac, same_source.map(|p| &p.storage));
+    let (key, storage) = if reuse_storage {
+        if let Some(prev) = same_source {
+            (prev.storage.clone(), None)
+        } else {
+            storage::read(&sections, mac, None)
+        }
+    } else {
+        storage::read(&sections, mac, same_source.map(|p| &p.storage))
+    };
     Ok(StatusSample {
         system: if mac { "macOS" } else { "Linux" }.into(),
         system_release: reading.release,
@@ -267,6 +294,7 @@ pub(crate) fn parse_status(
             uptime,
             counters,
             storage: key,
+            storage_version,
         }),
     })
 }

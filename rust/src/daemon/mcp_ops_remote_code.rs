@@ -59,7 +59,7 @@ impl CachedDoc {
                 None => break,
             }
         }
-        let cost = (raw_text.len() + text.len()) * 2 + blocks.len() * 16 + 256;
+        let cost = text.len() + blocks.len() * std::mem::size_of::<usize>() + 256;
         Self {
             sha256,
             size_bytes,

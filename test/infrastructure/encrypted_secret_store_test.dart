@@ -461,4 +461,20 @@ void main() {
     );
     expect(nonWindowsAttempts, 1);
   });
+
+  test('缺失旧条目的负缓存跳过重复钥匙串读取，且外部替换保险库文件后失效', () async {
+    await store.put('existing', 'val');
+    keychain.reads.clear();
+
+    expect(await store.read('missing-ref'), isNull);
+    expect(await store.read('missing-ref'), isNull);
+    expect(keychain.reads, ['missing-ref']);
+
+    // Simulate an external replacement of the vault file with fresh ciphertext.
+    final other = reopen();
+    await other.put('other-key', 'other-val');
+    keychain.reads.clear();
+    expect(await store.read('missing-ref'), isNull);
+    expect(keychain.reads, ['missing-ref']);
+  });
 }

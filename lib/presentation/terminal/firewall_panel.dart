@@ -527,109 +527,87 @@ class _FirewallPanelState
     return Padding(
       key: ValueKey('firewall-rule-${rule.id}'),
       padding: const EdgeInsets.only(bottom: 6),
-      child: shadcn.Card(
-        theme: shadcn.CardTheme(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          filled: true,
-          fillColor: AppTheme.terminalBackground,
-          borderColor: AppTheme.terminalBorder,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: AppTheme.terminalBackground,
+          border: Border.all(color: AppTheme.terminalBorder),
           borderRadius: BorderRadius.circular(8),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                AppIcon(
-                  allow ? AppIcons.circleCheck : AppIcons.circleX,
-                  size: 13,
-                  color: actionColor,
-                ),
-                const SizedBox(width: 4),
-                Text(
-                  (allow ? '允许' : '拒绝').tr,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w500,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  AppIcon(
+                    allow ? AppIcons.circleCheck : AppIcons.circleX,
+                    size: 13,
                     color: actionColor,
                   ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  rule.protocol.label,
-                  style: panelSecondary.copyWith(color: protoColor),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    rule.port,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                if (rule.priority case final priority?) ...[
                   const SizedBox(width: 4),
-                  shadcn.Tooltip(
-                    tooltip: (context) => AppTheme.tooltip(
-                      context,
-                      child: Text(
-                        '优先级 @priority'.trParams({'priority': '$priority'}),
-                      ),
-                    ),
-                    child: _pill(
-                      text: 'P:$priority',
-                      color: AppTheme.terminalMutedForeground,
+                  Text(
+                    (allow ? '允许' : '拒绝').tr,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: actionColor,
                     ),
                   ),
-                ],
-                const SizedBox(width: 4),
-                SizedBox.square(
-                  dimension: 22,
-                  child: AppIconButton(
-                    key: ValueKey('firewall-rule-delete-${rule.id}'),
-                    semanticLabel: '删除规则'.tr,
-                    tooltip: '删除规则'.tr,
-                    density: shadcn.ButtonDensity.compact,
-                    icon: AppIcon(
-                      busy ? AppIcons.hourglass : AppIcons.trash2,
-                      size: 13,
-                      color: canMutate
-                          ? StatusColors.failed
-                          : AppTheme.terminalMutedForeground,
-                    ),
-                    onPressed: canMutate
-                        ? () => unawaited(_openDeleteDialog(controller, rule))
-                        : null,
+                  const SizedBox(width: 8),
+                  Text(
+                    rule.protocol.label,
+                    style: panelSecondary.copyWith(color: protoColor),
                   ),
-                ),
-              ],
-            ),
-            Padding(
-              padding: const EdgeInsets.only(top: 5),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: 36,
-                    child: Text('IP'.tr, style: panelSecondary),
-                  ),
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 8),
                   Expanded(
-                    child: shadcn.SelectableText(
-                      sourceDisplay,
-                      style: panelSecondary.copyWith(
-                        color: AppTheme.terminalForeground,
+                    child: Text(
+                      rule.port,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
                       ),
+                    ),
+                  ),
+                  if (rule.priority case final priority?) ...[
+                    const SizedBox(width: 4),
+                    shadcn.Tooltip(
+                      tooltip: (context) => AppTheme.tooltip(
+                        context,
+                        child: Text(
+                          '优先级 @priority'.trParams({'priority': '$priority'}),
+                        ),
+                      ),
+                      child: _pill(
+                        text: 'P:$priority',
+                        color: AppTheme.terminalMutedForeground,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 4),
+                  SizedBox.square(
+                    dimension: 22,
+                    child: AppIconButton(
+                      key: ValueKey('firewall-rule-delete-${rule.id}'),
+                      semanticLabel: '删除规则'.tr,
+                      tooltip: '删除规则'.tr,
+                      density: shadcn.ButtonDensity.compact,
+                      icon: AppIcon(
+                        busy ? AppIcons.hourglass : AppIcons.trash2,
+                        size: 13,
+                        color: canMutate
+                            ? StatusColors.failed
+                            : AppTheme.terminalMutedForeground,
+                      ),
+                      onPressed: canMutate
+                          ? () => unawaited(_openDeleteDialog(controller, rule))
+                          : null,
                     ),
                   ),
                 ],
               ),
-            ),
-            if (rule.usedProcesses.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 5),
                 child: Row(
@@ -637,46 +615,69 @@ class _FirewallPanelState
                   children: [
                     SizedBox(
                       width: 36,
-                      child: Text('已使用'.tr, style: panelSecondary),
-                    ),
-                    const SizedBox(width: 4),
-                    Expanded(child: _usedProcesses(rule.usedProcesses)),
-                  ],
-                ),
-              ),
-            if (rule.comment.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 5),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(
-                      width: 36,
-                      child: Text('描述'.tr, style: panelSecondary),
+                      child: Text('IP'.tr, style: panelSecondary),
                     ),
                     const SizedBox(width: 4),
                     Expanded(
-                      child: Text(
-                        rule.comment,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: panelSecondary,
+                      child: shadcn.SelectableText(
+                        sourceDisplay,
+                        style: panelSecondary.copyWith(
+                          color: AppTheme.terminalForeground,
+                        ),
                       ),
                     ),
                   ],
                 ),
               ),
-            if (rule.chain.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  rule.chain,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: panelSecondary.copyWith(fontSize: 10),
+              if (rule.usedProcesses.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 5),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(
+                        width: 36,
+                        child: Text('已使用'.tr, style: panelSecondary),
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(child: _usedProcesses(rule.usedProcesses)),
+                    ],
+                  ),
                 ),
-              ),
-          ],
+              if (rule.comment.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 5),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(
+                        width: 36,
+                        child: Text('描述'.tr, style: panelSecondary),
+                      ),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          rule.comment,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: panelSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              if (rule.chain.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    rule.chain,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: panelSecondary.copyWith(fontSize: 10),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );

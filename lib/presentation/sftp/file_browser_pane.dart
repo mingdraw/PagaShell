@@ -1101,19 +1101,26 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     ];
   }
 
+  final _toolbarTextWidths =
+      <(String, TextStyle, TextScaler, TextDirection), double>{};
+
   double _toolbarTextWidth(BuildContext context, String text, TextStyle style) {
+    final effectiveStyle = DefaultTextStyle.of(context).style.merge(style);
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    final key = (text, effectiveStyle, scaler, direction);
+    final cached = _toolbarTextWidths[key];
+    if (cached != null) return cached;
     final painter = TextPainter(
-      text: TextSpan(
-        text: text,
-        style: DefaultTextStyle.of(context).style.merge(style),
-      ),
-      textDirection: Directionality.of(context),
-      textScaler: MediaQuery.textScalerOf(context),
+      text: TextSpan(text: text, style: effectiveStyle),
+      textDirection: direction,
+      textScaler: scaler,
       maxLines: 1,
     )..layout();
     final width = painter.width.ceilToDouble();
     painter.dispose();
-    return width;
+    if (_toolbarTextWidths.length >= 64) _toolbarTextWidths.clear();
+    return _toolbarTextWidths[key] = width;
   }
 
   Widget _toolbarRow(BuildContext context) {

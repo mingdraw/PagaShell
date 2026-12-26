@@ -396,6 +396,7 @@ class _PlaybackViewState extends State<PlaybackView>
   final _watch = Stopwatch();
   Timer? _timer;
   double _time = 0;
+  final _timeNotifier = ValueNotifier<double>(0);
   double _base = 0;
   double _rendered = -1;
   double _speed = 1;
@@ -446,7 +447,8 @@ class _PlaybackViewState extends State<PlaybackView>
         0.0,
         _duration,
       );
-      if (_time >= _duration) _pause();
+      _timeNotifier.value = _time;
+      if (_time >= _duration) setState(_pause);
       unawaited(_render());
     });
     unawaited(_render());
@@ -471,7 +473,6 @@ class _PlaybackViewState extends State<PlaybackView>
         if (!mounted) return;
         _rendered = target;
         if (frame != null) _display.applyFrame(frame);
-        setState(() {});
       }
     } on Object {
       _pause();
@@ -484,6 +485,7 @@ class _PlaybackViewState extends State<PlaybackView>
   @override
   void dispose() {
     _pause();
+    _timeNotifier.dispose();
     _display.dispose();
     _metrics.dispose();
     super.dispose();
@@ -538,17 +540,27 @@ class _PlaybackViewState extends State<PlaybackView>
                         .tr,
                   ),
                 ),
-                Text('${_timestamp(_time)} / ${_timestamp(_duration)}'),
+                ValueListenableBuilder<double>(
+                  valueListenable: _timeNotifier,
+                  builder: (_, time, _) =>
+                      Text('${_timestamp(time)} / ${_timestamp(_duration)}'),
+                ),
                 Expanded(
-                  child: shadcn.Slider(
-                    value: shadcn.SliderValue.single(
-                      _duration > 0 ? _time / _duration : 0,
+                  child: ValueListenableBuilder<double>(
+                    valueListenable: _timeNotifier,
+                    builder: (_, time, _) => shadcn.Slider(
+                      value: shadcn.SliderValue.single(
+                        _duration > 0 ? time / _duration : 0,
+                      ),
+                      onChanged: (value) {
+                        final wasRunning = _watch.isRunning;
+                        _pause();
+                        _time = value.value * _duration;
+                        _timeNotifier.value = _time;
+                        if (wasRunning) setState(() {});
+                        unawaited(_render());
+                      },
                     ),
-                    onChanged: (value) {
-                      _pause();
-                      setState(() => _time = value.value * _duration);
-                      unawaited(_render());
-                    },
                   ),
                 ),
                 AppMenuButton<double>(

@@ -950,12 +950,29 @@ impl DynamicProxyManager {
         let Some(hub) = self.hub.upgrade() else {
             return;
         };
+        self.on_snapshot_updated_inner(&hub, true).await;
+    }
+
+    pub(crate) async fn on_snapshot_updated_for_snapshot(&self, hub: &DaemonHub) {
+        self.on_snapshot_updated_inner(hub, false).await;
+    }
+
+    async fn on_snapshot_updated_inner(&self, hub: &DaemonHub, refresh_tray: bool) {
+        let page_ids: Vec<String> = {
+            let inner = self.inner.lock().await;
+            if inner.phase == GlobalProxyPhase::Running && inner.proxy_id.is_some() {
+                inner.page_gateways.keys().cloned().collect()
+            } else {
+                Vec::new()
+            }
+        };
         let (snapshot_cfg, snapshot_gateways) = {
             let state = hub.state.read().await;
-            (
-                state.settings.dynamic_proxy_config.clone(),
-                state.gateways.clone(),
-            )
+            let needed = page_ids
+                .iter()
+                .filter_map(|id| state.gateways.get(id).cloned().map(|gw| (id.clone(), gw)))
+                .collect::<HashMap<_, _>>();
+            (state.settings.dynamic_proxy_config.clone(), needed)
         };
         let mut reconfigured_needed = false;
         {
@@ -1001,9 +1018,31 @@ impl DynamicProxyManager {
             if let Err(err) = self.reconfigure_running_locked(false).await {
                 self.inner.lock().await.error = Some(err.message);
             }
-            self.emit_state(false).await;
-        } else {
+            if refresh_tray {
+                self.emit_state(false).await;
+            } else {
+                let (snap, tray_input) = {
+                    let guard = self.inner.lock().await;
+                    (
+                        self.build_snapshot_from(&guard, false),
+                        ProxyTrayInput::from_inner(&guard),
+                    )
+                };
+                {
+                    let mut state = hub.state.write().await;
+                    Self::write_tray_summary(
+                        &mut state,
+                        &tray_input,
+                        &*self.system_proxy,
+                        &*self.proxy_tun,
+                    );
+                }
+                hub.send_event_to_ui("proxy.state", snap).await;
+            }
+        } else if refresh_tray {
             self.sync_tray_only().await;
+        } else {
+            self.update_tray_summary(hub).await;
         }
     }
 
@@ -3508,6 +3547,8 @@ impl DynamicProxyManager {
             let mut last_sent = 0u64;
             let mut last_recv = 0u64;
             let mut last_at: Option<Instant> = None;
+            type TrafficFingerprint = (u64, u64, u64, u64, Vec<(String, u64, u64)>);
+            let mut last_emitted: Option<TrafficFingerprint> = None;
 
             loop {
                 tick.tick().await;
@@ -3517,8 +3558,11 @@ impl DynamicProxyManager {
                 let Some(hub) = hub_weak.upgrade() else {
                     break;
                 };
-                let ui_attached = hub.state.read().await.ui_attached;
-                if !ui_attached {
+                let visible = {
+                    let state = hub.state.read().await;
+                    state.ui_attached && state.ui_visible
+                };
+                if !visible {
                     last_at = None;
                     continue;
                 }
@@ -3556,6 +3600,22 @@ impl DynamicProxyManager {
                 last_sent = snapshot.sent;
                 last_recv = snapshot.received;
                 last_at = Some(now);
+                let gw_totals: Vec<(String, u64, u64)> = snapshot
+                    .gateways
+                    .iter()
+                    .map(|gw| (gw.gateway_id.clone(), gw.sent, gw.received))
+                    .collect();
+                let fingerprint = (
+                    snapshot.sent,
+                    snapshot.received,
+                    send_bps,
+                    recv_bps,
+                    gw_totals,
+                );
+                let unchanged = last_emitted.as_ref() == Some(&fingerprint);
+                if !unchanged {
+                    last_emitted = Some(fingerprint);
+                }
 
                 let payload = {
                     let mut inner = mgr.inner.lock().await;
@@ -3572,6 +3632,9 @@ impl DynamicProxyManager {
                             rt.sent_bytes = gw.sent;
                             rt.received_bytes = gw.received;
                         }
+                    }
+                    if unchanged {
+                        continue;
                     }
                     json!({
                         "totalSentBytes": snapshot.sent,

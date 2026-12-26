@@ -1,5 +1,6 @@
 //! Single-owner terminal emulator. Only changed rows cross the Flutter bridge.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod frame;
@@ -17,7 +18,7 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::{Colors, COUNT};
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb, Timeout};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
 
 const MAX_COLUMNS: usize = 4096;
 const MAX_ROWS: usize = 1024;
@@ -39,11 +40,15 @@ impl Dimensions for Size {
 }
 
 #[derive(Clone, Default)]
-struct Events(Arc<Mutex<Vec<Event>>>);
+struct Events {
+    queue: Arc<Mutex<Vec<Event>>>,
+    pending: Arc<AtomicBool>,
+}
 
 impl EventListener for Events {
     fn send_event(&self, event: Event) {
-        self.0.lock().unwrap().push(event);
+        self.queue.lock().unwrap().push(event);
+        self.pending.store(true, Ordering::Release);
     }
 }
 
@@ -194,10 +199,18 @@ impl TerminalCore {
         })
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+    pub fn record_output(&self, bytes: &[u8]) {
         if let Some(recorder) = &self.recorder {
             recorder.output(bytes);
         }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.record_output(bytes);
+        self.feed_parsed(bytes)
+    }
+
+    pub fn feed_parsed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut handler = TrackingHandler::new(&mut self.term, &mut self.identities);
         self.parser.advance(&mut handler, bytes);
         self.pending = true;
@@ -219,8 +232,12 @@ impl TerminalCore {
             * self.cell_bytes_per_row()
     }
 
+    pub fn sync_deadline(&self) -> Option<std::time::Instant> {
+        self.parser.sync_timeout().sync_timeout()
+    }
+
     pub fn synchronizing(&self) -> bool {
-        self.parser.sync_timeout().pending_timeout()
+        self.sync_deadline().is_some()
     }
 
     #[cfg(test)]
@@ -235,7 +252,10 @@ impl TerminalCore {
 
     /// Timed-out synchronized updates must complete even if the peer goes quiet.
     pub fn expire_sync(&mut self) -> Vec<u8> {
-        if self.parser.sync_bytes_count() != 0 && !self.parser.sync_timeout().pending_timeout() {
+        if self
+            .sync_deadline()
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
             let mut handler = TrackingHandler::new(&mut self.term, &mut self.identities);
             self.parser.stop_sync(&mut handler);
             self.pending = true;
@@ -251,7 +271,10 @@ impl TerminalCore {
     }
 
     fn drain_events(&mut self) -> Vec<u8> {
-        let events = std::mem::take(&mut *self.events.0.lock().unwrap());
+        if !self.events.pending.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        let events = std::mem::take(&mut *self.events.queue.lock().unwrap());
         let mut replies = Vec::new();
         for event in events {
             match event {
@@ -283,7 +306,7 @@ impl TerminalCore {
     }
 
     pub fn frame(&mut self) -> Option<TerminalFrame> {
-        if !self.pending || self.parser.sync_timeout().pending_timeout() {
+        if !self.pending || self.synchronizing() {
             return None;
         }
         let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
@@ -705,5 +728,24 @@ mod tests {
         core.feed(b"\x1bc");
         core.frame();
         assert!(core.row_order(false).iter().all(|id| !old_ids.contains(id)));
+    }
+
+    #[test]
+    fn synchronized_update_reports_synchronizing_and_flushes_on_expire() {
+        let mut core = TerminalCore::new(16, 3, 10);
+        core.frame();
+        assert!(!core.synchronizing());
+        core.feed(b"\x1b[?2026hhello");
+        assert!(core.synchronizing());
+        assert!(core.frame().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        let _ = core.expire_sync();
+        assert!(!core.synchronizing());
+        assert!(core
+            .frame()
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| text(line) == "hello"));
     }
 }

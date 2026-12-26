@@ -45,30 +45,33 @@ abstract final class AppNotice {
       onClosed: () {
         if (identical(notices[key], handle)) notices.remove(key);
       },
-      builder: (context, overlay) => ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 400),
-        child: shadcn.SurfaceCard(
-          surfaceOpacity: AppTheme.overlayOpacity(context),
-          borderColor: accent.withValues(alpha: 0.45),
-          child: shadcn.Row(
-            mainAxisSize: shadcn.MainAxisSize.min,
-            children: [
-              AppIcon(icon, size: 16, color: accent),
-              const shadcn.SizedBox(width: 10),
-              shadcn.Flexible(child: shadcn.Text(message)),
-              const shadcn.SizedBox(width: 8),
-              SizedBox.square(
-                dimension: 20,
-                child: AppIconButton.text(
-                  key: const ValueKey('app-notice-close'),
-                  semanticLabel: '关闭提示'.tr,
-                  tooltip: '关闭'.tr,
-                  density: shadcn.ButtonDensity.compact,
-                  onPressed: overlay.close,
-                  icon: const AppIcon(AppIcons.x, size: 12),
+      builder: (context, overlay) => RepaintBoundary(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: shadcn.SurfaceCard(
+            surfaceBlur: 0,
+            surfaceOpacity: AppTheme.overlayOpacity(context),
+            borderColor: accent.withValues(alpha: 0.45),
+            child: shadcn.Row(
+              mainAxisSize: shadcn.MainAxisSize.min,
+              children: [
+                AppIcon(icon, size: 16, color: accent),
+                const shadcn.SizedBox(width: 10),
+                shadcn.Flexible(child: shadcn.Text(message)),
+                const shadcn.SizedBox(width: 8),
+                SizedBox.square(
+                  dimension: 20,
+                  child: AppIconButton.text(
+                    key: const ValueKey('app-notice-close'),
+                    semanticLabel: '关闭提示'.tr,
+                    tooltip: '关闭'.tr,
+                    density: shadcn.ButtonDensity.compact,
+                    onPressed: overlay.close,
+                    icon: const AppIcon(AppIcons.x, size: 12),
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

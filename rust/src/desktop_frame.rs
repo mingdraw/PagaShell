@@ -42,16 +42,33 @@ impl OpaquePixels {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotMode {
+    FlutterAtlas,
+    NativePacked,
+    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
+    NativeBorrow,
+}
+
+pub(crate) trait FrameDestination: Send {
+    fn capacity(&self) -> usize;
+    fn publish_with(&mut self, len: usize, sequence: u32, write: &mut dyn FnMut(&mut [u8]))
+        -> bool;
+}
+
 pub(crate) struct FrameDelivery {
     pub frame: DesktopFrame,
     pub gpu: Option<Box<dyn GpuPresentedFrame>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub source: Option<crate::desktop_texture::Source>,
+    pub published: bool,
+    pub need_space: Option<usize>,
 }
 
 pub(crate) struct FrameRequest {
     pub after: u32,
-    pub native: bool,
+    pub mode: SnapshotMode,
+    pub destination: Option<Box<dyn FrameDestination>>,
     pub reply: oneshot::Sender<FrameDelivery>,
 }
 
@@ -197,14 +214,35 @@ impl FrameEncoder {
         self.cursor_dirty = self.cursor.is_some();
     }
 
+    #[cfg(test)]
     pub fn snapshot(&mut self, image: &DecodedImage, after: u32) -> DesktopFrame {
         self.snapshot_image(image, after, false)
     }
 
+    #[cfg(test)]
     pub fn snapshot_native(&mut self, image: &DecodedImage, after: u32) -> DesktopFrame {
         self.snapshot_image(image, after, true)
     }
 
+    pub fn snapshot_into(
+        &mut self,
+        image: &DecodedImage,
+        after: u32,
+        native: bool,
+        destination: Option<&mut Box<dyn FrameDestination>>,
+    ) -> Result<(DesktopFrame, bool), usize> {
+        self.snapshot_pixels_into(
+            image.width(),
+            image.height(),
+            image.data(),
+            after,
+            image.is_opaque_rgba().then_some(OpaquePixels::Rgba),
+            native,
+            destination,
+        )
+    }
+
+    #[cfg(test)]
     fn snapshot_image(&mut self, image: &DecodedImage, after: u32, native: bool) -> DesktopFrame {
         self.snapshot_pixels(
             image.width(),
@@ -233,6 +271,7 @@ impl FrameEncoder {
         resized
     }
 
+    #[cfg(test)]
     pub fn snapshot_opaque(
         &mut self,
         width: u16,
@@ -244,18 +283,45 @@ impl FrameEncoder {
         self.snapshot_pixels(width, height, pixels, after, Some(layout), false)
     }
 
-    #[cfg(windows)]
-    pub fn snapshot_native_opaque(
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn snapshot_native_opaque_into(
         &mut self,
         width: u16,
         height: u16,
         pixels: &[u8],
         after: u32,
         layout: OpaquePixels,
-    ) -> (DesktopFrame, OpaquePixels) {
-        (
-            self.snapshot_pixels(width, height, pixels, after, Some(layout), true),
-            layout,
+        destination: Option<&mut Box<dyn FrameDestination>>,
+    ) -> Result<(DesktopFrame, OpaquePixels, bool), usize> {
+        let (frame, published) = self.snapshot_pixels_into(
+            width,
+            height,
+            pixels,
+            after,
+            Some(layout),
+            true,
+            destination,
+        )?;
+        Ok((frame, layout, published))
+    }
+
+    pub fn snapshot_opaque_into(
+        &mut self,
+        width: u16,
+        height: u16,
+        pixels: &[u8],
+        after: u32,
+        layout: OpaquePixels,
+        destination: Option<&mut Box<dyn FrameDestination>>,
+    ) -> Result<(DesktopFrame, bool), usize> {
+        self.snapshot_pixels_into(
+            width,
+            height,
+            pixels,
+            after,
+            Some(layout),
+            false,
+            destination,
         )
     }
 
@@ -467,6 +533,7 @@ impl FrameEncoder {
         Some((width, height))
     }
 
+    #[cfg(test)]
     fn snapshot_pixels(
         &mut self,
         width: u16,
@@ -476,6 +543,169 @@ impl FrameEncoder {
         layout: Option<OpaquePixels>,
         native: bool,
     ) -> DesktopFrame {
+        self.snapshot_pixels_into(width, height, pixels, after, layout, native, None)
+            .expect("owned pixel allocation never exceeds capacity")
+            .0
+    }
+
+    fn atlas_columns(count: usize) -> usize {
+        (1..=count.min(32))
+            .filter(|&columns| {
+                let rows = count.div_ceil(columns);
+                rows <= columns * 4
+                    && columns <= rows * 4
+                    && rows <= usize::from(u16::MAX / ATLAS_CELL_SIZE)
+            })
+            .min_by_key(|&columns| {
+                let rows = count.div_ceil(columns);
+                (
+                    columns * rows,
+                    columns.abs_diff(rows),
+                    std::cmp::Reverse(columns),
+                )
+            })
+            .unwrap_or(1)
+    }
+
+    // Check required byte size before mutating dirty flags or sequence so a
+    // NeedFrameSpace retry never loses dirty regions.
+    fn estimate_dimensions(&self, width: u16, height: u16, after: u32, native: bool) -> (u16, u16) {
+        let need_base = self.width != width || self.height != height || after != self.sequence;
+        let has_pixels = need_base || !self.dirty_span.is_empty() || self.dirty.is_empty();
+        if !has_pixels {
+            return (0, 0);
+        }
+        if need_base {
+            return (width, height);
+        }
+        if let Some(area) = self.region_area() {
+            if let Some(source_regions) = self.regions.as_ref() {
+                let mut regions: Vec<DesktopTile> = source_regions
+                    .iter()
+                    .map(|t| DesktopTile {
+                        x: t.x,
+                        y: t.y,
+                        width: t.width,
+                        height: t.height,
+                        source_x: t.source_x,
+                        source_y: t.source_y,
+                    })
+                    .collect();
+                let gutter = u16::from(!native);
+                let mut pack_w = regions.iter().map(|t| t.width).max().unwrap_or(0);
+                let desktop = usize::from(self.width) * usize::from(self.height);
+                let mut limit = desktop;
+                let mut ok = true;
+                if !native {
+                    let cells = self.dirty[self.dirty_span.clone()]
+                        .iter()
+                        .filter(|&&v| v)
+                        .count();
+                    limit = desktop.min(cells * usize::from(ATLAS_CELL_SIZE).pow(2));
+                    if regions.len() > 1 {
+                        limit /= 2;
+                    }
+                    if area >= limit {
+                        ok = false;
+                    } else {
+                        let mut padded = 0usize;
+                        pack_w = 0;
+                        for tile in &mut regions {
+                            let right = (tile.x + tile.width).saturating_add(1).min(self.width);
+                            let bottom = (tile.y + tile.height).saturating_add(1).min(self.height);
+                            tile.x = tile.x.saturating_sub(1);
+                            tile.y = tile.y.saturating_sub(1);
+                            tile.width = right - tile.x;
+                            tile.height = bottom - tile.y;
+                            match tile.width.checked_add(2) {
+                                Some(w) => pack_w = pack_w.max(w),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            padded +=
+                                (usize::from(tile.width) + 2) * (usize::from(tile.height) + 2);
+                        }
+                        if padded >= limit {
+                            ok = false;
+                        } else if regions.len() > 1 {
+                            pack_w = pack_w.max(padded.isqrt() as u16);
+                        }
+                    }
+                }
+                if ok {
+                    let (mut x, mut y, mut pack_h) = (0u16, 0u16, 0u16);
+                    for tile in &regions {
+                        let columns = tile.width + gutter * 2;
+                        if columns > pack_w - x {
+                            x = 0;
+                            y = pack_h;
+                        }
+                        let Some(next_h) = y
+                            .checked_add(tile.height)
+                            .and_then(|v| v.checked_add(gutter * 2))
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        x += columns;
+                        pack_h = pack_h.max(next_h);
+                    }
+                    if ok {
+                        let size = usize::from(pack_w) * usize::from(pack_h);
+                        if size < limit && (native || pack_w.max(pack_h) <= 4096) {
+                            let allow_native = if native && size > area * 2 {
+                                let count = self.dirty[self.dirty_span.clone()]
+                                    .iter()
+                                    .filter(|&&v| v)
+                                    .count();
+                                size * 2 <= count * usize::from(TILE_SIZE).pow(2)
+                            } else {
+                                true
+                            };
+                            if allow_native {
+                                return (pack_w, pack_h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.dirty_span.len() < self.dirty.len() || self.dirty.contains(&false) {
+            let count = self.dirty[self.dirty_span.clone()]
+                .iter()
+                .filter(|&&v| v)
+                .count();
+            if count > 0 {
+                let columns = Self::atlas_columns(count);
+                return (
+                    columns as u16 * ATLAS_CELL_SIZE,
+                    count.div_ceil(columns) as u16 * ATLAS_CELL_SIZE,
+                );
+            }
+        }
+        (width, height)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot_pixels_into(
+        &mut self,
+        width: u16,
+        height: u16,
+        pixels: &[u8],
+        after: u32,
+        layout: Option<OpaquePixels>,
+        native: bool,
+        destination: Option<&mut Box<dyn FrameDestination>>,
+    ) -> Result<(DesktopFrame, bool), usize> {
+        if let Some(dst) = destination.as_deref() {
+            let (est_w, est_h) = self.estimate_dimensions(width, height, after, native);
+            let required = usize::from(est_w) * usize::from(est_h) * 4;
+            if required > dst.capacity() {
+                return Err(required);
+            }
+        }
         let raw_copy = matches!(layout, Some(OpaquePixels::Rgba)) || (native && layout.is_some());
         let packed = self.pack_regions(native);
         let mode = if packed.is_some() {
@@ -485,12 +715,31 @@ impl FrameEncoder {
         };
         let mut frame = self.take_frame(width, height, after, mode);
         if frame.bitmap_width == 0 || frame.bitmap_height == 0 {
-            return frame;
+            return Ok((frame, false));
         }
         let convert = |pixel| layout.map_or_else(|| opaque(pixel), |layout| layout.rgba(pixel));
         let count = frame.tiles.len();
         if count == 0 {
-            // A contiguous desktop needs neither tile metadata nor an atlas.
+            let required = usize::from(frame.bitmap_width) * usize::from(frame.bitmap_height) * 4;
+            let write_full = |out: &mut [u8]| {
+                if raw_copy {
+                    out[..pixels.len()].copy_from_slice(pixels);
+                } else {
+                    for (to, &from) in out[..required]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(pixels.as_chunks::<4>().0)
+                    {
+                        *to = convert(from);
+                    }
+                }
+            };
+            if let Some(dst) = destination {
+                if dst.publish_with(required, frame.sequence, &mut |out| write_full(out)) {
+                    return Ok((frame, true));
+                }
+            }
             frame.rgba = if raw_copy {
                 pixels.to_vec()
             } else {
@@ -503,7 +752,7 @@ impl FrameEncoder {
                     .collect::<Vec<_>>()
                     .into_flattened()
             };
-            return frame;
+            return Ok((frame, false));
         }
 
         if let Some((w, h)) = packed.filter(|_| native) {
@@ -511,32 +760,42 @@ impl FrameEncoder {
             frame.bitmap_height = h;
             let stride = usize::from(w) * 4;
             let src_stride = usize::from(width) * 4;
-            let mut out = vec![0; stride * usize::from(h)];
-            for tile in &frame.tiles {
-                let bytes = usize::from(tile.width) * 4;
-                let mut offset = usize::from(tile.y) * src_stride + usize::from(tile.x) * 4;
-                let mut dest = usize::from(tile.source_y) * stride + usize::from(tile.source_x) * 4;
-                for _ in 0..tile.height {
-                    let src = &pixels[offset..offset + bytes];
-                    let dst = &mut out[dest..dest + bytes];
-                    if raw_copy {
-                        dst.copy_from_slice(src);
-                    } else {
-                        for (to, &from) in dst
-                            .as_chunks_mut::<4>()
-                            .0
-                            .iter_mut()
-                            .zip(src.as_chunks::<4>().0)
-                        {
-                            *to = opaque(from);
+            let required = stride * usize::from(h);
+            let write_native = |out: &mut [u8]| {
+                for tile in &frame.tiles {
+                    let bytes = usize::from(tile.width) * 4;
+                    let mut offset = usize::from(tile.y) * src_stride + usize::from(tile.x) * 4;
+                    let mut dest =
+                        usize::from(tile.source_y) * stride + usize::from(tile.source_x) * 4;
+                    for _ in 0..tile.height {
+                        let src = &pixels[offset..offset + bytes];
+                        let dst = &mut out[dest..dest + bytes];
+                        if raw_copy {
+                            dst.copy_from_slice(src);
+                        } else {
+                            for (to, &from) in dst
+                                .as_chunks_mut::<4>()
+                                .0
+                                .iter_mut()
+                                .zip(src.as_chunks::<4>().0)
+                            {
+                                *to = opaque(from);
+                            }
                         }
+                        dest += stride;
+                        offset += src_stride;
                     }
-                    dest += stride;
-                    offset += src_stride;
+                }
+            };
+            if let Some(dst) = destination {
+                if dst.publish_with(required, frame.sequence, &mut |out| write_native(out)) {
+                    return Ok((frame, true));
                 }
             }
+            let mut out = vec![0; required];
+            write_native(&mut out);
             frame.rgba = out;
-            return frame;
+            return Ok((frame, false));
         }
 
         if let Some((w, h)) = packed {
@@ -544,22 +803,7 @@ impl FrameEncoder {
             frame.bitmap_height = h;
         } else {
             // Choose a compact grid with bounded aspect ratio for dense damage.
-            let columns = (1..=count.min(32))
-                .filter(|&columns| {
-                    let rows = count.div_ceil(columns);
-                    rows <= columns * 4
-                        && columns <= rows * 4
-                        && rows <= usize::from(u16::MAX / ATLAS_CELL_SIZE)
-                })
-                .min_by_key(|&columns| {
-                    let rows = count.div_ceil(columns);
-                    (
-                        columns * rows,
-                        columns.abs_diff(rows),
-                        std::cmp::Reverse(columns),
-                    )
-                })
-                .unwrap_or(1);
+            let columns = Self::atlas_columns(count);
             frame.bitmap_width = columns as u16 * ATLAS_CELL_SIZE;
             frame.bitmap_height = count.div_ceil(columns) as u16 * ATLAS_CELL_SIZE;
             for (slot, tile) in frame.tiles.iter_mut().enumerate() {
@@ -569,38 +813,46 @@ impl FrameEncoder {
         }
         let input_stride = usize::from(self.width) * 4;
         let output_stride = usize::from(frame.bitmap_width) * 4;
-        frame.rgba = vec![0; output_stride * usize::from(frame.bitmap_height)];
-        for tile in &frame.tiles {
-            let col = usize::from(tile.x);
-            let cols = usize::from(tile.width);
-            for row in 0..tile.height + 2 {
-                let image_row = (u32::from(tile.y) + u32::from(row))
-                    .saturating_sub(1)
-                    .min(u32::from(self.height) - 1) as u16;
-                let input = usize::from(image_row) * input_stride;
-                let output = usize::from(tile.source_y + row - 1) * output_stride
-                    + usize::from(tile.source_x - 1) * 4;
-                let source = pixels[input..input + input_stride].as_chunks::<4>().0;
-                let target = frame.rgba[output..output + (cols + 2) * 4]
-                    .as_chunks_mut::<4>()
-                    .0;
-                let left = source[col.saturating_sub(1)];
-                let right = source[(col + cols).min(source.len() - 1)];
-                let row = &source[col..col + cols];
-                if raw_copy {
-                    target[0] = left;
-                    target[cols + 1] = right;
-                    target[1..cols + 1].copy_from_slice(row);
-                } else {
-                    target[0] = convert(left);
-                    target[cols + 1] = convert(right);
-                    for (to, &from) in target[1..cols + 1].iter_mut().zip(row) {
-                        *to = convert(from);
+        let required = output_stride * usize::from(frame.bitmap_height);
+        let write_atlas = |out: &mut [u8]| {
+            for tile in &frame.tiles {
+                let col = usize::from(tile.x);
+                let cols = usize::from(tile.width);
+                for row in 0..tile.height + 2 {
+                    let image_row = (u32::from(tile.y) + u32::from(row))
+                        .saturating_sub(1)
+                        .min(u32::from(self.height) - 1) as u16;
+                    let input = usize::from(image_row) * input_stride;
+                    let output = usize::from(tile.source_y + row - 1) * output_stride
+                        + usize::from(tile.source_x - 1) * 4;
+                    let source = pixels[input..input + input_stride].as_chunks::<4>().0;
+                    let target = out[output..output + (cols + 2) * 4].as_chunks_mut::<4>().0;
+                    let left = source[col.saturating_sub(1)];
+                    let right = source[(col + cols).min(source.len() - 1)];
+                    let row = &source[col..col + cols];
+                    if raw_copy {
+                        target[0] = left;
+                        target[cols + 1] = right;
+                        target[1..cols + 1].copy_from_slice(row);
+                    } else {
+                        target[0] = convert(left);
+                        target[cols + 1] = convert(right);
+                        for (to, &from) in target[1..cols + 1].iter_mut().zip(row) {
+                            *to = convert(from);
+                        }
                     }
                 }
             }
+        };
+        if let Some(dst) = destination {
+            if dst.publish_with(required, frame.sequence, &mut |out| write_atlas(out)) {
+                return Ok((frame, true));
+            }
         }
-        frame
+        let mut out = vec![0; required];
+        write_atlas(&mut out);
+        frame.rgba = out;
+        Ok((frame, false))
     }
 }
 

@@ -1,9 +1,38 @@
 //! Synchronized non-UI domain snapshot and runtime summary owned by the daemon.
-use std::{collections::HashMap, fmt};
+use std::{
+    borrow::{Borrow, Cow},
+    collections::HashMap,
+    fmt,
+    hash::{Hash, Hasher},
+};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
+
+fn intern_known_str(raw: String) -> Cow<'static, str> {
+    match raw.as_str() {
+        "ssh" => Cow::Borrowed("ssh"),
+        "page" => Cow::Borrowed("page"),
+        "rdp" => Cow::Borrowed("rdp"),
+        "vnc" => Cow::Borrowed("vnc"),
+        _ => Cow::Owned(raw),
+    }
+}
+
+fn deserialize_known_str<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Cow<'static, str>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(intern_known_str(raw))
+}
+
+fn default_ssh_cow() -> Cow<'static, str> {
+    Cow::Borrowed("ssh")
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -17,8 +46,11 @@ pub(crate) struct SyncedHost {
     pub is_gateway: bool,
     #[serde(default)]
     pub gateway_id: Option<String>,
-    #[serde(default = "default_ssh")]
-    pub gateway_type: String,
+    #[serde(
+        default = "default_ssh_cow",
+        deserialize_with = "deserialize_known_str"
+    )]
+    pub gateway_type: Cow<'static, str>,
     #[serde(default)]
     pub identity_id: Option<String>,
     #[serde(default)]
@@ -31,13 +63,16 @@ pub(crate) struct SyncedHost {
     pub page_server_fingerprint: String,
     #[serde(default)]
     pub secret_ref: Option<String>,
-    #[serde(default = "default_ssh")]
-    pub service_type: String,
+    #[serde(
+        default = "default_ssh_cow",
+        deserialize_with = "deserialize_known_str"
+    )]
+    pub service_type: Cow<'static, str>,
     #[serde(default)]
     pub mosh_enabled: bool,
     #[serde(default)]
     pub x11_enabled: bool,
-    #[serde(default = "default_proxy_config")]
+    #[serde(default)]
     pub proxy_config_json: String,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -84,8 +119,11 @@ pub(crate) struct SyncedIdentity {
     pub username: String,
     #[serde(default)]
     pub auth_type: i32,
-    #[serde(default = "default_ssh")]
-    pub service_type: String,
+    #[serde(
+        default = "default_ssh_cow",
+        deserialize_with = "deserialize_known_str"
+    )]
+    pub service_type: Cow<'static, str>,
     #[serde(default)]
     pub agent_fingerprint: Option<String>,
     #[serde(default)]
@@ -97,8 +135,11 @@ pub(crate) struct SyncedIdentity {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SyncedKnownHost {
-    #[serde(default = "default_ssh")]
-    pub protocol: String,
+    #[serde(
+        default = "default_ssh_cow",
+        deserialize_with = "deserialize_known_str"
+    )]
+    pub protocol: Cow<'static, str>,
     pub hostname: String,
     pub port: u16,
     pub key_type: String,
@@ -441,22 +482,102 @@ impl fmt::Debug for SecretVault {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct EndpointKey {
+    protocol: Cow<'static, str>,
+    port: u16,
+    hostname: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct EndpointKeyRef<'a> {
+    protocol: &'a str,
+    port: u16,
+    hostname: &'a str,
+}
+
+trait EndpointLookupKey {
+    fn as_lookup_key(&self) -> EndpointKeyRef<'_>;
+}
+
+impl EndpointLookupKey for EndpointKey {
+    fn as_lookup_key(&self) -> EndpointKeyRef<'_> {
+        EndpointKeyRef {
+            protocol: self.protocol.as_ref(),
+            port: self.port,
+            hostname: self.hostname.as_str(),
+        }
+    }
+}
+
+impl EndpointLookupKey for EndpointKeyRef<'_> {
+    fn as_lookup_key(&self) -> EndpointKeyRef<'_> {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn EndpointLookupKey + 'a> for EndpointKey {
+    fn borrow(&self) -> &(dyn EndpointLookupKey + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn EndpointLookupKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_lookup_key() == other.as_lookup_key()
+    }
+}
+
+impl Eq for dyn EndpointLookupKey + '_ {}
+
+impl Hash for dyn EndpointLookupKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_lookup_key().hash(state);
+    }
+}
+
 // The first record wins if a legacy snapshot contains equivalent endpoints.
 // Keep the original records so conditional removal can expose the next one.
 #[derive(Debug, Default)]
 pub(crate) struct KnownHosts {
     records: Vec<SyncedKnownHost>,
-    first: HashMap<(String, u16, String), usize>,
+    first: HashMap<EndpointKey, usize>,
     revision: u64,
 }
 
 impl KnownHosts {
-    fn endpoint(protocol: &str, hostname: &str, port: u16) -> (String, u16, String) {
-        (
-            protocol.to_owned(),
+    fn endpoint(protocol: Cow<'static, str>, hostname: &str, port: u16) -> EndpointKey {
+        let trimmed = hostname.trim();
+        let normalized = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_owned()
+        };
+        EndpointKey {
+            protocol,
             port,
-            hostname.trim().to_ascii_lowercase(),
-        )
+            hostname: normalized,
+        }
+    }
+
+    fn lookup(&self, protocol: &str, hostname: &str, port: u16) -> Option<usize> {
+        let trimmed = hostname.trim();
+        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = trimmed.to_ascii_lowercase();
+            let key = EndpointKeyRef {
+                protocol,
+                port,
+                hostname: &lower,
+            };
+            self.first.get(&key as &dyn EndpointLookupKey).copied()
+        } else {
+            let key = EndpointKeyRef {
+                protocol,
+                port,
+                hostname: trimmed,
+            };
+            self.first.get(&key as &dyn EndpointLookupKey).copied()
+        }
     }
 
     fn reindex(&mut self) {
@@ -466,7 +587,7 @@ impl KnownHosts {
         for (index, record) in self.records.iter().enumerate() {
             self.first
                 .entry(Self::endpoint(
-                    &record.protocol,
+                    record.protocol.clone(),
                     &record.hostname,
                     record.port,
                 ))
@@ -516,21 +637,21 @@ impl DaemonState {
 
     pub(crate) fn apply_snapshot(&mut self, snapshot: DaemonSnapshot) {
         self.settings = snapshot.settings;
-        self.hosts = snapshot
-            .hosts
-            .into_iter()
-            .map(|h| (h.id.clone(), h))
-            .collect();
-        self.gateways = snapshot
-            .gateways
-            .into_iter()
-            .map(|g| (g.id.clone(), g))
-            .collect();
-        self.identities = snapshot
-            .identities
-            .into_iter()
-            .map(|i| (i.id.clone(), i))
-            .collect();
+        self.hosts.clear();
+        self.hosts.reserve(snapshot.hosts.len());
+        for h in snapshot.hosts {
+            self.hosts.insert(h.id.clone(), h);
+        }
+        self.gateways.clear();
+        self.gateways.reserve(snapshot.gateways.len());
+        for g in snapshot.gateways {
+            self.gateways.insert(g.id.clone(), g);
+        }
+        self.identities.clear();
+        self.identities.reserve(snapshot.identities.len());
+        for i in snapshot.identities {
+            self.identities.insert(i.id.clone(), i);
+        }
         self.known_hosts.records = snapshot.known_hosts;
         self.known_hosts.reindex();
         self.ui_sessions = snapshot.ui_sessions;
@@ -542,15 +663,12 @@ impl DaemonState {
         hostname: &str,
         port: u16,
     ) -> Option<&SyncedKnownHost> {
-        let index = self
-            .known_hosts
-            .first
-            .get(&KnownHosts::endpoint(protocol, hostname, port))?;
-        self.known_hosts.records.get(*index)
+        let index = self.known_hosts.lookup(protocol, hostname, port)?;
+        self.known_hosts.records.get(index)
     }
 
     pub(crate) fn record_known_host(&mut self, record: SyncedKnownHost) {
-        let key = KnownHosts::endpoint(&record.protocol, &record.hostname, record.port);
+        let key = KnownHosts::endpoint(record.protocol.clone(), &record.hostname, record.port);
         self.known_hosts.first.entry(key).or_insert_with(|| {
             self.known_hosts.revision = self.known_hosts.revision.wrapping_add(1);
             self.known_hosts.records.push(record);
@@ -582,14 +700,6 @@ impl DaemonState {
     }
 }
 
-fn default_ssh() -> String {
-    "ssh".into()
-}
-
-fn default_proxy_config() -> String {
-    "{}".into()
-}
-
 fn default_language() -> String {
     "zh_CN".into()
 }
@@ -600,7 +710,7 @@ mod tests {
 
     #[test]
     fn trust_index_keeps_first_match_and_never_crosses_protocol_or_port() {
-        let record = |protocol: &str, port, key: &str| SyncedKnownHost {
+        let record = |protocol: &'static str, port, key: &str| SyncedKnownHost {
             protocol: protocol.into(),
             hostname: " EDGE.test ".into(),
             port,
@@ -667,5 +777,64 @@ mod tests {
                 .fingerprint,
             "new"
         );
+    }
+
+    #[test]
+    fn known_hosts_lookup_and_snapshot_reuse_preserve_defaults() {
+        let host: SyncedHost = serde_json::from_str(
+            r#"{"id":"h1","name":"One","hostname":"example.test","port":22,"username":"ops"}"#,
+        )
+        .unwrap();
+        assert!(matches!(host.service_type, Cow::Borrowed("ssh")));
+        assert!(matches!(host.gateway_type, Cow::Borrowed("ssh")));
+        assert!(host.proxy_config_json.is_empty());
+
+        let mut state = DaemonState::default();
+        let initial_hosts: Vec<SyncedHost> = (0..16)
+            .map(|i| SyncedHost {
+                id: format!("h{i}"),
+                name: format!("Host {i}"),
+                hostname: format!("h{i}.example.test"),
+                port: 22,
+                username: "ops".into(),
+                ..Default::default()
+            })
+            .collect();
+        state.apply_snapshot(DaemonSnapshot {
+            hosts: initial_hosts,
+            known_hosts: vec![SyncedKnownHost {
+                protocol: Cow::Borrowed("ssh"),
+                hostname: "EDGE.Example.Test".into(),
+                port: 22,
+                key_type: "ssh-ed25519".into(),
+                fingerprint: "fp-1".into(),
+            }],
+            ..Default::default()
+        });
+        let capacity = state.hosts.capacity();
+        assert_eq!(
+            state
+                .find_known_host("ssh", "edge.example.test", 22)
+                .unwrap()
+                .fingerprint,
+            "fp-1"
+        );
+        assert_eq!(
+            state
+                .find_known_host("ssh", "  EDGE.EXAMPLE.TEST  ", 22)
+                .unwrap()
+                .fingerprint,
+            "fp-1"
+        );
+        state.apply_snapshot(DaemonSnapshot {
+            hosts: vec![host],
+            ..Default::default()
+        });
+        assert!(state.hosts.capacity() >= capacity);
+        assert_eq!(state.hosts.len(), 1);
+        assert!(state.hosts.contains_key("h1"));
+        assert!(state
+            .find_known_host("ssh", "edge.example.test", 22)
+            .is_none());
     }
 }

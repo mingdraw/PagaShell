@@ -64,18 +64,20 @@ async fn run() -> Result<()> {
 
 async fn relay(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    mut input: impl AsyncRead + Unpin,
+    input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
 ) -> Result<()> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, reader);
+    let mut input = tokio::io::BufReader::with_capacity(64 * 1024, input);
     let download = async {
-        tokio::io::copy(&mut reader, &mut output).await?;
+        tokio::io::copy_buf(&mut reader, &mut output).await?;
         output.flush().await
     };
     tokio::pin!(download);
     tokio::select! {
         result = &mut download => result?,
-        result = tokio::io::copy(&mut input, &mut writer) => {
+        result = tokio::io::copy_buf(&mut input, &mut writer) => {
             result?;
             writer.shutdown().await?;
             // Unix sockets can half-close. Named pipes cannot, so never wait

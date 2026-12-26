@@ -106,7 +106,11 @@ impl McpConnection {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<()> {
         write_frame(writer, &IpcMessage::McpReady).await?;
-        let mut input = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_LINE_BYTES));
+        let mut input = FramedRead::with_capacity(
+            reader,
+            LinesCodec::new_with_max_length(MAX_LINE_BYTES),
+            64 * 1024,
+        );
         let mut initialized = false;
         let (replies, mut results) = mpsc::channel::<(Value, Value)>(MAX_CALLS);
         let mut pending = HashMap::<Value, CancellationToken>::new();
@@ -117,7 +121,7 @@ impl McpConnection {
                 Some((id, result)) = results.recv() => {
                     if pending.remove(&id).is_some_and(|request| !request.is_cancelled()) {
                         if let Some(encoded) = result.get("result").and_then(|body| delegate.encoded_result(body)) {
-                            send(writer, EncodedReply {id: &id, jsonrpc: "2.0", result: &encoded}).await?;
+                            send_encoded(writer, &id, &encoded).await?;
                         } else {
                             send(writer, result).await?;
                         }
@@ -278,11 +282,46 @@ impl McpConnection {
     }
 }
 
-#[derive(Serialize)]
-struct EncodedReply<'a> {
-    id: &'a Value,
-    jsonrpc: &'static str,
-    result: &'a RawValue,
+async fn send_encoded(
+    writer: &mut (impl AsyncWrite + Unpin),
+    id: &Value,
+    encoded: &RawValue,
+) -> Result<()> {
+    let mut prefix = Vec::with_capacity(64);
+    prefix.extend_from_slice(br#"{"id":"#);
+    serde_json::to_writer(&mut prefix, id)?;
+    prefix.extend_from_slice(br#","jsonrpc":"2.0","result":"#);
+    let parts = [prefix.as_slice(), encoded.get().as_bytes(), b"}\n"];
+    let mut part_idx = 0usize;
+    let mut offset = 0usize;
+    while part_idx < parts.len() {
+        let mut slices = [std::io::IoSlice::new(&[]); 3];
+        let mut count = 0usize;
+        for (i, part) in parts.iter().enumerate().skip(part_idx) {
+            let bytes = if i == part_idx { &part[offset..] } else { part };
+            if !bytes.is_empty() {
+                slices[count] = std::io::IoSlice::new(bytes);
+                count += 1;
+            }
+        }
+        let mut written = writer.write_vectored(&slices[..count]).await?;
+        if written == 0 {
+            anyhow::bail!("unexpected eof while writing MCP response");
+        }
+        while written > 0 && part_idx < parts.len() {
+            let rem = parts[part_idx].len() - offset;
+            if written < rem {
+                offset += written;
+                written = 0;
+            } else {
+                written -= rem;
+                part_idx += 1;
+                offset = 0;
+            }
+        }
+    }
+    writer.flush().await?;
+    Ok(())
 }
 
 async fn send(writer: &mut (impl AsyncWrite + Unpin), message: impl Serialize) -> Result<()> {

@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io' show Platform;
 
 import 'package:drift/drift.dart';
 import 'package:drift_flutter/drift_flutter.dart';
@@ -135,20 +134,46 @@ class AppDatabase extends _$AppDatabase {
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
-    beforeOpen: (_) => batch((batch) {
-      // 旧库补齐字段后再建索引。索引只加速查询，旧版本仍可以读写同一份数据。
-      batch.customStatement(
-        'CREATE INDEX IF NOT EXISTS hosts_by_gateway '
-        'ON hosts(gateway_id, is_gateway) WHERE gateway_id IS NOT NULL',
-      );
-      batch.customStatement(
-        'CREATE INDEX IF NOT EXISTS host_names ON hosts(name, folder_id)',
-      );
-      batch.customStatement(
-        'CREATE INDEX IF NOT EXISTS identity_names ON identities(name, folder_id)',
-      );
-      createDirectoryEdits(batch);
-    }),
+    beforeOpen: (_) async {
+      final existing = await customSelect(
+        "SELECT count(*) AS cnt FROM sqlite_master WHERE type = 'index' "
+        'AND name IN (${_indexNames.map((_) => '?').join(',')})',
+        variables: [for (final name in _indexNames) Variable.withString(name)],
+      ).getSingle();
+      final missingIndexes = existing.read<int>('cnt') < _indexNames.length;
+      await batch((batch) {
+        if (missingIndexes) {
+          // 旧库补齐字段后再建索引。索引只加速查询，旧版本仍可以读写同一份数据。
+          batch.customStatement(
+            'CREATE INDEX IF NOT EXISTS hosts_by_gateway '
+            'ON hosts(gateway_id, is_gateway) WHERE gateway_id IS NOT NULL',
+          );
+          batch.customStatement(
+            'CREATE INDEX IF NOT EXISTS host_names ON hosts(name, folder_id)',
+          );
+          batch.customStatement(
+            'CREATE INDEX IF NOT EXISTS identity_names ON identities(name, folder_id)',
+          );
+          batch.customStatement(
+            'CREATE INDEX IF NOT EXISTS hosts_by_identity '
+            'ON hosts(identity_id) WHERE identity_id IS NOT NULL',
+          );
+          batch.customStatement(
+            'CREATE INDEX IF NOT EXISTS hosts_by_group_folder_order '
+            'ON hosts(is_gateway, folder_id, sort_order)',
+          );
+          batch.customStatement(
+            'CREATE INDEX IF NOT EXISTS identities_by_folder_order '
+            'ON identities(folder_id, sort_order)',
+          );
+          batch.customStatement(
+            'CREATE INDEX IF NOT EXISTS folders_by_group_parent_order '
+            'ON folders(is_gateway, parent_id, sort_order)',
+          );
+        }
+        createDirectoryEdits(batch);
+      });
+    },
     onUpgrade: (m, from, to) async {
       // 先补齐新列（均按实际 schema 幂等检查），后面的历史迁移会使用生成的整行查询。
       if (from < 24) {
@@ -381,11 +406,20 @@ class AppDatabase extends _$AppDatabase {
 
   static Future<String?> _skipTempDirectory() async => null;
 
+  static const _indexNames = <String>[
+    'hosts_by_gateway',
+    'host_names',
+    'identity_names',
+    'hosts_by_identity',
+    'hosts_by_group_folder_order',
+    'identities_by_folder_order',
+    'folders_by_group_parent_order',
+  ];
+
   static final _defaultNativeOptions = DriftNativeOptions(
     databaseDirectory: ApplicationDirectories.database,
-    // Windows 下 SQLite 默认使用内存临时存储和原生 Win32 GetTempPathW，
-    // 跳过写入 sqlite3_temp_directory 全局指针可避免跨 isolate/路径异常。
-    tempDirectoryPath: Platform.isWindows ? _skipTempDirectory : null,
+    // 跳过写入 sqlite3_temp_directory 全局指针，避免跨 isolate/路径异常。
+    tempDirectoryPath: _skipTempDirectory,
     setup: (db) {
       // 必须先设置 busy_timeout，再尝试切换 WAL，避免从旧版 DELETE 模式升级或
       // Windows 杀软/OneDrive/残留进程短暂占用时直接报 SQLITE_BUSY 导致整库打不开。
@@ -393,9 +427,10 @@ class AppDatabase extends _$AppDatabase {
       try {
         db
           ..execute('PRAGMA temp_store = MEMORY;')
-          ..execute('PRAGMA cache_size = -16000;');
+          ..execute('PRAGMA cache_size = -16000;')
+          ..execute('PRAGMA mmap_size = 67108864;');
       } on Object {
-        // 内存临时存储与缓存配置失败时不阻断数据库打开。
+        // 内存临时存储、缓存与 mmap 配置失败时不阻断数据库打开。
       }
       try {
         db
@@ -417,7 +452,7 @@ class AppDatabase extends _$AppDatabase {
         : DriftNativeOptions(
             databaseDirectory: directory ?? ApplicationDirectories.database,
             tempDirectoryPath: tempDirectory == null
-                ? (Platform.isWindows ? _skipTempDirectory : null)
+                ? _skipTempDirectory
                 : () async => tempDirectory,
             setup: _defaultNativeOptions.setup,
           ),

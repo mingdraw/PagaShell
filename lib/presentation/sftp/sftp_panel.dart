@@ -2374,60 +2374,22 @@ class _TransferRow extends StatelessWidget {
         final failureMessage = failureReason == null || failureReason.isEmpty
             ? '传输未完成，请检查连接后重试'.tr
             : failureReason;
-        final total = task.total.value;
-        String? runningDetail() {
-          if (status != TransferStatus.running) return null;
-          if (task.copy != null && task.recovery.value != null) {
-            final recovery = task.recovery.value!;
-            final label = '正在恢复中转（@attempt/@max）'.trParams({
-              'attempt': recovery.attempt.toString(),
-              'max': TransferController.maxRecoveryAttempts.toString(),
-            });
-            final reason = switch (recovery.cause) {
-              SftpCopyInterruption.source => '源端连接断开'.tr,
-              SftpCopyInterruption.destination => '目标端连接断开'.tr,
-              SftpCopyInterruption.both => '两端连接断开'.tr,
-              SftpCopyInterruption.channel => '文件通道中断'.tr,
-              SftpCopyInterruption.timeout => '等待响应超时'.tr,
-              SftpCopyInterruption.targetUnconfirmed => '目标端写入待确认'.tr,
-              SftpCopyInterruption.unknown => null,
-            };
-            return reason == null ? label : '$label · $reason';
-          }
-          if (task.verifyingResume.value) {
-            final check = task.verification.value;
-            final label = '正在校验断点'.tr;
-            if (check == null || check.total <= 0) return label;
-            final percent = check.transferred * 100 ~/ check.total;
-            return '$label $percent% · ${formatFileSize(check.transferred)} / ${formatFileSize(check.total)}';
-          }
-          final transferred = task.transferred.value;
-          final speed = task.bytesPerSecond.value;
-          final fraction = task.fraction;
-          final percent = fraction == null ? null : (fraction * 100).round();
-          final eta = formatTransferEta(total - transferred, speed);
-          final parts = [
-            if (percent != null)
-              '${formatFileSize(transferred)} / ${formatFileSize(total)} ($percent%)',
-            if (speed.isFinite && speed > 0) formatTransferRate(speed),
-            if (eta != null) '剩余 @eta'.trParams({'eta': eta}),
-          ];
-          return parts.isEmpty ? null : parts.join(' · ');
-        }
-
-        final label = Text(
-          switch (status) {
-            TransferStatus.queued => '等待传输'.tr,
-            TransferStatus.running ||
-            TransferStatus.failed ||
-            TransferStatus.cancelled when total <= 0 => '—',
-            _ => formatFileSize(total),
-          },
-          key: ValueKey('sftp-transfer-label-${task.id}'),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: labelStyle,
-        );
+        final label = Obx(() {
+          final total = task.total.value;
+          return Text(
+            switch (status) {
+              TransferStatus.queued => '等待传输'.tr,
+              TransferStatus.running ||
+              TransferStatus.failed ||
+              TransferStatus.cancelled when total <= 0 => '—',
+              _ => formatFileSize(total),
+            },
+            key: ValueKey('sftp-transfer-label-${task.id}'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: labelStyle,
+          );
+        });
         final content = Row(
           key: ValueKey('sftp-transfer-content-${task.id}'),
           crossAxisAlignment: CrossAxisAlignment.center,
@@ -2479,14 +2441,19 @@ class _TransferRow extends StatelessWidget {
                       ? color.withValues(alpha: 0.2)
                       : null,
                 ),
-                child: shadcn.LinearProgressIndicator(
-                  key: ValueKey('sftp-transfer-progress-${task.id}'),
-                  value: status == TransferStatus.running
-                      ? task.fraction
-                      : status == TransferStatus.done
-                      ? 1
-                      : (task.fraction ?? 0),
-                ),
+                child: status == TransferStatus.done
+                    ? shadcn.LinearProgressIndicator(
+                        key: ValueKey('sftp-transfer-progress-${task.id}'),
+                        value: 1,
+                      )
+                    : Obx(
+                        () => shadcn.LinearProgressIndicator(
+                          key: ValueKey('sftp-transfer-progress-${task.id}'),
+                          value: status == TransferStatus.running
+                              ? task.fraction
+                              : (task.fraction ?? 0),
+                        ),
+                      ),
               ),
             ),
             const SizedBox(width: 8),
@@ -2506,15 +2473,95 @@ class _TransferRow extends StatelessWidget {
         final source = copy?.sourceName ?? (task.toRight ? '本机'.tr : remote);
         final destination =
             copy?.destinationName ?? (task.toRight ? remote : '本机'.tr);
-        final path = showServices
-            ? '$source → $destination · ${task.currentPath.value}'
-            : task.currentPath.value;
-        final pathDetail = showServices
-            ? '$source  ${task.sourcePath}\n$destination  ${task.destinationPath}'
-            : path;
-        final detail = status == TransferStatus.cancelled
-            ? '已取消'.tr
-            : runningDetail();
+        Widget detailWidget(double maxWidth) {
+          Widget buildDetail(String text) => ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxWidth),
+            child: shadcn.Tooltip(
+              tooltip: (context) =>
+                  AppTheme.tooltip(context, child: Text(text)),
+              child: Text(
+                text,
+                key: ValueKey('sftp-transfer-detail-${task.id}'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.right,
+                style: TextStyle(fontSize: 10, color: colors.mutedForeground),
+              ),
+            ),
+          );
+          if (status == TransferStatus.cancelled) {
+            return buildDetail('已取消'.tr);
+          }
+          if (status != TransferStatus.running) return const SizedBox.shrink();
+          return Obx(() {
+            String? detail;
+            if (task.copy != null && task.recovery.value != null) {
+              final recovery = task.recovery.value!;
+              final label = '正在恢复中转（@attempt/@max）'.trParams({
+                'attempt': recovery.attempt.toString(),
+                'max': TransferController.maxRecoveryAttempts.toString(),
+              });
+              final reason = switch (recovery.cause) {
+                SftpCopyInterruption.source => '源端连接断开'.tr,
+                SftpCopyInterruption.destination => '目标端连接断开'.tr,
+                SftpCopyInterruption.both => '两端连接断开'.tr,
+                SftpCopyInterruption.channel => '文件通道中断'.tr,
+                SftpCopyInterruption.timeout => '等待响应超时'.tr,
+                SftpCopyInterruption.targetUnconfirmed => '目标端写入待确认'.tr,
+                SftpCopyInterruption.unknown => null,
+              };
+              detail = reason == null ? label : '$label · $reason';
+            } else if (task.verifyingResume.value) {
+              final check = task.verification.value;
+              final label = '正在校验断点'.tr;
+              if (check == null || check.total <= 0) {
+                detail = label;
+              } else {
+                final percent = check.transferred * 100 ~/ check.total;
+                detail =
+                    '$label $percent% · ${formatFileSize(check.transferred)} / ${formatFileSize(check.total)}';
+              }
+            } else {
+              final total = task.total.value;
+              final transferred = task.transferred.value;
+              final speed = task.bytesPerSecond.value;
+              final fraction = task.fraction;
+              final percent = fraction == null
+                  ? null
+                  : (fraction * 100).round();
+              final eta = formatTransferEta(total - transferred, speed);
+              final parts = [
+                if (percent != null)
+                  '${formatFileSize(transferred)} / ${formatFileSize(total)} ($percent%)',
+                if (speed.isFinite && speed > 0) formatTransferRate(speed),
+                if (eta != null) '剩余 @eta'.trParams({'eta': eta}),
+              ];
+              detail = parts.isEmpty ? null : parts.join(' · ');
+            }
+            if (detail == null) return const SizedBox.shrink();
+            return buildDetail(detail);
+          });
+        }
+
+        final pathWidget = Obx(() {
+          final path = showServices
+              ? '$source → $destination · ${task.currentPath.value}'
+              : task.currentPath.value;
+          final pathDetail = showServices
+              ? '$source  ${task.sourcePath}\n$destination  ${task.destinationPath}'
+              : path;
+          return shadcn.Tooltip(
+            tooltip: (context) =>
+                AppTheme.tooltip(context, child: Text(pathDetail)),
+            child: Text(
+              path,
+              key: ValueKey('sftp-transfer-path-${task.id}'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 10, color: colors.mutedForeground),
+            ),
+          );
+        });
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -2560,24 +2607,7 @@ class _TransferRow extends StatelessWidget {
                           ),
                           SizedBox(width: gap),
                         ],
-                        Expanded(
-                          child: shadcn.Tooltip(
-                            tooltip: (context) => AppTheme.tooltip(
-                              context,
-                              child: Text(pathDetail),
-                            ),
-                            child: Text(
-                              path,
-                              key: ValueKey('sftp-transfer-path-${task.id}'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: colors.mutedForeground,
-                              ),
-                            ),
-                          ),
-                        ),
+                        Expanded(child: pathWidget),
                         if (status == TransferStatus.failed) ...[
                           SizedBox(width: gap),
                           ConstrainedBox(
@@ -2602,32 +2632,10 @@ class _TransferRow extends StatelessWidget {
                               ),
                             ),
                           ),
-                        ] else if (detail != null) ...[
+                        ] else if (status == TransferStatus.cancelled ||
+                            status == TransferStatus.running) ...[
                           SizedBox(width: gap),
-                          ConstrainedBox(
-                            constraints: BoxConstraints(
-                              maxWidth: (constraints.maxWidth - gap) * 0.7,
-                            ),
-                            child: shadcn.Tooltip(
-                              tooltip: (context) => AppTheme.tooltip(
-                                context,
-                                child: Text(detail),
-                              ),
-                              child: Text(
-                                detail,
-                                key: ValueKey(
-                                  'sftp-transfer-detail-${task.id}',
-                                ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                textAlign: TextAlign.right,
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  color: colors.mutedForeground,
-                                ),
-                              ),
-                            ),
-                          ),
+                          detailWidget((constraints.maxWidth - gap) * 0.7),
                         ],
                       ],
                     );

@@ -210,6 +210,8 @@ void main() {
         (await status.call('tools/call', {'name': 'project_read'}))['isError'],
         isTrue,
       );
+      // MCP writes asynchronously. The status request flushes queued records.
+      await daemon.request('mcp.status');
       final refused = record(logs('mcp').first);
       expect(field(refused, 'details.scope'), 'project');
       expect(field(refused, 'audit.status'), 'denied');
@@ -297,6 +299,7 @@ void main() {
           'arguments': {'query': 'round-$i'},
         });
       }
+      await daemon.request('mcp.status');
       expect(logs('mcp'), hasLength(50));
       expect(
         field(record(logs('mcp').last), 'details.request.arguments.query'),
@@ -384,6 +387,7 @@ void main() {
       });
       final row = (read['files'] as List<dynamic>).single as ProjectJson;
       expect(row['content'], 'first line\n');
+      await daemon.request('mcp.status');
       final projectLog = record(logs('mcp').first);
       expect(field(projectLog, 'details.scope'), 'project');
       expect(field(projectLog, 'details.request.name'), 'project_read');

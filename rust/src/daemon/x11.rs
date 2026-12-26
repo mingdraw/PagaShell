@@ -206,6 +206,28 @@ impl X11Manager {
         }
     }
 
+    pub(crate) async fn sync_from_snapshot(&self, hub: &DaemonHub, service_ids: Vec<String>) {
+        let mut seen = HashSet::new();
+        let deduped: Vec<String> = service_ids
+            .into_iter()
+            .filter(|id| !id.trim().is_empty() && seen.insert(id.clone()))
+            .collect();
+        let changed = {
+            let mut inner = self.inner.write().await;
+            if inner.service_ids == deduped {
+                false
+            } else {
+                inner.service_ids = deduped;
+                true
+            }
+        };
+        self.update_tray_summary(hub).await;
+        if changed {
+            let snap = self.status_snapshot().await;
+            hub.send_event_to_ui("x11.state", snap).await;
+        }
+    }
+
     pub(crate) async fn probe(&self) -> Value {
         let status = self.backend.probe().await;
         json!({ "status": x11_status_to_wire(status) })

@@ -383,6 +383,7 @@ class GlobalDynamicProxyController extends GetxController {
         _hasPersistedConfig = true;
         unawaited(_persistConfig(migrated));
       }
+      var daemonActive = false;
       if (_daemon case final daemon?) {
         try {
           final status = await daemon.request('proxy.status');
@@ -390,7 +391,7 @@ class GlobalDynamicProxyController extends GetxController {
           final rawPhase = status['phase'] as String? ?? 'stopped';
           final rawSp = status['systemProxyPhase'] as String? ?? 'off';
           final rawTun = status['tunPhase'] as String? ?? 'off';
-          final daemonActive =
+          daemonActive =
               rawPhase != 'stopped' ||
               rawSp == 'restoreFailed' ||
               rawTun == 'restoreFailed';
@@ -417,7 +418,7 @@ class GlobalDynamicProxyController extends GetxController {
     } finally {
       if (!_disposed) {
         isLoaded.value = true;
-        if (_daemon == null) {
+        if (_daemon == null && config.value.tunEnabled) {
           unawaited(refreshTunInstallation());
         }
       }
@@ -1210,7 +1211,7 @@ class GlobalDynamicProxyController extends GetxController {
 
       _watchProxySession(startedProxy);
       phase.value = GlobalProxyPhase.running;
-      _startTrafficTimer();
+      if (_trafficObservers > 0) _startTrafficTimer();
     } on Object catch (err) {
       await _rollbackStartLocked(
         tun: preparedTun,
@@ -2486,8 +2487,24 @@ class GlobalDynamicProxyController extends GetxController {
     gatewaysVersion.value++;
   }
 
+  int _trafficObservers = 0;
+
+  void attachTrafficObserver() {
+    _trafficObservers++;
+    if (_trafficObservers == 1 && isRunning && _proxySession != null) {
+      unawaited(_pollTraffic());
+      _startTrafficTimer();
+    }
+  }
+
+  void detachTrafficObserver() {
+    if (_trafficObservers > 0) _trafficObservers--;
+    if (_trafficObservers == 0) _stopTrafficTimer();
+  }
+
   void _startTrafficTimer() {
     _stopTrafficTimer();
+    if (_trafficObservers <= 0 || _proxySession == null || !isRunning) return;
     _trafficTimer = Timer.periodic(
       const Duration(seconds: 1),
       (_) => unawaited(_pollTraffic()),

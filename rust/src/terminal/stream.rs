@@ -7,12 +7,9 @@ use tokio::sync::Notify;
 use super::TerminalCore;
 use crate::api::terminal::TerminalFrame;
 
-// An interval below one Windows timer tick avoids waiting two ticks between
-// frames at the default 15.625 ms timer resolution.
-#[cfg(windows)]
+// Match 120 Hz ProMotion / high-refresh displays and avoid waiting two Windows
+// timer ticks at the default 15.625 ms resolution.
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(8);
-#[cfg(not(windows))]
-pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const TERMINAL_DIRTY_BUDGET: usize = 1024 * 1024;
 const TERMINAL_INPUT_BUDGET: usize = 128 * 1024;
 
@@ -86,8 +83,16 @@ pub(crate) struct ShellOutput {
 }
 
 impl ShellOutput {
+    pub(crate) fn record_output(&self, data: &[u8]) {
+        self.core.record_output(data);
+    }
+
     pub(crate) fn feed(&mut self, data: &[u8]) -> Vec<u8> {
         self.core.feed(data)
+    }
+
+    pub(crate) fn feed_parsed(&mut self, data: &[u8]) -> Vec<u8> {
+        self.core.feed_parsed(data)
     }
 
     pub(crate) fn resize(&mut self, cols: u32, rows: u32) {
@@ -96,6 +101,16 @@ impl ShellOutput {
 
     pub(crate) fn pending(&self) -> bool {
         self.core.pending()
+    }
+
+    pub(crate) fn synchronizing(&self) -> bool {
+        self.core.synchronizing()
+    }
+
+    pub(crate) fn sync_remaining(&self) -> Option<Duration> {
+        self.core
+            .sync_deadline()
+            .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
     }
 
     pub(crate) fn accepts_input(&self, parsed: usize) -> bool {
@@ -116,8 +131,8 @@ impl ShellOutput {
     }
 
     pub(crate) fn flush(&mut self, pacer: &mut FramePacer) -> bool {
-        pacer.attempted();
         if let Some(frame) = self.core.frame() {
+            pacer.attempted();
             let mut frame: TerminalFrame = frame.into();
             // Register before emit; fast acknowledgements must never get lost.
             let frame_id = pacer.begin_frame();

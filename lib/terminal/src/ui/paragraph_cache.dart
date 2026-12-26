@@ -65,6 +65,7 @@ class ParagraphCache {
 
   @pragma('vm:prefer-inline')
   Paragraph? _touch<K>(Map<K, Paragraph> map, K key) {
+    if (length < maximumSize * 3 ~/ 4) return map[key];
     final paragraph = map.remove(key);
     if (paragraph != null) map[key] = paragraph;
     return paragraph;
@@ -112,7 +113,7 @@ class ParagraphCache {
     final entry = _shared.putIfAbsent((
       style,
       scaler,
-    ), () => _SharedCache(ParagraphCache(10240)));
+    ), () => _SharedCache(ParagraphCache(2048)));
     entry.references++;
     return entry.cache;
   }

@@ -1090,11 +1090,16 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
         closeTab: (id) => _exitFullscreen(closeSessionId: id),
         child: shadcn.Scaffold(
           backgroundColor: AppTheme.shellBackground(context),
-          child: AgentWorkspace(
-            sidebar: _SidebarPanel(sidebarKey: _sidebar),
-            child: WorkspaceVisibility(
-              notifier: _monitoringVisible,
-              child: Workspace(onLocateService: _locateService),
+          child: ValueListenableBuilder<bool>(
+            valueListenable: _monitoringVisible,
+            builder: (context, visible, child) =>
+                TickerMode(enabled: visible, child: child!),
+            child: AgentWorkspace(
+              sidebar: _SidebarPanel(sidebarKey: _sidebar),
+              child: WorkspaceVisibility(
+                notifier: _monitoringVisible,
+                child: Workspace(onLocateService: _locateService),
+              ),
             ),
           ),
         ),

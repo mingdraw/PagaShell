@@ -24,15 +24,19 @@ class _AgentTurnPreview {
     final buffer = reasoning ? _reasoning : _answer;
     final remaining = (reasoning ? 8000 : _previewLimit) - buffer.length;
     if (remaining <= 0) return;
-    buffer.write(
-      delta.length <= remaining ? delta : delta.substring(0, remaining),
-    );
+    final slice = delta.length <= remaining
+        ? delta
+        : delta.substring(0, remaining);
+    buffer.write(reasoning ? slice.replaceAll(_controlChars, '') : slice);
     if (reasoning) {
       _reasoningDirty = true;
     } else {
       _answerDirty = true;
     }
-    _timer ??= Timer(const Duration(milliseconds: 45), () {
+    final delay = _answer.length > 8192
+        ? const Duration(milliseconds: 80)
+        : const Duration(milliseconds: 45);
+    _timer ??= Timer(delay, () {
       _timer = null;
       if (controller._live(generation)) {
         final reasoningText = _reasoningDirty ? _reasoning.toString() : null;
@@ -88,9 +92,12 @@ class _AgentTurnPreview {
     }
 
     if (reasoning != null) {
-      final summary = reasoning
-          .replaceAll(key, '[redacted]')
-          .replaceAll(_controlChars, '');
+      var summary = key.isNotEmpty
+          ? reasoning.replaceAll(key, '[redacted]')
+          : reasoning;
+      if (state != AgentRequestState.running) {
+        summary = summary.replaceAll(_controlChars, '');
+      }
       apply(
         AgentEntryKind.reasoning,
         summary.length > 8000 ? '${summary.substring(0, 7999)}…' : summary,

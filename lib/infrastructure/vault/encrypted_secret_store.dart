@@ -30,6 +30,7 @@ class EncryptedSecretStore implements BatchSecretStore {
   Uint8List? _key;
   Uint8List? _cachedCiphertext;
   Map<String, String?>? _cachedEntries;
+  final _absentLegacy = <String>{};
 
   @override
   Future<String?> read(String ref) async => (await readMany([ref]))[ref];
@@ -105,10 +106,15 @@ class EncryptedSecretStore implements BatchSecretStore {
   ) async {
     final legacy = <String, String>{};
     for (final ref in refs) {
-      if (entries.containsKey(ref)) continue;
+      if (entries.containsKey(ref) || _absentLegacy.contains(ref)) continue;
       // The original keychain record can still require macOS authorization.
       final value = await _keychain.read(ref);
-      if (value != null) legacy[ref] = value;
+      if (value != null) {
+        legacy[ref] = value;
+        _absentLegacy.remove(ref);
+      } else {
+        _absentLegacy.add(ref);
+      }
     }
     return legacy;
   }
@@ -140,6 +146,7 @@ class EncryptedSecretStore implements BatchSecretStore {
     if (bytes == null) {
       _cachedCiphertext = null;
       _cachedEntries = null;
+      _absentLegacy.clear();
       return const {};
     }
     // Compare under the file lock. A same-size replacement with the same mtime
@@ -149,6 +156,7 @@ class EncryptedSecretStore implements BatchSecretStore {
     }
     _cachedCiphertext = null;
     _cachedEntries = null;
+    _absentLegacy.clear();
     if (bytes.length < _header.length + AesGcm.with256bits().nonceLength + 16) {
       throw _corrupt;
     }

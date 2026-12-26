@@ -326,26 +326,64 @@ impl FrameReader {
     }
 }
 
-pub(super) struct FrameWriter(Mapping);
+pub(super) struct FrameWriter(Arc<std::sync::Mutex<Mapping>>);
+
+struct SharedFrameDestination {
+    mapping: Arc<std::sync::Mutex<Mapping>>,
+    capacity: usize,
+}
+
+impl crate::desktop_frame::FrameDestination for SharedFrameDestination {
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn publish_with(
+        &mut self,
+        len: usize,
+        sequence: u32,
+        write: &mut dyn FnMut(&mut [u8]),
+    ) -> bool {
+        if len > self.capacity {
+            return false;
+        }
+        let guard = self.mapping.lock().unwrap_or_else(|e| e.into_inner());
+        if len > 0 {
+            let slice = unsafe { std::slice::from_raw_parts_mut(guard.pixels(), len) };
+            write(slice);
+            guard.sequence().store(sequence, Ordering::Release);
+        }
+        true
+    }
+}
 
 impl FrameWriter {
     pub(super) fn accept(offer: MapOffer) -> Result<Self> {
-        Ok(Self(Mapping::map(
+        Ok(Self(Arc::new(std::sync::Mutex::new(Mapping::map(
             &take(offer.handle)?,
             offer.capacity as usize,
-        )?))
+        )?))))
     }
 
     pub(super) fn capacity(&self) -> usize {
-        self.0.capacity
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).capacity
+    }
+
+    pub(super) fn destination(&self) -> Box<dyn crate::desktop_frame::FrameDestination> {
+        let capacity = self.capacity();
+        Box::new(SharedFrameDestination {
+            mapping: Arc::clone(&self.0),
+            capacity,
+        })
     }
 
     pub(super) fn publish(&mut self, bytes: &[u8], sequence: u32) {
-        assert!(bytes.len() <= self.capacity());
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(bytes.len() <= guard.capacity);
         if !bytes.is_empty() {
             // Only the worker writes, and only when granted a frame credit.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.0.pixels(), bytes.len()) };
-            self.0.sequence().store(sequence, Ordering::Release);
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), guard.pixels(), bytes.len()) };
+            guard.sequence().store(sequence, Ordering::Release);
         }
     }
 }
@@ -363,7 +401,10 @@ mod tests {
         first.offer(&job)?;
         let offer = second.offer(&job)?;
         let fd = receive(&socket.unwrap(), offer.handle)?;
-        let mut writer = FrameWriter(Mapping::map(&fd, offer.capacity as usize)?);
+        let mut writer = FrameWriter(Arc::new(std::sync::Mutex::new(Mapping::map(
+            &fd,
+            offer.capacity as usize,
+        )?)));
         writer.publish(&[1, 2, 3, 4], 1);
         assert_eq!(second.pixels(4, 1)?, [1, 2, 3, 4]);
         assert!(second.pixels(4, 2).is_err());

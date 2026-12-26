@@ -85,39 +85,38 @@ class _CallsPanel extends StatelessWidget {
               final line = BorderSide(
                 color: AppTheme.workbenchSubtleBorder(context),
               );
-              return Obx(() {
-                final agent = calls.agent;
-                final mcp = calls.mcp;
-                final empty = agent.isEmpty && mcp.isEmpty;
-                return Flex(
-                  direction: horizontal ? Axis.horizontal : Axis.vertical,
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Flexible(
-                      child: _CallSeries(
-                        summary: CallSummary(agent),
+              return Flex(
+                direction: horizontal ? Axis.horizontal : Axis.vertical,
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Flexible(
+                    child: Obx(
+                      () => _CallSeries(
+                        summary: CallSummary(calls.agent),
                         agent: true,
-                        compact: empty,
+                        compact: calls.agent.isEmpty && calls.mcp.isEmpty,
                       ),
                     ),
-                    Flexible(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          border: horizontal
-                              ? Border(left: line)
-                              : Border(top: line),
-                        ),
-                        child: _CallSeries(
-                          summary: CallSummary(mcp),
+                  ),
+                  Flexible(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        border: horizontal
+                            ? Border(left: line)
+                            : Border(top: line),
+                      ),
+                      child: Obx(
+                        () => _CallSeries(
+                          summary: CallSummary(calls.mcp),
                           agent: false,
-                          compact: empty,
+                          compact: calls.agent.isEmpty && calls.mcp.isEmpty,
                         ),
                       ),
                     ),
-                  ],
-                );
-              });
+                  ),
+                ],
+              );
             },
           ),
         ],
@@ -319,6 +318,13 @@ final class _HoveredCall {
 
   final CallSample sample;
   final Color color;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _HoveredCall && other.sample == sample && other.color == color;
+
+  @override
+  int get hashCode => Object.hash(sample, color);
 }
 
 /// 右侧是最新一次。成功调用按对数耗时分四阶着色，悬停时在上方显示浮动详情卡。
@@ -361,6 +367,9 @@ class _CallTrackerState extends State<_CallTracker> {
     );
     if (index >= widget.summary.samples.length) {
       _clearHover();
+      return;
+    }
+    if (_hoveredIndex == index && _overlay.hasOpenOverlay) {
       return;
     }
     final slotCenterX =
@@ -490,18 +499,20 @@ class _CallTrackerState extends State<_CallTracker> {
                     color: AppTheme.workbenchSubtleBorder(context),
                   ),
                 ),
-                child: CustomPaint(
-                  size: const Size(
-                    double.infinity,
-                    AppTheme.workbenchTrackerHeight,
-                  ),
-                  painter: _HeatmapTrackerPainter(
-                    summary: summary,
-                    slots: _slots,
-                    accent: widget.accent,
-                    heatRamp: heatRamp,
-                    emptyColor: emptyColor,
-                    hovered: activeHover,
+                child: RepaintBoundary(
+                  child: CustomPaint(
+                    size: const Size(
+                      double.infinity,
+                      AppTheme.workbenchTrackerHeight,
+                    ),
+                    painter: _HeatmapTrackerPainter(
+                      summary: summary,
+                      slots: _slots,
+                      accent: widget.accent,
+                      heatRamp: heatRamp,
+                      emptyColor: emptyColor,
+                      hovered: activeHover,
+                    ),
                   ),
                 ),
               ),

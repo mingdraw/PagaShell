@@ -97,7 +97,7 @@ enum ConnectMode {
 // two-byte network-order length. No payload is sent before the UDP handshake.
 struct GatewayDatagrams {
     read: Mutex<tokio::io::ReadHalf<BoxStream>>,
-    write: Mutex<tokio::io::WriteHalf<BoxStream>>,
+    write: Mutex<(tokio::io::WriteHalf<BoxStream>, Vec<u8>)>,
 }
 
 impl GatewayDatagrams {
@@ -108,7 +108,7 @@ impl GatewayDatagrams {
         let (read, write) = tokio::io::split(stream);
         Ok(Arc::new(Self {
             read: Mutex::new(read),
-            write: Mutex::new(write),
+            write: Mutex::new((write, Vec::with_capacity(2048))),
         }))
     }
 }
@@ -117,9 +117,13 @@ impl DatagramConn for GatewayDatagrams {
     fn send<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async move {
             anyhow::ensure!(data.len() <= MAX_UDP);
-            let mut writer = self.write.lock().await;
-            writer.write_u16(data.len() as u16).await?;
-            writer.write_all(data).await?;
+            let mut guard = self.write.lock().await;
+            let (writer, frame) = &mut *guard;
+            frame.clear();
+            frame.reserve(2 + data.len());
+            frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            frame.extend_from_slice(data);
+            writer.write_all(frame).await?;
             Ok(data.len())
         })
     }
@@ -703,6 +707,13 @@ impl PacketPlane {
             return;
         };
         let key = (src_addr, dst_addr);
+        {
+            let state = self.state.read().expect("packet routing lock");
+            if let Some(existing) = state.sessions.get(&key) {
+                let _ = existing.tx.try_send((payload, bytes));
+                return;
+            }
+        }
         let (gateway, cancel, permit, pkt_tx, mut pkt_rx) = {
             let mut state = self.state.write().expect("packet routing lock");
             if let Some(existing) = state.sessions.get(&key) {
@@ -997,6 +1008,14 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+async fn copy_64k<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<u64> {
+    let mut buf = tokio::io::BufReader::with_capacity(64 * 1024, reader);
+    tokio::io::copy_buf(&mut buf, writer).await
+}
+
 async fn bridge_tcp(client: BoxStream, out: BoxStream, cancel: CancellationToken) {
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut out_read, mut out_write) = tokio::io::split(out);
@@ -1012,7 +1031,7 @@ async fn bridge_tcp(client: BoxStream, out: BoxStream, cancel: CancellationToken
         let res = tokio::select! {
             biased;
             _ = abort_c2o.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "aborted")),
-            r = tokio::io::copy(&mut client_read, &mut out_write) => r,
+            r = copy_64k(&mut client_read, &mut out_write) => r,
         };
         match res {
             Ok(_) => {
@@ -1031,7 +1050,7 @@ async fn bridge_tcp(client: BoxStream, out: BoxStream, cancel: CancellationToken
         let res = tokio::select! {
             biased;
             _ = abort_o2c.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "aborted")),
-            r = tokio::io::copy(&mut out_read, &mut client_write) => r,
+            r = copy_64k(&mut out_read, &mut client_write) => r,
         };
         match res {
             Ok(_) => {

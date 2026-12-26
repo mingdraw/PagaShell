@@ -183,16 +183,24 @@ pub(super) async fn write<T: Serialize>(
     target: &mut (impl AsyncWrite + Unpin),
     message: Packet<T>,
 ) -> io::Result<()> {
-    // Release strings such as passwords before waiting for the pipe to drain.
-    let mut bytes = BoundedRecord(Vec::new());
+    // Reserve the 4-byte length prefix so the header and body share one write syscall.
+    let mut bytes = BoundedRecord(vec![0; 4]);
     serde_json::to_writer(&mut bytes, &message).map_err(|_| invalid())?;
     drop(message);
-    write_record(target, &bytes.0).await
+    let body_len = bytes.0.len() - 4;
+    if body_len > MAX_RECORD {
+        return Err(invalid());
+    }
+    bytes.0[..4].copy_from_slice(&(body_len as u32).to_le_bytes());
+    target.write_all(&bytes.0).await?;
+    target.flush().await
 }
 
 async fn write_record(target: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
-    target.write_u32_le(bytes.len() as u32).await?;
-    target.write_all(bytes).await?;
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    frame.extend_from_slice(bytes);
+    target.write_all(&frame).await?;
     target.flush().await
 }
 

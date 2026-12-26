@@ -41,6 +41,8 @@ class _AppMarkdownState extends State<AppMarkdown> {
   static final _documents = <String, List<md.Node>>{};
   static int _cachedUnits = 0;
   late List<md.Node> _nodes;
+  String _settledPrefix = '';
+  List<md.Node> _settledNodes = const [];
 
   @override
   void initState() {
@@ -54,13 +56,117 @@ class _AppMarkdownState extends State<AppMarkdown> {
     if (oldWidget.text != widget.text) {
       _parse();
     } else if (oldWidget.streaming && !widget.streaming) {
-      _cacheDocument();
+      _settledPrefix = '';
+      _settledNodes = const [];
+      _parse();
     }
   }
 
+  static final _listStart = RegExp(r'^(?:[-*+] |\d+[.)] )');
+
+  static int _safeStreamingSplit(String text, int start) {
+    var pos = start;
+    var fenceChar = 0;
+    var fenceLen = 0;
+    var inPipeTable = false;
+    var lastSafe = start;
+
+    while (pos < text.length) {
+      final nl = text.indexOf('\n', pos);
+      final lineEnd = nl == -1 ? text.length : nl;
+      final line = text.substring(pos, lineEnd);
+      final trimmed = line.trimLeft();
+      if (fenceChar != 0) {
+        if (trimmed.isNotEmpty && trimmed.codeUnitAt(0) == fenceChar) {
+          var run = 0;
+          while (run < trimmed.length && trimmed.codeUnitAt(run) == fenceChar) {
+            run++;
+          }
+          if (run >= fenceLen && trimmed.substring(run).trim().isEmpty) {
+            fenceChar = 0;
+            fenceLen = 0;
+          }
+        }
+      } else if (trimmed.length >= 3 &&
+          (trimmed.startsWith('```') || trimmed.startsWith('~~~'))) {
+        final ch = trimmed.codeUnitAt(0);
+        var run = 0;
+        while (run < trimmed.length && trimmed.codeUnitAt(run) == ch) {
+          run++;
+        }
+        fenceChar = ch;
+        fenceLen = run;
+        inPipeTable = false;
+      } else if (trimmed.isEmpty) {
+        inPipeTable = false;
+        if (nl != -1) {
+          // Only settle before a non-indented, non-list continuation line so
+          // multi-paragraph lists and reference definitions keep structure.
+          final nextStart = nl + 1;
+          if (nextStart < text.length) {
+            final nextNl = text.indexOf('\n', nextStart);
+            final nextLine = text.substring(
+              nextStart,
+              nextNl == -1 ? text.length : nextNl,
+            );
+            final nextTrimmed = nextLine.trimLeft();
+            final indented =
+                nextLine.startsWith(' ') || nextLine.startsWith('\t');
+            final isList = _listStart.hasMatch(nextTrimmed);
+            if (nextTrimmed.isNotEmpty &&
+                !indented &&
+                !isList &&
+                !nextTrimmed.startsWith('|')) {
+              lastSafe = nextStart;
+            }
+          }
+        }
+      } else if (trimmed.startsWith('|') || trimmed.contains(' | ')) {
+        inPipeTable = true;
+      } else if (!inPipeTable && nl == -1) {
+        break;
+      }
+      if (nl == -1) break;
+      pos = nl + 1;
+    }
+    return lastSafe;
+  }
+
+  static List<md.Node> _parseMarkdown(String source) => List.unmodifiable(
+    md.Document(
+      extensionSet: md.ExtensionSet.gitHubFlavored,
+      encodeHtml: false,
+    ).parse(source),
+  );
+
   void _parse() {
     final text = widget.text;
-    final cached = widget.streaming ? null : _documents.remove(text);
+    if (widget.streaming) {
+      if (!text.startsWith(_settledPrefix)) {
+        _settledPrefix = '';
+        _settledNodes = const [];
+      }
+      final nextSplit = _safeStreamingSplit(text, _settledPrefix.length);
+      if (nextSplit > _settledPrefix.length) {
+        final chunk = text.substring(_settledPrefix.length, nextSplit);
+        _settledNodes = List.unmodifiable([
+          ..._settledNodes,
+          ..._parseMarkdown(chunk),
+        ]);
+        _settledPrefix = text.substring(0, nextSplit);
+      }
+      final tail = text.substring(_settledPrefix.length);
+      final tailNodes = tail.isEmpty ? const <md.Node>[] : _parseMarkdown(tail);
+      _nodes = _settledNodes.isEmpty
+          ? tailNodes
+          : tailNodes.isEmpty
+          ? _settledNodes
+          : List.unmodifiable([..._settledNodes, ...tailNodes]);
+      return;
+    }
+    _settledPrefix = '';
+    _settledNodes = const [];
+    final cached = _documents.remove(text);
     if (cached != null) {
       _documents[text] = cached;
       _nodes = cached;
@@ -68,13 +174,8 @@ class _AppMarkdownState extends State<AppMarkdown> {
     }
     // Only the source and parsed nodes are shared. Styling, selection, and
     // per-message actions are constructed by each renderer.
-    _nodes = List.unmodifiable(
-      md.Document(
-        extensionSet: md.ExtensionSet.gitHubFlavored,
-        encodeHtml: false,
-      ).parse(text),
-    );
-    if (!widget.streaming) _cacheDocument();
+    _nodes = _parseMarkdown(text);
+    _cacheDocument();
   }
 
   // 流式中间版本不占用历史回复的共享缓存。末次增量没有变化时复用当前语法树。

@@ -571,7 +571,13 @@ mod tests {
             session: u32,
         ) -> Result<DesktopFrame, ()> {
             let mut lease = ImageLease::default();
-            let delivery = lease.snapshot(encoder, image, after, true);
+            let delivery = lease.snapshot(
+                encoder,
+                image,
+                after,
+                crate::desktop_frame::SnapshotMode::NativeBorrow,
+                None,
+            );
             let presenter = Presenter::for_session(session).unwrap();
             let work = present_source(session, presenter, delivery.frame, delivery.source.unwrap());
             let ((), frame) = tokio::join!(lease.released(), work);
@@ -606,7 +612,13 @@ mod tests {
             .await
             .is_err());
         let cpu = ImageLease::default()
-            .snapshot(&mut encoder, &image, 0, false)
+            .snapshot(
+                &mut encoder,
+                &image,
+                0,
+                crate::desktop_frame::SnapshotMode::FlutterAtlas,
+                None,
+            )
             .frame;
         assert!(cpu.texture_id.is_none() && cpu.tiles.is_empty());
         assert_eq!(cpu.rgba, image.data());
@@ -651,7 +663,13 @@ mod tests {
         let old = image.data().as_ptr();
         let mut encoder = FrameEncoder::new(1, 1);
         let mut lease = crate::desktop::ImageLease::default();
-        let delivery = lease.snapshot(&mut encoder, &image, 0, true);
+        let delivery = lease.snapshot(
+            &mut encoder,
+            &image,
+            0,
+            crate::desktop_frame::SnapshotMode::NativeBorrow,
+            None,
+        );
         let presenter = Presenter::for_session(session).unwrap();
         let upload = tokio::spawn(present_source(
             session,

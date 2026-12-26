@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::port_table::parse_ports;
@@ -37,10 +38,13 @@ fn network_ports_frame(output: &str) -> Option<&str> {
     output.get(start?..end?)
 }
 
+static NETWORK_PORTS_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| server_status_command(include_str!("network_ports.sh")));
+
 /// 固定只读命令，独立 exec 通道，无 PTY，不读取进程命令行参数。
 pub async fn ssh_read_network_ports(session_id: u32) -> Result<PortSample> {
     let probe = should_probe_sudo(session_id, SudoProbe::Ports);
-    let mut command = server_status_command(include_str!("network_ports.sh"));
+    let mut command = NETWORK_PORTS_SCRIPT.clone();
     if !probe {
         command.push_str(" paga-ports skip");
     }

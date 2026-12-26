@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:pagashell/terminal/paga_terminal.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
@@ -23,7 +24,7 @@ class WorkspaceSideSplit extends StatefulWidget {
   });
 
   final bool leading;
-  final bool overHeader;
+  final ValueListenable<bool> overHeader;
   final bool visible;
   final bool fullscreen;
   final double width;
@@ -148,14 +149,17 @@ class _WorkspaceSideSplitState extends State<WorkspaceSideSplit>
         child: widget.child,
       ),
     );
-    return shadcn.ResizablePanel.horizontal(
-      key: ValueKey(leading ? 'sidebar-resizable' : 'agent-resizable'),
-      // 沿用工作区自身的边框，只保留可拖动的命中区域。
-      dividerBuilder: null,
-      draggerThickness: canDrag && !widget.overHeader
-          ? AppTheme.sidebarResizeWidth
-          : 0,
-      children: leading ? [side, remaining] : [remaining, side],
+    return ValueListenableBuilder<bool>(
+      valueListenable: widget.overHeader,
+      builder: (_, overHeader, _) => shadcn.ResizablePanel.horizontal(
+        key: ValueKey(leading ? 'sidebar-resizable' : 'agent-resizable'),
+        // 沿用工作区自身的边框，只保留可拖动的命中区域。
+        dividerBuilder: null,
+        draggerThickness: canDrag && !overHeader
+            ? AppTheme.sidebarResizeWidth
+            : 0,
+        children: leading ? [side, remaining] : [remaining, side],
+      ),
     );
   }
 }

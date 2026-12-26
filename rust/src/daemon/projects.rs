@@ -1062,8 +1062,21 @@ impl ProjectsManager {
     }
 
     pub(crate) async fn sync(&self, enabled: bool, projects: Vec<SyncedCodeProject>) {
+        let _ = self.sync_inner(enabled, projects, true).await;
+    }
+
+    pub(crate) async fn sync_from_snapshot(&self, enabled: bool, projects: Vec<SyncedCodeProject>) {
+        let _ = self.sync_inner(enabled, projects, false).await;
+    }
+
+    async fn sync_inner(
+        &self,
+        enabled: bool,
+        projects: Vec<SyncedCodeProject>,
+        always_emit: bool,
+    ) -> bool {
         let mut to_close_ids: HashSet<String> = HashSet::new();
-        {
+        let changed = {
             let mut guard = self.inner.write().await;
             let was_enabled = guard.enabled;
             guard.enabled = enabled;
@@ -1072,7 +1085,7 @@ impl ProjectsManager {
                 to_close_ids.extend(guard.clients.keys().cloned());
             }
 
-            let mut next_saved = HashMap::new();
+            let mut next_saved = HashMap::with_capacity(projects.len());
             for p in projects {
                 if p.validate().is_ok() {
                     next_saved.insert(p.id.clone(), p);
@@ -1083,14 +1096,20 @@ impl ProjectsManager {
                     to_close_ids.insert(id.clone());
                 }
             }
+            let changed = was_enabled != enabled || guard.saved != next_saved;
             guard.saved = next_saved;
-        }
+            changed
+        };
 
+        let closed_any = !to_close_ids.is_empty();
         for id in to_close_ids {
             self.disconnect(&id).await;
         }
-        self.reconcile_hosts().await;
-        self.emit_state().await;
+        let reconciled = self.reconcile_hosts_inner().await;
+        if always_emit || changed || closed_any || reconciled {
+            self.emit_state().await;
+        }
+        changed || closed_any || reconciled
     }
 
     pub(crate) async fn set_enabled(&self, enabled: bool) {
@@ -1114,8 +1133,15 @@ impl ProjectsManager {
     }
 
     pub(crate) async fn reconcile_hosts(&self) {
+        let _ = self.reconcile_hosts_inner().await;
+    }
+
+    async fn reconcile_hosts_inner(&self) -> bool {
+        if self.inner.read().await.clients.is_empty() {
+            return false;
+        }
         let Some(hub) = self.hub.upgrade() else {
-            return;
+            return false;
         };
         let to_disconnect: Vec<String> = {
             let state = hub.state.read().await;
@@ -1140,9 +1166,11 @@ impl ProjectsManager {
                 })
                 .collect()
         };
+        let disconnected = !to_disconnect.is_empty();
         for id in to_disconnect {
             self.disconnect(&id).await;
         }
+        disconnected
     }
 
     async fn get_or_create_client(
