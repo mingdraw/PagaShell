@@ -364,7 +364,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('Page 代理未启用直接关，运行时原生关闭命令与关闭按钮都先确认', (tester) async {
+  testWidgets('Page 代理未启用直接关，运行时原生菜单、⌘W 和关闭按钮都先确认', (tester) async {
     final host = _gateway.copyWith(
       gatewayType: GatewayType.page,
       pageClientId: 'inside',
@@ -394,6 +394,19 @@ void main() {
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(sessions.sessions.single.phase, SessionPhase.ready);
+    expect(engine.proxies.single.closed, isFalse);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyW);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('session-stop-and-close')),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(sessions.activeSessionId.value, id);
     expect(engine.proxies.single.closed, isFalse);
 
     await tester.tap(find.byKey(ValueKey('session-tab-close-$id')));

@@ -18,6 +18,7 @@ import '../../application/projects/project_client.dart';
 import '../../application/proxy/global_dynamic_proxy_controller.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
+import '../../application/session/session_layout.dart';
 import '../../application/settings/settings_controller.dart';
 import '../../application/tray/system_tray_controller.dart';
 import '../../application/updates/app_update_controller.dart';
@@ -927,12 +928,23 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     if (_canRunWorkspaceCommand) unawaited(showHostEditDialog(context));
   }
 
-  void _closeActiveTab() {
-    if (!_workspaceVisible) return;
-    final id = _sessions.activeSessionId.value;
-    if (_canRunWorkspaceCommand && id != null) {
-      unawaited(requestSessionTabClose(_sessions, [id]));
+  bool _closeActiveTab({bool fromShortcut = false}) {
+    if (!_workspaceVisible || !_canRunWorkspaceCommand) return false;
+    final sessions = _sessions;
+    final active = sessions.activeSession;
+    if (active == null ||
+        (fromShortcut && active.kind == SessionKind.remoteDesktop)) {
+      return false;
     }
+    final tab = sessions.tabForSession(active.id);
+    if (tab == null) return false;
+    if (fromShortcut && tab.layout is SessionSplit) {
+      // 整个标签的关闭请求会展开所有窗格。这里只关闭选中的连接。
+      unawaited(sessions.close(active.id));
+    } else {
+      unawaited(requestSessionTabClose(sessions, [tab.id]));
+    }
+    return true;
   }
 
   void _openSettings({SettingsTab? tab}) {
@@ -1041,19 +1053,8 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     if (!_canRunWorkspaceCommand || event is! KeyDownEvent) {
       return KeyEventResult.ignored;
     }
-    // AI 模式的顶部工具共用设置页的关闭快捷键，右栏连接和对话沿用原快捷键。
-    final workspace = _workspaceScope;
-    final inToolTab =
-        (workspace?.workspaceVisible ?? true) &&
-        (workspace?.isAiMode == true
-            ? _sessions.activeSession?.isManagementPage == true
-            : _sessions.activeSessionId.value ==
-                  SessionController.settingsSessionId);
-    final command = shortcutBindingsOf(context).match(
-      event,
-      inToolTab ? ShortcutScope.settings : ShortcutScope.terminal,
-      includeWorkspace: true,
-    );
+    final command = shortcutBindingsOf(context)
+        .match(event, ShortcutScope.terminal, includeWorkspace: true);
     if (command == null) return KeyEventResult.ignored;
     if (command.isTool) {
       // Only a focused terminal or its own tool panel supplies this action.
@@ -1068,8 +1069,10 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
           _cycleTab(1);
         case AppShortcut.previousTab:
           _cycleTab(-1);
-        case AppShortcut.closeSettings:
-          _closeActiveTab();
+        case AppShortcut.closePaneOrTab:
+          if (!_closeActiveTab(fromShortcut: true)) {
+            return KeyEventResult.ignored;
+          }
         case AppShortcut.sidebarSearch:
           unawaited(_focusSidebarSearch());
         case AppShortcut.localTerminal:

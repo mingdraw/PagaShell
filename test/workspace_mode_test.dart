@@ -1645,13 +1645,10 @@ void main() {
     expect(sessions.activeSessionId.value, second);
     await press(LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.digit1);
     expect(sessions.activeSessionId.value, first);
-    await tester.pumpAndSettle();
-    await tester.runAsync(() => sessions.close(first));
-    await tester.pumpAndSettle();
+    await press(LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.keyW);
     expect(sessions.activeSessionId.value, second);
     expect(find.byType(SettingsPage), findsNothing);
-    await tester.runAsync(() => sessions.close(second));
-    await tester.pumpAndSettle();
+    await press(LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.keyW);
     expect(sessions.activeSessionId.value, isNull);
     expect(
       sessions.sessionById(SessionController.settingsSessionId),
@@ -2434,7 +2431,7 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('AI 模式 ⌘W 仅关闭当前顶部工具，依次选右邻、左邻，最后恢复对话和连接', (tester) async {
+  testWidgets('AI 模式 ⌘W 关闭当前顶部工具，依次选右邻、左邻，最后恢复对话和连接', (tester) async {
     await pump(tester);
     final sessions = Get.find<SessionController>();
     for (final key in tools.keys) {
@@ -2443,9 +2440,12 @@ void main() {
     }
     final connection = sessions.connectionTabs.single.selectedSessionId;
     await tap(tester, 'ai-chat-tab');
+    await tap(tester, 'ai-workspace-toggle');
+    expect(find.byType(Workspace), findsNothing);
     await pressCommand(tester, LogicalKeyboardKey.keyW);
     expect(sessions.activeSessionId.value, connection);
     expect(sessions.managementTabs, hasLength(tools.length));
+    await tap(tester, 'ai-workspace-toggle');
 
     await tap(tester, 'open-code-projects');
     await tap(tester, 'ai-conversations');
@@ -2480,7 +2480,7 @@ void main() {
     await tester.runAsync(sessions.closeAll);
   });
 
-  testWidgets('AI 工具遵守自定义关闭快捷键，弹窗中按 ⌘W 不关闭底层工具', (tester) async {
+  testWidgets('AI 工具和右栏遵守自定义关闭快捷键，弹窗中按 ⌘W 不关闭底层工具', (tester) async {
     await pump(tester);
     await tap(tester, 'open-playback');
     await pressCommand(tester, LogicalKeyboardKey.keyK);
@@ -2495,7 +2495,7 @@ void main() {
     expect(Get.isDialogOpen, isFalse);
 
     await Get.find<SettingsController>().updateShortcut(
-      AppShortcut.closeSettings,
+      AppShortcut.closePaneOrTab,
       ShortcutChord(
         LogicalKeyboardKey.keyW.keyId,
         ShortcutChord.meta | ShortcutChord.shift,
@@ -2507,21 +2507,76 @@ void main() {
     expect(find.byType(RecordingPage), findsNothing);
     expect(byKey('ai-chat-tab'), findsNothing);
     expect(byKey('ai-conversation'), findsOneWidget);
+    final sessions = Get.find<SessionController>();
+    final transfer = sessions.openFileTransferWorkspace();
+    await tester.pumpAndSettle();
+    await pressCommand(tester, LogicalKeyboardKey.keyW);
+    expect(sessions.activeSessionId.value, transfer);
+    await pressCommand(tester, LogicalKeyboardKey.keyW, shift: true);
+    expect(sessions.connectionTabs, isEmpty);
+    expect(byKey('ai-connection-start'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
 
-  testWidgets('标准模式 ⌘W 仍只关闭设置标签', (tester) async {
+  testWidgets('标准模式 ⌘W 关闭当前工具和设置标签，最后回到工作台', (tester) async {
     await pump(tester, mode: WorkspaceMode.standard);
     await tap(tester, 'global-forward-header-button');
-    await pressCommand(tester, LogicalKeyboardKey.keyW);
-    expect(find.byType(PortForwardCenterPanel), findsOneWidget);
     await tap(tester, 'app-settings-button');
     expect(find.byType(SettingsPage), findsOneWidget);
     await pressCommand(tester, LogicalKeyboardKey.keyW);
     expect(find.byType(PortForwardCenterPanel), findsOneWidget);
     expect(find.byType(SettingsPage), findsNothing);
+    await pressCommand(tester, LogicalKeyboardKey.keyW);
+    expect(find.byType(PortForwardCenterPanel), findsNothing);
+    expect(find.byType(WorkbenchPage), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final mode in WorkspaceMode.values) {
+    testWidgets('${mode.name} ⌘W 只关闭选中的 SSH 窗格，最后一个窗格关闭后切回相邻标签', (
+      tester,
+    ) async {
+      final engine = _Engine();
+      await pump(tester, mode: mode, engine: engine);
+      final sessions = Get.find<SessionController>();
+      final transfer = sessions.openFileTransferWorkspace();
+      if (mode == WorkspaceMode.ai) sessions.openSettings();
+      final first = await sessions.open(host, credentials);
+      final second = (await sessions.splitTerminal(first, .horizontal))!;
+      final third = (await sessions.splitTerminal(second, .vertical))!;
+      await tester.pumpAndSettle();
+      await tap(tester, 'terminal-pane-$first');
+      expect(sessions.activeSessionId.value, first);
+      final tab = sessions.activeTabId!;
+      expect(sessions.tabById(tab)!.sessionIds, [first, second, third]);
+
+      // 首窗格与标签同名，按住快捷键也只关闭这一个窗格。
+      await pressCommand(tester, LogicalKeyboardKey.keyW, repeat: true);
+      expect(sessions.tabById(tab)!.sessionIds, [second, third]);
+      expect(sessions.activeSessionId.value, second);
+      expect(engine.connections.map((c) => c.closes), [1, 0, 0]);
+
+      await tap(tester, 'terminal-pane-zoom-$third');
+      expect(sessions.activeSessionId.value, third);
+      expect(byKey('terminal-pane-$second'), findsNothing);
+      await pressCommand(tester, LogicalKeyboardKey.keyW);
+      expect(sessions.tabById(tab)!.sessionIds, [second]);
+      expect(sessions.activeSessionId.value, second);
+      expect(engine.connections.map((c) => c.closes), [1, 0, 1]);
+
+      await pressCommand(tester, LogicalKeyboardKey.keyW);
+      expect(sessions.tabById(tab), isNull);
+      expect(sessions.activeSessionId.value, transfer);
+      expect(engine.connections.map((c) => c.closes), [1, 1, 1]);
+      expect(engine.connections.every((c) => c.writes.isEmpty), isTrue);
+      if (mode == WorkspaceMode.ai) {
+        expect(sessions.managementTabs, hasLength(1));
+        expect(byKey('ai-conversation'), findsOneWidget);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(sessions.closeAll);
+    });
+  }
 
   testWidgets('隐藏的设置标签不响应关闭键，搜索快捷键定位资源并保留标准侧栏偏好', (tester) async {
     final repository = await pump(

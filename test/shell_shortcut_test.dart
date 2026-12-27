@@ -83,7 +83,7 @@ void main() {
     });
 
     for (final focus in ['工作区', '搜索框', '终端', '页面外焦点']) {
-      testWidgets('$platform $focus 快速连接、新建和设置快捷键可用，W 组合键不关标签', (tester) async {
+      testWidgets('$platform $focus 导航快捷键可用，仅 macOS ⌘W 关闭活动标签', (tester) async {
         tester.view.physicalSize = const Size(1280, 800);
         tester.view.devicePixelRatio = 1;
         addTearDown(tester.view.resetPhysicalSize);
@@ -202,10 +202,11 @@ void main() {
         expect(output, isEmpty);
         await shortcut(LogicalKeyboardKey.keyW);
         expect(sessions.sessions.map((session) => session.id), [
-          'active',
+          if (!isMac) 'active',
           'other',
         ]);
-        expect(sessions.activeSessionId.value, 'active');
+        expect(sessions.activeSessionId.value, isMac ? 'other' : 'active');
+        if (isMac) expect(output, isEmpty);
         expect(Get.isDialogOpen, isFalse);
         expect(
           tester

@@ -401,7 +401,7 @@
   "切换到下一个标签": "Next tab",
   "切换到上一个标签": "Previous tab",
   "切换到第 @number 个标签": "Switch to tab @number",
-  "关闭设置标签或 AI 模式下的工具标签": "Close Settings or an AI mode tool tab",
+  "关闭当前窗格或标签": "Close active pane or tab",
   "最大化或还原终端窗格": "Maximize or restore terminal pane",
   "切换到上一个终端窗格": "Switch to previous terminal pane",
   "切换到下一个终端窗格": "Switch to next terminal pane",

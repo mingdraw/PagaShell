@@ -865,6 +865,60 @@ void main() {
   }
 
   for (final serviceType in [ServiceType.rdp, ServiceType.vnc]) {
+    for (final mode in WorkspaceMode.values) {
+      testWidgets('${mode.name} ${serviceType.label} 窗口和全屏都将 ⌘W 交给远端', (
+        tester,
+      ) async {
+        final sessions = await _shell(
+          tester,
+          TargetPlatform.macOS,
+          appWindow: FakeAppWindow(),
+        );
+        await Get.find<SettingsController>().setWorkspacePreferences(
+          mode: mode,
+        );
+        await tester.pumpAndSettle();
+        final desktop = await _desktop(
+          tester,
+          sessions,
+          serviceType: serviceType,
+        );
+        for (final fullscreen in [false, true]) {
+          if (fullscreen) {
+            await tester.tap(find.byKey(_enterKey));
+            await tester.pumpAndSettle();
+            expect(find.byKey(_exitKey), findsOneWidget);
+          }
+          await tester.tapAt(tester.getCenter(find.byKey(_imageKey)));
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+          await tester.sendKeyEvent(LogicalKeyboardKey.keyW);
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+          await tester.pumpAndSettle();
+          expect(sessions.activeSessionId.value, 'desktop');
+          expect(desktop.closes, 0);
+          if (desktop is FakeVncSession) {
+            expect(desktop.symbols, [
+              (0xffeb, true),
+              (0x77, true),
+              (0x77, false),
+              (0xffeb, false),
+            ]);
+            desktop.symbols.clear();
+          } else {
+            expect(desktop.keys, [
+              (0x5b, true, true),
+              (0x11, true, false),
+              (0x11, false, false),
+              (0x5b, false, true),
+            ]);
+            desktop.keys.clear();
+          }
+        }
+        await sessions.closeAll();
+        await tester.pumpAndSettle();
+      }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
+    }
+
     testWidgets('AI 模式保留 ${serviceType.label} 画面、连接和草稿，退出全屏还原双侧操作', (
       tester,
     ) async {

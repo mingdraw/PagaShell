@@ -38,6 +38,27 @@ Future<void> _press(
 void main() {
   tearDown(Get.reset);
 
+  test('macOS 关闭窗格或标签沿用旧键位设置，并与终端快捷键检查冲突', () {
+    const close = AppShortcut.closePaneOrTab;
+    final bindings = AppShortcutBindings(TargetPlatform.macOS);
+    final defaultKey = bindings.defaults(close).single;
+    expect(defaultKey.keyId, LogicalKeyboardKey.keyW.keyId);
+    expect(defaultKey.modifiers, ShortcutChord.meta);
+    expect(bindings.issueFor(AppShortcut.docker, defaultKey)?.conflict, close);
+    final custom = ShortcutChord(
+      LogicalKeyboardKey.keyW.keyId,
+      ShortcutChord.meta | ShortcutChord.shift,
+    );
+    final saved = AppShortcutBindings(TargetPlatform.macOS, {
+      'close-settings': custom,
+    });
+    expect(saved.validOverrides()[close.id], custom);
+    expect(saved.effective(close), [custom]);
+    for (final platform in [TargetPlatform.linux, TargetPlatform.windows]) {
+      expect(AppShortcutBindings(platform).effective(close), isEmpty);
+    }
+  });
+
   for (final platform in [
     TargetPlatform.macOS,
     TargetPlatform.windows,

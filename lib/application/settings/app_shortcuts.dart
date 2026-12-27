@@ -15,7 +15,7 @@ enum ShortcutGroup {
   final String label;
 }
 
-enum ShortcutScope { workspace, settings, terminal, files, desktop }
+enum ShortcutScope { workspace, terminal, files, desktop }
 
 /// IDs in this table are stored in user preferences.
 enum AppShortcut {
@@ -35,12 +35,8 @@ enum AppShortcut {
   tab7.numbered('tab-7', 6),
   tab8.numbered('tab-8', 7),
   tab9.numbered('tab-9', 8),
-  closeSettings(
-    'close-settings',
-    '关闭设置标签或 AI 模式下的工具标签',
-    ShortcutGroup.tabs,
-    ShortcutScope.settings,
-  ),
+  // Keep the original preference ID for existing custom shortcuts.
+  closePaneOrTab('close-settings', '关闭当前窗格或标签', ShortcutGroup.tabs),
   paneZoom(
     'pane-zoom',
     '最大化或还原终端窗格',
@@ -150,7 +146,7 @@ enum AppShortcut {
 
   bool availableOn(TargetPlatform platform) =>
       platform == TargetPlatform.macOS ||
-      (this != closeSettings &&
+      (this != closePaneOrTab &&
           (tabIndex == null ||
               platform == TargetPlatform.windows ||
               platform == TargetPlatform.linux));
@@ -218,7 +214,7 @@ List<ShortcutChord> _defaults(AppShortcut command, TargetPlatform platform) {
     AppShortcut.previousTab => [
       _fromKey(LogicalKeyboardKey.tab, _ctrl | _shift),
     ],
-    AppShortcut.closeSettings => [_fromKey(LogicalKeyboardKey.keyW, _meta)],
+    AppShortcut.closePaneOrTab => [_fromKey(LogicalKeyboardKey.keyW, _meta)],
     AppShortcut.paneZoom => [
       _fromKey(LogicalKeyboardKey.enter, primary | _shift),
       _fromKey(LogicalKeyboardKey.numpadEnter, primary | _shift),
@@ -649,7 +645,7 @@ class AppShortcutBindings {
         (key == LogicalKeyboardKey.keyF || key == LogicalKeyboardKey.keyV)) {
       return true;
     }
-    if (_overlap(command.scope, ShortcutScope.settings) &&
+    if (command.scope == ShortcutScope.workspace &&
         (((mods == _ctrl || (mac && mods == _meta)) && enter) ||
             (mods == _ctrl &&
                 const [
