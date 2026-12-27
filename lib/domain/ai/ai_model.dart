@@ -58,12 +58,16 @@ class AiAvailableModel {
   const AiAvailableModel(
     this.id, {
     this.maxOutputTokens,
+    this.maxInputTokens,
+    this.supportsCompaction,
     this.efforts,
     this.adaptiveThinking,
     this.budgetThinking,
   });
   final String id;
   final int? maxOutputTokens;
+  final int? maxInputTokens;
+  final bool? supportsCompaction;
   // null 表示兼容 API 未提供能力信息，空集合表示明确不支持 effort。
   final Set<AiReasoningEffort>? efforts;
   final bool? adaptiveThinking;

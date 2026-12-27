@@ -359,6 +359,52 @@ void main() {
     expect(find.text('成功 1'), findsOneWidget);
   });
 
+  testWidgets('对话区仅在有服务商用量时显示统计，压缩标记和命中率随会话重置', (tester) async {
+    var calls = 0;
+    final connect = FakeAiConnect(
+      (_) => Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'choices': [
+            {
+              'message': {'content': 'ok'},
+            },
+          ],
+          'usage': {
+            'prompt_tokens': 1000,
+            if (++calls > 1) 'prompt_cache_hit_tokens': 625,
+          },
+        },
+      ),
+    );
+    await pump(tester, connect: connect);
+    await Get.find<AiSettingsController>().saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'test-model',
+      apiKey: 'test-key',
+    );
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    final agent = Get.find<AgentController>();
+    final info = find.byKey(const ValueKey('agent-context-info'));
+    expect(info, findsNothing);
+    await agent.send('first');
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(info).data, '累计输入 1000 Token');
+    await agent.send('second');
+    agent.historyTrimmed.value = true;
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(info).data, '上下文已本地压缩 · 缓存命中 62.5%');
+    agent.remoteSummary.value = true;
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(info).data, '上下文已远程压缩 · 缓存命中 62.5%');
+    agent.clear();
+    await tester.pumpAndSettle();
+    expect(info, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Agent 重试历史消息保留阅读位置，发送新消息恢复跟随', (tester) async {
     final connect = FakeAiConnect((_) => openAiReply('收到新回复'));
     await pump(tester, connect: connect);

@@ -3,12 +3,14 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:get/get.dart';
 
 import '../../domain/ai/agent_call_log.dart';
 import '../../domain/ai/agent_conversation.dart';
 import '../../domain/ai/agent_diff.dart';
 import '../../domain/ai/agent_skill.dart';
+import '../../domain/ai/agent_usage.dart';
 import '../../domain/ai/ai_model.dart';
 import '../../domain/ai/command_classifier.dart';
 import '../../domain/projects/code_project.dart';
@@ -28,6 +30,7 @@ import '../projects/project_client.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 import 'agent_api_codec.dart';
+import 'agent_context.dart';
 import 'agent_sse.dart';
 import 'ai_settings_controller.dart';
 import 'remote_code_schema.dart';
@@ -47,6 +50,7 @@ export '../../domain/ai/command_classifier.dart' show AgentCommandRisk;
 part 'agent_history.dart';
 part 'agent_conversation_title.dart';
 part 'agent_api.dart';
+part 'agent_compaction.dart';
 part 'agent_command_review.dart';
 part 'agent_tools.dart';
 part 'agent_exec_tools.dart';
@@ -242,6 +246,8 @@ class AgentController extends GetxController {
   }
 
   final historyTrimmed = false.obs;
+  final remoteSummary = false.obs;
+  final inputUsage = Rxn<AgentInputUsage>();
   final reasoningEffort = AiReasoningEffort.auto.obs;
   final modesError = RxnString();
   Future<void> _modeSave = Future<void>.value();
@@ -448,6 +454,8 @@ class AgentController extends GetxController {
     if (_api.scope != scope) {
       _api.scope = scope;
       _api.models.clear();
+      _api.unsupportedCompaction.clear();
+      _api.unsupportedOptions.clear();
       _api.modelsFetch = null;
       _api.loadingModels.value = false;
     }
@@ -674,17 +682,20 @@ class AgentController extends GetxController {
         ..._history,
         if (!request.resuming) AgentTurn('user', text),
       ];
-      _trimHistory(turns);
-      if (!_live(generation)) return;
       final capabilities = _api.models[_capabilityScope(model)]?.info;
-      ({String system, String scope}) buildContext() {
-        final system = client == null
+      _RequestContext buildContext() => _RequestContext(
+        client == null
             ? _system(request.activeTargets, mode, request.activeLabels)
-            : _projectSystem;
-        final scope =
-            '${AgentApiCodec.responsesScope(model)}#$system#${effort.name}#$_historyRevision';
-        return (system: system, scope: scope);
-      }
+            : _projectSystem,
+        client == null
+            ? _terminalSnapshot(
+                request.activeTargets,
+                capabilities?.maxInputTokens,
+              )
+            : null,
+        model,
+        effort,
+      );
 
       request.context ??= buildContext();
 
@@ -726,7 +737,6 @@ class AgentController extends GetxController {
           request.consumedSteered.add(steered);
         }
         if (targetsChanged && client == null) request.context = buildContext();
-        _trimHistory(turns);
         _saveConversation(deferred: true);
       }
 
@@ -743,12 +753,41 @@ class AgentController extends GetxController {
         directExec: directExec,
         arguments: arguments,
       );
-      consumeSteered();
       var toolSteps = 0;
       var steerCount = 0;
+      var recovered = false;
+      var forceCompression = false;
       while (toolSteps < maxToolSteps && steerCount < 64) {
         if (!_live(generation)) return;
         consumeSteered();
+        // The first project tool may narrow the grant during negotiation.
+        final projectTools = client == null
+            ? null
+            : [
+                for (final tool in client.capabilities.definitions)
+                  <String, Object>{
+                    'name': tool.name,
+                    'description': tool.description,
+                    'parameters': tool.inputSchema,
+                  },
+              ];
+        await _prepareContext(
+          request,
+          generation,
+          model,
+          key,
+          turns,
+          capabilities,
+          limit,
+          projectTools,
+          force: forceCompression,
+        );
+        if (!_live(generation)) return;
+        forceCompression = false;
+        if (request.pendingSteered.isNotEmpty) {
+          steerCount++;
+          continue;
+        }
         _setActivity(AgentActivityPhase.thinking);
         final preview = _AgentTurnPreview(this, generation, key);
         request.preview = preview;
@@ -768,17 +807,8 @@ class AgentController extends GetxController {
             effort: effort,
             capabilities: capabilities,
             anthropicScope: request.context!.scope,
-            // The first tool can narrow the saved grant during SSH negotiation.
-            projectTools: client == null
-                ? null
-                : [
-                    for (final tool in client.capabilities.definitions)
-                      {
-                        'name': tool.name,
-                        'description': tool.description,
-                        'parameters': tool.inputSchema,
-                      },
-                  ],
+            terminalSnapshot: request.context!.terminalSnapshot,
+            projectTools: projectTools,
             onDelta: (delta, reasoning) {
               if (!steer.isCompleted) preview.add(delta, reasoning);
             },
@@ -789,6 +819,20 @@ class AgentController extends GetxController {
             steer.future.then<AgentReply?>((_) => null),
           ]);
           if (steer.isCompleted) reply = null;
+        } on _ContextRejected catch (rejection) {
+          if (!_live(generation)) return;
+          if (recovered) throw _contextFull;
+          recovered = true;
+          _finishModelCall(CallOutcome.failed, failure: 'context_rejected');
+          request.preview = null;
+          if (rejection.invalidSummary) {
+            _api.unsupportedCompaction.add(_capabilityScope(model));
+            turns[0] = AgentTurn('user', turns.first.text, isSummary: true);
+            request.compacted = true;
+          } else {
+            forceCompression = true;
+          }
+          continue;
         } on Object catch (error) {
           if (!steer.isCompleted &&
               !(error is AgentApiException &&
@@ -809,6 +853,12 @@ class AgentController extends GetxController {
           continue;
         }
         _finishModelCall(CallOutcome.success);
+        if (!_live(generation)) return;
+        if (reply.usage case final usage?) {
+          inputUsage.value =
+              (inputUsage.value ?? const AgentInputUsage.empty()) + usage;
+        }
+        if (!_live(generation)) return;
         request.lastAnswer = preview.commit(reply) ?? request.lastAnswer;
         request.preview = null;
         if (!_live(generation)) return;
@@ -823,9 +873,8 @@ class AgentController extends GetxController {
             steerCount++;
             continue;
           }
-          _trimHistory(turns);
           if (!_live(generation)) return;
-          _setHistory(turns);
+          _setHistory(turns, compacted: request.compacted);
           committed = true;
           if (reply.truncated) {
             error.value = 'AI 回复达到服务商长度上限，请缩小问题或继续提问';
@@ -930,7 +979,7 @@ class AgentController extends GetxController {
     selectedSessions.clear();
     entries.clear();
     _setHistory([]);
-    _storage.turnWeights.clear();
+    inputUsage.value = null;
     _historyRevision = 0;
     historyTrimmed.value = false;
     error.value = null;
@@ -947,7 +996,6 @@ class AgentController extends GetxController {
     _cancelPendingSave();
     _cancelHistoryOpen();
     _setHistory([]);
-    _storage.turnWeights.clear();
     super.onClose();
   }
 }

@@ -32,12 +32,7 @@ class AgentStreamReader {
   }) async {
     final iterator = StreamIterator(_events(bytes));
     _iterator = iterator;
-    final decoder = _Decoder(
-      format,
-      onDelta,
-      onStreamError,
-      metadata: onResult == null ? null : {},
-    );
+    final decoder = _Decoder(format, onDelta, onStreamError);
     try {
       if (cancelled) {
         // Start and cancel the subscription even if cancellation preceded headers.
@@ -46,13 +41,25 @@ class AgentStreamReader {
         );
         throw _interrupted;
       }
-      while (!decoder.done && await iterator.moveNext()) {
+      while (!decoder.done) {
+        // Chat may report usage in a separate choices: [] event after the
+        // finish reason. Gateways may also close without a [DONE] event.
+        final next = iterator.moveNext();
+        final available = decoder.chatFinished
+            ? await next.timeout(
+                const Duration(seconds: 2),
+                onTimeout: () => false,
+              )
+            : await next;
+        if (!available) break;
         final event = iterator.current;
         decoder.add(event.name, event.data);
       }
-      if (cancelled || !decoder.done) throw _interrupted;
-      final body = decoder.result();
-      onResult?.call({...?decoder.metadata, ...body});
+      if (cancelled || (!decoder.done && !decoder.chatFinished)) {
+        throw _interrupted;
+      }
+      final body = {...decoder.metadata, ...decoder.result()};
+      onResult?.call(body);
       final reply = AgentApiCodec.parse(
         format,
         body,
@@ -62,6 +69,7 @@ class AgentStreamReader {
       );
       return AgentReply(
         reply.turn,
+        usage: reply.usage,
         truncated: reply.truncated || decoder.incomplete,
         reasoning: reply.reasoning.isNotEmpty
             ? reply.reasoning
@@ -132,9 +140,12 @@ class _ToolFragment {
 class _Decoder(
   final AiApiFormat format,
   final void Function(String text, bool reasoning) onDelta,
-  final void Function(Map<String, dynamic> event)? onStreamError, {
-  final Map<String, Object?>? metadata,
-}) {
+  final void Function(Map<String, dynamic> event)? onStreamError,
+) {
+  final metadata = <String, dynamic>{};
+  bool get chatFinished =>
+      format == AiApiFormat.openai && _finishReason != null;
+  StringBuffer? _chatReasoning;
   final text = StringBuffer();
   final thought = StringBuffer();
   final _chatTools = <int, _ToolFragment>{};
@@ -180,26 +191,24 @@ class _Decoder(
     }
     // Keep provider IDs and usage alongside the assembled answer. Persisting
     // individual chunks would expose secrets split across multiple deltas.
-    if (metadata case final metadata?) {
-      final fields = type == 'message_start' && message['message'] is Map
-          ? message['message'] as Map
-          : message;
-      for (final key in const [
-        'id',
-        'model',
-        'created',
-        'modelVersion',
-        'responseId',
-        'usageMetadata',
-      ]) {
-        if (fields[key] case final value?) metadata[key] = value;
-      }
-      if (fields['usage'] case final Map<String, dynamic> usage) {
-        metadata['usage'] = {
-          ...?metadata['usage'] as Map<String, dynamic>?,
-          ...usage,
-        };
-      }
+    final fields = type == 'message_start' && message['message'] is Map
+        ? message['message'] as Map
+        : message;
+    for (final key in const [
+      'id',
+      'model',
+      'created',
+      'modelVersion',
+      'responseId',
+      'usageMetadata',
+    ]) {
+      if (fields[key] case final value?) metadata[key] = value;
+    }
+    if (fields['usage'] case final Map<String, dynamic> usage) {
+      metadata['usage'] = {
+        ...?metadata['usage'] as Map<String, dynamic>?,
+        ...usage,
+      };
     }
     switch (format) {
       case AiApiFormat.openai:
@@ -247,6 +256,13 @@ class _Decoder(
   }
 
   void _chat(Map<String, dynamic> message) {
+    if (chatFinished) {
+      if (message['usage'] case final Map<String, dynamic> usage
+          when usage.isNotEmpty) {
+        done = true;
+      }
+      return;
+    }
     final choices = message['choices'];
     if (choices is! List || choices.isEmpty) return;
     final choice = choices
@@ -258,6 +274,9 @@ class _Decoder(
     if (delta != null) {
       _emit(delta['content']);
       _emit(delta['refusal']);
+      if (delta['reasoning_content'] case final String value) {
+        (_chatReasoning ??= StringBuffer()).write(value);
+      }
       _emit(delta['reasoning_content'] ?? delta['reasoning'], reasoning: true);
       if (delta['tool_calls'] case final List<dynamic> fragments) {
         for (final raw in fragments) {
@@ -285,7 +304,8 @@ class _Decoder(
         when reason.isNotEmpty) {
       _finishReason = reason;
       incomplete = reason == 'length' || reason == 'content_filter';
-      done = true;
+      final usage = message['usage'];
+      done = usage is Map && usage.isNotEmpty;
     }
   }
 
@@ -392,7 +412,9 @@ class _Decoder(
           'finish_reason': _finishReason,
           'message': {
             'content': text.toString(),
-            'reasoning_content': thought.toString(),
+            'reasoning_content': ?_chatReasoning?.toString(),
+            if (_chatReasoning == null && thought.isNotEmpty)
+              'reasoning': thought.toString(),
             'tool_calls': [
               for (final index in (_chatTools.keys.toList()..sort()))
                 {

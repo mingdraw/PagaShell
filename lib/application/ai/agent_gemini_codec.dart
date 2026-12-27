@@ -184,6 +184,7 @@ abstract final class _GeminiCodec {
       ),
       truncated: reason == 'MAX_TOKENS',
       reasoning: reasoning.toString(),
+      usage: AgentInputUsage.parse(AiApiFormat.gemini, data),
     );
   }
 

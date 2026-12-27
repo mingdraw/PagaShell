@@ -21,7 +21,6 @@ class _AgentHistoryState {
   String? openingId;
   int openRevision = 0;
   Timer? saveDebounce;
-  final turnWeights = Map<AgentTurn, int>.identity();
   List<Map<String, dynamic>>? serializedTurns;
 }
 
@@ -81,9 +80,14 @@ extension _AgentHistoryOperations on AgentController {
     if (persist) _saveConversation();
   }
 
-  void _setHistory(List<AgentTurn> next) {
+  void _setHistory(List<AgentTurn> next, {bool compacted = false}) {
     _history = next;
     _storage.serializedTurns = null;
+    if (compacted) {
+      _historyRevision++;
+      historyTrimmed.value = true;
+    }
+    remoteSummary.value = next.firstOrNull?.isRemoteSummary ?? false;
   }
 
   void _cancelPendingSave() {
@@ -135,6 +139,7 @@ extension _AgentHistoryOperations on AgentController {
       turns: serializedTurns,
       historyTrimmed: historyTrimmed.value,
       historyRevision: _historyRevision,
+      inputUsage: inputUsage.value,
       error: error.value,
     );
     // 续写最近的对话只更新首项，不复制整个目录或通知临时空列表。
@@ -272,6 +277,7 @@ extension _AgentHistoryOperations on AgentController {
       _setHistory(turns);
       _historyRevision = saved.historyRevision;
       historyTrimmed.value = saved.historyTrimmed;
+      inputUsage.value = saved.inputUsage;
       error.value = saved.error;
       if (!historyLoadFailed.value && historyError.value == _historyReadError) {
         historyError.value = null;
@@ -307,144 +313,5 @@ extension _AgentHistoryOperations on AgentController {
     }
     _storage.deleting.remove(id);
     return removed;
-  }
-
-  /// 移除旧轮次并压缩长工具链。可见对话及审阅卡片不受影响。
-  void _trimHistory(List<AgentTurn> turns) {
-    const budget = 120000;
-    final weightCache = _storage.turnWeights;
-    int weight(AgentTurn turn) => weightCache[turn] ??= switch (turn) {
-      _ when turn.geminiParts.isNotEmpty => jsonEncode(turn.geminiParts).length,
-      _ when turn.anthropicContent.isNotEmpty => jsonEncode(
-        turn.anthropicContent,
-      ).length,
-      _ when turn.responsesOutput.isNotEmpty => jsonEncode(
-        turn.responsesOutput,
-      ).length,
-      _ =>
-        turn.text.length +
-            (turn.toolCallId?.length ?? 0) +
-            turn.calls.fold(
-              0,
-              (sum, call) =>
-                  sum +
-                  call.id.length +
-                  call.name.length +
-                  jsonEncode(call.arguments).length,
-            ),
-    };
-    final weights = turns.map(weight).toList();
-    var size = weights.fold(0, (sum, value) => sum + value);
-    var trimmed = false;
-
-    // 沿完整轮次找到保留边界，再一次移除旧内容，避免反复搬移后续消息。
-    int trimBatches(int start, String role, {int excess = 0}) {
-      var end = start;
-      var tools = 0;
-      while (end + 1 < turns.length && (excess > 0 || size > budget)) {
-        final next = turns.indexWhere((turn) => turn.role == role, end + 1);
-        if (next < 0) break;
-        for (; end < next; end++) {
-          size -= weights[end];
-          if (turns[end].role == 'tool') tools++;
-        }
-        excess--;
-      }
-      if (end > start) {
-        turns.removeRange(start, end);
-        weights.removeRange(start, end);
-        trimmed = true;
-      }
-      return tools;
-    }
-
-    final userTurns = turns.where((turn) => turn.role == 'user').length;
-    trimBatches(0, 'user', excess: userTurns - 20);
-
-    void compact(int index, AgentTurn turn) {
-      final shrunk = weight(turn);
-      if (shrunk >= weights[index]) return;
-      size -= weights[index] - shrunk;
-      weights[index] = shrunk;
-      turns[index] = turn;
-      trimmed = true;
-    }
-
-    // Preserve complete call/result pairs. A long tool chain usually fits
-    // after cropping result bodies, while signed thinking blocks stay intact.
-    for (final limit in [1200, 260]) {
-      for (var i = 0; i < turns.length && size > budget; i++) {
-        final turn = turns[i];
-        if (turn.role != 'tool' || turn.text.length <= limit) continue;
-        compact(
-          i,
-          AgentTurn(
-            'tool',
-            truncateToolOutput(turn.text, maxChars: limit),
-            toolCallId: turn.toolCallId,
-          ),
-        );
-      }
-    }
-    // Large model-authored file payloads or reasoning can be bigger than the
-    // entire budget. Rebuild the oldest oversized reply from the portable
-    // fields, keeping tool IDs and the operation's main arguments.
-    for (var i = 0; i < turns.length && size > budget; i++) {
-      final turn = turns[i];
-      if (turn.role != 'assistant' ||
-          (turn.geminiParts.isNotEmpty && turn.calls.isNotEmpty)) {
-        continue;
-      }
-      compact(
-        i,
-        AgentTurn(
-          'assistant',
-          truncateToolOutput(turn.text, maxChars: 1800),
-          calls: [
-            for (final call in turn.calls)
-              AgentToolCall(
-                id: call.id,
-                name: call.name,
-                arguments: {
-                  for (final arg in call.arguments.entries)
-                    if (const {
-                          'session_id',
-                          'id',
-                          'path',
-                          'command',
-                          'purpose',
-                          'kind',
-                        }.contains(arg.key) &&
-                        arg.value is String)
-                      arg.key: truncateToolOutput(
-                        arg.value as String,
-                        maxChars: 240,
-                      ),
-                },
-              ),
-          ],
-        ),
-      );
-    }
-    // Repeated continuations can make even compact pairs exceed the budget.
-    // Roll up complete early batches while leaving the latest batch intact.
-    final summarized = trimBatches(1, 'assistant');
-    if (summarized > 0) {
-      turns.insert(
-        1,
-        AgentTurn(
-          'assistant',
-          '$summarized earlier tool results were compacted for space. They may include changes. Verify current state before repeating actions.',
-        ),
-      );
-    }
-    if (weightCache.length > turns.length + 64) {
-      final live = Set<AgentTurn>.identity()..addAll(turns);
-      weightCache.removeWhere((turn, _) => !live.contains(turn));
-    }
-    if (trimmed) {
-      ++_historyRevision;
-      historyTrimmed.value = true;
-    }
   }
 }

@@ -93,7 +93,8 @@ class _AgentQueuedRequest {
   AiReasoningEffort? reasoningEffort;
   AgentAccessMode? accessMode;
   final bool resuming;
-  ({String system, String scope})? context;
+  _RequestContext? context;
+  bool compacted = false;
   List<AgentTurn>? inFlightTurns;
   int inFlightResults = 0;
   final done = Completer<void>();
@@ -412,8 +413,8 @@ extension _AgentQueueOperations on AgentController {
     bool deferredSave = true,
   }) {
     request.currentEntry._hasToolCheckpoint = true;
-    _trimHistory(turns);
-    _setHistory(List.of(turns));
+    _setHistory(List.of(turns), compacted: request.compacted);
+    request.compacted = false;
     _saveConversation(deferred: deferredSave);
   }
 

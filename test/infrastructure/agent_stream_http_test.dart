@@ -617,6 +617,87 @@ void main() {
     expect(jsonEncode(logs), isNot(contains('fixture-key')));
   });
 
+  for (final supported in [true, false]) {
+    test('流式用量兼容网关 include_usage=$supported，保留 SSE 并读取末尾用量帧', () async {
+      final (agent, server) = await _fixture(AiApiFormat.openai);
+      final requests = <Map<String, dynamic>>[];
+      server.listen((request) async {
+        final body = jsonDecode(
+          await utf8.decoder.bind(request).join(),
+        ) as Map<String, dynamic>;
+        requests.add(body);
+        final response = request.response;
+        if (!supported && body.containsKey('stream_options')) {
+          response.statusCode = 422;
+          response.headers.contentType = ContentType.json;
+          response.write('{"error":"unknown field include_usage"}');
+        } else {
+          response.headers.contentType = ContentType('text', 'event-stream');
+          response.write(
+            'data: ${jsonEncode(_chat({'content': _answer}, 'stop'))}\n\n',
+          );
+          await response.flush();
+          if (supported) {
+            response.write(
+              'data: {"choices":[],"usage":{"prompt_tokens":300,"prompt_tokens_details":{"cached_tokens":120}}}\n\n',
+            );
+          }
+          response.write('data: [DONE]\n\n');
+        }
+        await response.close();
+      });
+      for (final question in ['one', 'two']) {
+        await agent.send(question).timeout(const Duration(seconds: 5));
+        expect(agent.error.value, isNull);
+        expect(agent.entries.last.text, _answer);
+      }
+      expect(requests, hasLength(supported ? 2 : 3));
+      expect(requests.every((r) => r['stream'] == true), isTrue);
+      expect(requests.first['stream_options'], {'include_usage': true});
+      if (supported) {
+        expect(agent.inputUsage.value!.cached, 240);
+        expect(agent.inputUsage.value!.hitRate, 0.4);
+      } else {
+        expect(
+          requests.skip(1).every((r) => !r.containsKey('stream_options')),
+          isTrue,
+        );
+        expect(agent.inputUsage.value, isNull);
+      }
+    });
+  }
+
+  test('先拒绝流式再拒绝缓存提示时，普通请求可继续且只生成一次', () async {
+    final (agent, server) = await _fixture(AiApiFormat.openai);
+    await agent.selectActiveModel('gpt-gateway');
+    final attempts = <(bool, bool)>[];
+    server.listen((request) async {
+      final body = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
+      final stream = body['stream'] == true;
+      final hint = body.containsKey('prompt_cache_key');
+      attempts.add((stream, hint));
+      final response = request.response;
+      response.headers.contentType = ContentType.json;
+      if (stream || hint) {
+        response.statusCode = 400;
+        response.write(
+          jsonEncode({
+            'error': stream
+                ? 'stream is unsupported'
+                : 'unknown prompt_cache_key',
+          }),
+        );
+      } else {
+        response.write(jsonEncode(openAiReply('done').body));
+      }
+      await response.close();
+    });
+    await agent.send('go').timeout(const Duration(seconds: 5));
+    expect(agent.error.value, isNull);
+    expect(attempts, [(true, true), (false, true), (false, false)]);
+    expect(agent.entries.last.text, 'done');
+  });
+
   test('兼容端点明确拒绝流式请求时退回普通 JSON', () async {
     final logs = <Map<String, Object?>>[];
     final (agent, server) = await _fixture(AiApiFormat.openai, logs: logs);

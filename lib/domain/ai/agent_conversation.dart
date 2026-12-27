@@ -1,3 +1,4 @@
+import 'agent_usage.dart';
 import 'command_classifier.dart';
 
 enum AgentEntryKind {
@@ -291,6 +292,7 @@ class AgentConversation {
     required this.turns,
     this.historyTrimmed = false,
     this.historyRevision = 0,
+    this.inputUsage,
     this.error,
   });
 
@@ -304,6 +306,7 @@ class AgentConversation {
   final List<Map<String, dynamic>> turns;
   final bool historyTrimmed;
   final int historyRevision;
+  final AgentInputUsage? inputUsage;
   final String? error;
 
   AgentConversation withTitle(String title) => AgentConversation(
@@ -316,6 +319,7 @@ class AgentConversation {
     turns: turns,
     historyTrimmed: historyTrimmed,
     historyRevision: historyRevision,
+    inputUsage: inputUsage,
     error: error,
   );
 
@@ -339,6 +343,7 @@ class AgentConversation {
     'turns': turns,
     'historyTrimmed': historyTrimmed,
     'historyRevision': historyRevision,
+    'inputUsage': ?inputUsage?.toJson(),
     'error': error,
   };
 
@@ -364,6 +369,7 @@ class AgentConversation {
       ),
       historyTrimmed: json['historyTrimmed'] == true,
       historyRevision: json['historyRevision'] as int? ?? 0,
+      inputUsage: AgentInputUsage.fromJson(json['inputUsage']),
       error: json['error'] as String?,
     );
   }

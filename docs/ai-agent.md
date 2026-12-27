@@ -235,10 +235,23 @@ Agent 输入框底栏显示当前模型并支持直接切换。首次拉取服�
 
 四种协议的聊天请求都支持 SSE，收到文字即增量显示。兼容接口可直接返回完整 JSON，明确拒绝流式请求时会以普通 JSON 重试。工具调用在收到完整回复、校验参数后开始。流出错或手动停止时保留已接收的文字，并标记「已中断」。服务商返回的思考文本或摘要可在「思考与工具调用」中展开；工具记录显示目标、耗时、输出字数或取消状态，签名、加密数据和原始工具输出不在此处展示。
 
-每段执行最多 24 批工具调用，单次模型响应最多接受 8 个工具。每批工具结果与调用 ID 完整配对后写入历史。模型上下文保留最多 20 个用户轮次，按 120,000 字符预算优先移除完整较早轮次，再裁剪超长的旧工具结果；可见聊天仍保留。单个工具输出上限为 24,000 字符，缩略保留首尾。Responses 原始 output 和加密 reasoning、Anthropic 思考签名、Gemini 原始 parts 只在匹配的配置下回传。切换到其他 Gemini 模型或网关后，将过去的工具结果作为文本提供。错误提示不回显请求头或服务端原文。
+每段执行最多 24 批工具调用，单次模型响应最多接受 8 个工具。每批工具结果与调用 ID 完整配对后写入历史。单个工具输出上限为 24,000 字符，缩略保留首尾。Responses 原始 output 和加密 reasoning、Anthropic 思考签名、Gemini 原始 parts 只在匹配的配置下回传。切换到其他 Gemini 模型或网关后，将过去的工具结果作为文本提供。错误提示不回显请求头或服务端原文。
 
 参考 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[OpenAI 思考参数](https://developers.openai.com/api/docs/guides/reasoning)、[Responses 迁移与无状态工具往返](https://developers.openai.com/api/docs/guides/migrate-to-responses)、[Anthropic effort](https://platform.claude.com/docs/en/build-with-claude/effort)、[思考与工具往返](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows) 与 [Anthropic 模型能力](https://platform.claude.com/docs/en/api/models/list)。
 Gemini 格式参考 [内容生成接口](https://ai.google.dev/gemini-api/docs/generate-content/text-generation) 和 [思考签名](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures)。
+
+### 长对话与输入缓存
+
+每次请求主模型前，Agent 都会检查输入预算，包括工具执行后的续答。预算按模型目录提供的输入上限的 75% 估算，最高 36,000 Token。未获取上限时采用 36,000 Token。系统提示、工具定义和引用的终端快照均占用预算。输入接近上限时，先缩短或省略自动附带的快照，仍可按需调用 `read_terminal_output`。
+
+超过预算或 20 个用户轮次时，Agent 会一次压缩多轮较早的完整对话，尽量留下最近 16 轮和本轮问题。单轮工具输出过长时会缩短结果，必要时将完整工具批次归入摘要。聊天窗口仍可查看原文。服务端明确报告上下文超限时，Agent 尝试缩小输入并重试一次。当前问题本身放不下时会提示缩短消息。
+
+- **远程压缩**使用当前配置的模型、服务地址和凭据。Responses 使用 [Responses Compact](https://developers.openai.com/api/reference/resources/responses/methods/compact)，支持按需压缩的 Claude Messages 使用[签名摘要](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand)。压缩会额外请求一次模型服务，可能产生费用。换用其他模型、服务地址或凭据后，只复用本地摘要。
+- **本地压缩**适用于普通 Chat Completions、Gemini generateContent、没有原生压缩能力的网关，以及远程超时、拒绝或未返回有效摘要的情况。摘要保留原始目标、近期问题、部分结论、工具名和可识别的执行状态。压缩可能省略细节，重要信息可重新引用。摘要不会授予任何操作权限。
+- **输入缓存**依赖服务端复用相同的请求前缀。Agent 保持工具定义和系统说明稳定，变化的终端快照放在本轮用户消息末尾，不写入后续轮次。对 DeepSeek、GLM、Kimi 和 MiniMax 等兼容模型，按原序回传同一模型返回的 `reasoning_content` 和工具调用参数。支持的 GLM 官方接口还会启用保留思考。GPT 使用稳定的缓存键，Claude 使用临时缓存，Gemini 使用隐式缓存。网关明确拒绝可选参数时自动移除。
+- **命中率**按本次对话的主模型请求累计，包含工具续答。将服务商报告的缓存读取 Token 之和除以对应请求的输入 Token 之和。未报告缓存用量的请求只计入输入总数。Claude 的输入总量包含未缓存输入、写入与读取。悬停在对话区的统计文字上可查看明细。压缩、命名及命令复核等独立调用不包含在此统计中。切换服务、工具范围或压缩历史后，命中率可能暂时降低。
+
+缓存机制参考 [DeepSeek 上下文缓存](https://api-docs.deepseek.com/zh-cn/guides/kv_cache/)、[GLM 保留思考](https://docs.z.ai/guides/capabilities/thinking-mode)、[Kimi 上下文缓存](https://www.kimi.com/academy/best-practices-for-context-caching)、[MiniMax 兼容协议](https://platform.minimax.io/docs/api-reference/text-openai-api)、[OpenAI 提示缓存](https://developers.openai.com/api/docs/guides/prompt-caching)、[Claude 提示缓存](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) 和 [Gemini 缓存](https://ai.google.dev/gemini-api/docs/caching)。
 
 ## 数据与操作
 

@@ -7,6 +7,8 @@ class _AgentApiState {
   String? scope;
   ({String scope, Future<List<String>> future})? modelsFetch;
   AgentStreamReader? activeStream;
+  final unsupportedCompaction = <(String, String)>{};
+  final unsupportedOptions = <(String, String), Set<String>>{};
 }
 
 extension _AgentApiOperations on AgentController {
@@ -20,9 +22,49 @@ extension _AgentApiOperations on AgentController {
     AiReasoningEffort effort = AiReasoningEffort.auto,
     AiAvailableModel? capabilities,
     String? anthropicScope,
+    String? terminalSnapshot,
     List<Map<String, Object>>? projectTools,
     void Function(String text, bool reasoning)? onDelta,
   }) async {
+    final scope = _capabilityScope(model);
+    final disabled = _api.unsupportedOptions[scope] ?? <String>{};
+    var sendReasoning =
+        effort != AiReasoningEffort.none &&
+        !disabled.contains('reasoning_content');
+    final replaying = turns.firstOrNull?.canReplaySummary(model) == true;
+    final hints = <String, Object>{};
+    if (onDelta != null) {
+      final name = model.model.toLowerCase().split('/').last;
+      if (sendReasoning &&
+          model.format == AiApiFormat.openai &&
+          const {
+            'api.z.ai',
+            'open.bigmodel.cn',
+          }.contains(model.endpoint.host) &&
+          RegExp(r'^glm-(4\.7|5)([.-]|$)').hasMatch(name)) {
+        // Keep GLM's original reasoning across turns on the standard API too.
+        hints['thinking'] = const {'type': 'enabled', 'clear_thinking': false};
+      }
+      if (model.format == AiApiFormat.anthropic &&
+          (model.endpoint.host == 'api.anthropic.com' ||
+              name.startsWith('claude-'))) {
+        hints['cache_control'] = const {'type': 'ephemeral'};
+      }
+      if ((model.format == AiApiFormat.openai ||
+              model.format == AiApiFormat.openaiResponses) &&
+          (model.endpoint.host == 'api.openai.com' ||
+              name.startsWith('gpt-'))) {
+        hints['prompt_cache_key'] = projectTools == null
+            ? 'pagashell-agent'
+            : 'pagashell-project';
+      }
+    }
+    if (model.format == AiApiFormat.openai &&
+        onDelta != null &&
+        _connect is AppConnect) {
+      hints['stream_options'] = const {'include_usage': true};
+    }
+    hints.removeWhere((name, _) => disabled.contains(name));
     Map<String, Object> body({bool stream = false}) {
       final payload = AgentApiCodec.request(
         model,
@@ -35,7 +77,11 @@ extension _AgentApiOperations on AgentController {
         stream: stream,
         remoteCode: _codeAvailable,
         projectTools: projectTools,
+        terminalSnapshot: terminalSnapshot,
+        includeChatReasoning: sendReasoning,
       );
+      payload.addAll(hints);
+      if (!stream) payload.remove('stream_options');
       trace?.request(
         model.requestEndpoint(stream: stream),
         payload,
@@ -50,6 +96,9 @@ extension _AgentApiOperations on AgentController {
       key,
       geminiApiKeyHeader: model.geminiApiKeyHeader,
     );
+    if (replaying && model.format == AiApiFormat.anthropic) {
+      headers['anthropic-beta'] = _compactBeta;
+    }
     final geminiScope = model.format == AiApiFormat.gemini
         ? AgentApiCodec.geminiScope(model)
         : null;
@@ -66,9 +115,9 @@ extension _AgentApiOperations on AgentController {
         : null;
     if (reader != null) _api.activeStream = reader;
     try {
-      var response = reader == null
-          ? await buffered()
-          : await _connect.httpClient.post<dynamic>(
+      Future<Response<dynamic>> send() => reader == null
+          ? buffered()
+          : _connect.httpClient.post<dynamic>(
               model.requestEndpoint(stream: true).toString(),
               body: body(stream: true),
               contentType: 'application/json',
@@ -99,21 +148,72 @@ extension _AgentApiOperations on AgentController {
                 );
               },
             );
-      trace?.response(response.statusCode, response.body);
-      if (reader != null && !reader.cancelled) {
+      // Unknown fields are sometimes rejected by otherwise compatible gateways.
+      // Retry only a rejected request, never a partial reply or a timed-out POST.
+      var streaming = reader != null;
+      late Response<dynamic> response;
+      while (true) {
+        response = await (streaming ? send() : buffered());
+        trace?.response(response.statusCode, response.body);
+        if (reader?.cancelled == true) break;
         final status = response.statusCode;
-        final noStream =
-            (status == 400 || status == 422) &&
-            RegExp(
-              r'\bstream(?:ing)?\b',
-              caseSensitive: false,
-            ).hasMatch(jsonEncode(response.body));
+        final rejectedRequest = status == 400 || status == 422;
+        final error = rejectedRequest
+            ? jsonEncode(response.body).toLowerCase()
+            : '';
+        if (rejectedRequest) {
+          final rejected = <String>{
+            for (final option in hints.keys)
+              if (error.contains(option) ||
+                  (option == 'stream_options' &&
+                      error.contains('include_usage')))
+                option,
+            if (sendReasoning &&
+                model.format == AiApiFormat.openai &&
+                error.contains('reasoning_content') &&
+                RegExp(
+                  'unsupported|not supported|not permitted|unknown|extra inputs|unrecognized',
+                ).hasMatch(error) &&
+                turns.any((t) => t.chatReasoning != null))
+              'reasoning_content',
+          };
+          if (rejected.isNotEmpty) {
+            hints.removeWhere((name, _) => rejected.contains(name));
+            if (rejected.contains('reasoning_content')) {
+              sendReasoning = false;
+              hints.remove('thinking');
+            }
+            (_api.unsupportedOptions[scope] ??= {}).addAll(rejected);
+            continue;
+          }
+        }
         // Some gateways expose only the buffered Gemini route.
-        if (noStream ||
-            (model.format == AiApiFormat.gemini &&
-                (status == 404 || status == 405 || status == 501))) {
-          response = await buffered();
-          trace?.response(response.statusCode, response.body);
+        if (streaming &&
+            (RegExp(r'\bstream(?:ing)?\b').hasMatch(error) ||
+                (model.format == AiApiFormat.gemini &&
+                    (status == 404 || status == 405 || status == 501)))) {
+          streaming = false;
+          hints.remove('stream_options');
+          continue;
+        }
+        break;
+      }
+      if (onDelta != null &&
+          const {400, 413, 422}.contains(response.statusCode)) {
+        final detail = jsonEncode(response.body);
+        if (replaying &&
+            RegExp(
+              r'compaction|compact-2026|encrypted_content|invalid_encrypted|invalid[_ ]signature',
+              caseSensitive: false,
+            ).hasMatch(detail)) {
+          throw const _ContextRejected(invalidSummary: true);
+        }
+        if (response.statusCode == 413 ||
+            RegExp(
+              r'context[_ ](length|window)|too many (input )?tokens|input is too long|prompt (is )?too long|输入.*过长|上下文.*(超|过长)',
+              caseSensitive: false,
+            ).hasMatch(detail)) {
+          throw const _ContextRejected();
         }
       }
       _checkReplyStatus(model, response, anthropicMaxTokens, effort);
@@ -311,9 +411,11 @@ extension _AgentApiOperations on AgentController {
             );
             if (id.isEmpty) throw const FormatException();
             final limit = item['outputTokenLimit'];
+            final input = item['inputTokenLimit'];
             models[id] = AiAvailableModel(
               id,
               maxOutputTokens: limit is int && limit > 0 ? limit : null,
+              maxInputTokens: input is int && input > 0 ? input : null,
             );
           } else {
             final id = item['id'] as String;
@@ -362,9 +464,16 @@ extension _AgentApiOperations on AgentController {
         ? item['supported'] as bool
         : null;
     final limit = data['max_tokens'];
+    final input =
+        data['max_input_tokens'] ??
+        data['context_length'] ??
+        data['context_window'];
+    final compact = capabilities is Map ? capabilities['compaction'] : null;
     return AiAvailableModel(
       data['id'] as String,
       maxOutputTokens: limit is int && limit > 0 ? limit : null,
+      maxInputTokens: input is int && input > 0 ? input : null,
+      supportsCompaction: compact is bool ? compact : supported(compact),
       efforts: effort is Map
           ? {
               if (effort['supported'] != false)

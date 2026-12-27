@@ -667,6 +667,59 @@ class AgentPanelState extends State<AgentPanel> {
   bool get _showHistoryError =>
       _agent.project == null && _agent.historyError.value != null;
 
+  bool get _showContextInfo =>
+      _agent.historyTrimmed.value || _agent.inputUsage.value != null;
+
+  Widget _contextInfo(shadcn.ColorScheme colors, double inset) {
+    if (!_showContextInfo) return const SizedBox.shrink();
+    final usage = _agent.inputUsage.value;
+    final rate = usage?.hitRate;
+    final total = usage == null
+        ? null
+        : '累计输入 @count Token'.trParams({'count': usage.input.toString()});
+    final status = [
+      if (_agent.historyTrimmed.value)
+        (_agent.remoteSummary.value ? '上下文已远程压缩' : '上下文已本地压缩').tr,
+      if (rate != null)
+        '缓存命中 @rate%'.trParams({'rate': (rate * 100).toStringAsFixed(1)})
+      else
+        ?total,
+    ];
+    final details = [
+      if (_agent.historyTrimmed.value) '对话原文仍可在聊天记录中查看'.tr,
+      ?total,
+      if (usage != null)
+        rate == null
+            ? '服务商未返回缓存用量'.tr
+            : '缓存读取 @cached / @measured Token，仅统计返回缓存用量的请求'.trParams({
+                'cached': usage.cached.toString(),
+                'measured': usage.measured.toString(),
+              }),
+    ];
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        inset,
+        4 + (_showHistoryError ? 0 : widget._titleInset),
+        inset,
+        4,
+      ),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: shadcn.Tooltip(
+          tooltip: (context) =>
+              AppTheme.tooltip(context, child: Text(details.join('\n'))),
+          child: Text(
+            status.join(' · '),
+            key: const ValueKey('agent-context-info'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _conversationBody(
     AiSettingsController settings,
     shadcn.ColorScheme colors, {
@@ -693,22 +746,7 @@ class AgentPanelState extends State<AgentPanel> {
               ),
       ),
       const SizedBox(height: 6),
-      Obx(
-        () => !_agent.historyTrimmed.value
-            ? const SizedBox.shrink()
-            : Padding(
-                padding: EdgeInsets.fromLTRB(
-                  12,
-                  4 + (_showHistoryError ? 0 : widget._titleInset),
-                  12,
-                  4,
-                ),
-                child: Text(
-                  '较早的对话已移出模型上下文，聊天内容仍可查看'.tr,
-                  style: TextStyle(fontSize: 11, color: colors.mutedForeground),
-                ),
-              ),
-      ),
+      Obx(() => _contextInfo(colors, inset)),
       Flexible(
         fit: widget.primary ? FlexFit.loose : FlexFit.tight,
         child: Obx(() {
@@ -748,7 +786,7 @@ class AgentPanelState extends State<AgentPanel> {
                   padding: EdgeInsets.fromLTRB(
                     inset,
                     12 +
-                        (_showHistoryError || _agent.historyTrimmed.value
+                        (_showHistoryError || _showContextInfo
                             ? 0
                             : widget._titleInset),
                     inset,

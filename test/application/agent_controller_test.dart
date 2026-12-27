@@ -100,6 +100,8 @@ void main() {
   setup(
     FakeAiConnect connect, {
     AiApiFormat format = AiApiFormat.openai,
+    String model = 'custom-model',
+    String baseUrl = 'https://api.test/v1',
     bool autoTitle = false,
     InMemoryAgentConversationRepository? history,
     InMemoryAiSettingsRepository? preferences,
@@ -116,8 +118,8 @@ void main() {
     await settings.saveModel(
       name: 'test',
       format: format,
-      baseUrl: 'https://api.test/v1',
-      model: 'custom-model',
+      baseUrl: baseUrl,
+      model: model,
       apiKey: 'private-test-key',
     );
     final sessions = SessionController(engine: _Engine());
@@ -1894,6 +1896,452 @@ void main() {
           AgentApiCodec.parse(AiApiFormat.openai, {'bad': 'private-test-key'}),
       throwsA(isA<AgentApiException>()),
     );
+  });
+
+  group('Agent 上下文与缓存', () {
+    const compactPath = 'https://api.test/v1/responses/compact';
+    const compacted = {
+      'type': 'compaction',
+      'id': 'cmp_1',
+      'encrypted_content': 'opaque-data',
+    };
+    const compactReply = Response<dynamic>(
+      statusCode: 200,
+      body: {
+        'object': 'response.compaction',
+        'output': [
+          {'role': 'user', 'content': 'preserved input'},
+          compacted,
+        ],
+      },
+    );
+    Future<void> fill(AgentController agent, [int count = 21]) async {
+      for (var i = 1; i <= count; i++) {
+        await agent.send('question-$i');
+      }
+      expect(agent.error.value, isNull);
+    }
+
+    test('Responses 只压缩较早的完整轮次，重开仍复用，换模型只使用本地摘要', () async {
+      final connect = FakeAiConnect(
+        (r) => r.url == compactPath
+            ? compactReply
+            : responsesReply([responsesText('conclusion')]),
+      );
+      final app = await setup(
+        connect,
+        format: AiApiFormat.openaiResponses,
+        model: 'gpt-5',
+      );
+      await fill(app.agent);
+      final compact = connect.requests.singleWhere((r) => r.url == compactPath);
+      expect(
+        compact.body.keys,
+        unorderedEquals(['model', 'input', 'instructions']),
+      );
+      expect(
+        compact.body['instructions'],
+        connect.requests.first.body['instructions'],
+      );
+      expect(compact.body['input'].toString(), contains('question-1'));
+      expect(compact.body['input'].toString(), isNot(contains('question-21')));
+      expect(compact.headers!['Authorization'], 'Bearer private-test-key');
+      final body = connect.requests.last.body;
+      expect(
+        body['prompt_cache_key'],
+        connect.requests.first.body['prompt_cache_key'],
+      );
+      expect(body['prompt_cache_key'], isNotNull);
+      final input = body['input'] as List;
+      expect(input.first, {'role': 'user', 'content': 'preserved input'});
+      expect(input[1], compacted);
+      expect(input.last, {'role': 'user', 'content': 'question-21'});
+      expect(app.agent.remoteSummary.value, isTrue);
+      expect(
+        app.agent.entries.where((e) => e.kind == AgentEntryKind.user),
+        hasLength(21),
+      );
+      final id = app.agent.currentConversationId.value!;
+      app.agent.clear();
+      expect(app.agent.remoteSummary.value, isFalse);
+      expect(await app.agent.openConversation(id), isTrue);
+      expect(app.agent.remoteSummary.value, isTrue);
+      await app.agent.send('reopened');
+      expect((connect.requests.last.body['input'] as List)[1], compacted);
+      await app.agent.selectActiveModel('other-model');
+      await app.agent.send('model changed');
+      expect(
+        connect.requests.last.body.toString(),
+        isNot(contains('opaque-data')),
+      );
+      expect(
+        (connect.requests.last.body['input'] as List).first.toString(),
+        contains('question-1'),
+      );
+      expect(app.agent.remoteSummary.value, isFalse);
+    });
+
+    test('显式不支持压缩的服务商跳过探测，网关不支持时仅探测一次', () async {
+      for (final declared in [false, null]) {
+        final connect = FakeAiConnect(
+          (r) => r.url == compactPath
+              ? const Response<dynamic>(statusCode: 404)
+              : responsesReply([responsesText('OK')]),
+          getHandler: (_) => Response<dynamic>(
+            statusCode: 200,
+            body: {
+              'data': [
+                {
+                  'id': 'custom-model',
+                  'capabilities': {'compaction': ?declared},
+                },
+              ],
+            },
+          ),
+        );
+        final app = await setup(connect, format: AiApiFormat.openaiResponses);
+        await loadModels(app.agent);
+        await fill(app.agent, 29);
+        expect(
+          connect.requests.where((r) => r.url == compactPath),
+          hasLength(declared == false ? 0 : 1),
+        );
+        expect(app.agent.historyTrimmed.value, isTrue);
+        expect(app.agent.remoteSummary.value, isFalse);
+        expect(
+          (connect.requests.last.body['input'] as List).first.toString(),
+          contains('question-1'),
+        );
+      }
+    });
+
+    test('压缩接口夹带工具调用时整体丢弃，已签发的摘要失效时只回退一次', () async {
+      for (final variant in ['ignored', 'mixed', 'expired']) {
+        final issued = variant == 'expired';
+        final connect = FakeAiConnect((r) {
+          if (r.url == compactPath) {
+            return issued
+                ? compactReply
+                : responsesReply([
+                    if (variant == 'mixed') compacted,
+                    {
+                      'type': 'function_call',
+                      'name': 'list_hosts',
+                      'arguments': '{}',
+                      'call_id': 'unexpected',
+                    },
+                  ]);
+          }
+          if (r.body.toString().contains('opaque-data')) {
+            return const Response<dynamic>(
+              statusCode: 400,
+              body: {
+                'error': {'code': 'invalid_encrypted_content'},
+              },
+            );
+          }
+          return responsesReply([responsesText('OK')]);
+        });
+        final app = await setup(connect, format: AiApiFormat.openaiResponses);
+        await fill(app.agent);
+        expect(connect.requests, hasLength(issued ? 23 : 22));
+        expect(app.agent.remoteSummary.value, isFalse);
+        expect(
+          connect.requests.last.body.toString(),
+          isNot(contains('unexpected')),
+        );
+        expect(
+          connect.requests.last.body.toString(),
+          isNot(contains('opaque-data')),
+        );
+        expect(
+          (connect.requests.last.body['input'] as List).first.toString(),
+          contains('question-1'),
+        );
+      }
+    });
+
+    test('停止压缩后迟到的摘要不会进入后续对话', () async {
+      final began = Completer<void>();
+      final pending = Completer<Response<dynamic>>();
+      final connect = FakeAiConnect((r) {
+        if (r.url == compactPath) {
+          began.complete();
+          return pending.future;
+        }
+        return responsesReply([responsesText('OK')]);
+      });
+      final app = await setup(connect, format: AiApiFormat.openaiResponses);
+      await fill(app.agent, 20);
+      final run = app.agent.send('compress now');
+      await began.future.timeout(const Duration(seconds: 2));
+      app.agent.stop();
+      await run.timeout(const Duration(seconds: 2));
+      app.agent.clear();
+      await app.agent.send('new chat');
+      pending.complete(compactReply);
+      await Future<void>.delayed(Duration.zero);
+      expect(app.agent.remoteSummary.value, isFalse);
+      expect(app.agent.historyTrimmed.value, isFalse);
+      expect(connect.requests, hasLength(22));
+      expect(connect.requests.last.body['input'], [
+        {'role': 'user', 'content': 'new chat'},
+      ]);
+    });
+
+    test('Claude 对支持的模型发送同一工具和系统配置，按原样重用签名摘要', () async {
+      const block = {
+        'type': 'compaction',
+        'content': 'summary',
+        'signature': 'signed',
+      };
+      final connect = FakeAiConnect(
+        (r) => r.body.containsKey('compaction')
+            ? const Response<dynamic>(
+                statusCode: 200,
+                body: {
+                  'stop_reason': 'compaction',
+                  'content': [block],
+                },
+              )
+            : anthropicReply([
+                {'type': 'text', 'text': 'OK'},
+              ]),
+        getHandler: (_) => const Response<dynamic>(
+          statusCode: 200,
+          body: {
+            'max_tokens': 16000,
+            'capabilities': {
+              'compaction': {'supported': true},
+            },
+          },
+        ),
+      );
+      final app = await setup(
+        connect,
+        format: AiApiFormat.anthropic,
+        model: 'claude-example',
+      );
+      await fill(app.agent);
+      final compact = connect.requests.singleWhere(
+        (r) => r.body.containsKey('compaction'),
+      );
+      final next = connect.requests.last;
+      expect(compact.url, next.url);
+      expect(compact.body['tools'], next.body['tools']);
+      expect(compact.body['system'], next.body['system']);
+      expect(compact.body['compaction'], {'type': 'summarize'});
+      expect(compact.headers!['anthropic-beta'], 'compact-2026-09-04');
+      expect(
+        next.headers!['anthropic-beta'],
+        compact.headers!['anthropic-beta'],
+      );
+      expect(next.body['cache_control'], {'type': 'ephemeral'});
+      expect((next.body['messages'] as List).first, {
+        'role': 'assistant',
+        'content': [block],
+      });
+      expect(app.agent.remoteSummary.value, isTrue);
+    });
+
+    test('OpenAI 兼容接口在工具续答中超限，只压缩并重试请求，不重做工具', () async {
+      var calls = 0;
+      final connect = FakeAiConnect(
+        (_) => switch (++calls) {
+          1 => openAiReply('previous answer'),
+          2 => openAiReply(
+            '',
+            calls: [
+              tool('read_skill', {'id': 'pagashell'}),
+            ],
+          ),
+          3 => const Response<dynamic>(
+            statusCode: 400,
+            body: {
+              'error': {'code': 'context_length_exceeded'},
+            },
+          ),
+          _ => openAiReply('recovered'),
+        },
+      );
+      final app = await setup(connect);
+      await app.agent.send('first question ' * 300);
+      await app.agent.send('run');
+      expect(calls, 4);
+      expect(app.agent.error.value, isNull);
+      expect(app.agent.historyTrimmed.value, isTrue);
+      final before = connect.requests[2].body['messages'] as List;
+      final after = connect.requests[3].body['messages'] as List;
+      expect(after.toString().length, lessThan(before.toString().length));
+      expect(after.last, before.last);
+      expect((after.last as Map)['tool_call_id'], 'call-1');
+      expect(app.agent.entries.last.text, 'recovered');
+    });
+
+    test('兼容网关拒绝可选缓存参数时，同一模型只探测一次', () async {
+      final connect = FakeAiConnect(
+        (r) => r.body.containsKey('prompt_cache_key')
+            ? const Response<dynamic>(
+                statusCode: 422,
+                body: {'error': 'unsupported prompt_cache_key'},
+              )
+            : openAiReply('OK'),
+      );
+      final app = await setup(connect, model: 'gpt-5');
+      await fill(app.agent, 2);
+      expect(connect.requests, hasLength(3));
+      expect(connect.requests.first.body, contains('prompt_cache_key'));
+      for (final req in connect.requests.skip(1)) {
+        expect(req.body, isNot(contains('prompt_cache_key')));
+      }
+      expect(
+        connect.requests[1].body['messages'],
+        connect.requests.first.body['messages'],
+      );
+    });
+
+    test('GLM 仅在支持的服务端启用保留思考，兼容网关不添加厂商参数', () async {
+      for (final host in ['api.z.ai', 'open.bigmodel.cn', 'api.test']) {
+        final connect = FakeAiConnect((_) => openAiReply('OK'));
+        final app = await setup(
+          connect,
+          model: 'glm-4.7',
+          baseUrl: 'https://$host/api/paas/v4',
+        );
+        await app.agent.send('go');
+        expect(
+          connect.requests.single.body['thinking'],
+          host == 'api.test'
+              ? null
+              : {'type': 'enabled', 'clear_thinking': false},
+        );
+        app.agent.selectReasoningEffort(AiReasoningEffort.none);
+        await app.agent.send('no thinking');
+        expect(connect.requests.last.body['reasoning_effort'], 'none');
+        expect(connect.requests.last.body, isNot(contains('thinking')));
+      }
+    });
+
+    test('兼容网关拒绝回传推理时保留普通历史，并记住限制', () async {
+      final connect = FakeAiConnect((r) {
+        if (r.body['messages'].toString().contains('reasoning_content')) {
+          return const Response<dynamic>(
+            statusCode: 400,
+            body: {'error': 'reasoning_content not supported'},
+          );
+        }
+        return const Response<dynamic>(
+          statusCode: 200,
+          body: {
+            'choices': [
+              {
+                'message': {
+                  'content': 'result',
+                  'reasoning_content': 'retained reasoning',
+                },
+              },
+            ],
+          },
+        );
+      });
+      final app = await setup(connect);
+      await fill(app.agent, 3);
+      expect(connect.requests, hasLength(4));
+      expect(
+        connect.requests[1].body['messages'].toString(),
+        contains('retained reasoning'),
+      );
+      expect(
+        connect.requests.last.body['messages'].toString(),
+        isNot(contains('retained reasoning')),
+      );
+      expect(
+        connect.requests.last.body['messages'].toString(),
+        contains('result'),
+      );
+    });
+
+    test('同一目标的终端输出变化时重用系统和历史，快照不跨轮持久化', () async {
+      final connect = FakeAiConnect((_) => openAiReply('answer'));
+      final app = await setup(connect);
+      final session = terminal('stable', []);
+      app.sessions.sessions.add(session);
+      for (var i = 1; i <= 3; i++) {
+        session.terminal!.writeText('new-line-$i\r\n');
+        await app.agent.send('question-$i', referencedSessions: [session]);
+      }
+      final previous = connect.requests[1].body['messages'] as List;
+      final latest = connect.requests[2].body['messages'] as List;
+      expect(
+        latest.take(previous.length - 1),
+        previous.take(previous.length - 1),
+      );
+      expect(previous.last.toString(), contains('new-line-2'));
+      expect(latest.last.toString(), contains('new-line-3'));
+      expect(
+        latest.take(latest.length - 1).toString(),
+        isNot(contains('new-line-')),
+      );
+      expect(
+        connect.requests.first.body['tools'],
+        connect.requests.last.body['tools'],
+      );
+      await app.agent.send('no reference');
+      expect(
+        connect.requests.last.body.toString(),
+        isNot(contains('new-line-')),
+      );
+    });
+
+    test('目录输入上限不足时不给网关发送残缺的用户问题', () async {
+      final connect = FakeAiConnect(
+        (_) => openAiReply('unexpected'),
+        getHandler: (_) => const Response<dynamic>(
+          statusCode: 200,
+          body: {
+            'data': [
+              {'id': 'custom-model', 'max_input_tokens': 1000},
+            ],
+          },
+        ),
+      );
+      final app = await setup(connect);
+      final models = await loadModels(app.agent);
+      expect(models.single.maxInputTokens, 1000);
+      final question = '长问题' * 500;
+      await app.agent.send(question);
+      expect(app.agent.error.value, '模型上下文不足，请缩短消息或减少引用的会话');
+      expect(app.agent.entries.first.text, question);
+      expect(connect.requests.every((r) => r.method == 'GET'), isTrue);
+    });
+
+    test('主模型用量跨轮累计并随会话持久化，清空时重置', () async {
+      var n = 0;
+      final connect = FakeAiConnect(
+        (_) => Response<dynamic>(
+          statusCode: 200,
+          body: {
+            'choices': [
+              {
+                'message': {'content': 'OK'},
+              },
+            ],
+            'usage': ++n == 1
+                ? {'prompt_tokens': 100, 'prompt_cache_hit_tokens': 100}
+                : {'prompt_tokens': 900, 'prompt_cache_hit_tokens': 0},
+          },
+        ),
+      );
+      final app = await setup(connect);
+      await fill(app.agent, 2);
+      final id = app.agent.currentConversationId.value!;
+      expect(app.agent.inputUsage.value!.hitRate, 0.1);
+      app.agent.clear();
+      expect(app.agent.inputUsage.value, isNull);
+      expect(await app.agent.openConversation(id), isTrue);
+      expect(app.agent.inputUsage.value!.hitRate, 0.1);
+      expect(app.agent.inputUsage.value!.input, 1000);
+    });
   });
 
   test('长对话仅提交完整最近轮次，工具调用和结果保持配对', () async {
