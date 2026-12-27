@@ -5,12 +5,10 @@ import '../../domain/repositories/folder_repository.dart';
 import 'app_database.dart';
 
 /// 文件夹的 drift(SQLite) 持久化实现。
-class DriftFolderRepository implements FolderRepository {
-  DriftFolderRepository(this._db, {this.gateways = false});
-
-  final AppDatabase _db;
-  final bool gateways;
-
+class DriftFolderRepository(
+  final AppDatabase _db, {
+  final bool gateways = false,
+}) implements FolderRepository {
   SimpleSelectStatement<$FoldersTable, FolderRow> get _query =>
       _db.select(_db.folders)..where((f) => f.isGateway.equals(gateways));
 

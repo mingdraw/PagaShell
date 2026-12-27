@@ -139,9 +139,7 @@ class TransferLimiter {
   }
 }
 
-final class _Ticket extends LinkedListEntry<_Ticket> {
-  _Ticket(this.start);
-
-  final void Function() start;
+final class _Ticket(final void Function() start)
+    extends LinkedListEntry<_Ticket> {
   bool released = false;
 }

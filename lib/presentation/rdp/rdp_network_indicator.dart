@@ -44,17 +44,11 @@ class RdpSignalIcon extends StatelessWidget {
   }
 }
 
-class _SignalBarsPainter extends CustomPainter {
-  const _SignalBarsPainter({
-    required this.level,
-    required this.activeColor,
-    required this.inactiveColor,
-  });
-
-  final int level;
-  final Color activeColor;
-  final Color inactiveColor;
-
+class const _SignalBarsPainter({
+  required final int level,
+  required final Color activeColor,
+  required final Color inactiveColor,
+}) extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     const bars = 4;
@@ -144,22 +138,14 @@ String rdpNetworkTooltip(RdpNetworkStats? stats) {
 }
 
 /// RDP 工具栏和全屏固定栏中的网络信号、延迟与自适应画质控件。
-class RdpNetworkBadge extends StatelessWidget {
-  const RdpNetworkBadge({
-    required this.stats,
-    required this.onSelectQualityMode,
-    this.onMenuVisibilityChanged,
-    this.compact = false,
-    this.enabled = true,
-    super.key,
-  });
-
-  final RdpNetworkStats? stats;
-  final ValueChanged<RdpQualityMode> onSelectQualityMode;
-  final ValueChanged<bool>? onMenuVisibilityChanged;
-  final bool compact;
-  final bool enabled;
-
+class const RdpNetworkBadge({
+  required final RdpNetworkStats? stats,
+  required final ValueChanged<RdpQualityMode> onSelectQualityMode,
+  final ValueChanged<bool>? onMenuVisibilityChanged,
+  final bool compact = false,
+  final bool enabled = true,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -218,18 +204,12 @@ class RdpNetworkBadge extends StatelessWidget {
 }
 
 /// 紧凑型信号与延迟标识，用于窗口标签标题栏。
-class RdpCompactNetworkChip extends StatelessWidget {
-  const RdpCompactNetworkChip({
-    required this.stats,
-    this.iconSize = 11,
-    this.fontSize = 10.5,
-    super.key,
-  });
-
-  final RdpNetworkStats stats;
-  final double iconSize;
-  final double fontSize;
-
+class const RdpCompactNetworkChip({
+  required final RdpNetworkStats stats,
+  final double iconSize = 11,
+  final double fontSize = 10.5,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -258,11 +238,10 @@ class RdpCompactNetworkChip extends StatelessWidget {
 }
 
 /// 标签标题栏中的实时 RDP 信号和延迟订阅组件，避免重建整个标签页。
-class RdpTabNetworkIndicator extends StatelessWidget {
-  const RdpTabNetworkIndicator({required this.session, super.key});
-
-  final RdpNetworkSession session;
-
+class const RdpTabNetworkIndicator({
+  required final RdpNetworkSession session,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => StreamBuilder<RdpNetworkStats>(
     initialData: session.latestNetworkStats,

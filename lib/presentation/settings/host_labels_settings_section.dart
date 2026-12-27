@@ -510,25 +510,15 @@ class _HostLabelsSettingsSectionState extends State<HostLabelsSettingsSection> {
   }
 }
 
-class _TagCatalogRow extends StatelessWidget {
-  const _TagCatalogRow({
-    required this.tag,
-    required this.tintColor,
-    required this.hostCount,
-    required this.enabled,
-    required this.onPickTint,
-    required this.onRename,
-    required this.onDelete,
-  });
-
-  final String tag;
-  final int? tintColor;
-  final int hostCount;
-  final bool enabled;
-  final VoidCallback onPickTint;
-  final VoidCallback onRename;
-  final VoidCallback onDelete;
-
+class const _TagCatalogRow({
+  required final String tag,
+  required final int? tintColor,
+  required final int hostCount,
+  required final bool enabled,
+  required final VoidCallback onPickTint,
+  required final VoidCallback onRename,
+  required final VoidCallback onDelete,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -593,17 +583,11 @@ class _TagCatalogRow extends StatelessWidget {
   }
 }
 
-class _TagTintPickerDialog extends StatefulWidget {
-  const _TagTintPickerDialog({
-    required this.tagName,
-    required this.currentTint,
-    required this.palette,
-  });
-
-  final String tagName;
-  final int? currentTint;
-  final List<int> palette;
-
+class const _TagTintPickerDialog({
+  required final String tagName,
+  required final int? currentTint,
+  required final List<int> palette,
+}) extends StatefulWidget {
   @override
   State<_TagTintPickerDialog> createState() => _TagTintPickerDialogState();
 }
@@ -661,17 +645,11 @@ class _TagTintPickerDialogState extends State<_TagTintPickerDialog> {
   }
 }
 
-class _RenameTagDialog extends StatefulWidget {
-  const _RenameTagDialog({
-    required this.oldTag,
-    required this.existingTags,
-    required this.hostCount,
-  });
-
-  final String oldTag;
-  final List<String> existingTags;
-  final int hostCount;
-
+class const _RenameTagDialog({
+  required final String oldTag,
+  required final List<String> existingTags,
+  required final int hostCount,
+}) extends StatefulWidget {
   @override
   State<_RenameTagDialog> createState() => _RenameTagDialogState();
 }
@@ -761,17 +739,11 @@ class _RenameTagDialogState extends State<_RenameTagDialog> {
   }
 }
 
-class _DeleteCustomColorDialog extends StatefulWidget {
-  const _DeleteCustomColorDialog({
-    required this.colorValue,
-    required this.tagRefs,
-    required this.hostRefs,
-  });
-
-  final int colorValue;
-  final int tagRefs;
-  final int hostRefs;
-
+class const _DeleteCustomColorDialog({
+  required final int colorValue,
+  required final int tagRefs,
+  required final int hostRefs,
+}) extends StatefulWidget {
   @override
   State<_DeleteCustomColorDialog> createState() =>
       _DeleteCustomColorDialogState();

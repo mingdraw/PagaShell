@@ -2,21 +2,13 @@ import 'dart:convert';
 
 import '../gateways/gateway_chain.dart';
 
-class SshConfigEndpoint {
-  const SshConfigEndpoint({
-    required this.alias,
-    required this.hostname,
-    required this.username,
-    required this.port,
-    required this.identityFiles,
-  });
-
-  final String alias;
-  final String hostname;
-  final String username;
-  final int port;
-  final List<String> identityFiles;
-
+class const SshConfigEndpoint({
+  required final String alias,
+  required final String hostname,
+  required final String username,
+  required final int port,
+  required final List<String> identityFiles,
+}) {
   String get address {
     final host = hostname.contains(':') ? '[$hostname]' : hostname;
     return '$username@$host:$port';
@@ -45,23 +37,19 @@ class SshConfigEntry {
   final List<SshConfigEndpoint> jumps;
 
   /// Innermost jump host for single-hop backward compatibility.
-  SshConfigEndpoint? get jump => jumps.isEmpty ? null : jumps.last;
+  SshConfigEndpoint? get jump => jumps.lastOrNull;
 
   final SshConfigIssue? issue;
 }
 
-class SshConfigPreview {
-  const SshConfigPreview(this.entries, {required this.hasUnsupportedSections});
-  final List<SshConfigEntry> entries;
-  final bool hasUnsupportedSections;
-}
+class const SshConfigPreview(
+  final List<SshConfigEntry> entries, {
+  required final bool hasUnsupportedSections,
+});
 
 /// A local preview of the supported ssh_config directives. It neither opens
 /// included files nor evaluates Match, ProxyCommand, or shell substitutions.
-class SshConfigParser {
-  const SshConfigParser({required this.localUsername});
-
-  final String localUsername;
+class const SshConfigParser({required final String localUsername}) {
   static final _directive = RegExp(
     r'^([a-z][a-z0-9]*)(?:\s*=\s*|\s+|$)',
     caseSensitive: false,
@@ -75,7 +63,7 @@ class SshConfigParser {
     final aliases = <String, String>{};
     _HostBlock? block = blocks.first;
     var unsupportedSections = false;
-    for (final rawLine in const LineSplitter().convert(source)) {
+    for (final rawLine in LineSplitter.split(source)) {
       final line = rawLine.replaceFirst(RegExp(r'^\uFEFF'), '').trimLeft();
       final match = _directive.firstMatch(line);
       if (match == null) continue;
@@ -183,16 +171,11 @@ class SshConfigParser {
       if (proxy.$1 != 'proxyjump') return null;
       if (visiting.length > maxGatewayChainLength) return null;
       final specs = _parseJumpList(proxy.$2);
-      if (specs == null ||
-          specs.isEmpty ||
-          specs.length > maxGatewayChainLength) {
-        return null;
-      }
+      if (specs == null || specs.length > maxGatewayChainLength) return null;
 
       final chain = <SshConfigEndpoint>[];
       final seenEndpoints = <(String, String)>{};
-      for (var i = 0; i < specs.length; i++) {
-        final spec = specs[i];
+      for (final (i, spec) in specs.indexed) {
         final lowerHost = spec.host.toLowerCase();
         if (visiting.contains(lowerHost)) return null;
         final hopAlias = aliases[lowerHost] ?? spec.host;
@@ -265,7 +248,6 @@ class SshConfigParser {
   static List<({String host, String? user, int? port})>? _parseJumpList(
     String value,
   ) {
-    if (value.isEmpty) return null;
     final specs = <({String host, String? user, int? port})>[];
     for (final part in value.split(',')) {
       final spec = _parseJump(part);
@@ -276,9 +258,7 @@ class SshConfigParser {
   }
 
   static ({String host, String? user, int? port})? _parseJump(String value) {
-    if (value.isEmpty || value.contains(',') || value.toLowerCase() == 'none') {
-      return null;
-    }
+    if (value.isEmpty || value.toLowerCase() == 'none') return null;
     final hasScheme =
         value.length >= 6 && value.substring(0, 6).toLowerCase() == 'ssh://';
     final uri = Uri.tryParse(hasScheme ? value : 'ssh://$value');
@@ -384,11 +364,10 @@ class _HostBlock {
   }
 }
 
-class _SshOptions {
-  const _SshOptions(this.options, this.identities);
-  final Map<String, (String, String)> options;
-  final List<String> identities;
-
+class const _SshOptions(
+  final Map<String, (String, String)> options,
+  final List<String> identities,
+) {
   String? value(String key) => options[key]?.$2;
   (String, String)? get proxy =>
       value('proxy')?.toLowerCase() == 'none' ? null : options['proxy'];

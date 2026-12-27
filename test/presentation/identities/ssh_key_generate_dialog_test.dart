@@ -17,6 +17,7 @@ import 'package:pagashell/presentation/components/app_text_form_field.dart';
 import 'package:pagashell/presentation/identities/identity_edit_dialog.dart';
 import 'package:pagashell/presentation/identities/ssh_key_generate_dialog.dart';
 import 'package:pagashell/presentation/localization/app_translations.dart';
+import 'package:pagashell/presentation/ssh/private_key_fields.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../support/fake_private_key_validator.dart';
@@ -26,6 +27,7 @@ class _FakeKeyGenerator implements SshKeyGenerator {
   final List<({SshKeyAlgorithm algorithm, String comment, String? passphrase})>
   generateCalls = [];
   Completer<void>? generateGate;
+  Completer<void>? deriveGate;
   String? generateError;
   int deriveCalls = 0;
 
@@ -67,6 +69,7 @@ class _FakeKeyGenerator implements SshKeyGenerator {
     String? passphrase,
   }) async {
     deriveCalls++;
+    if (deriveGate case final gate?) await gate.future;
     final tag = privateKey.contains('replacement') ? 'Replaced' : 'Stored';
     return SshPublicKeyInfo(
       publicKeyOpenSsh:
@@ -288,6 +291,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('SHA256:GeneratedFingerprint123456'), findsOneWidget);
+    expect(keyGenerator.deriveCalls, 0);
     expect(
       find.textContaining('AAAAC3NzaC1lZDI1NTE5AAAAIGenKey ops@pagashell'),
       findsOneWidget,
@@ -325,6 +329,50 @@ void main() {
     // 清理通知定时器。
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('公钥预览只接受当前请求，光标变化不重算，清空后丢弃迟到的错误', (tester) async {
+    await mountAndOpen(
+      tester,
+      (context) =>
+          () => unawaited(showIdentityEditDialog(context)),
+    );
+    await tester.tap(find.widgetWithText(AppSelectField<AuthType>, '认证方式'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('私钥').last);
+    await tester.pumpAndSettle();
+    final field = tester.widget<PrivateKeyFields>(
+      find.byType(PrivateKeyFields),
+    );
+    const delay = Duration(milliseconds: 200);
+    final first = keyGenerator.deriveGate = Completer<void>();
+    field.privateKey.text = 'old';
+    await tester.pump(delay);
+    final last = keyGenerator.deriveGate = Completer<void>();
+    field.privateKey.text = 'replacement';
+    await tester.pump(delay);
+    expect(keyGenerator.deriveCalls, 2);
+    last.complete();
+    await tester.pumpAndSettle();
+    first.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('SHA256:ReplacedFingerprint999'), findsOneWidget);
+    field.privateKey.selection = const TextSelection.collapsed(offset: 2);
+    await tester.pump(delay);
+    expect(keyGenerator.deriveCalls, 2);
+    final pending = keyGenerator.deriveGate = Completer<void>();
+    field.passphrase.text = 'changed';
+    await tester.pump(delay);
+    expect(keyGenerator.deriveCalls, 3);
+    field.privateKey.clear();
+    pending.completeError(const SshEngineException('stale'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('identity-public-key-card')),
+      findsNothing,
+    );
+    expect(find.text('stale'), findsNothing);
+    expect(find.text('正在解析公钥…'), findsNothing);
   });
 
   testWidgets('编辑已有 SSH 私钥凭证不显示公钥信息，仍可替换并保存私钥', (tester) async {

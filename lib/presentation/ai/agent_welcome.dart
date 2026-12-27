@@ -10,11 +10,10 @@ import '../workbench/workbench_controls.dart';
 import '../workbench/workbench_icon_well.dart';
 
 /// AI 模式欢迎页沿用工作台的横向标题，与下方输入框对齐。
-class AgentWelcomeHeader extends StatelessWidget {
-  const AgentWelcomeHeader({required this.onConfigure, super.key});
-
-  final VoidCallback? onConfigure;
-
+class const AgentWelcomeHeader({
+  required final VoidCallback? onConfigure,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
@@ -76,11 +75,10 @@ class AgentWelcomeHeader extends StatelessWidget {
 }
 
 /// 快捷提问只写入草稿，不触发发送。
-class AgentPromptActions extends StatelessWidget {
-  const AgentPromptActions({required this.onInsert, super.key});
-
-  final ValueChanged<String> onInsert;
-
+class const AgentPromptActions({
+  required final ValueChanged<String> onInsert,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {

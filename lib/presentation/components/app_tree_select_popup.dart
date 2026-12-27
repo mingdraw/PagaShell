@@ -24,24 +24,15 @@ class AppTreeSelectNode {
 }
 
 /// 树弹层统一处理递归、展开和键盘操作；业务侧保留筛选与校验。
-class AppTreeSelectPopup extends StatelessWidget {
-  const AppTreeSelectPopup({
-    required this.keyPrefix,
-    required this.rootsBuilder,
-    this.initialExpanded = const [],
-    this.selectedId,
-    this.leadingBuilder,
-    this.optionKeyPrefix,
-    super.key,
-  });
-
-  final String keyPrefix;
-  final Iterable<String> initialExpanded;
-  final String? selectedId;
-  final List<AppTreeSelectNode> Function() rootsBuilder;
-  final List<Widget> Function()? leadingBuilder;
-  final String? optionKeyPrefix;
-
+class const AppTreeSelectPopup({
+  required final String keyPrefix,
+  required final List<AppTreeSelectNode> Function() rootsBuilder,
+  final Iterable<String> initialExpanded = const [],
+  final String? selectedId,
+  final List<Widget> Function()? leadingBuilder,
+  final String? optionKeyPrefix,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) =>
       shadcn.SelectPopup<String>.noVirtualization(
@@ -92,11 +83,10 @@ class AppTreeSelectPopup extends StatelessWidget {
 }
 
 /// 状态在选项 delegate 内部，避免 SelectPopup 的缓存影响展开更新。
-class _TreeRows extends StatefulWidget {
-  const _TreeRows({required this.popup, this.onSelected});
-  final AppTreeSelectPopup popup;
-  final ValueChanged<String>? onSelected;
-
+class const _TreeRows({
+  required final AppTreeSelectPopup popup,
+  final ValueChanged<String>? onSelected,
+}) extends StatefulWidget {
   @override
   State<_TreeRows> createState() => _TreeRowsState();
 }
@@ -239,20 +229,13 @@ class _TreeRowsState extends State<_TreeRows> {
 }
 
 /// 文件夹只展开，不进入 Select 的值选择路径；Enter 与鼠标使用同一操作。
-class _FolderOption extends StatelessWidget {
-  const _FolderOption({
-    required this.child,
-    required this.indent,
-    required this.expanded,
-    required this.onToggle,
-    super.key,
-  });
-
-  final Widget child;
-  final double indent;
-  final bool expanded;
-  final VoidCallback onToggle;
-
+class const _FolderOption({
+  required final Widget child,
+  required final double indent,
+  required final bool expanded,
+  required final VoidCallback onToggle,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Actions(
     actions: {

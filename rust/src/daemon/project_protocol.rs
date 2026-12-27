@@ -2,7 +2,9 @@
 use serde_json::{json, Map, Value};
 
 use super::{
-    mcp::{McpToolAnnotations, McpToolDefinition},
+    mcp::{
+        file_encoding_schema, object_array, object_schema, McpToolAnnotations, McpToolDefinition,
+    },
     state::SyncedCodeProject,
 };
 
@@ -27,23 +29,7 @@ pub(crate) enum ProjectTool {
 
 impl ProjectTool {
     pub(crate) fn op(self) -> &'static str {
-        match self {
-            Self::Status => "status",
-            Self::Graph => "graph",
-            Self::Search => "search",
-            Self::Read => "read",
-            Self::Preview => "preview",
-            Self::Apply => "apply",
-            Self::Rollback => "rollback",
-            Self::Refresh => "refresh",
-            Self::GitStatus => "git_status",
-            Self::GitDiff => "git_diff",
-            Self::Lsp => "lsp",
-            Self::TaskStart => "task_start",
-            Self::TaskList => "task_list",
-            Self::TaskStatus => "task_status",
-            Self::TaskCancel => "task_cancel",
-        }
+        self.tool_name().trim_start_matches("project_")
     }
 
     pub(crate) fn tool_name(self) -> &'static str {
@@ -94,40 +80,18 @@ impl ProjectTool {
     }
 
     pub(crate) fn schema(self, grant: &ProjectCapabilities) -> Value {
-        let obj = |props: Value, req: &[&str]| -> Value {
-            let mut m = Map::new();
-            m.insert("type".into(), Value::String("object".into()));
-            m.insert("properties".into(), props);
-            m.insert("additionalProperties".into(), Value::Bool(false));
-            if !req.is_empty() {
-                m.insert(
-                    "required".into(),
-                    Value::Array(req.iter().map(|s| Value::String((*s).into())).collect()),
-                );
-            }
-            Value::Object(m)
-        };
-        let files = |item: Value| -> Value {
-            obj(
-                json!({
-                    "files": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 12,
-                        "items": item
-                    }
-                }),
+        let files = |properties: Value| {
+            object_schema(
+                json!({"files": object_array(properties, &["path"], 12)}),
                 &["files"],
             )
         };
-        let encoding = json!({
-            "type": "string",
-            "enum": ["utf-8", "gb18030", "big5", "windows-1252"]
-        });
 
         match self {
-            Self::Status | Self::Refresh | Self::GitStatus | Self::TaskList => obj(json!({}), &[]),
-            Self::Graph => obj(
+            Self::Status | Self::Refresh | Self::GitStatus | Self::TaskList => {
+                object_schema(json!({}), &[])
+            }
+            Self::Graph => object_schema(
                 json!({
                     "symbol": { "type": "string" },
                     "path": { "type": "string" },
@@ -145,7 +109,7 @@ impl ProjectTool {
                 if grant.code {
                     kinds.push("text");
                 }
-                obj(
+                object_schema(
                     json!({
                         "kind": { "type": "string", "enum": kinds },
                         "query": { "type": "string" },
@@ -158,54 +122,40 @@ impl ProjectTool {
                         "start_path": { "type": "string" },
                         "if_result_sha256": { "type": "string" },
                         "refresh": { "type": "boolean" },
-                        "encoding": encoding
+                        "encoding": file_encoding_schema()
                     }),
                     &["kind"],
                 )
             }
-            Self::Read => files(obj(
-                json!({
-                    "path": { "type": "string" },
-                    "start_line": { "type": "integer", "minimum": 1 },
-                    "start_column": { "type": "integer", "minimum": 1 },
-                    "max_lines": { "type": "integer", "minimum": 1, "maximum": 500 },
-                    "symbol": { "type": "string" },
-                    "if_sha256": { "type": "string" },
-                    "encoding": encoding
-                }),
-                &["path"],
-            )),
-            Self::Preview => files(obj(
-                json!({
-                    "path": { "type": "string" },
-                    "encoding": encoding,
-                    "expected_sha256": { "type": "string" },
-                    "create": { "type": "boolean" },
-                    "content": { "type": "string" },
-                    "edits": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 32,
-                        "items": obj(
-                            json!({
-                                "old_text": { "type": "string" },
-                                "new_text": { "type": "string" },
-                                "expected_count": { "type": "integer", "minimum": 1 }
-                            }),
-                            &["old_text", "new_text"]
-                        )
-                    }
-                }),
-                &["path"],
-            )),
+            Self::Read => files(json!({
+                "path": { "type": "string" },
+                "start_line": { "type": "integer", "minimum": 1 },
+                "start_column": { "type": "integer", "minimum": 1 },
+                "max_lines": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "symbol": { "type": "string" },
+                "if_sha256": { "type": "string" },
+                "encoding": file_encoding_schema()
+            })),
+            Self::Preview => files(json!({
+                "path": { "type": "string" },
+                "encoding": file_encoding_schema(),
+                "expected_sha256": { "type": "string" },
+                "create": { "type": "boolean" },
+                "content": { "type": "string" },
+                "edits": object_array(json!({
+                    "old_text": { "type": "string" },
+                    "new_text": { "type": "string" },
+                    "expected_count": { "type": "integer", "minimum": 1 }
+                }), &["old_text", "new_text"], 32)
+            })),
             Self::Apply | Self::Rollback => {
-                obj(json!({ "change_id": { "type": "string" } }), &["change_id"])
+                object_schema(json!({ "change_id": { "type": "string" } }), &["change_id"])
             }
-            Self::GitDiff => obj(
+            Self::GitDiff => object_schema(
                 json!({ "path": { "type": "string" }, "staged": { "type": "boolean" } }),
                 &["path"],
             ),
-            Self::Lsp => obj(
+            Self::Lsp => object_schema(
                 json!({
                     "path": { "type": "string" },
                     "method": { "type": "string", "enum": ["definition", "references", "hover", "diagnostic"] },
@@ -220,24 +170,25 @@ impl ProjectTool {
                 } else {
                     json!({ "type": "string", "enum": grant.tasks })
                 };
-                obj(json!({ "name": name_prop }), &["name"])
+                object_schema(json!({ "name": name_prop }), &["name"])
             }
             Self::TaskStatus | Self::TaskCancel => {
-                obj(json!({ "task_id": { "type": "string" } }), &["task_id"])
+                object_schema(json!({ "task_id": { "type": "string" } }), &["task_id"])
             }
         }
     }
 
     pub(crate) fn definition(self, grant: &ProjectCapabilities) -> McpToolDefinition {
+        let review = self.review();
         McpToolDefinition {
             name: self.tool_name().into(),
             description: self.description().into(),
             input_schema: self.schema(grant),
             annotations: McpToolAnnotations {
-                read_only_hint: !self.review() && self != Self::Preview && self != Self::Refresh,
-                destructive_hint: self.review(),
-                idempotent_hint: !self.review() && self != Self::Preview,
-                open_world_hint: self.review(),
+                read_only_hint: !review && self != Self::Preview && self != Self::Refresh,
+                destructive_hint: review,
+                idempotent_hint: !review && self != Self::Preview,
+                open_world_hint: review,
             },
         }
     }
@@ -263,13 +214,14 @@ pub(crate) struct ProjectCapabilities {
 
 impl ProjectCapabilities {
     pub(crate) fn pending(target: &SyncedCodeProject) -> Self {
+        let view = target.access != "status";
         Self {
             pending: true,
             code: target.access == "code",
-            view: target.access != "status",
+            view,
             writable: target.writable,
-            git: target.access != "status",
-            graph: target.access != "status",
+            git: view,
+            graph: view,
             run: target.run,
             os: String::new(),
             arch: String::new(),
@@ -291,31 +243,18 @@ impl ProjectCapabilities {
         {
             return Err("protocol_mismatch");
         }
-        let remote_id = response
-            .get("project")
-            .and_then(Value::as_str)
-            .ok_or("protocol_mismatch")?
-            .to_owned();
-        let os = response
-            .get("os")
-            .and_then(Value::as_str)
-            .ok_or("protocol_mismatch")?
-            .to_owned();
-        let arch = response
-            .get("arch")
-            .and_then(Value::as_str)
-            .ok_or("protocol_mismatch")?
-            .to_owned();
-        let version = response
-            .get("version")
-            .and_then(Value::as_str)
-            .ok_or("protocol_mismatch")?
-            .to_owned();
-        let index = response
-            .get("index")
-            .and_then(Value::as_str)
-            .ok_or("protocol_mismatch")?
-            .to_owned();
+        let text = |key: &str| {
+            response
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or("protocol_mismatch")
+        };
+        let remote_id = text("project")?;
+        let os = text("os")?;
+        let arch = text("arch")?;
+        let version = text("version")?;
+        let index = text("index")?;
         let tasks = parse_id_list(response.get("tasks"))?;
         let languages = parse_id_list(response.get("languages"))?;
 
@@ -329,14 +268,7 @@ impl ProjectCapabilities {
             return Err("protocol_mismatch");
         }
 
-        let git = response
-            .get("git")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let graph = response
-            .get("graph")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let enabled = |key: &str| response.get(key).and_then(Value::as_bool).unwrap_or(false);
 
         Ok(Self {
             os,
@@ -349,9 +281,9 @@ impl ProjectCapabilities {
             code: target.access == "code",
             view: target.access != "status",
             writable: target.writable,
-            git,
+            git: enabled("git"),
             run: target.run,
-            graph,
+            graph: enabled("graph"),
             pending: false,
         })
     }
@@ -1137,6 +1069,40 @@ pub(crate) fn validate_project_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_tools_keep_wire_names_and_operation_order() {
+        let caps = ProjectCapabilities::pending(&SyncedCodeProject {
+            access: "code".into(),
+            writable: true,
+            run: true,
+            ..Default::default()
+        });
+        let tools = caps.tools();
+        assert_eq!(
+            tools.iter().map(|tool| tool.op()).collect::<Vec<_>>(),
+            [
+                "status",
+                "search",
+                "refresh",
+                "graph",
+                "read",
+                "preview",
+                "apply",
+                "rollback",
+                "git_status",
+                "git_diff",
+                "lsp",
+                "task_start",
+                "task_list",
+                "task_status",
+                "task_cancel"
+            ]
+        );
+        for tool in tools {
+            assert_eq!(tool.tool_name(), format!("project_{}", tool.op()));
+        }
+    }
 
     #[test]
     fn project_paths_follow_client_label_rules_for_unicode_whitespace() {

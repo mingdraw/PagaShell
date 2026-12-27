@@ -1,6 +1,7 @@
 import '../config_text_decoder.dart';
 import '../ssh_tool_import.dart';
 import '../zip_archive_reader.dart';
+import 'import_batch.dart';
 import 'parser_helpers.dart';
 
 SshToolImportPreview parseXshellImport(
@@ -23,12 +24,10 @@ SshToolImportPreview parseXshellImport(
     }
   }
 
-  final entries = <ImportedServiceEntry>[];
-  var skippedNonSsh = 0;
-  var hasEncryptedCreds = false;
+  final batch = ImportBatch(SshImportSource.xshell, localUsername);
 
   for (final file in expanded) {
-    enforceEntryCap(entries.length);
+    batch.checkCapacity();
     final text = decodeConfigText(file.bytes);
     final sections = parseIniSections(text);
     final conn = _findSection(sections, 'CONNECTION');
@@ -36,68 +35,31 @@ SshToolImportPreview parseXshellImport(
     final info = _findSection(sections, 'SessionInfo');
     if (conn == null && auth == null) continue;
 
-    final protocol = (conn?.valueOf('Protocol') ?? '').trim().toLowerCase();
-    if (protocol.isNotEmpty &&
-        !const {'ssh', 'ssh1', 'ssh2', 'sftp'}.contains(protocol)) {
-      skippedNonSsh++;
+    final protocol = conn?.valueOf('Protocol')?.trim();
+    if (batch.skipProtocol(protocol, const {
+      '',
+      'ssh',
+      'ssh1',
+      'ssh2',
+      'sftp',
+    })) {
       continue;
     }
 
-    final rawHost = (conn?.valueOf('Host') ?? '').trim();
-    final spec = parseHostSpec(rawHost);
-    final host = spec?.host ?? rawHost;
-    final portText = (conn?.valueOf('Port') ?? '').trim();
-    final port = portText.isNotEmpty
-        ? (int.tryParse(portText) ?? -1)
-        : (spec?.port ?? 22);
-    final rawUser = (auth?.valueOf('UserName') ?? '').trim();
-    final username = rawUser.isNotEmpty
-        ? rawUser
-        : (spec?.user ?? localUsername);
-    final userKey = (auth?.valueOf('UserKey') ?? '').trim();
-    final password = (auth?.valueOf('Password') ?? '').trim();
-    final description =
-        (info?.valueOf('Description') ?? conn?.valueOf('Description') ?? '')
-            .trim();
-
-    if (password.isNotEmpty) {
-      hasEncryptedCreds = true;
-    }
-
-    final name = sanitizeDisplayName(
-      fileStem(file.fileName),
-      host.isEmpty ? 'Xshell' : host,
-    );
-    final endpoint = ImportedEndpoint.tryCreate(
-      alias: name,
-      hostname: host,
-      username: username,
-      port: port,
-      identityFiles: looksLikeFilePath(userKey)
-          ? [normalizeKeyFilePath(userKey)]
-          : const [],
-    );
-
-    entries.add(
-      ImportedServiceEntry(
-        name: name,
-        source: SshImportSource.xshell,
-        endpoint: endpoint,
-        folderPath: folderSegmentsFromRelativePath(file.relativePath),
-        note: description,
-        hasEncryptedCredential: password.isNotEmpty,
-        issue: endpoint == null ? ImportedServiceIssue.invalidEndpoint : null,
+    batch.add(
+      batch.target(
+        conn?['Host'] ?? '',
+        name: fileStem(file.fileName),
+        username: auth?['UserName'],
+        port: importPort(conn?['Port']),
+        identityFiles: importKeyFiles(auth?['UserKey']),
       ),
+      folderPath: folderSegmentsFromRelativePath(file.relativePath),
+      note: info?['Description'] ?? conn?['Description'] ?? '',
+      encrypted: (auth?['Password'] ?? '').isNotEmpty,
     );
   }
-
-  return SshToolImportPreview(
-    detectedSource: SshImportSource.xshell,
-    entries: List.unmodifiable(entries),
-    skippedNonSshCount: skippedNonSsh,
-    hasEncryptedCredentials: hasEncryptedCreds,
-    hasEncryptedFiles: encryptedFiles && entries.isEmpty,
-  );
+  return batch.preview(encryptedFiles: encryptedFiles);
 }
 
 IniSection? _findSection(List<IniSection> sections, String target) {

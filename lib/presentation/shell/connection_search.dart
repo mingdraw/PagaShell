@@ -10,19 +10,15 @@ import '../../domain/entities/host.dart';
 import '../../domain/ssh/ssh_endpoint.dart';
 import 'connect_flow.dart';
 
-class HostSearchEntry {
-  HostSearchEntry(this.host);
-
-  final Host host;
+class HostSearchEntry(final Host host) {
   late final String _searchText =
       '${host.searchText} ${host.port} ${host.note.toLowerCase()} ${host.protocolSearchTerms}';
 }
 
 /// 启动页和命令面板共用匹配规则，各自保留输入过程中的增量索引。
-class HostSearchIndex<T extends HostSearchEntry> {
-  HostSearchIndex(this._create);
-
-  final T Function(Host) _create;
+class HostSearchIndex<T extends HostSearchEntry>(
+  final T Function(Host) _create,
+) {
   List<Host>? _indexedHosts;
   List<T> _byName = const [];
   List<T> _all = const [];

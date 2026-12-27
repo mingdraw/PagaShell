@@ -235,10 +235,8 @@ class _WorkspaceSideSplitState extends State<WorkspaceSideSplit>
   }
 }
 
-class _SideClosing extends InheritedWidget {
-  const _SideClosing({required this.closing, required super.child});
-  final bool closing;
-
+class const _SideClosing({required final bool closing, required super.child})
+    extends InheritedWidget {
   @override
   bool updateShouldNotify(_SideClosing oldWidget) =>
       closing != oldWidget.closing;

@@ -4,21 +4,13 @@ enum WorkspaceMode { standard, ai }
 
 /// AI 模式的分栏偏好独立于标准模式的服务栏和 Agent 面板。
 /// 右侧工作区是否展开属于本次操作，进入 AI 模式时始终从对话开始。
-class WorkspacePreferences {
-  const WorkspacePreferences({
-    this.mode = WorkspaceMode.standard,
-    this.aiSidebarVisible = true,
-    this.aiSidebarWidth = SidebarState.defaultWidth,
-    this.aiWorkspaceWidth,
-    this.lastConversationId,
-  });
-
-  final WorkspaceMode mode;
-  final bool aiSidebarVisible;
-  final double aiSidebarWidth;
-  final double? aiWorkspaceWidth;
-  final String? lastConversationId;
-
+class const WorkspacePreferences({
+  final WorkspaceMode mode = WorkspaceMode.standard,
+  final bool aiSidebarVisible = true,
+  final double aiSidebarWidth = SidebarState.defaultWidth,
+  final double? aiWorkspaceWidth,
+  final String? lastConversationId,
+}) {
   WorkspacePreferences copyWith({
     WorkspaceMode? mode,
     bool? aiSidebarVisible,

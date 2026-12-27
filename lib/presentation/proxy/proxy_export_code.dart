@@ -3,12 +3,11 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../theme/app_theme.dart';
 
-class ProxyExportCode extends StatelessWidget {
-  const ProxyExportCode(this.source, {required this.codeKey, super.key});
-
-  final String source;
-  final Key codeKey;
-
+class const ProxyExportCode(
+  final String source, {
+  required final Key codeKey,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     decoration: BoxDecoration(

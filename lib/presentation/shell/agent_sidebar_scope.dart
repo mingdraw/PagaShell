@@ -1,27 +1,18 @@
 import 'package:flutter/widgets.dart';
 
 /// 协调标准模式和 AI 模式的侧栏、工作区与对话入口。
-class AgentSidebarScope extends InheritedWidget {
-  const AgentSidebarScope({
-    required this.sidebarHiddenForSpace,
-    required this.showSidebar,
-    this.toggleSidebar,
-    this.showAgent,
-    this.showWorkspace,
-    this.workspaceVisible = true,
-    this.onQuoteTerminalSelection,
-    required super.child,
-    super.key,
-  });
-
-  final bool sidebarHiddenForSpace;
-  final Future<void> Function() showSidebar;
-  final Future<void> Function()? toggleSidebar;
-  final VoidCallback? showAgent;
-  final VoidCallback? showWorkspace;
+class const AgentSidebarScope({
+  required final bool sidebarHiddenForSpace,
+  required final Future<void> Function() showSidebar,
+  final Future<void> Function()? toggleSidebar,
+  final VoidCallback? showAgent,
+  final VoidCallback? showWorkspace,
+  final bool workspaceVisible = true,
+  final ValueChanged<String>? onQuoteTerminalSelection,
+  required super.child,
+  super.key,
+}) extends InheritedWidget {
   bool get isAiMode => showAgent != null;
-  final bool workspaceVisible;
-  final ValueChanged<String>? onQuoteTerminalSelection;
 
   static AgentSidebarScope? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<AgentSidebarScope>();

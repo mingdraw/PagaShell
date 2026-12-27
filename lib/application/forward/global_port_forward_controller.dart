@@ -11,7 +11,9 @@ import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import '../../src/serial_queue.dart';
 import '../daemon/daemon_connect_override.dart';
+import '../daemon/daemon_host_key.dart';
 import '../daemon/host_secret_callback.dart';
 import '../hosts/host_controller.dart';
 
@@ -36,25 +38,15 @@ typedef PortForwardSummary = ({
 });
 
 /// 单个 SSH 服务在端口转发中心中的实时运行快照（不可变）。
-class PortForwardServiceRuntime {
-  const PortForwardServiceRuntime({
-    required this.hostId,
-    this.phase = PortForwardServicePhase.stopped,
-    this.error,
-    this.portErrors = const {},
-    this.hostKeyReview,
-    this.hostKeyFailure,
-    this.activePorts = const [],
-  });
-
-  final String hostId;
-  final PortForwardServicePhase phase;
-  final String? error;
-  final Map<(ForwardPortDirection, int), String> portErrors;
-  final HostKeyReview? hostKeyReview;
-  final HostKeyReview? hostKeyFailure;
-  final List<ForwardPort> activePorts;
-
+class const PortForwardServiceRuntime({
+  required final String hostId,
+  final PortForwardServicePhase phase = PortForwardServicePhase.stopped,
+  final String? error,
+  final Map<(ForwardPortDirection, int), String> portErrors = const {},
+  final HostKeyReview? hostKeyReview,
+  final HostKeyReview? hostKeyFailure,
+  final List<ForwardPort> activePorts = const [],
+}) {
   bool get isAlive => phase.isAlive;
   bool get isBusy => phase.isBusy;
   bool get hasPortLevelError => portErrors.isNotEmpty;
@@ -111,25 +103,15 @@ typedef PortForwardHostKeyReviewer = Future<bool> Function(
 /// 端口映射配置独立持久化在应用设置中，生命周期与「端口转发中心」页签解耦
 /// （关闭页签保持后台运行），支持按 SSH 服务独立启停与跨服务本地端口冲突检测；
 /// 若所选 SSH 服务配置了跳板网关，启动时自动经其跳板网关建立隧道。
-class GlobalPortForwardController extends GetxController {
-  GlobalPortForwardController({
-    required this._engine,
-    required this._settingsRepository,
-    required this._hosts,
-    this._knownHosts,
-    this._daemon,
-    this._syncHostSecrets,
-    this.handleResolveHostSecrets = true,
-  });
-
-  final SshEngine _engine;
-  final SettingsRepository _settingsRepository;
-  final HostController _hosts;
-  final KnownHostRepository? _knownHosts;
-  final DaemonClient? _daemon;
-  final Future<void> Function(String hostId)? _syncHostSecrets;
-  final bool handleResolveHostSecrets;
-
+class GlobalPortForwardController({
+  required final SshEngine _engine,
+  required final SettingsRepository _settingsRepository,
+  required final HostController _hosts,
+  final KnownHostRepository? _knownHosts,
+  final DaemonClient? _daemon,
+  final Future<void> Function(String hostId)? _syncHostSecrets,
+  final bool handleResolveHostSecrets = true,
+}) extends GetxController {
   final config = const GlobalPortForwardConfig().obs;
   final isLoaded = false.obs;
   final serviceRuntimes = <String, PortForwardServiceRuntime>{}.obs;
@@ -156,7 +138,7 @@ class GlobalPortForwardController extends GetxController {
   final _hostKeyDecisions = <String, Completer<bool>>{};
   final _reviewHostKeyHandlers = <String, PortForwardHostKeyReviewer>{};
   final _portWrites = <String, Future<void>>{};
-  final _configQueue = _SerialQueue();
+  final _configQueue = SerialQueue();
   StreamSubscription<DaemonEvent>? _daemonEventsSub;
   StreamSubscription<DaemonCallback>? _daemonCallbacksSub;
 
@@ -1133,7 +1115,7 @@ class GlobalPortForwardController extends GetxController {
         error: val['error'] as String?,
         portErrors: Map.unmodifiable(portErrors),
         hostKeyReview: existingReview,
-        hostKeyFailure: _parseHostKeyFailure(val['hostKeyFailure']),
+        hostKeyFailure: decodeDaemonHostKeyReview(val['hostKeyFailure']),
         activePorts: List.unmodifiable(activePorts),
       );
     }
@@ -1144,34 +1126,6 @@ class GlobalPortForwardController extends GetxController {
     } else {
       serviceRuntimes.remove(onlyHost);
     }
-  }
-
-  static HostKeyReview? _parseHostKeyFailure(Object? raw) {
-    if (raw is! Map<String, dynamic>) return null;
-    final presented = _parseHostKeyRecord(raw['presented']);
-    if (presented == null) return null;
-    final trusted = _parseHostKeyRecord(raw['trusted']);
-    return HostKeyReview(presented: presented, trusted: trusted);
-  }
-
-  static SshHostKey? _parseHostKeyRecord(Object? raw) {
-    if (raw is! Map<String, dynamic>) return null;
-    final hostname = raw['hostname'];
-    final port = raw['port'];
-    final keyType = raw['keyType'];
-    final fingerprint = raw['fingerprint'];
-    if (hostname is! String ||
-        port is! num ||
-        keyType is! String ||
-        fingerprint is! String) {
-      return null;
-    }
-    return SshHostKey(
-      hostname: hostname,
-      port: port.toInt(),
-      keyType: keyType,
-      fingerprint: fingerprint,
-    );
   }
 
   Future<void> _handleDaemonCallback(
@@ -1187,10 +1141,7 @@ class GlobalPortForwardController extends GetxController {
           // 读取、确认或保存指纹失败时立即拒绝，不让 SSH 一直等待。
         }
         try {
-          await daemon.replyCallback(
-            callback.id,
-            result: {'approved': approved},
-          );
+          await callback.replyApproval(daemon, approved);
         } on DaemonException {
           // 取消启动或退出时可能已释放回调。
         }
@@ -1204,17 +1155,7 @@ class GlobalPortForwardController extends GetxController {
 
   Future<bool> _reviewForwardKey(Map<String, dynamic> params) async {
     final hostId = params['hostId'];
-    final hostname = params['hostname'];
-    final port = params['port'];
-    final keyType = params['keyType'];
-    final fingerprint = params['fingerprint'];
-    if (hostId is! String ||
-        hostname is! String ||
-        port is! num ||
-        keyType is! String ||
-        fingerprint is! String) {
-      return false;
-    }
+    if (hostId is! String) return false;
     final commandId = params['commandId'];
     if (commandId != null && commandId != _pendingCommands[hostId]) {
       return false;
@@ -1225,15 +1166,11 @@ class GlobalPortForwardController extends GetxController {
         _disposed ||
         attempt.isCompleted ||
         !identical(_cancels[hostId], attempt);
-    final presented = SshHostKey(
-      hostname: hostname,
-      port: port.toInt(),
-      keyType: keyType,
-      fingerprint: fingerprint,
-    );
+    final presented = decodeDaemonHostKey(params);
+    if (presented == null) return false;
     final repository = _knownHosts;
     final stored = await repository?.find(
-      hostname,
+      presented.hostname,
       presented.port,
       protocol: presented.protocol,
     );
@@ -1255,24 +1192,12 @@ class GlobalPortForwardController extends GetxController {
     if (!trusted || cancelled()) return false;
     if (repository != null && !await repository.trustIfAbsent(presented)) {
       final latest = await repository.find(
-        hostname,
+        presented.hostname,
         presented.port,
         protocol: presented.protocol,
       );
       if (latest == null || !latest.matches(presented)) return false;
     }
     return !cancelled();
-  }
-}
-
-class _SerialQueue {
-  Future<void> _tail = Future<void>.value();
-
-  Future<void> get done => _tail;
-
-  Future<T> run<T>(Future<T> Function() action) {
-    final next = _tail.then<T>((_) => action());
-    _tail = next.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return next;
   }
 }

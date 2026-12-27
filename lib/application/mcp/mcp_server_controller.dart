@@ -6,6 +6,7 @@ import '../../domain/daemon/daemon_client.dart';
 import '../../domain/mcp/mcp_models.dart';
 import '../../domain/mcp/mcp_server_transport.dart';
 import '../../domain/repositories/known_host_repository.dart';
+import '../../src/serial_queue.dart';
 import '../ai/ai_settings_controller.dart';
 import '../ai/remote_code_tools.dart';
 import '../gateways/gateway_controller.dart';
@@ -54,7 +55,7 @@ class McpServerController extends GetxController {
   bool _closing = false;
   StreamSubscription<DaemonEvent>? _daemonEventsSub;
   StreamSubscription<DaemonCallback>? _daemonCallbacksSub;
-  Future<void> _pending = Future<void>.value();
+  final _changes = SerialQueue();
   late final Future<void> ready = _initialize();
 
   McpServerConfig get config => _aiSettings.state.value.mcp;
@@ -104,57 +105,45 @@ class McpServerController extends GetxController {
     }
   }
 
-  Future<T> _queue<T>(Future<T> Function() action) {
-    final completer = Completer<T>();
-    _pending = _pending.then((_) async {
-      if (_closing || isClosed) {
-        completer.completeError(const McpServerException('MCP 服务控制器已关闭'));
+  Future<void> setAccessMode(McpAccessMode mode) => _changes.run(() async {
+    if (_closing || isClosed) {
+      throw const McpServerException('MCP 服务控制器已关闭');
+    }
+    busy.value = true;
+    try {
+      await _aiSettings.ready;
+      final previousMode = config.accessMode;
+      if (previousMode == mode) return;
+      if (_daemon case final daemon?) {
+        try {
+          final status = await daemon.request('mcp.set_access_mode', {
+            'accessMode': mode.name,
+          });
+          try {
+            await _aiSettings.saveMcpConfig(accessMode: mode);
+          } on Object {
+            try {
+              final rolled = await daemon.request('mcp.set_access_mode', {
+                'accessMode': previousMode.name,
+              });
+              if (!isClosed) _applyDaemonState(rolled);
+            } on Object {
+              // Ignore rollback errors if daemon is already unavailable.
+            }
+            rethrow;
+          }
+          _executor.invalidatePendingCodeRequests();
+          if (!isClosed) _applyDaemonState(status);
+        } on DaemonException catch (error) {
+          throw McpServerException(error.message);
+        }
         return;
       }
-      busy.value = true;
-      try {
-        final result = await action();
-        if (!completer.isCompleted) completer.complete(result);
-      } on Object catch (error, stackTrace) {
-        if (!completer.isCompleted) completer.completeError(error, stackTrace);
-      } finally {
-        if (!isClosed) busy.value = false;
-      }
-    });
-    return completer.future;
-  }
-
-  Future<void> setAccessMode(McpAccessMode mode) => _queue(() async {
-    await _aiSettings.ready;
-    final previousMode = config.accessMode;
-    if (previousMode == mode) return;
-    if (_daemon case final daemon?) {
-      try {
-        final status = await daemon.request('mcp.set_access_mode', {
-          'accessMode': mode.name,
-        });
-        try {
-          await _aiSettings.saveMcpConfig(accessMode: mode);
-        } on Object {
-          try {
-            final rolled = await daemon.request('mcp.set_access_mode', {
-              'accessMode': previousMode.name,
-            });
-            if (!isClosed) _applyDaemonState(rolled);
-          } on Object {
-            // Ignore rollback errors if daemon is already unavailable.
-          }
-          rethrow;
-        }
-        _executor.invalidatePendingCodeRequests();
-        if (!isClosed) _applyDaemonState(status);
-      } on DaemonException catch (error) {
-        throw McpServerException(error.message);
-      }
-      return;
+      await _aiSettings.saveMcpConfig(accessMode: mode);
+      _executor.invalidatePendingCodeRequests();
+    } finally {
+      if (!isClosed) busy.value = false;
     }
-    await _aiSettings.saveMcpConfig(accessMode: mode);
-    _executor.invalidatePendingCodeRequests();
   });
 
   void clearAuditLogs() {

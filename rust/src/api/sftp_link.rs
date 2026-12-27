@@ -36,8 +36,11 @@ impl Link {
     async fn acquire(first: u32, second: u32, refresh: bool) -> Result<Lease> {
         anyhow::ensure!(first != second, "请选择另一台 SSH 服务");
         let mut sessions = SESSIONS.lock().await;
-        let a = sessions.get(&first).context(SSH_CONNECTION_CLOSED)?;
-        let b = sessions.get(&second).context(SSH_CONNECTION_CLOSED)?;
+        let [Some(Connection::Ready(a)), Some(Connection::Ready(b))] =
+            sessions.get_disjoint_mut([&first, &second])
+        else {
+            anyhow::bail!(SSH_CONNECTION_CLOSED);
+        };
         if let Some(current) = a.copy_links.get(&second) {
             let failed = matches!(
                 *current.route.borrow(),
@@ -60,16 +63,8 @@ impl Link {
         });
         // Publish first, before scheduling any I/O. Selection, reverse drag and
         // concurrent directory tasks all join this exact same handshake.
-        sessions
-            .get_mut(&first)
-            .unwrap()
-            .copy_links
-            .insert(second, link.clone());
-        sessions
-            .get_mut(&second)
-            .unwrap()
-            .copy_links
-            .insert(first, link.clone());
+        a.copy_links.insert(second, link.clone());
+        b.copy_links.insert(first, link.clone());
         tokio::spawn(link.clone().run(second, peers, refresh));
         Ok(link.lease())
     }
@@ -95,7 +90,7 @@ impl Link {
             return false;
         }
         for (a, b) in [(self.first, second), (second, self.first)] {
-            if let Some(entry) = sessions.get_mut(&a) {
+            if let Some(Connection::Ready(entry)) = sessions.get_mut(&a) {
                 if entry
                     .copy_links
                     .get(&b)

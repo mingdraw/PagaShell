@@ -18,11 +18,8 @@ import 'host_tag_combobox.dart';
 Future<void> showHostLabelsQuickDialog(BuildContext context, Host host) =>
     AppNavigation.dialog<void>(_HostLabelsQuickDialog(host: host));
 
-class _HostLabelsQuickDialog extends StatefulWidget {
-  const _HostLabelsQuickDialog({required this.host});
-
-  final Host host;
-
+class const _HostLabelsQuickDialog({required final Host host})
+    extends StatefulWidget {
   @override
   State<_HostLabelsQuickDialog> createState() => _HostLabelsQuickDialogState();
 }

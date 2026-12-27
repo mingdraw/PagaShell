@@ -23,18 +23,12 @@ const _commandMonoStyle = TextStyle(
 );
 
 /// 终端底部常用运维指令面板：左侧分类 Tab，右侧 Badge 列表与悬停功能说明。
-class QuickCommandsPanel extends StatefulWidget {
-  const QuickCommandsPanel({
-    required this.onSelectCommand,
-    required this.onClose,
-    this.targetLabel,
-    super.key,
-  });
-
-  final ValueChanged<QuickCommand> onSelectCommand;
-  final VoidCallback onClose;
-  final String? targetLabel;
-
+class const QuickCommandsPanel({
+  required final ValueChanged<QuickCommand> onSelectCommand,
+  required final VoidCallback onClose,
+  final String? targetLabel,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<QuickCommandsPanel> createState() => _QuickCommandsPanelState();
 }
@@ -422,19 +416,12 @@ class _QuickCommandsPanelState extends State<QuickCommandsPanel> {
   );
 }
 
-class _QuickCommandBadge extends StatelessWidget {
-  const _QuickCommandBadge({
-    required this.command,
-    required this.maxTextWidth,
-    required this.onPressed,
-    this.categoryTitle,
-  });
-
-  final QuickCommand command;
-  final String? categoryTitle;
-  final double maxTextWidth;
-  final VoidCallback onPressed;
-
+class const _QuickCommandBadge({
+  required final QuickCommand command,
+  required final double maxTextWidth,
+  required final VoidCallback onPressed,
+  final String? categoryTitle,
+}) extends StatelessWidget {
   static final shadcn.AbstractButtonStyle _badgeStyle =
       const shadcn.ButtonStyle.outline(
         size: shadcn.ButtonSize.small,

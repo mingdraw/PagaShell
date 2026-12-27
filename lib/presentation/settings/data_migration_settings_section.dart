@@ -19,16 +19,11 @@ import '../configuration/configuration_transfer_dialog.dart';
 import '../navigation/app_notice.dart';
 import 'settings_page_layout.dart';
 
-class DataMigrationSettingsSection extends StatefulWidget {
-  const DataMigrationSettingsSection({
-    super.key,
-    this.pickImportFiles,
-    this.pickImportDirectory,
-  });
-
-  final Future<List<XFile>> Function(SshImportSource source)? pickImportFiles;
-  final Future<String?> Function(SshImportSource source)? pickImportDirectory;
-
+class const DataMigrationSettingsSection({
+  super.key,
+  final Future<List<XFile>> Function(SshImportSource source)? pickImportFiles,
+  final Future<String?> Function(SshImportSource source)? pickImportDirectory,
+}) extends StatefulWidget {
   @override
   State<DataMigrationSettingsSection> createState() => _MigrationState();
 }

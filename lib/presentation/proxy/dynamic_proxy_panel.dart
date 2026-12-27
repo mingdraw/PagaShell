@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -29,6 +28,7 @@ import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/connect_flow.dart';
 import '../shell/session_presentation.dart';
+import '../src/find_optional.dart';
 import '../ssh/host_key_confirmation.dart';
 import '../theme/app_theme.dart';
 import 'clash_extension_dialog.dart';
@@ -36,72 +36,100 @@ import 'proxy_options.dart';
 import 'proxy_rule_editor.dart';
 import 'proxy_rule_preview_dialog.dart';
 import 'proxy_traffic_status.dart';
+import 'src/rule_draft.dart';
 import 'v2ray_extension_dialog.dart';
 
-class DynamicProxyPanel extends StatefulWidget {
-  const DynamicProxyPanel({
-    required this.session,
-    this.active = true,
-    super.key,
-  });
-  final Session session;
-  final bool active;
-
+class const DynamicProxyPanel({
+  required final Session session,
+  final bool active = true,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<DynamicProxyPanel> createState() => _DynamicProxyPanelState();
 }
 
-class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
+/// 配置保存时只裁掉规则两端空白。冻结规则值以便检测外部原地修改列表。
+class _SavedConfig {
+  _SavedConfig(this.config)
+    : rules = [for (final rule in config.rules) (rule.type, rule.value.trim())];
+
+  final ProxyConfig config;
+  final List<(ProxyRuleType, String)> rules;
+
+  bool matches(ProxyConfig next) {
+    if (config.mode != next.mode ||
+        !config.sameListenerSettings(next) ||
+        rules.length != next.rules.length) {
+      return false;
+    }
+    for (var i = 0; i < rules.length; i++) {
+      final rule = next.rules[i];
+      if (rules[i].$1 != rule.type || rules[i].$2 != rule.value.trim()) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
+class _Listener {
+  final input = TextEditingController();
+  late bool enabled;
+  late int lastValid;
+
+  void load(bool selected, int port) {
+    enabled = selected;
+    lastValid = port;
+    input.text = '$port';
+  }
+
+  int get port {
+    final value = int.tryParse(input.text.trim());
+    if (value != null && value >= 1 && value <= 65535) return value;
+    if (!enabled) return lastValid;
+    throw StateError('请填写有效的端口（1-65535）');
+  }
+}
+
+class _DynamicProxyPanelState extends State<DynamicProxyPanel>
+    with RuleDraft<DynamicProxyPanel> {
   final _form = GlobalKey<FormState>();
   late final GatewayController _gateways;
-  final _http = TextEditingController();
-  final _socks = TextEditingController();
-  final _ruleSearch = TextEditingController();
+  final _http = _Listener();
+  final _socks = _Listener();
   final _rulesScroll = ScrollController();
   late ProxyMode _mode;
-  late bool _httpEnabled, _socksEnabled, _autoSystemProxy, _chainSystemProxy;
-  late bool _tunEnabled;
-  int _lastValidHttpPort = 18080;
-  int _lastValidSocksPort = 1080;
-  List<ProxyRuleEditor> _rules = [];
-  late String _saved;
-  Timer? _timer;
+  late bool _autoSystemProxy, _chainSystemProxy, _tunEnabled;
+  late _SavedConfig _saved;
   Future<Host?>? _pendingSave;
-  int _revision = 0;
-  bool _dirty = false;
   bool _starting = false;
-  String? _error;
+
+  @override
+  List<ProxyRule> get sourceRules => widget.session.host.proxyConfig.rules;
 
   @override
   void initState() {
     super.initState();
     _gateways = Get.find<GatewayController>();
-    _ruleSearch.addListener(_onRuleSearchChanged);
     _load(widget.session.host.proxyConfig);
     unawaited(Get.find<SessionController>().refreshTunInstallation());
   }
 
-  void _onRuleSearchChanged() {
-    if (mounted) setState(() {});
-  }
-
   void _load(ProxyConfig config) {
-    _saved = jsonEncode(config.toJson());
+    _saved = _SavedConfig(config);
     _mode = config.mode;
-    _httpEnabled = config.httpEnabled || config.httpsEnabled;
-    _socksEnabled = config.socks5Enabled;
     _autoSystemProxy = config.autoSystemProxy;
     _chainSystemProxy = config.chainSystemProxy;
     _tunEnabled = config.tunEnabled;
     // 兼容旧配置：只启用 HTTPS 时沿用其端口，否则优先沿用 HTTP 端口。
-    _lastValidHttpPort = !config.httpEnabled && config.httpsEnabled
-        ? config.httpsPort
-        : config.httpPort;
-    _lastValidSocksPort = config.socks5Port;
-    _http.text = '$_lastValidHttpPort';
-    _socks.text = '$_lastValidSocksPort';
-    _rules.retire();
-    _rules = config.rules.map(ProxyRuleEditor.new).toList();
+    _http.load(
+      config.httpEnabled || config.httpsEnabled,
+      !config.httpEnabled && config.httpsEnabled
+          ? config.httpsPort
+          : config.httpPort,
+    );
+    _socks.load(config.socks5Enabled, config.socks5Port);
+    resetRows(config.rules);
   }
 
   @override
@@ -110,89 +138,56 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     if (widget.active && !oldWidget.active) {
       unawaited(Get.find<SessionController>().refreshTunInstallation());
     }
-    if (!_dirty &&
+    if (pendingEdit == null &&
         _pendingSave == null &&
         !_starting &&
-        _saved != jsonEncode(widget.session.host.proxyConfig.toJson())) {
+        !_saved.matches(widget.session.host.proxyConfig)) {
       _load(widget.session.host.proxyConfig);
     }
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
-    _ruleSearch.removeListener(_onRuleSearchChanged);
-    final controller = Get.isRegistered<SessionController>()
-        ? Get.find<SessionController>()
-        : null;
+    final controller = findOptional<SessionController>();
     final canSaveOnDispose =
         !widget.session.phase.isAlive ||
         (controller?.canHotReloadProxy(widget.session.id) ?? false);
-    if (_dirty && canSaveOnDispose) {
+    if (pendingEdit != null && canSaveOnDispose) {
       try {
         unawaited(_persist(_read()));
       } on StateError {
         // An incomplete draft must not replace the last valid configuration.
       }
     }
-    _http.dispose();
-    _socks.dispose();
-    _ruleSearch.dispose();
+    _http.input.dispose();
+    _socks.input.dispose();
     _rulesScroll.dispose();
-    for (final row in _rules) {
-      row.dispose();
-    }
     super.dispose();
   }
 
   void _changed() {
-    _timer?.cancel();
-    setState(() {
-      _dirty = true;
-      _revision++;
-      _error = null;
-    });
-    _timer = Timer(const Duration(milliseconds: 350), () => unawaited(_save()));
+    saveLater(350, _save);
+    setState(() => saveError = null);
   }
 
   ProxyConfig _read() {
-    int port(
-      TextEditingController controller, {
-      required bool enabled,
-      required int fallback,
-    }) {
-      final number = int.tryParse(controller.text.trim());
-      if (number != null && number >= 1 && number <= 65535) {
-        return number;
-      }
-      if (!enabled) return fallback;
-      throw StateError('请填写有效的端口（1-65535）');
-    }
-
-    final httpPort = port(
-      _http,
-      enabled: _httpEnabled,
-      fallback: _lastValidHttpPort,
-    );
-    final socksPort = port(
-      _socks,
-      enabled: _socksEnabled,
-      fallback: _lastValidSocksPort,
-    );
-    _lastValidHttpPort = httpPort;
-    _lastValidSocksPort = socksPort;
+    // 两个端口都通过校验后再同时更新禁用协议的回退值。
+    final httpPort = _http.port;
+    final socksPort = _socks.port;
+    _http.lastValid = httpPort;
+    _socks.lastValid = socksPort;
     final config = ProxyConfig(
       mode: _mode,
-      httpEnabled: _httpEnabled,
+      httpEnabled: _http.enabled,
       httpPort: httpPort,
-      httpsEnabled: _httpEnabled,
+      httpsEnabled: _http.enabled,
       httpsPort: httpPort,
-      socks5Enabled: _socksEnabled,
+      socks5Enabled: _socks.enabled,
       socks5Port: socksPort,
       autoSystemProxy: _autoSystemProxy,
       chainSystemProxy: _chainSystemProxy,
       tunEnabled: _tunEnabled,
-      rules: List.unmodifiable(_rules.draft),
+      rules: List.unmodifiable(rows.draft),
     );
     config.validate();
     return config;
@@ -206,12 +201,13 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
       await controller.changeTunInstallation(install: install);
       if (!mounted) return;
       if (!install && _tunEnabled) {
-        setState(() => _tunEnabled = false);
+        _tunEnabled = false;
         _changed();
+      } else {
+        setState(() => saveError = null);
       }
-      setState(() => _error = null);
     } on SystemProxyException catch (error) {
-      if (mounted) setState(() => _error = error.message);
+      if (mounted) setState(() => saveError = error.message);
     }
   }
 
@@ -230,7 +226,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
       system: _autoSystemProxy,
       chain: _chainSystemProxy,
       tun: _tunEnabled,
-      http: _httpEnabled,
+      http: _http.enabled,
       installation: controller.tunInstallation,
       installationAction: controller.tunInstallationAction,
       inUse: controller.networkHelperInUse,
@@ -247,11 +243,11 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
   void _addRule() {
     final editor = ProxyRuleEditor();
     setState(() {
-      if (_ruleSearch.text.isNotEmpty) _ruleSearch.clear();
-      _rules.add(editor);
+      if (ruleSearch.text.isNotEmpty) ruleSearch.clear();
+      rows.add(editor);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_rules.contains(editor)) return;
+      if (!mounted || !rows.contains(editor)) return;
       if (_rulesScroll.hasClients) {
         _rulesScroll.jumpTo(_rulesScroll.position.maxScrollExtent);
       }
@@ -259,7 +255,8 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     });
   }
 
-  List<ProxyRule> get _activeRules {
+  @override
+  List<ProxyRule> get activeRules {
     final session = widget.session;
     final config = session.host.proxyConfig;
     return session.phase.isAlive && config.mode == ProxyMode.rule
@@ -267,14 +264,9 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
         : const [];
   }
 
-  Future<void> _showBatchEditor() async {
-    final updated = await _rules.editBatch(active: _activeRules);
-    if (updated == null || !mounted) return;
-    setState(() {
-      _rules.retire();
-      _rules = updated.map(ProxyRuleEditor.new).toList();
-      _ruleSearch.clear();
-    });
+  @override
+  void onBatchChanged() {
+    ruleSearch.clear();
     _changed();
   }
 
@@ -291,7 +283,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
   }
 
   Future<Host?> _save({bool forStart = false}) async {
-    _timer?.cancel();
+    saveTimer?.cancel();
     if (!mounted ||
         widget.session.phase == SessionPhase.stopping ||
         !(_form.currentState?.validate() ?? false)) {
@@ -299,56 +291,53 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     }
     try {
       final config = _read();
-      config.validate(forStart: forStart);
-      if (!forStart &&
-          _pendingSave == null &&
-          _saved == jsonEncode(config.toJson())) {
-        setState(() => _dirty = false);
+      if (forStart) config.validate(forStart: true);
+      if (!forStart && _pendingSave == null && _saved.matches(config)) {
+        setState(() => pendingEdit = null);
         return null;
       }
       return await _persist(config);
     } on StateError catch (e) {
-      if (mounted) setState(() => _error = e.message.toString());
+      if (mounted) setState(() => saveError = e.message.toString());
       return null;
     }
   }
 
   Future<Host?> _persist(ProxyConfig config) {
     final previous = _pendingSave;
-    final revision = _revision;
+    final edit = pendingEdit;
     final hostId = widget.session.host.id;
-    final future = () async {
+    // 同一草稿可能先自动保存，再因启动而保存。只让更新的编辑阻止旧结果回填。
+    bool current() => mounted && (pendingEdit == null || pendingEdit == edit);
+    late final Future<Host?> request;
+    request = () async {
       await previous;
       try {
         final host = await _gateways.saveProxyConfig(hostId, config);
-        _saved = jsonEncode(config.toJson());
-        if (mounted && _revision == revision) {
+        _saved = _SavedConfig(config);
+        if (current()) {
           setState(() {
-            _dirty = false;
-            _error = null;
+            pendingEdit = null;
+            saveError = null;
           });
         }
         return host;
       } on Object catch (e) {
-        if (mounted && _revision == revision) {
+        if (current()) {
           setState(
-            () => _error = switch (e) {
-              StateError() => e.message.toString(),
+            () => saveError = switch (e) {
+              StateError(:final message) ||
               SshEngineException(:final message) => message,
               _ => '保存失败，请重试',
             },
           );
         }
         return null;
+      } finally {
+        if (identical(_pendingSave, request)) _pendingSave = null;
       }
     }();
-    _pendingSave = future;
-    unawaited(
-      future.then((_) {
-        if (identical(_pendingSave, future)) _pendingSave = null;
-      }),
-    );
-    return future;
+    return _pendingSave = request;
   }
 
   Future<void> _start() async {
@@ -373,7 +362,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
           _ => '请先安装虚拟网卡组件',
         };
         if (error != null) {
-          setState(() => _error = error);
+          setState(() => saveError = error);
           return;
         }
       }
@@ -404,18 +393,18 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
       final dialog = buildDialog(widget.session.host, _read());
       unawaited(AppNavigation.dialog<void>(dialog));
     } on StateError catch (error) {
-      setState(() => _error = error.message.toString());
+      setState(() => saveError = error.message.toString());
     }
   }
 
   Widget _protocol(
     String name,
     String scheme,
-    bool selected,
-    TextEditingController port,
-    ValueChanged<bool> onChanged,
+    _Listener listener,
     bool editable,
   ) {
+    final selected = listener.enabled;
+    final port = listener.input;
     final colors = shadcn.Theme.of(context).colorScheme;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
@@ -440,7 +429,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
               ),
               editable
                   ? (checked) {
-                      onChanged(checked);
+                      listener.enabled = checked;
                       _changed();
                     }
                   : null,
@@ -487,22 +476,8 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
 
   Widget _protocols(bool editable) => LayoutBuilder(
     builder: (context, constraints) {
-      final http = _protocol(
-        'HTTP(S)',
-        'http',
-        _httpEnabled,
-        _http,
-        (selected) => _httpEnabled = selected,
-        editable,
-      );
-      final socks = _protocol(
-        'SOCKS5',
-        'socks5',
-        _socksEnabled,
-        _socks,
-        (selected) => _socksEnabled = selected,
-        editable,
-      );
+      final http = _protocol('HTTP(S)', 'http', _http, editable);
+      final socks = _protocol('SOCKS5', 'socks5', _socks, editable);
       if (constraints.maxWidth < 460) {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -562,7 +537,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     enabled: editable,
     onChanged: editable
         ? (mode) {
-            setState(() => _mode = mode);
+            _mode = mode;
             _changed();
           }
         : null,
@@ -595,30 +570,20 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     required bool listenerEditable,
   }) => LayoutBuilder(
     builder: (context, constraints) {
-      final modeGroup = Column(
+      Widget group(String label, Widget controls) => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
+        spacing: 6,
         children: [
           Text(
-            '代理模式'.tr,
+            label.tr,
             style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
           ),
-          const SizedBox(height: 6),
-          _modes(routingEditable),
+          controls,
         ],
       );
-      final protocolGroup = Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            '协议端口'.tr,
-            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
-          ),
-          const SizedBox(height: 6),
-          _protocols(listenerEditable),
-        ],
-      );
+      final modeGroup = group('代理模式', _modes(routingEditable));
+      final protocolGroup = group('协议端口', _protocols(listenerEditable));
       if (constraints.maxWidth >= 960) {
         return Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -694,7 +659,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
           SizedBox(
             width: 28,
             height: 28,
-            child: index < _activeRules.length
+            child: index < activeRules.length
                 ? null
                 : AppIconButton(
                     semanticLabel: '移除规则'.tr,
@@ -702,7 +667,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                     icon: const AppIcon(AppIcons.trash2, size: 14),
                     onPressed: editable
                         ? () {
-                            setState(() => _rules.remove(row));
+                            rows.remove(row);
                             [row].retire();
                             _changed();
                           }
@@ -719,10 +684,10 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
     required List<(int, ProxyRuleEditor)> visible,
   }) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final hasQuery = _ruleSearch.text.trim().isNotEmpty;
+    final hasQuery = ruleSearch.text.trim().isNotEmpty;
     final countText = hasQuery
-        ? '${visible.length}/${_rules.length}'
-        : '${_rules.length}';
+        ? '${visible.length}/${rows.length}'
+        : '${rows.length}';
     return Wrap(
       crossAxisAlignment: WrapCrossAlignment.center,
       spacing: 6,
@@ -756,11 +721,11 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
           ],
         ),
         ...proxyRuleActions(
-          filter: _ruleSearch,
+          filter: ruleSearch,
           iconColor: colors.mutedForeground,
-          showFilter: _rules.isNotEmpty,
+          showFilter: rows.isNotEmpty,
           onAdd: editable ? _addRule : null,
-          onBatch: editable ? _showBatchEditor : null,
+          onBatch: editable ? editBatch : null,
         ),
         shadcn.OutlineButton(
           key: const ValueKey('proxy-test-rules'),
@@ -814,7 +779,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
           ),
         );
 
-        final showHint = _rules.every((row) => row.text.isEmpty);
+        final showHint = rows.every((row) => row.text.isEmpty);
         final count = visible.length + (showHint ? 1 : 0);
         Widget buildRow(int position) {
           if (showHint && position == 0) {
@@ -842,7 +807,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
           body = Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 18),
             child: Center(
-              child: _rules.isEmpty
+              child: rows.isEmpty
                   ? directHint
                   : Wrap(
                       spacing: 8,
@@ -852,14 +817,14 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                         shadcn.OutlineButton(
                           key: const ValueKey('proxy-rule-search-reset'),
                           size: shadcn.ButtonSize.small,
-                          onPressed: _ruleSearch.clear,
+                          onPressed: ruleSearch.clear,
                           child: Text('清除筛选'.tr),
                         ),
                       ],
                     ),
             ),
           );
-        } else if (scrollInternally && _rules.length > 24) {
+        } else if (scrollInternally && rows.length > 24) {
           // Keep small forms mounted for validation and keyboard traversal.
           // Larger forms still validate the full draft in _read.
           body = ListView.builder(
@@ -896,7 +861,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                 ? MainAxisSize.max
                 : MainAxisSize.min,
             children: [
-              if (_rules.isNotEmpty) ...[
+              if (rows.isNotEmpty) ...[
                 headerRow,
                 Container(height: 1, color: colors.border),
               ],
@@ -934,7 +899,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
         session.phase == SessionPhase.hostKeyPending &&
         session.hostKeyReview != null;
     final visibleRules = _mode == ProxyMode.rule
-        ? _rules.filtered(_ruleSearch.text, keepFocused: true)
+        ? rows.filtered(ruleSearch.text, keepFocused: true)
         : const <(int, ProxyRuleEditor)>[];
 
     return Padding(
@@ -1115,9 +1080,11 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
               final platform = shadcn.Theme.of(context).platform;
               final envCommand = terminalProxyCommand(
                 windows: platform == TargetPlatform.windows,
-                httpPort: _httpEnabled ? int.tryParse(_http.text.trim()) : null,
-                socksPort: _socksEnabled
-                    ? int.tryParse(_socks.text.trim())
+                httpPort: _http.enabled
+                    ? int.tryParse(_http.input.text.trim())
+                    : null,
+                socksPort: _socks.enabled
+                    ? int.tryParse(_socks.input.text.trim())
                     : null,
               );
               final needsCleanup = controller.proxyNeedsCleanup(session.id);
@@ -1144,7 +1111,7 @@ class _DynamicProxyPanelState extends State<DynamicProxyPanel> {
                       child: Text((busy ? '正在连接' : '启动代理').tr),
                     );
               final error =
-                  _error?.tr ??
+                  saveError?.tr ??
                   (session.error == null
                       ? null
                       : AppTranslations.error(session.error!));

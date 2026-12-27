@@ -6,27 +6,21 @@ import '../../domain/entities/identity.dart';
 import '../../domain/repositories/host_repository.dart';
 import '../../domain/repositories/identity_repository.dart';
 import '../../domain/vault/secret_store.dart';
+import '../../src/serial_queue.dart';
 
 /// 保险库适配层只跟踪本地服务需要的引用。密文不驻留在 Flutter 缓存中。
-class DaemonSecretSync {
-  DaemonSecretSync({
-    required this._daemon,
-    required this._hostRepository,
-    required this._gatewayRepository,
-    required this._identityRepository,
-    required this._secretStore,
-  });
-
-  final DaemonClient _daemon;
-  final HostRepository _hostRepository;
-  final HostRepository _gatewayRepository;
-  final IdentityRepository _identityRepository;
-  final SecretStore _secretStore;
+class DaemonSecretSync({
+  required final DaemonClient _daemon,
+  required final HostRepository _hostRepository,
+  required final HostRepository _gatewayRepository,
+  required final IdentityRepository _identityRepository,
+  required final SecretStore _secretStore,
+}) {
   final _watched = <String>{};
   final _changed = <String>{};
   bool _queued = false;
   bool _closed = false;
-  Future<void> _pending = Future<void>.value();
+  final _writes = SerialQueue();
 
   late final SecretStore observedStore = switch (_secretStore) {
     final BatchSecretStore store => _ObservedBatchStore(store, _onChanged),
@@ -39,13 +33,9 @@ class DaemonSecretSync {
     _changed.clear();
   }
 
-  Future<void> _enqueue(Future<void> Function() task) {
-    final next = _pending.then((_) async {
-      if (!_closed) await task();
-    });
-    _pending = next.catchError((Object _) {});
-    return next;
-  }
+  Future<void> _enqueue(Future<void> Function() task) => _writes.run(() async {
+    if (!_closed) await task();
+  });
 
   void _onChanged(Iterable<String> refs) {
     if (_closed) return;
@@ -182,11 +172,10 @@ class DaemonSecretSync {
   }
 }
 
-class _ObservedStore implements SecretStore {
-  _ObservedStore(this._store, this._notify);
-  final SecretStore _store;
-  final void Function(Iterable<String>) _notify;
-
+class _ObservedStore(
+  final SecretStore _store,
+  final void Function(Iterable<String>) _notify,
+) implements SecretStore {
   @override
   Future<String?> read(String ref) => _store.read(ref);
 

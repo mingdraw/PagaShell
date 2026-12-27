@@ -1,17 +1,15 @@
 //! JSON schemas, tool definitions, resources, and prompts for the Ops MCP route.
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::mcp::{
-    McpPromptArgument, McpPromptDefinition, McpResourceDefinition, McpToolAnnotations,
-    McpToolDefinition,
+    file_encoding_schema, object_array, object_schema, McpPromptArgument, McpPromptDefinition,
+    McpResourceDefinition, McpToolAnnotations, McpToolDefinition,
 };
 use super::ops_parsers::BUILT_IN_SKILLS;
 
 const READ_ONLY_LOCAL: McpToolAnnotations = McpToolAnnotations {
-    read_only_hint: true,
-    destructive_hint: false,
-    idempotent_hint: true,
     open_world_hint: false,
+    ..READ_ONLY_REMOTE
 };
 
 const READ_ONLY_REMOTE: McpToolAnnotations = McpToolAnnotations {
@@ -23,9 +21,7 @@ const READ_ONLY_REMOTE: McpToolAnnotations = McpToolAnnotations {
 
 const CONNECT_ANNOTATION: McpToolAnnotations = McpToolAnnotations {
     read_only_hint: false,
-    destructive_hint: false,
-    idempotent_hint: true,
-    open_world_hint: true,
+    ..READ_ONLY_REMOTE
 };
 
 const DESTRUCTIVE_REMOTE: McpToolAnnotations = McpToolAnnotations {
@@ -50,30 +46,9 @@ fn session_id_prop(for_remote_code: bool) -> Value {
     }
 }
 
-fn ops_schema(include_session_id: bool, fields: Vec<(&str, Value)>, required: &[&str]) -> Value {
-    let mut props = Map::new();
-    if include_session_id {
-        props.insert("session_id".into(), session_id_prop(false));
-    }
-    for (k, v) in fields {
-        props.insert(k.to_owned(), v);
-    }
-    let mut obj = Map::new();
-    obj.insert("type".into(), Value::String("object".into()));
-    obj.insert("properties".into(), Value::Object(props));
-    if !required.is_empty() {
-        obj.insert(
-            "required".into(),
-            Value::Array(
-                required
-                    .iter()
-                    .map(|s| Value::String((*s).to_owned()))
-                    .collect(),
-            ),
-        );
-    }
-    obj.insert("additionalProperties".into(), Value::Bool(false));
-    Value::Object(obj)
+fn session_schema(mut properties: Value, required: &[&str]) -> Value {
+    properties["session_id"] = session_id_prop(false);
+    object_schema(properties, required)
 }
 
 pub(crate) fn ops_instructions(remote_code_enabled: bool) -> String {
@@ -98,154 +73,115 @@ pub(crate) fn ops_list_tools(read_only: bool, remote_code_enabled: bool) -> Vec<
         McpToolDefinition {
             name: "list_sessions".into(),
             description: "List currently open sessions in PagaShell with session_id, host metadata, connection phase, and supported capabilities. Never returns credentials.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
+            input_schema: object_schema(json!({}), &[]),
             annotations: READ_ONLY_LOCAL,
         },
         McpToolDefinition {
             name: "list_hosts".into(),
             description: "List saved SSH hosts in PagaShell (or all protocols when include_all is true) with host_id, name, address, tags, hostKeyTrusted and hasSavedCredentials. False means credentials are unconfirmed. With the app open, connect_host or open_service can request them on demand. Never returns passwords, private keys, or notes.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "Optional case-insensitive filter on name, hostname, username, or tags."
-                    },
-                    "include_all": {
-                        "type": "boolean",
-                        "description": "Include all configured service protocols (SSH, Mosh, RDP, VNC, Telnet) instead of SSH-only hosts (default false)."
-                    }
+            input_schema: object_schema(json!({
+                "query": {
+                    "type": "string",
+                    "description": "Optional case-insensitive filter on name, hostname, username, or tags."
                 },
-                "additionalProperties": false
-            }),
+                "include_all": {
+                    "type": "boolean",
+                    "description": "Include all configured service protocols (SSH, Mosh, RDP, VNC, Telnet) instead of SSH-only hosts (default false)."
+                }
+            }), &[]),
             annotations: READ_ONLY_LOCAL,
         },
         McpToolDefinition {
             name: "open_service".into(),
             description: "Open or focus a configured service tab in PagaShell (SSH, Mosh, RDP, VNC, Telnet, or SFTP fileTransfer) by host_id or exact name using stored credentials. Untrusted new host keys open a confirmation tab for the user; changed host keys are always rejected.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "host_id": { "type": "string", "description": "Exact host_id from list_hosts." },
-                    "name": { "type": "string", "description": "Exact saved service name when host_id is omitted." },
-                    "kind": { "type": "string", "enum": ["terminal", "fileTransfer", "remoteDesktop"], "description": "Optional workspace session kind." },
-                    "reuse_existing": { "type": "boolean", "description": "Reuse and focus an existing matching session if available (default true)." }
-                },
-                "additionalProperties": false
-            }),
+            input_schema: object_schema(json!({
+                "host_id": { "type": "string", "description": "Exact host_id from list_hosts." },
+                "name": { "type": "string", "description": "Exact saved service name when host_id is omitted." },
+                "kind": { "type": "string", "enum": ["terminal", "fileTransfer", "remoteDesktop"], "description": "Optional workspace session kind." },
+                "reuse_existing": { "type": "boolean", "description": "Reuse and focus an existing matching session if available (default true)." }
+            }), &[]),
             annotations: CONNECT_ANNOTATION,
         },
         McpToolDefinition {
             name: "connect_host".into(),
             description: "Connect to a saved SSH host by host_id or exact name using PagaShell stored credentials, or reuse an already-connected ready SSH session. Strictly requires a previously trusted SSH host key in PagaShell.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "host_id": { "type": "string", "description": "Exact host_id from list_hosts." },
-                    "name": { "type": "string", "description": "Exact saved host name when host_id is omitted." },
-                    "reuse_existing": { "type": "boolean", "description": "Reuse an existing ready SSH terminal session for this host if available (default true)." }
-                },
-                "additionalProperties": false
-            }),
+            input_schema: object_schema(json!({
+                "host_id": { "type": "string", "description": "Exact host_id from list_hosts." },
+                "name": { "type": "string", "description": "Exact saved host name when host_id is omitted." },
+                "reuse_existing": { "type": "boolean", "description": "Reuse an existing ready SSH terminal session for this host if available (default true)." }
+            }), &[]),
             annotations: CONNECT_ANNOTATION,
         },
         McpToolDefinition {
             name: "inspect_server_profile".into(),
             description: "Read the OS, CPU/memory/Swap, disk media, package managers, noninteractive sudo availability, file limits, selected sysctl values, and installed services.".into(),
-            input_schema: ops_schema(true, vec![], &[]),
+            input_schema: session_schema(json!({}), &[]),
             annotations: READ_ONLY_REMOTE,
         },
         McpToolDefinition {
             name: "get_server_status".into(),
             description: "Read a live resource snapshot (CPU, load average, memory, swap, disks, filesystems) from a ready SSH session.".into(),
-            input_schema: ops_schema(true, vec![], &[]),
+            input_schema: session_schema(json!({}), &[]),
             annotations: READ_ONLY_REMOTE,
         },
         McpToolDefinition {
             name: "get_processes".into(),
             description: "Read a bounded process snapshot sorted by CPU or memory without exposing process arguments or environment.".into(),
-            input_schema: ops_schema(
-                true,
-                vec![
-                    ("sort", json!({ "type": "string", "enum": ["cpu", "memory"] })),
-                    ("limit", json!({ "type": "integer", "minimum": 1, "maximum": 100 })),
-                ],
-                &[],
-            ),
+            input_schema: session_schema(json!({
+                "sort": { "type": "string", "enum": ["cpu", "memory"] },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+            }), &[]),
             annotations: READ_ONLY_REMOTE,
         },
         McpToolDefinition {
             name: "get_network_ports".into(),
             description: "Read listening TCP/UDP ports and owning processes on the target SSH server.".into(),
-            input_schema: ops_schema(true, vec![], &[]),
+            input_schema: session_schema(json!({}), &[]),
             annotations: READ_ONLY_REMOTE,
         },
         McpToolDefinition {
             name: "get_docker_resources".into(),
             description: "List Docker containers, images, networks, volumes, or compose projects, or inspect one resource by exact resource_id. Never exposes container environment variables or secrets.".into(),
-            input_schema: ops_schema(
-                true,
-                vec![
-                    ("kind", json!({ "type": "string", "enum": ["container", "image", "network", "volume", "compose"] })),
-                    ("resource_id", json!({ "type": "string" })),
-                ],
-                &[],
-            ),
+            input_schema: session_schema(json!({
+                "kind": { "type": "string", "enum": ["container", "image", "network", "volume", "compose"] },
+                "resource_id": { "type": "string" },
+            }), &[]),
             annotations: READ_ONLY_REMOTE,
         },
         McpToolDefinition {
             name: "list_remote_dir".into(),
             description: "List a bounded remote directory via SFTP.".into(),
-            input_schema: ops_schema(
-                true,
-                vec![(
-                    "path",
-                    json!({ "type": "string", "description": "Absolute POSIX directory path." }),
-                )],
-                &["path"],
-            ),
+            input_schema: session_schema(json!({
+                "path": { "type": "string", "description": "Absolute POSIX directory path." }
+            }), &["path"]),
             annotations: READ_ONLY_REMOTE,
         },
         McpToolDefinition {
             name: "read_remote_file".into(),
             description: "Read a paginated UTF-8 text/configuration file and its SHA-256. Credential files and private keys are blocked and sensitive assignments are redacted.".into(),
-            input_schema: ops_schema(
-                true,
-                vec![
-                    ("path", json!({ "type": "string", "description": "Absolute POSIX file path." })),
-                    ("start_line", json!({ "type": "integer", "minimum": 1 })),
-                    ("max_lines", json!({ "type": "integer", "minimum": 1, "maximum": 500 })),
-                    ("use_sudo", json!({ "type": "boolean" })),
-                ],
-                &["path"],
-            ),
+            input_schema: session_schema(json!({
+                "path": { "type": "string", "description": "Absolute POSIX file path." },
+                "start_line": { "type": "integer", "minimum": 1 },
+                "max_lines": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "use_sudo": { "type": "boolean" },
+            }), &["path"]),
             annotations: READ_ONLY_REMOTE,
         },
         McpToolDefinition {
             name: "read_terminal_output".into(),
             description: "Read recent screen and scrollback from a ready SSH terminal session without sending input. Output is scrubbed of detected secrets.".into(),
-            input_schema: ops_schema(
-                true,
-                vec![
-                    ("lines", json!({ "type": "integer", "minimum": 1, "maximum": 200 })),
-                    ("wait_ms", json!({ "type": "integer", "minimum": 0, "maximum": 5000 })),
-                ],
-                &[],
-            ),
+            input_schema: session_schema(json!({
+                "lines": { "type": "integer", "minimum": 1, "maximum": 200 },
+                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
+            }), &[]),
             annotations: READ_ONLY_LOCAL,
         },
         McpToolDefinition {
             name: "read_skill".into(),
             description: "Load a built-in PagaShell operations playbook skill before performing Linux tuning, database optimization, software installation, or SSH troubleshooting.".into(),
-            input_schema: ops_schema(
-                false,
-                vec![("id", json!({ "type": "string", "enum": skill_ids }))],
-                &["id"],
-            ),
+            input_schema: object_schema(json!({
+                "id": { "type": "string", "enum": skill_ids }
+            }), &["id"]),
             annotations: READ_ONLY_LOCAL,
         },
         McpToolDefinition {
@@ -256,16 +192,12 @@ pub(crate) fn ops_list_tools(read_only: bool, remote_code_enabled: bool) -> Vec<
                 "Run a noninteractive command on an independent SSH exec channel. Returns exitCode, stdout, stderr, durationMs, timedOut, and cancelled. Rejects embedded passwords or sudo -S; use sudo -n when elevation is needed."
             }
             .into(),
-            input_schema: ops_schema(
-                true,
-                vec![
-                    ("command", json!({ "type": "string" })),
-                    ("purpose", json!({ "type": "string" })),
-                    ("impact", json!({ "type": "string" })),
-                    ("timeout_secs", json!({ "type": "integer", "minimum": 1, "maximum": 600 })),
-                ],
-                &["command"],
-            ),
+            input_schema: session_schema(json!({
+                "command": { "type": "string" },
+                "purpose": { "type": "string" },
+                "impact": { "type": "string" },
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 },
+            }), &["command"]),
             annotations: if read_only {
                 READ_ONLY_REMOTE
             } else {
@@ -278,70 +210,42 @@ pub(crate) fn ops_list_tools(read_only: bool, remote_code_enabled: bool) -> Vec<
         tools.push(McpToolDefinition {
             name: "edit_remote_file".into(),
             description: "Safely edit or create a UTF-8 remote configuration file with SHA-256 verification, automatic timestamped backup, sensitive-content blocking, and optional supported validation_command. Supply either exact edits or full content.".into(),
-            input_schema: ops_schema(
-                true,
-                vec![
-                    ("path", json!({ "type": "string" })),
-                    ("purpose", json!({ "type": "string" })),
-                    (
-                        "edits",
-                        json!({
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 32,
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "oldText": { "type": "string" },
-                                    "newText": { "type": "string" }
-                                },
-                                "required": ["oldText", "newText"],
-                                "additionalProperties": false
-                            }
-                        }),
-                    ),
-                    ("content", json!({ "type": "string" })),
-                    (
-                        "expected_sha256",
-                        json!({ "type": "string", "description": "Optional SHA-256 from read_remote_file to enforce optimistic locking across calls." }),
-                    ),
-                    ("create_if_missing", json!({ "type": "boolean" })),
-                    ("create_parent_dirs", json!({ "type": "boolean" })),
-                    ("use_sudo", json!({ "type": "boolean" })),
-                    ("validation_command", json!({ "type": "string" })),
-                ],
-                &["path", "purpose"],
-            ),
+            input_schema: session_schema(json!({
+                "path": { "type": "string" },
+                "purpose": { "type": "string" },
+                "edits": object_array(json!({
+                    "oldText": { "type": "string" },
+                    "newText": { "type": "string" }
+                }), &["oldText", "newText"], 32),
+                "content": { "type": "string" },
+                "expected_sha256": { "type": "string", "description": "Optional SHA-256 from read_remote_file to enforce optimistic locking across calls." },
+                "create_if_missing": { "type": "boolean" },
+                "create_parent_dirs": { "type": "boolean" },
+                "use_sudo": { "type": "boolean" },
+                "validation_command": { "type": "string" }
+            }), &["path", "purpose"]),
             annotations: DESTRUCTIVE_REMOTE,
         });
         tools.push(McpToolDefinition {
             name: "rollback_remote_file".into(),
             description: "Restore a remote configuration file from a backup created by edit_remote_file (or delete a newly created file when backup_path is omitted), verified by SHA-256.".into(),
-            input_schema: ops_schema(
-                true,
-                vec![
-                    ("path", json!({ "type": "string" })),
-                    ("current_sha256", json!({ "type": "string" })),
-                    ("backup_path", json!({ "type": "string" })),
-                    ("backup_sha256", json!({ "type": "string" })),
-                    ("use_sudo", json!({ "type": "boolean" })),
-                ],
-                &["path", "current_sha256"],
-            ),
+            input_schema: session_schema(json!({
+                "path": { "type": "string" },
+                "current_sha256": { "type": "string" },
+                "backup_path": { "type": "string" },
+                "backup_sha256": { "type": "string" },
+                "use_sudo": { "type": "boolean" },
+            }), &["path", "current_sha256"]),
             annotations: DESTRUCTIVE_REMOTE,
         });
         tools.push(McpToolDefinition {
             name: "send_terminal_command".into(),
             description: "Send a command to an interactive SSH terminal PTY and briefly observe recent screen output. Prefer exec_ssh_command unless an interactive PTY is specifically required.".into(),
-            input_schema: ops_schema(
-                true,
-                vec![
-                    ("command", json!({ "type": "string" })),
-                    ("purpose", json!({ "type": "string" })),
-                    ("wait_ms", json!({ "type": "integer", "minimum": 0, "maximum": 5000 })),
-                ],
-                &["command"],
-            ),
+            input_schema: session_schema(json!({
+                "command": { "type": "string" },
+                "purpose": { "type": "string" },
+                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
+            }), &["command"]),
             annotations: DESTRUCTIVE_REMOTE,
         });
     }
@@ -358,13 +262,6 @@ fn rc_path() -> Value {
         "type": "string",
         "maxLength": 1500,
         "description": "Absolute POSIX path on the selected SSH server."
-    })
-}
-
-fn rc_encoding() -> Value {
-    json!({
-        "type": "string",
-        "enum": ["utf-8", "gb18030", "big5", "windows-1252"]
     })
 }
 
@@ -387,7 +284,7 @@ fn rc_refresh() -> Value {
 fn rc_range_props() -> Value {
     json!({
         "path": rc_path(),
-        "encoding": rc_encoding(),
+        "encoding": file_encoding_schema(),
         "start_line": { "type": "integer", "minimum": 1 },
         "start_column": { "type": "integer", "minimum": 1 },
         "max_lines": { "type": "integer", "minimum": 1, "maximum": 500 },
@@ -396,111 +293,67 @@ fn rc_range_props() -> Value {
 }
 
 fn rc_edits() -> Value {
-    json!({
-        "type": "array",
-        "minItems": 1,
-        "maxItems": 32,
-        "items": {
-            "type": "object",
-            "properties": {
-                "oldText": { "type": "string", "minLength": 1 },
-                "newText": { "type": "string" },
-                "replace_all": {
-                    "type": "boolean",
-                    "description": "Default false requires a unique match."
-                },
-                "expected_count": { "type": "integer", "minimum": 1, "maximum": 10000 }
+    object_array(
+        json!({
+            "oldText": { "type": "string", "minLength": 1 },
+            "newText": { "type": "string" },
+            "replace_all": {
+                "type": "boolean",
+                "description": "Default false requires a unique match."
             },
-            "required": ["oldText", "newText"],
-            "additionalProperties": false
-        }
-    })
+            "expected_count": { "type": "integer", "minimum": 1, "maximum": 10000 }
+        }),
+        &["oldText", "newText"],
+        32,
+    )
 }
 
 fn remote_code_tool_definitions(read_only: bool) -> Vec<McpToolDefinition> {
-    let globs = json!({
-        "type": "array",
-        "maxItems": 32,
-        "description": "Basename or relative globs, e.g. **/*.dart, !test/**. ** spans directories.",
-        "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+    let mut read = rc_range_props();
+    read["session_id"] = session_id_prop(true);
+    read["files"] = object_array(rc_range_props(), &["path"], 12);
+    read["refresh"] = rc_refresh();
+    let mut read_schema = object_schema(read, &[]);
+    read_schema["oneOf"] = json!([{"required": ["path"]}, {"required": ["files"]}]);
+
+    let find = json!({
+        "session_id": session_id_prop(true),
+        "root": rc_path(),
+        "globs": {
+            "type": "array",
+            "maxItems": 32,
+            "description": "Basename or relative globs, e.g. **/*.dart, !test/**. ** spans directories.",
+            "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+        },
+        "include_generated": { "type": "boolean" },
+        "offset": { "type": "integer", "minimum": 0 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 250 },
+        "refresh": rc_refresh()
     });
+    let mut search = find.clone();
+    search["pattern"] = json!({ "type": "string", "minLength": 1, "maxLength": 1024 });
+    search["regex"] = json!({ "type": "boolean" });
+    search["ignore_case"] = json!({ "type": "boolean" });
+    search["context"] = json!({ "type": "integer", "minimum": 0, "maximum": 5 });
+    search["mode"] = json!({ "type": "string", "enum": ["content", "files", "count"] });
+    search["encoding"] = file_encoding_schema();
     let mut list = vec![
         McpToolDefinition {
             name: "read_remote_code".into(),
             description: "Read one SSH file (path) or batched files/ranges (files). Top-level range and encoding are defaults for files. Line and UTF-16 column numbers start at 1. Use if_sha256 to omit unchanged text. Follow next_start_line and next_column for long lines. UTF-8 by default, up to 2 MiB per file. No sudo.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "session_id": session_id_prop(true),
-                    "path": rc_path(),
-                    "encoding": rc_encoding(),
-                    "start_line": { "type": "integer", "minimum": 1 },
-                    "start_column": { "type": "integer", "minimum": 1 },
-                    "max_lines": { "type": "integer", "minimum": 1, "maximum": 500 },
-                    "if_sha256": rc_hash(),
-                    "files": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 12,
-                        "items": {
-                            "type": "object",
-                            "properties": rc_range_props(),
-                            "required": ["path"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "refresh": rc_refresh()
-                },
-                "oneOf": [
-                    { "required": ["path"] },
-                    { "required": ["files"] }
-                ],
-                "additionalProperties": false
-            }),
+            input_schema: read_schema,
             annotations: READ_ONLY_REMOTE,
         },
         McpToolDefinition {
             name: "search_remote_code".into(),
             description: "Search SSH project files by literal text or regex, with optional context. Paths are relative to root. Offset counts results, not files scanned. Use mode files or count for compact answers. Requires remote Python 3.7+.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "session_id": session_id_prop(true),
-                    "root": rc_path(),
-                    "globs": globs,
-                    "include_generated": { "type": "boolean" },
-                    "offset": { "type": "integer", "minimum": 0 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 250 },
-                    "refresh": rc_refresh(),
-                    "pattern": { "type": "string", "minLength": 1, "maxLength": 1024 },
-                    "regex": { "type": "boolean" },
-                    "ignore_case": { "type": "boolean" },
-                    "context": { "type": "integer", "minimum": 0, "maximum": 5 },
-                    "mode": { "type": "string", "enum": ["content", "files", "count"] },
-                    "encoding": rc_encoding()
-                },
-                "required": ["root", "pattern"],
-                "additionalProperties": false
-            }),
+            input_schema: object_schema(search, &["root", "pattern"]),
             annotations: READ_ONLY_REMOTE,
         },
         McpToolDefinition {
             name: "find_remote_files".into(),
             description: "Find files under an absolute SSH project root by globs. Returns relative paths and sizes in stable traversal order. Requires remote Python 3.7+.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "session_id": session_id_prop(true),
-                    "root": rc_path(),
-                    "globs": globs,
-                    "include_generated": { "type": "boolean" },
-                    "offset": { "type": "integer", "minimum": 0 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 250 },
-                    "refresh": rc_refresh()
-                },
-                "required": ["root"],
-                "additionalProperties": false
-            }),
+            input_schema: object_schema(find, &["root"]),
             annotations: READ_ONLY_REMOTE,
         },
     ];
@@ -509,36 +362,21 @@ fn remote_code_tool_definitions(read_only: bool) -> Vec<McpToolDefinition> {
         list.push(McpToolDefinition {
             name: "replace_remote_code".into(),
             description: "Preview or apply exact edits in up to 12 SSH files. dry_run defaults to true. Provide edits per file or shared edits, or content for an entire file. Pass original_sha256 from preview as expected_sha256 to guard against changes since preview (required to overwrite an entire file). Each write checks the hash and backs up the original. Stops on failure, reports earlier writes. No sudo.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "session_id": session_id_prop(true),
-                    "dry_run": { "type": "boolean", "description": "Default true. Explicit false applies the changes." },
+            input_schema: object_schema(json!({
+                "session_id": session_id_prop(true),
+                "dry_run": { "type": "boolean", "description": "Default true. Explicit false applies the changes." },
+                "edits": rc_edits(),
+                "files": object_array(json!({
+                    "path": rc_path(),
+                    "expected_sha256": rc_hash(),
+                    "encoding": file_encoding_schema(),
                     "edits": rc_edits(),
-                    "files": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 12,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "path": rc_path(),
-                                "expected_sha256": rc_hash(),
-                                "encoding": rc_encoding(),
-                                "edits": rc_edits(),
-                                "content": { "type": "string" },
-                                "create_if_missing": { "type": "boolean" },
-                                "create_parent_dirs": { "type": "boolean" }
-                            },
-                            "required": ["path"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "purpose": { "type": "string", "minLength": 1, "maxLength": 2000 }
-                },
-                "required": ["files"],
-                "additionalProperties": false
-            }),
+                    "content": { "type": "string" },
+                    "create_if_missing": { "type": "boolean" },
+                    "create_parent_dirs": { "type": "boolean" }
+                }), &["path"], 12),
+                "purpose": { "type": "string", "minLength": 1, "maxLength": 2000 }
+            }), &["files"]),
             annotations: DESTRUCTIVE_REMOTE,
         });
         list.push(McpToolDefinition {
@@ -618,4 +456,54 @@ pub(crate) fn ops_list_prompts() -> Vec<McpPromptDefinition> {
             }],
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_schemas_keep_tool_specific_limits_and_required_fields() {
+        let tools = ops_list_tools(false, true);
+        let schema = |name: &str| &tools.iter().find(|t| t.name == name).unwrap().input_schema;
+        for tool in &tools {
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+        }
+        assert!(schema("list_sessions").get("required").is_none());
+        assert!(schema("list_hosts")["properties"]
+            .get("session_id")
+            .is_none());
+        let read = schema("read_remote_code");
+        assert_eq!(
+            read["oneOf"],
+            json!([{"required":["path"]}, {"required":["files"]}])
+        );
+        let fields = &read["properties"];
+        assert_eq!(fields["session_id"]["minLength"], 1);
+        assert!(schema("read_remote_file")["properties"]["session_id"]
+            .get("minLength")
+            .is_none());
+        assert_eq!(fields["files"]["maxItems"], 12);
+        let item = &fields["files"]["items"];
+        assert_eq!(item["required"], json!(["path"]));
+        assert_eq!(item["additionalProperties"], false);
+        for (key, value) in item["properties"].as_object().unwrap() {
+            assert_eq!(&fields[key], value);
+        }
+        assert!(schema("find_remote_files")["properties"]
+            .get("pattern")
+            .is_none());
+        assert_eq!(
+            schema("search_remote_code")["required"],
+            json!(["root", "pattern"])
+        );
+        let operations = &schema("edit_remote_file")["properties"]["edits"];
+        let code = &schema("replace_remote_code")["properties"]["edits"];
+        assert_eq!(operations["maxItems"], 32);
+        assert_eq!(code["maxItems"], 32);
+        assert!(operations["items"]["properties"]["oldText"]
+            .get("minLength")
+            .is_none());
+        assert_eq!(code["items"]["properties"]["oldText"]["minLength"], 1);
+    }
 }

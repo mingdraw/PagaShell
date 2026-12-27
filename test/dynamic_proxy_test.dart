@@ -768,6 +768,43 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('外部更新按规则保存值比较，空白不重建输入框，原地修改规则仍会同步', (tester) async {
+    const first = ProxyRule(
+      type: ProxyRuleType.domainSuffix,
+      value: 'first.test',
+    );
+    const second = ProxyRule(
+      type: ProxyRuleType.domainSuffix,
+      value: 'second.test',
+    );
+    final rules = [first, second];
+    final host = _gateway.copyWith(
+      proxyConfig: ProxyConfig(mode: ProxyMode.rule, rules: rules),
+    );
+    final (_, _, sessions) = await pump(tester, host: host);
+    final id = sessions.openProxy(host);
+    await tester.pumpAndSettle();
+    final values = find.byKey(const ValueKey('proxy-rule-value'));
+    TextEditingController input() =>
+        tester.widget<AppTextFormField>(values.first).controller;
+    final original = input();
+    rules.first = const ProxyRule(
+      type: ProxyRuleType.domainSuffix,
+      value: ' first.test ',
+    );
+    // 同一 Host 实例会被 SessionController 视为未变化。发布新快照并复用原规则列表。
+    sessions.updateProxyHost(host.copyWith(name: 'first update'));
+    await tester.pumpAndSettle();
+    expect(input(), same(original));
+    rules[0] = second;
+    rules[1] = first;
+    sessions.updateProxyHost(host.copyWith(name: 'second update'));
+    await tester.pumpAndSettle();
+    expect(input().text, second.value);
+    await sessions.close(id);
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('规则面板宽窄屏、英文及 Radio Card 模式选择可用', (tester) async {
     final host = _gateway.copyWith(
       proxyConfig: const ProxyConfig(

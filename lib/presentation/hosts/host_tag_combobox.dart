@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart' show LogicalKeyboardKey, TextInputAction;
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -13,30 +14,18 @@ import '../theme/app_theme.dart';
 import 'host_tag_pill.dart';
 
 /// 组合式标签录入组件：「下拉点选已有标签 + ChipInput 回车录入新标签」二合一。
-class HostTagCombobox extends StatefulWidget {
-  const HostTagCombobox({
-    required this.controller,
-    required this.availableTags,
-    required this.colorOfTag,
-    this.tagCounts = const {},
-    this.enabled = true,
-    this.label,
-    this.placeholder,
-    this.onChanged,
-    this.inputKey,
-    super.key,
-  });
-
-  final shadcn.ChipEditingController<String> controller;
-  final List<String> availableTags;
-  final int? Function(String tag) colorOfTag;
-  final Map<String, int> tagCounts;
-  final bool enabled;
-  final String? label;
-  final String? placeholder;
-  final VoidCallback? onChanged;
-  final Key? inputKey;
-
+class const HostTagCombobox({
+  required final shadcn.ChipEditingController<String> controller,
+  required final List<String> availableTags,
+  required final int? Function(String tag) colorOfTag,
+  final Map<String, int> tagCounts = const {},
+  final bool enabled = true,
+  final String? label,
+  final String? placeholder,
+  final VoidCallback? onChanged,
+  final Key? inputKey,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<HostTagCombobox> createState() => _HostTagComboboxState();
 }
@@ -110,19 +99,10 @@ class _HostTagComboboxState extends State<HostTagCombobox> {
 
   String _plainTextQuery() => normalizeHostTagName(_plainTextRaw());
 
-  static bool _listsEqual(List<String> a, List<String> b) {
-    if (identical(a, b)) return true;
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i] != b[i]) return false;
-    }
-    return true;
-  }
-
   void _onControllerChanged() {
     final query = _plainTextQuery();
     final chips = _activeChips();
-    if (query == _lastQuery && _listsEqual(chips, _lastChips)) return;
+    if (query == _lastQuery && listEquals(chips, _lastChips)) return;
     _lastQuery = query;
     _lastChips = chips;
     if (!mounted) return;

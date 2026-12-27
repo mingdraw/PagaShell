@@ -16,18 +16,12 @@ abstract interface class AgentCallLog {
 /// One model call may include a failed streaming attempt and a buffered retry.
 /// Collect only the wire bodies. Headers, URL credentials and query strings
 /// must never be part of the log.
-class AgentCallTrace {
-  AgentCallTrace({
-    required this.model,
-    required this.protocol,
-    required this._apiKey,
-    this.kind = 'chat',
-  });
-
-  final String model;
-  final String protocol;
-  final String kind;
-  final String _apiKey;
+class AgentCallTrace({
+  required final String model,
+  required final String protocol,
+  required final String _apiKey,
+  final String kind = 'chat',
+}) {
   final _attempts = <Map<String, Object?>>[];
   StringBuffer? _partial;
   String? _error;

@@ -12,21 +12,16 @@ import 'encrypted_vault_storage.dart';
 ///
 /// 主密钥仅缓存在本实例内。旧版的逐项钥匙串记录按需迁移，只有加密文件
 /// 持久化成功后才清理旧记录；没有权限时保留旧值并允许重试。
-class EncryptedSecretStore implements BatchSecretStore {
-  EncryptedSecretStore({
-    required this._keychain,
-    required this._storage,
-    this.keyRef = masterKeyRef,
-  });
-
+class EncryptedSecretStore({
+  required final SecretStore _keychain,
+  required final EncryptedVaultStorage _storage,
+  final String keyRef = masterKeyRef,
+}) implements BatchSecretStore {
   static const masterKeyRef = 'pagashell-vault-key-v1';
   static const _corrupt = SecretStoreException(
     '凭据保险库损坏或密钥不匹配，请保留保险库文件并检查系统钥匙串',
   );
 
-  final SecretStore _keychain;
-  final EncryptedVaultStorage _storage;
-  final String keyRef;
   Uint8List? _key;
   Uint8List? _cachedCiphertext;
   Map<String, String?>? _cachedEntries;

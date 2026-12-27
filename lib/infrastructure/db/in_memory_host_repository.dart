@@ -5,12 +5,9 @@ import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/repositories/host_repository.dart';
 import 'in_memory_repository.dart';
 
-class InMemoryHostRepository extends InMemoryRepository<Host>
+class InMemoryHostRepository({final bool gateways = false})
+    extends InMemoryRepository<Host>
     implements HostRepository {
-  InMemoryHostRepository({this.gateways = false});
-
-  final bool gateways;
-
   @override
   Future<Map<String, Host>> gatewayNodes(String id) async => {
     for (final host in values) host.id: host,

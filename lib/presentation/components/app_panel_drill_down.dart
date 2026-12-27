@@ -1,12 +1,11 @@
 import 'package:flutter/widgets.dart';
 
 /// Keep the original panel mounted while displaying an in-panel detail view.
-class AppPanelDrillDown extends StatelessWidget {
-  const AppPanelDrillDown({required this.panel, this.details, super.key});
-
-  final Widget panel;
-  final Widget? details;
-
+class const AppPanelDrillDown({
+  required final Widget panel,
+  final Widget? details,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Stack(
     fit: StackFit.expand,

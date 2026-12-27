@@ -5,15 +5,14 @@ import 'package:xml/xml.dart';
 import '../config_text_decoder.dart';
 import '../ssh_tool_import.dart';
 import '../zip_archive_reader.dart';
+import 'import_batch.dart';
 import 'parser_helpers.dart';
 
 SshToolImportPreview parseRoyalTsxImport(
   List<ImportedConfigFile> files, {
   required String localUsername,
 }) {
-  final entries = <ImportedServiceEntry>[];
-  var skippedNonSsh = 0;
-  var hasEncryptedCreds = false;
+  final batch = ImportBatch(SshImportSource.royalTsx, localUsername);
   var hasEncryptedFiles = false;
 
   for (final file in files) {
@@ -39,106 +38,40 @@ SshToolImportPreview parseRoyalTsxImport(
       final text = decodeConfigText(inner.bytes).trim();
       if (text.isEmpty) continue;
       if (text.startsWith('{') || text.startsWith('[')) {
-        final result = _parseRoyalJson(
-          text,
-          localUsername: localUsername,
-          currentCount: entries.length,
-        );
-        entries.addAll(result.entries);
-        skippedNonSsh += result.skippedNonSsh;
-        if (result.hasEncryptedCredentials) hasEncryptedCreds = true;
-        if (result.hasEncryptedFiles) hasEncryptedFiles = true;
+        _parseRoyalJson(text, batch);
       } else if (text.startsWith('<')) {
-        final result = _parseRoyalXml(
-          text,
-          localUsername: localUsername,
-          currentCount: entries.length,
-        );
-        entries.addAll(result.entries);
-        skippedNonSsh += result.skippedNonSsh;
-        if (result.hasEncryptedCredentials) hasEncryptedCreds = true;
-        if (result.hasEncryptedFiles) hasEncryptedFiles = true;
+        hasEncryptedFiles |= _parseRoyalXml(text, batch);
       }
     }
   }
-
-  return SshToolImportPreview(
-    detectedSource: SshImportSource.royalTsx,
-    entries: List.unmodifiable(entries),
-    skippedNonSshCount: skippedNonSsh,
-    hasEncryptedCredentials: hasEncryptedCreds,
-    hasEncryptedFiles: hasEncryptedFiles && entries.isEmpty,
-  );
+  return batch.preview(encryptedFiles: hasEncryptedFiles);
 }
 
-class _RoyalParseChunk {
-  const _RoyalParseChunk({
-    required this.entries,
-    required this.skippedNonSsh,
-    required this.hasEncryptedCredentials,
-    required this.hasEncryptedFiles,
-  });
-
-  final List<ImportedServiceEntry> entries;
-  final int skippedNonSsh;
-  final bool hasEncryptedCredentials;
-  final bool hasEncryptedFiles;
-}
-
-class _RoyalFolderInfo {
-  const _RoyalFolderInfo({
-    required this.name,
-    required this.parentId,
-    required this.props,
-  });
-
-  final String name;
-  final String? parentId;
-  final Map<String, String> props;
-}
-
-class _RoyalCredentialInfo {
-  const _RoyalCredentialInfo({
-    required this.username,
-    required this.keyFile,
-    required this.keyContent,
-    required this.hasPassword,
-  });
-
-  final String? username;
-  final String? keyFile;
-  final String? keyContent;
-  final bool hasPassword;
-}
+typedef _RoyalFolderInfo = ({
+  String name,
+  String? parentId,
+  Map<String, String> props,
+});
+typedef _RoyalCredentialInfo = ({
+  String? username,
+  String? keyFile,
+  String? keyContent,
+  bool hasPassword,
+});
 
 String _normId(String? value) => (value ?? '').trim().toLowerCase();
 
-_RoyalParseChunk _parseRoyalXml(
-  String text, {
-  required String localUsername,
-  required int currentCount,
-}) {
-  final doc = XmlDocument.parse(text);
-  final root = doc.rootElement;
-  if (root.findAllElements('EncryptedData').isNotEmpty) {
-    return const _RoyalParseChunk(
-      entries: [],
-      skippedNonSsh: 0,
-      hasEncryptedCredentials: false,
-      hasEncryptedFiles: true,
-    );
-  }
+/// 加密标记在整个批次没有可预览条目时生效。
+bool _parseRoyalXml(String text, ImportBatch batch) {
+  final root = XmlDocument.parse(text).rootElement;
+  if (root.findAllElements('EncryptedData').isNotEmpty) return true;
   final rootProps = _extractXmlProps(root);
-  if (rootProps['isencrypted']?.toLowerCase() == 'true' &&
+  final encrypted = rootProps['isencrypted']?.toLowerCase() == 'true';
+  if (encrypted &&
       root.findAllElements('RoyalSSHConnection').isEmpty &&
       root.findAllElements('RoyalTerminalConnection').isEmpty &&
       root.findAllElements('RoyalObject').isEmpty) {
-    return const _RoyalParseChunk(
-      entries: [],
-      skippedNonSsh: 0,
-      hasEncryptedCredentials: false,
-      hasEncryptedFiles: true,
-    );
+    return true;
   }
 
   final documentIds = <String>{};
@@ -146,9 +79,7 @@ _RoyalParseChunk _parseRoyalXml(
   final folders = <String, _RoyalFolderInfo>{};
   final credentialsById = <String, _RoyalCredentialInfo>{};
   final credentialsByName = <String, _RoyalCredentialInfo>{};
-  final connections =
-      <({Map<String, String> props, List<String> treePath, String typeName})>[];
-  var skippedNonSsh = 0;
+  final connections = <({Map<String, String> props, List<String> treePath})>[];
   var docHasPasswordHash = false;
 
   void walk(XmlElement element, List<String> currentPath, bool inTrash) {
@@ -179,7 +110,7 @@ _RoyalParseChunk _parseRoyalXml(
       final parentId = _normId(props['parentid']);
       final nextPath = [...currentPath, name];
       if (id.isNotEmpty) {
-        folders[id] = _RoyalFolderInfo(
+        folders[id] = (
           name: name,
           parentId: parentId.isEmpty ? null : parentId,
           props: props,
@@ -204,7 +135,7 @@ _RoyalParseChunk _parseRoyalXml(
           (props['password'] ?? props['credentialpassword'] ?? '')
               .trim()
               .isNotEmpty;
-      final info = _RoyalCredentialInfo(
+      final info = (
         username: username,
         keyFile: keyFile,
         keyContent: keyContent,
@@ -242,29 +173,24 @@ _RoyalParseChunk _parseRoyalXml(
                 termType != 'ssh' &&
                 termType != '0');
         if (nonSshByType) {
-          skippedNonSsh++;
+          batch.skippedNonSsh++;
         } else {
-          connections.add((
-            props: props,
-            treePath: currentPath,
-            typeName: rawType,
-          ));
+          connections.add((props: props, treePath: currentPath));
         }
       }
       return;
     }
 
-    if (tag == 'RoyalRDSConnection' ||
-        tag == 'RoyalRemoteDesktopConnection' ||
-        tag == 'RoyalVNCConnection' ||
-        tag == 'RoyalWebConnection' ||
-        rawType == 'RoyalRDSConnection' ||
-        rawType == 'RoyalRemoteDesktopConnection' ||
-        rawType == 'RoyalVNCConnection' ||
-        rawType == 'RoyalWebConnection') {
-      final isTemplate =
-          (props['isconnectiontemplate'] ?? '').toLowerCase() == 'true';
-      if (!isTemplate) skippedNonSsh++;
+    const otherProtocols = {
+      'RoyalRDSConnection',
+      'RoyalRemoteDesktopConnection',
+      'RoyalVNCConnection',
+      'RoyalWebConnection',
+    };
+    if (otherProtocols.contains(tag) || otherProtocols.contains(rawType)) {
+      if (props['isconnectiontemplate']?.toLowerCase() != 'true') {
+        batch.skippedNonSsh++;
+      }
       return;
     }
 
@@ -273,85 +199,49 @@ _RoyalParseChunk _parseRoyalXml(
 
   walk(root, const [], false);
 
-  bool isInTrashChain(Map<String, String> props) {
-    var parentId = _normId(props['parentid']);
-    final visited = <String>{};
-    while (parentId.isNotEmpty && visited.add(parentId)) {
-      if (trashIds.contains(parentId)) return true;
-      parentId = folders[parentId]?.parentId ?? '';
-    }
-    return false;
-  }
-
-  List<String> resolveFolderPath(
-    Map<String, String> props,
-    List<String> treePath,
-  ) {
-    if (treePath.isNotEmpty) return List.unmodifiable(treePath);
-    final chain = <_RoyalFolderInfo>[];
+  // 一次向上遍历用于排除回收站、解析目录和查找继承凭据。最近的父目录排在前面。
+  List<_RoyalFolderInfo>? parentsOf(Map<String, String> props) {
+    final parents = <_RoyalFolderInfo>[];
     final visited = <String>{};
     var parentId = _normId(props['parentid']);
     while (parentId.isNotEmpty && visited.add(parentId)) {
+      if (trashIds.contains(parentId)) return null;
       final folder = folders[parentId];
       if (folder == null) break;
-      chain.insert(0, folder);
+      parents.add(folder);
       parentId = folder.parentId ?? '';
     }
-    if (chain.isNotEmpty &&
-        chain.first.name.toLowerCase() == 'connections' &&
-        (chain.first.parentId == null ||
-            documentIds.contains(chain.first.parentId))) {
-      chain.removeAt(0);
-    }
-    return List.unmodifiable([for (final folder in chain) folder.name]);
+    return parents;
   }
 
-  Map<String, String>? resolveInheritedProps(Map<String, String> props) {
+  bool providesCredentials(_RoyalFolderInfo folder) {
+    final props = folder.props;
+    if (props['credentialfromparent']?.toLowerCase() == 'true') return false;
+    return const [
+      'credentialid',
+      'credentialname',
+      'credentialusername',
+      'credentialkeyfile',
+    ].any((key) => props[key]?.isNotEmpty == true);
+  }
+
+  for (final (props: props, treePath: treePath) in connections) {
+    final parents = parentsOf(props);
+    if (parents == null) continue;
+    batch.checkCapacity();
     final fromParent =
-        (props['credentialfromparent'] ?? '').toLowerCase() == 'true' ||
-        (props['credentialmode'] ?? '').trim() == '0';
-    if (!fromParent) return null;
-    var parentId = _normId(props['parentid']);
-    final visited = <String>{};
-    while (parentId.isNotEmpty && visited.add(parentId)) {
-      final folder = folders[parentId];
-      if (folder == null) break;
-      final fProps = folder.props;
-      final folderFollowsParent =
-          (fProps['credentialfromparent'] ?? '').toLowerCase() == 'true';
-      final hasCred =
-          (fProps['credentialid'] ?? '').isNotEmpty ||
-          (fProps['credentialname'] ?? '').isNotEmpty ||
-          (fProps['credentialusername'] ?? '').isNotEmpty ||
-          (fProps['credentialkeyfile'] ?? '').isNotEmpty;
-      if (!folderFollowsParent && hasCred) return fProps;
-      parentId = folder.parentId ?? '';
+        props['credentialfromparent']?.toLowerCase() == 'true' ||
+        props['credentialmode']?.trim() == '0';
+    final effectiveProps = fromParent
+        ? parents.where(providesCredentials).firstOrNull?.props ?? props
+        : props;
+    final top = parents.lastOrNull;
+    if (top != null &&
+        top.name.toLowerCase() == 'connections' &&
+        (top.parentId == null || documentIds.contains(top.parentId))) {
+      parents.removeLast();
     }
-    return null;
-  }
 
-  final entries = <ImportedServiceEntry>[];
-  var hasEncryptedCreds = false;
-
-  for (final conn in connections) {
-    final props = conn.props;
-    if (isInTrashChain(props)) continue;
-
-    enforceEntryCap(currentCount + entries.length);
-    final rawUri =
-        (props['uri'] ?? props['computername'] ?? props['host'] ?? '').trim();
-    final spec = parseHostSpec(rawUri);
-    final host = spec?.host ?? rawUri;
-    final name = sanitizeDisplayName(
-      props['name'] ?? host,
-      host.isEmpty ? 'Royal TSX' : host,
-    );
-    final portText = (props['port'] ?? '').trim();
-    final port = portText.isNotEmpty
-        ? (int.tryParse(portText) ?? -1)
-        : (spec?.port ?? 22);
-
-    final effectiveProps = resolveInheritedProps(props) ?? props;
     final credId = _normId(effectiveProps['credentialid']);
     final credName = (effectiveProps['credentialname'] ?? '').trim();
     final linkedCred =
@@ -364,9 +254,7 @@ _RoyalParseChunk _parseRoyalXml(
             .trim();
     final username = inlineUser.isNotEmpty
         ? inlineUser
-        : (linkedCred?.username?.trim().isNotEmpty == true
-              ? linkedCred!.username!.trim()
-              : (spec?.user ?? localUsername));
+        : linkedCred?.username?.trim();
 
     final keyPath =
         (effectiveProps['keyfilepath'] ??
@@ -396,42 +284,24 @@ _RoyalParseChunk _parseRoyalXml(
             .isNotEmpty ||
         (linkedCred?.hasPassword ?? false) ||
         hasEncryptedKeyContent;
-    if (hasPassword) hasEncryptedCreds = true;
-
-    final note = (props['description'] ?? '').trim();
-    final endpoint = ImportedEndpoint.tryCreate(
-      alias: name,
-      hostname: host,
-      username: username,
-      port: port,
-      identityFiles: keyPath.isNotEmpty && looksLikeFilePath(keyPath)
-          ? [keyPath]
-          : const [],
-      inlinePrivateKey: inlineKey,
-    );
-
-    entries.add(
-      ImportedServiceEntry(
-        name: name,
-        source: SshImportSource.royalTsx,
-        endpoint: endpoint,
-        folderPath: resolveFolderPath(props, conn.treePath),
-        note: note,
-        hasEncryptedCredential: hasPassword,
-        issue: endpoint == null ? ImportedServiceIssue.invalidEndpoint : null,
+    batch.add(
+      batch.target(
+        (props['uri'] ?? props['computername'] ?? props['host'] ?? '').trim(),
+        name: props['name'],
+        fallback: 'Royal TSX',
+        username: username,
+        port: importPort(props['port']),
+        identityFiles: importKeyFiles(keyPath, normalize: false),
+        privateKey: inlineKey,
       ),
+      folderPath: List.unmodifiable(
+        treePath.isNotEmpty ? treePath : parents.reversed.map((f) => f.name),
+      ),
+      note: (props['description'] ?? '').trim(),
+      encrypted: hasPassword,
     );
   }
-
-  return _RoyalParseChunk(
-    entries: entries,
-    skippedNonSsh: skippedNonSsh,
-    hasEncryptedCredentials: hasEncryptedCreds,
-    hasEncryptedFiles:
-        ((rootProps['isencrypted']?.toLowerCase() == 'true') ||
-            docHasPasswordHash) &&
-        entries.isEmpty,
-  );
+  return encrypted || docHasPasswordHash;
 }
 
 void _walkRoyalChildren(
@@ -478,28 +348,18 @@ Map<String, String> _extractXmlProps(XmlElement element) {
       }
       continue;
     }
-    if (!child.childElements.any((_) => true)) {
+    if (child.childElements.isEmpty) {
       props[local.toLowerCase()] = child.innerText.trim();
     }
   }
   return props;
 }
 
-_RoyalParseChunk _parseRoyalJson(
-  String text, {
-  required String localUsername,
-  required int currentCount,
-}) {
+void _parseRoyalJson(String text, ImportBatch batch) {
   final Object? decoded = jsonDecode(text);
-  final rootMap = asJsonMap(decoded);
-  final entries = <ImportedServiceEntry>[];
-  var skippedNonSsh = 0;
-  var hasEncryptedCreds = false;
 
-  void walkObjects(List<Object?> objects, List<String> currentPath) {
-    for (final item in objects) {
-      final obj = asJsonMap(item);
-      if (obj == null) continue;
+  void walkObjects(Object? objects, List<String> currentPath) {
+    for (final obj in jsonObjects(objects)) {
       final props = asJsonMap(obj['Properties']) ?? const <String, Object?>{};
       final type = (readJsonString(obj, const ['Type']) ?? '').toLowerCase();
 
@@ -508,10 +368,7 @@ _RoyalParseChunk _parseRoyalJson(
           readJsonString(obj, const ['Name']) ?? 'Folder',
           'Folder',
         );
-        final nested = asJsonList(obj['Objects']);
-        if (nested != null) {
-          walkObjects(nested, [...currentPath, folderName]);
-        }
+        walkObjects(obj['Objects'], [...currentPath, folderName]);
         continue;
       }
 
@@ -528,14 +385,13 @@ _RoyalParseChunk _parseRoyalJson(
             termType.isNotEmpty &&
             termType != 'ssh' &&
             termType != '0') {
-          skippedNonSsh++;
+          batch.skippedNonSsh++;
           continue;
         }
-        enforceEntryCap(currentCount + entries.length);
-        final host =
-            readJsonString(obj, const ['ComputerName', 'URI', 'Host']) ??
-            readJsonString(props, const ['ComputerName', 'URI', 'Host']) ??
-            '';
+        batch.checkCapacity();
+        String? value(List<String> keys) =>
+            readJsonString(obj, keys) ?? readJsonString(props, keys);
+        final host = value(const ['ComputerName', 'URI', 'Host']) ?? '';
         final name = sanitizeDisplayName(
           readJsonString(obj, const ['Name']) ?? host,
           host.isEmpty ? 'Royal TSX' : host,
@@ -545,70 +401,38 @@ _RoyalParseChunk _parseRoyalJson(
             readJsonPort(props, const ['Port']) ??
             22;
         final user =
-            readJsonString(obj, const ['Username', 'CredentialUsername']) ??
-            readJsonString(props, const ['Username', 'CredentialUsername']) ??
-            localUsername;
-        final keyPath =
-            readJsonString(obj, const ['KeyFilePath', 'PrivateKeyPath']) ??
-            readJsonString(props, const ['KeyFilePath', 'PrivateKeyPath']);
-        final note =
-            readJsonString(obj, const ['Description']) ??
-            readJsonString(props, const ['Description']) ??
-            '';
+            value(const ['Username', 'CredentialUsername']) ??
+            batch.localUsername;
+        final keyPath = value(const ['KeyFilePath', 'PrivateKeyPath']);
+        final note = value(const ['Description']) ?? '';
         final password =
             readJsonRawString(obj, const ['Password', 'CredentialPassword']) ??
             readJsonRawString(props, const ['Password', 'CredentialPassword']);
         final hasPassword = password != null && password.trim().isNotEmpty;
-        if (hasPassword) hasEncryptedCreds = true;
-
+        // JSON 的主机名是独立字段，不能像 XML 的 URI 那样提取用户或端口。
         final endpoint = ImportedEndpoint.tryCreate(
           alias: name,
           hostname: host,
           username: user,
           port: port,
-          identityFiles: keyPath != null && looksLikeFilePath(keyPath)
-              ? [keyPath]
-              : const [],
+          identityFiles: importKeyFiles(keyPath, normalize: false),
         );
-        entries.add(
-          ImportedServiceEntry(
-            name: name,
-            source: SshImportSource.royalTsx,
-            endpoint: endpoint,
-            folderPath: List.unmodifiable(currentPath),
-            note: note,
-            hasEncryptedCredential: hasPassword,
-            issue: endpoint == null
-                ? ImportedServiceIssue.invalidEndpoint
-                : null,
-          ),
+        batch.add(
+          (name: name, endpoint: endpoint),
+          folderPath: List.unmodifiable(currentPath),
+          note: note,
+          encrypted: hasPassword,
         );
         continue;
       }
 
-      if (type.contains('connection')) {
-        skippedNonSsh++;
-      }
-      final nested = asJsonList(obj['Objects']);
-      if (nested != null) {
-        walkObjects(nested, currentPath);
-      }
+      if (type.contains('connection')) batch.skippedNonSsh++;
+      walkObjects(obj['Objects'], currentPath);
     }
   }
 
-  if (rootMap != null) {
-    final objects = asJsonList(rootMap['Objects']);
-    if (objects != null) {
-      walkObjects(objects, const []);
-    }
-  } else if (decoded is List<Object?>) {
-    walkObjects(decoded, const []);
-  }
-
-  return _RoyalParseChunk(
-    entries: entries,
-    skippedNonSsh: skippedNonSsh,
-    hasEncryptedCredentials: hasEncryptedCreds,
-    hasEncryptedFiles: false,
+  walkObjects(
+    decoded is List<Object?> ? decoded : asJsonMap(decoded)?['Objects'],
+    const [],
   );
 }

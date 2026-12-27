@@ -13,11 +13,14 @@ import '../../domain/proxy/dynamic_proxy_engine.dart';
 import '../../domain/proxy/proxy_rule_preview.dart';
 import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
+import '../../domain/proxy/upstream_proxy_decoder.dart';
 import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
+import '../../src/serial_queue.dart';
 import '../daemon/daemon_connect_override.dart';
+import '../daemon/daemon_host_key.dart';
 import '../gateways/gateway_controller.dart';
 import '../identities/identity_controller.dart';
 
@@ -37,25 +40,15 @@ enum ProxyGatewayPhase {
 }
 
 /// 单个逻辑网关在全局动态代理中的实时运行快照（不可变）。
-class ProxyGatewayRuntime {
-  const ProxyGatewayRuntime({
-    required this.gatewayId,
-    this.phase = ProxyGatewayPhase.idle,
-    this.error,
-    this.hostKeyReview,
-    this.hostKeyFailure,
-    this.sentBytes = 0,
-    this.receivedBytes = 0,
-  });
-
-  final String gatewayId;
-  final ProxyGatewayPhase phase;
-  final String? error;
-  final HostKeyReview? hostKeyReview;
-  final HostKeyReview? hostKeyFailure;
-  final int sentBytes;
-  final int receivedBytes;
-
+class const ProxyGatewayRuntime({
+  required final String gatewayId,
+  final ProxyGatewayPhase phase = ProxyGatewayPhase.idle,
+  final String? error,
+  final HostKeyReview? hostKeyReview,
+  final HostKeyReview? hostKeyFailure,
+  final int sentBytes = 0,
+  final int receivedBytes = 0,
+}) {
   bool get isBusy =>
       phase == ProxyGatewayPhase.connecting ||
       phase == ProxyGatewayPhase.hostKeyPending ||
@@ -96,29 +89,17 @@ typedef GatewayHostKeyReviewer = Future<bool> Function(
 ///
 /// 负责管理单一本地代理入口、全局系统代理与虚拟网卡接管、以及多网关的独立连接与
 /// 优先级规则热更新；其生命周期与「动态代理中心」标签页解耦（关闭标签保持后台运行）。
-class GlobalDynamicProxyController extends GetxController {
-  GlobalDynamicProxyController({
-    required this._engine,
-    required this._settingsRepository,
-    required this._gateways,
-    this._identities,
-    this._knownHosts,
-    this._systemProxy,
-    this._proxyTun,
-    this._daemon,
-    this._syncGatewaySecrets,
-  });
-
-  final GlobalDynamicProxyEngine _engine;
-  final SettingsRepository _settingsRepository;
-  final GatewayController _gateways;
-  final IdentityController? _identities;
-  final KnownHostRepository? _knownHosts;
-  final SystemProxy? _systemProxy;
-  final ProxyTun? _proxyTun;
-  final DaemonClient? _daemon;
-  final Future<void> Function(String gatewayId)? _syncGatewaySecrets;
-
+class GlobalDynamicProxyController({
+  required final GlobalDynamicProxyEngine _engine,
+  required final SettingsRepository _settingsRepository,
+  required final GatewayController _gateways,
+  final IdentityController? _identities,
+  final KnownHostRepository? _knownHosts,
+  final SystemProxy? _systemProxy,
+  final ProxyTun? _proxyTun,
+  final DaemonClient? _daemon,
+  final Future<void> Function(String gatewayId)? _syncGatewaySecrets,
+}) extends GetxController {
   final config = const GlobalDynamicProxyConfig().obs;
   final isLoaded = false.obs;
   final phase = GlobalProxyPhase.stopped.obs;
@@ -158,19 +139,17 @@ class GlobalDynamicProxyController extends GetxController {
   final _sshConnections =
       <String, ({ProxyGatewaySession session, String controlHostname})>{};
   final _pageGateways = <String, SshGateway>{};
-  final _gatewayCancels = <String, Completer<void>>{};
+  // 连接在操作队列里逐个建立。取消可从队列外发起。
+  Completer<void>? _gatewayCancel;
   Completer<void>? _startCancellation;
   Timer? _trafficTimer;
-  int _lastSent = 0;
-  int _lastReceived = 0;
-  DateTime? _lastSampleAt;
+  ({int sent, int received, DateTime at})? _lastSample;
 
-  Future<void> _opQueue = Future<void>.value();
-  Future<void> _saveQueue = Future<void>.value();
+  final _opQueue = SerialQueue();
+  final _saveQueue = SerialQueue();
   Future<void>? _pendingStop;
   Completer<void>? _cancelRouteUpdate;
   bool _hasPersistedConfig = false;
-  bool _userModifiedConfig = false;
   bool _disposed = false;
   Worker? _gatewayWorker;
   StreamSubscription<DaemonEvent>? _daemonEventsSub;
@@ -348,12 +327,10 @@ class GlobalDynamicProxyController extends GetxController {
     _disposed = true;
     _gatewayWorker?.dispose();
     _stopTrafficTimer();
-    final eventsCancel = _daemonEventsSub?.cancel();
-    final callbacksCancel = _daemonCallbacksSub?.cancel();
+    unawaited(_daemonEventsSub?.cancel());
+    unawaited(_daemonCallbacksSub?.cancel());
     _daemonEventsSub = null;
     _daemonCallbacksSub = null;
-    if (eventsCancel != null) unawaited(eventsCancel);
-    if (callbacksCancel != null) unawaited(callbacksCancel);
     _activeHostKeyReviewer = null;
     super.onClose();
   }
@@ -366,24 +343,13 @@ class GlobalDynamicProxyController extends GetxController {
           ? _gateways.hosts.toList(growable: false)
           : await _gateways.loadAll();
       if (_disposed) return;
-      if (saved != null) {
-        _hasPersistedConfig = true;
-        if (saved.needsLegacyRuleMigration && savedHosts.isNotEmpty) {
-          final upgraded = saved.upgradeLegacySchema(savedHosts);
-          config.value = upgraded;
-          unawaited(_persistConfig(upgraded));
-        } else {
-          config.value = saved;
-        }
-      } else if (savedHosts.isNotEmpty) {
-        final migrated = GlobalDynamicProxyConfig.migrateFromGateways(
-          savedHosts,
-        );
-        config.value = migrated;
-        _hasPersistedConfig = true;
-        unawaited(_persistConfig(migrated));
+      if (saved != null) _hasPersistedConfig = true;
+      if (savedHosts.isNotEmpty &&
+          (saved == null || saved.needsLegacyRuleMigration)) {
+        _migrateGateways(savedHosts, saved);
+      } else if (saved != null) {
+        config.value = saved;
       }
-      var daemonActive = false;
       if (_daemon case final daemon?) {
         try {
           final status = await daemon.request('proxy.status');
@@ -391,18 +357,18 @@ class GlobalDynamicProxyController extends GetxController {
           final rawPhase = status['phase'] as String? ?? 'stopped';
           final rawSp = status['systemProxyPhase'] as String? ?? 'off';
           final rawTun = status['tunPhase'] as String? ?? 'off';
-          daemonActive =
+          final daemonActive =
               rawPhase != 'stopped' ||
               rawSp == 'restoreFailed' ||
               rawTun == 'restoreFailed';
           if (daemonActive) {
             _applyDaemonState(status, applyDaemonConfig: true);
           } else {
-            final synced = await daemon.request('proxy.sync_config', {
-              'config': config.value.toJson(),
-            });
-            if (_disposed) return;
-            _applyDaemonState(synced);
+            _applyDaemonState(
+              await daemon.request('proxy.sync_config', {
+                'config': config.value.toJson(),
+              }),
+            );
           }
           if (!_disposed &&
               (tunInstallation.value == null ||
@@ -425,6 +391,15 @@ class GlobalDynamicProxyController extends GetxController {
     }
   }
 
+  void _migrateGateways(List<Host> hosts, GlobalDynamicProxyConfig? saved) {
+    final migrated =
+        saved?.upgradeLegacySchema(hosts) ??
+        GlobalDynamicProxyConfig.migrateFromGateways(hosts);
+    config.value = migrated;
+    _hasPersistedConfig = true;
+    unawaited(_persistConfig(migrated));
+  }
+
   void _onGatewaysChanged() {
     if (_disposed) return;
     gatewaysVersion.value++;
@@ -432,22 +407,14 @@ class GlobalDynamicProxyController extends GetxController {
     // RxList.assignAll 会先 clear() 再 addAll()，瞬态空列表绝不可裁切已保存的代理中心配置；
     // 网关删除由 GatewayController.remove -> handleGatewayRemoving 显式清理。
     if (hosts.isEmpty) return;
-    if (isLoaded.value && config.value.needsLegacyRuleMigration) {
-      final upgraded = config.value.upgradeLegacySchema(hosts);
-      config.value = upgraded;
-      _hasPersistedConfig = true;
-      unawaited(_persistConfig(upgraded));
-      return;
-    }
-    if (isLoaded.value && !_hasPersistedConfig && !_userModifiedConfig) {
-      final migrated = GlobalDynamicProxyConfig.migrateFromGateways(hosts);
-      config.value = migrated;
-      _hasPersistedConfig = true;
-      unawaited(_persistConfig(migrated));
-      return;
-    }
-    if (isRunning) {
-      unawaited(_enqueue(() => _syncRunningStateAfterMetadataChange()));
+    if (isLoaded.value &&
+        (config.value.needsLegacyRuleMigration || !_hasPersistedConfig)) {
+      _migrateGateways(
+        hosts,
+        config.value.needsLegacyRuleMigration ? config.value : null,
+      );
+    } else if (isRunning) {
+      unawaited(_opQueue.run(_syncRunningStateAfterMetadataChange));
     }
   }
 
@@ -477,31 +444,14 @@ class GlobalDynamicProxyController extends GetxController {
     }
   }
 
-  Future<T> _enqueue<T>(Future<T> Function() action) {
-    final completer = Completer<T>();
-    final run = _opQueue.then((_) async {
-      try {
-        final result = await action();
-        completer.complete(result);
-      } on Object catch (err, st) {
-        completer.completeError(err, st);
-      }
-    });
-    _opQueue = run.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return completer.future;
-  }
-
-  Future<void> _persistConfig(GlobalDynamicProxyConfig next) {
-    final save = _saveQueue.then((_) async {
-      if (_disposed) return;
-      await _settingsRepository.saveGlobalDynamicProxyConfig(next);
-    });
-    _saveQueue = save.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return save;
-  }
+  Future<void> _persistConfig(GlobalDynamicProxyConfig next) =>
+      _saveQueue.run(() async {
+        if (_disposed) return;
+        await _settingsRepository.saveGlobalDynamicProxyConfig(next);
+      });
 
   /// 等待已排队的配置写入落盘（用于测试或退出）。
-  Future<void> get configSaved => _saveQueue;
+  Future<void> get configSaved => _saveQueue.done;
 
   Future<void> openProxyCenter({String? gatewayId}) async {
     if (gatewayId != null) {
@@ -511,20 +461,17 @@ class GlobalDynamicProxyController extends GetxController {
   }
 
   Future<void> refreshTunInstallation() async {
+    if (tunInstallationAction.value != null || _disposed) return;
     if (_daemon case final daemon?) {
-      if (tunInstallationAction.value != null || _disposed) return;
       try {
-        final res = await daemon.request('proxy.tun_inspect');
-        if (!_disposed) _applyDaemonState(res);
+        _applyDaemonState(await daemon.request('proxy.tun_inspect'));
       } on Object {
         // Ignore transient daemon error during status inspection.
       }
       return;
     }
     final backend = _proxyTun;
-    if (backend == null || tunInstallationAction.value != null || _disposed) {
-      return;
-    }
+    if (backend == null) return;
     final state = await backend.inspectInstallation();
     if (!_disposed) {
       tunInstallation.value = state;
@@ -532,41 +479,9 @@ class GlobalDynamicProxyController extends GetxController {
   }
 
   Future<void> changeTunInstallation({required bool install}) async {
-    if (_daemon case final daemon?) {
-      if (tunInstallationAction.value != null || _disposed) return;
-      if (virtualAdapterInUse) {
-        throw const SystemProxyException('请先关闭虚拟网卡模式后再修改组件');
-      }
-      if (networkHelperInUse) {
-        throw const SystemProxyException('请先关闭系统代理和虚拟网卡后再修改网络助手');
-      }
-      tunInstallationAction.value = switch (install) {
-        false => TunInstallationAction.uninstall,
-        true
-            when tunInstallation.value == ProxyTunInstallation.updateRequired =>
-          TunInstallationAction.update,
-        true => TunInstallationAction.install,
-      };
-      try {
-        final res = await daemon.request('proxy.tun_install', {
-          'install': install,
-        });
-        if (!_disposed) {
-          _applyDaemonState(res, persistConfigChanges: true);
-        }
-      } on DaemonException catch (err) {
-        throw SystemProxyException(err.message);
-      } finally {
-        if (!_disposed) {
-          tunInstallationAction.value = null;
-        }
-      }
-      return;
-    }
-    final backend = _proxyTun;
-    if (backend == null || tunInstallationAction.value != null || _disposed) {
-      return;
-    }
+    final backend = _daemon == null ? _proxyTun : null;
+    if (backend == null && _daemon == null) return;
+    if (tunInstallationAction.value != null || _disposed) return;
     if (virtualAdapterInUse) {
       throw const SystemProxyException('请先关闭虚拟网卡模式后再修改组件');
     }
@@ -580,7 +495,16 @@ class GlobalDynamicProxyController extends GetxController {
       true => TunInstallationAction.install,
     };
     try {
-      if (install) {
+      if (backend == null) {
+        try {
+          final res = await _daemon!.request('proxy.tun_install', {
+            'install': install,
+          });
+          _applyDaemonState(res, persistConfigChanges: true);
+        } on DaemonException catch (err) {
+          throw SystemProxyException(err.message);
+        }
+      } else if (install) {
         await backend.install();
       } else {
         await backend.uninstall();
@@ -590,7 +514,9 @@ class GlobalDynamicProxyController extends GetxController {
       }
     } finally {
       if (!_disposed) {
-        tunInstallation.value = await backend.inspectInstallation();
+        if (backend != null) {
+          tunInstallation.value = await backend.inspectInstallation();
+        }
         tunInstallationAction.value = null;
       }
     }
@@ -601,7 +527,6 @@ class GlobalDynamicProxyController extends GetxController {
     bool publish = true,
   }) async {
     next.validate();
-    _userModifiedConfig = true;
     _hasPersistedConfig = true;
     if (publish) config.value = next;
     await _persistConfig(next);
@@ -618,13 +543,41 @@ class GlobalDynamicProxyController extends GetxController {
     }
   }
 
+  // 代理命令由 _opQueue 串行执行，只有正在处理的请求能临时接管指纹确认。
+  Future<void> _daemonCommand(
+    DaemonClient daemon,
+    String method, {
+    Map<String, Object?> params = const {},
+    GlobalDynamicProxyConfig? previous,
+    GatewayHostKeyReviewer? reviewer,
+    bool adoptConfig = false,
+  }) async {
+    _activeHostKeyReviewer = reviewer;
+    try {
+      _applyDaemonState(
+        await daemon.request(method, params),
+        applyDaemonConfig: adoptConfig,
+      );
+    } on DaemonException catch (err) {
+      if (previous != null) await _setConfigPreference(previous);
+      // 仅修改配置时回退本地偏好即可。切换网关还可能已影响运行中的连接。
+      if (previous == null || method == 'proxy.set_gateway_enabled') {
+        await _refreshDaemonStatusSafely(daemon);
+      }
+      if (method == 'proxy.start' && !_disposed) error.value = err.message;
+      throw _mapDaemonException(err);
+    } finally {
+      _activeHostKeyReviewer = null;
+    }
+  }
+
   /// 更新本地监听协议与端口（仅在代理未运行时可修改）。
   Future<void> updateListenerSettings({
     bool? httpEnabled,
     int? httpPort,
     bool? socks5Enabled,
     int? socks5Port,
-  }) => _enqueue(() async {
+  }) => _opQueue.run(() async {
     if (phase.value != GlobalProxyPhase.stopped) {
       throw const SshEngineException('运行中无法修改监听端口，请先停止代理');
     }
@@ -638,15 +591,12 @@ class GlobalDynamicProxyController extends GetxController {
     );
     await _setConfigPreference(next);
     if (_daemon case final daemon?) {
-      try {
-        final res = await daemon.request('proxy.sync_config', {
-          'config': next.toJson(),
-        });
-        if (!_disposed) _applyDaemonState(res);
-      } on DaemonException catch (err) {
-        await _setConfigPreference(previous);
-        throw _mapDaemonException(err);
-      }
+      await _daemonCommand(
+        daemon,
+        'proxy.sync_config',
+        previous: previous,
+        params: {'config': next.toJson()},
+      );
     }
     error.value = null;
   });
@@ -659,7 +609,7 @@ class GlobalDynamicProxyController extends GetxController {
     List<ProxyRule> rules = const [],
     GatewayCredentialResolver? resolveCredentials,
     GatewayHostKeyReviewer? reviewHostKey,
-  }) => _enqueue(() async {
+  }) => _opQueue.run(() async {
     final host = _gateways.byId(gatewayId);
     if (host == null) {
       throw const SshEngineException('所选网关已不存在');
@@ -682,18 +632,17 @@ class GlobalDynamicProxyController extends GetxController {
           final next = current.copyWith(gateways: entries);
           await _setConfigPreference(next);
           if (_daemon case final daemon?) {
-            try {
-              final res = await daemon.request('proxy.add_gateway', {
+            await _daemonCommand(
+              daemon,
+              'proxy.add_gateway',
+              previous: current,
+              params: {
                 'gatewayId': gatewayId,
                 'insertAt': insertAt,
                 'enabled': moved.enabled,
                 'rules': [for (final r in moved.rules) r.toJson()],
-              });
-              if (!_disposed) _applyDaemonState(res);
-            } on DaemonException catch (err) {
-              await _setConfigPreference(current);
-              throw _mapDaemonException(err);
-            }
+              },
+            );
           } else if (isRunning && _proxySession != null) {
             await _syncRustRoutesLocked(configOverride: next);
           }
@@ -731,23 +680,20 @@ class GlobalDynamicProxyController extends GetxController {
           resolveCredentials: resolveCredentials,
         );
       }
-      try {
-        _activeHostKeyReviewer = reviewHostKey ?? onReviewHostKey;
-        final res = await daemon.request('proxy.add_gateway', {
+      await _daemonCommand(
+        daemon,
+        'proxy.add_gateway',
+        previous: current,
+        reviewer: reviewHostKey ?? onReviewHostKey,
+        params: {
           'gatewayId': gatewayId,
           'insertAt': ?insertAt,
           'enabled': enabled,
           'rules': [for (final r in rules) r.toJson()],
           'allowHostKeyPrompt': true,
           'overrideChain': ?overrideChain,
-        });
-        if (!_disposed) _applyDaemonState(res);
-      } on DaemonException catch (err) {
-        await _setConfigPreference(current);
-        throw _mapDaemonException(err);
-      } finally {
-        _activeHostKeyReviewer = null;
-      }
+        },
+      );
       return true;
     }
 
@@ -782,11 +728,11 @@ class GlobalDynamicProxyController extends GetxController {
   /// 在提交请求和执行时分别检查，防止排队期间网关状态变化。
   Future<void> removeGateway(String gatewayId) async {
     checkGatewayRemoval(gatewayId);
-    await _enqueue(() => _removeGatewayLocked(gatewayId));
+    await _opQueue.run(() => _removeGatewayLocked(gatewayId));
   }
 
   /// 拖拽调整网关匹配优先级顺序，运行中即时热更新 Rust 路由表。
-  Future<void> reorderGateways(List<String> newOrder) => _enqueue(() async {
+  Future<void> reorderGateways(List<String> newOrder) => _opQueue.run(() async {
     final current = config.value;
     final byId = {for (final entry in current.gateways) entry.gatewayId: entry};
     final reordered = <GlobalProxyGatewayEntry>[
@@ -796,16 +742,12 @@ class GlobalDynamicProxyController extends GetxController {
     final next = current.copyWith(gateways: reordered);
     await _setConfigPreference(next);
     if (_daemon case final daemon?) {
-      try {
-        final res = await daemon.request('proxy.sync_config', {
-          'config': next.toJson(),
-        });
-        if (!_disposed) _applyDaemonState(res);
-      } on DaemonException catch (err) {
-        await _setConfigPreference(current);
-        throw _mapDaemonException(err);
-      }
-      return;
+      return _daemonCommand(
+        daemon,
+        'proxy.sync_config',
+        previous: current,
+        params: {'config': next.toJson()},
+      );
     }
     if (isRunning && _proxySession != null) {
       await _syncRustRoutesLocked(configOverride: next);
@@ -814,7 +756,7 @@ class GlobalDynamicProxyController extends GetxController {
 
   /// 更新动态代理中心内单个网关的规则列表，运行中自动热更新 Rust 路由表与虚拟网卡。
   Future<void> updateGatewayRules(String gatewayId, List<ProxyRule> rules) =>
-      _enqueue(() async {
+      _opQueue.run(() async {
         for (final rule in rules) {
           rule.validate();
         }
@@ -837,7 +779,7 @@ class GlobalDynamicProxyController extends GetxController {
             final res = await daemon.request('proxy.sync_config', {
               'config': next.toJson(),
             });
-            if (!_disposed) _applyDaemonState(res);
+            _applyDaemonState(res);
           } on Object catch (err) {
             await _restoreConfigPreference(current);
             if (current.tunEnabled) {
@@ -888,7 +830,7 @@ class GlobalDynamicProxyController extends GetxController {
     String? globalGatewayId,
     GatewayCredentialResolver? resolveCredentials,
     GatewayHostKeyReviewer? reviewHostKey,
-  }) => _enqueue(() async {
+  }) => _opQueue.run(() async {
     final targetGlobal =
         globalGatewayId ??
         config.value.globalGatewayId ??
@@ -1017,7 +959,7 @@ class GlobalDynamicProxyController extends GetxController {
   Future<void> start({
     GatewayCredentialResolver? resolveCredentials,
     GatewayHostKeyReviewer? reviewHostKey,
-  }) => _enqueue(() async {
+  }) => _opQueue.run(() async {
     await ready;
     if (phase.value != GlobalProxyPhase.stopped) return;
     if (needsRestoreCleanup) {
@@ -1059,23 +1001,17 @@ class GlobalDynamicProxyController extends GetxController {
       }
       phase.value = GlobalProxyPhase.starting;
       error.value = null;
-      _activeHostKeyReviewer = reviewHostKey ?? onReviewHostKey;
-      try {
-        final status = await daemon.request('proxy.start', {
+      return _daemonCommand(
+        daemon,
+        'proxy.start',
+        reviewer: reviewHostKey ?? onReviewHostKey,
+        params: {
           'config': current.toJson(),
           'allowHostKeyPrompt': true,
           if (overrideChains.isNotEmpty) 'overrideChains': overrideChains,
           if (failedGateways.isNotEmpty) 'failedGateways': failedGateways,
-        });
-        if (!_disposed) _applyDaemonState(status);
-      } on DaemonException catch (err) {
-        await _refreshDaemonStatusSafely(daemon);
-        if (!_disposed) error.value = err.message;
-        throw _mapDaemonException(err);
-      } finally {
-        _activeHostKeyReviewer = null;
-      }
-      return;
+        },
+      );
     }
 
     phase.value = GlobalProxyPhase.starting;
@@ -1086,9 +1022,7 @@ class GlobalDynamicProxyController extends GetxController {
     totalReceivedBytes.value = 0;
     sendBytesPerSecond.value = 0;
     receiveBytesPerSecond.value = 0;
-    _lastSent = 0;
-    _lastReceived = 0;
-    _lastSampleAt = null;
+    _lastSample = null;
     _clearGatewayRuntimes();
 
     final cancel = _startCancellation = Completer<void>();
@@ -1096,8 +1030,6 @@ class GlobalDynamicProxyController extends GetxController {
     final reviewer = reviewHostKey ?? onReviewHostKey;
 
     ProxyTunLease? preparedTun;
-    SystemProxyLease? createdSystemProxy;
-    GlobalDynamicProxySession? startedProxy;
     UpstreamProxyConfig? previewUpstream;
 
     try {
@@ -1160,7 +1092,7 @@ class GlobalDynamicProxyController extends GetxController {
         _checkCancelled(cancel);
       }
 
-      startedProxy = await _engine.startGlobalProxy(
+      final startedProxy = await _engine.startGlobalProxy(
         current,
         gateways: _buildRustGatewayRoutes(current, targets),
         upstream: previewUpstream,
@@ -1172,7 +1104,7 @@ class GlobalDynamicProxyController extends GetxController {
 
       if (current.autoSystemProxy) {
         final backend = _systemProxy!;
-        createdSystemProxy = backend.createLease(
+        final createdSystemProxy = backend.createLease(
           current.toListenerProxyConfig(),
         );
         _systemProxyLease = createdSystemProxy;
@@ -1205,7 +1137,7 @@ class GlobalDynamicProxyController extends GetxController {
         _watchTunLease(preparedTun);
       }
       // The macOS combined lease publishes the proxy only after TUN is ready.
-      if (createdSystemProxy != null) {
+      if (_systemProxyLease != null) {
         systemProxyPhase.value = GlobalTakeoverPhase.active;
       }
 
@@ -1213,13 +1145,8 @@ class GlobalDynamicProxyController extends GetxController {
       phase.value = GlobalProxyPhase.running;
       if (_trafficObservers > 0) _startTrafficTimer();
     } on Object catch (err) {
-      await _rollbackStartLocked(
-        tun: preparedTun,
-        systemProxy: createdSystemProxy,
-        proxySession: startedProxy,
-      );
-      final message = _messageOf(err);
-      error.value = message;
+      await _releaseListener(rollback: true, preparedTun: preparedTun);
+      error.value = _messageOf(err);
       rethrow;
     } finally {
       if (identical(_startCancellation, cancel)) {
@@ -1238,19 +1165,15 @@ class GlobalDynamicProxyController extends GetxController {
       );
       return;
     }
-    final cancel = _startCancellation;
-    if (cancel != null && !cancel.isCompleted) {
-      cancel.complete();
-    }
-    for (final gwCancel in _gatewayCancels.values) {
-      if (!gwCancel.isCompleted) gwCancel.complete();
+    for (final cancel in [_startCancellation, _gatewayCancel]) {
+      if (cancel != null && !cancel.isCompleted) cancel.complete();
     }
   }
 
   /// 停止全局动态代理：依次恢复虚拟网卡 → 恢复系统代理 → 释放监听 → 关闭网关会话。
   Future<void> stop() {
     if (_pendingStop case final stopping?) return stopping;
-    final stopping = _pendingStop = _enqueue(_stopLocked).whenComplete(() {
+    final stopping = _pendingStop = _opQueue.run(_stopLocked).whenComplete(() {
       _pendingStop = null;
     });
     if (isRunning) {
@@ -1276,144 +1199,86 @@ class GlobalDynamicProxyController extends GetxController {
     if (phase.value == GlobalProxyPhase.stopped && !needsRestoreCleanup) {
       return;
     }
-    if (_daemon case final daemon?) {
-      phase.value = GlobalProxyPhase.stopping;
-      try {
-        final status = await daemon.request('proxy.stop');
-        if (!_disposed) _applyDaemonState(status);
-      } on DaemonException catch (err) {
-        await _refreshDaemonStatusSafely(daemon);
-        throw _mapDaemonException(err);
-      }
-      return;
-    }
     phase.value = GlobalProxyPhase.stopping;
-    _stopTrafficTimer();
-
-    if (_tunLease != null) {
-      tunPhase.value = GlobalTakeoverPhase.disabling;
-      try {
-        await _tunLease!.restore();
-        _tunLease = null;
-        _tunControlAddresses = const {};
-        tunPhase.value = GlobalTakeoverPhase.off;
-        tunError.value = null;
-      } on Object catch (err) {
-        final msg = _messageOf(err);
-        tunPhase.value = GlobalTakeoverPhase.restoreFailed;
-        tunError.value = msg;
-        phase.value = _proxySession != null
-            ? GlobalProxyPhase.running
-            : GlobalProxyPhase.stopped;
-        throw SystemProxyException(msg);
-      }
+    if (_daemon case final daemon?) {
+      return _daemonCommand(daemon, 'proxy.stop');
     }
-
-    if (_systemProxyLease != null) {
-      systemProxyPhase.value = GlobalTakeoverPhase.disabling;
-      try {
-        await _systemProxyLease!.restore();
-        _systemProxyLease = null;
-        chainedUpstream.value = null;
-        systemProxyPhase.value = GlobalTakeoverPhase.off;
-        systemProxyError.value = null;
-      } on Object catch (err) {
-        final msg = _messageOf(err);
-        systemProxyPhase.value = GlobalTakeoverPhase.restoreFailed;
-        systemProxyError.value = msg;
-        phase.value = _proxySession != null
-            ? GlobalProxyPhase.running
-            : GlobalProxyPhase.stopped;
-        throw SystemProxyException(msg);
-      }
-    }
-
-    final proxy = _proxySession;
-    _proxySession = null;
-    if (proxy != null) {
-      await proxy.close();
-    }
-    await _closeAllGatewaysLocked();
-    _clearGatewayRuntimes();
-    sendBytesPerSecond.value = 0;
-    receiveBytesPerSecond.value = 0;
-    phase.value = GlobalProxyPhase.stopped;
-    error.value = null;
+    await _releaseListener(rollback: false);
   }
 
-  Future<void> _rollbackStartLocked({
-    ProxyTunLease? tun,
-    SystemProxyLease? systemProxy,
-    GlobalDynamicProxySession? proxySession,
+  // 停止在首个恢复错误处返回。启动回滚仍尝试恢复另一项。
+  // 任一租约未恢复时，监听器与网关都要留给下一次停止。
+  Future<void> _releaseListener({
+    required bool rollback,
+    ProxyTunLease? preparedTun,
   }) async {
     _stopTrafficTimer();
-    var keepProxyAlive = false;
-    final activeTun = tun ?? _tunLease;
-    if (activeTun != null) {
+    void restoreFailed(String message) {
+      phase.value = _proxySession == null ? .stopped : .running;
+      throw SystemProxyException(message);
+    }
+
+    final tun = preparedTun ?? _tunLease;
+    if (tun != null || rollback) {
+      if (!rollback) tunPhase.value = .disabling;
       try {
-        await activeTun.restore();
+        if (tun != null) await tun.restore();
         _tunLease = null;
         _tunControlAddresses = const {};
-        tunPhase.value = GlobalTakeoverPhase.off;
+        tunPhase.value = .off;
+        if (!rollback) tunError.value = null;
       } on Object catch (err) {
-        _tunLease = activeTun;
-        tunPhase.value = GlobalTakeoverPhase.restoreFailed;
-        tunError.value = _messageOf(err);
-        keepProxyAlive = true;
+        _tunLease = tun;
+        final message = _messageOf(err);
+        tunPhase.value = .restoreFailed;
+        tunError.value = message;
+        if (!rollback) restoreFailed(message);
       }
-    } else {
-      tunPhase.value = GlobalTakeoverPhase.off;
-      _tunControlAddresses = const {};
     }
 
-    final activeSp = systemProxy ?? _systemProxyLease;
-    if (activeSp != null) {
+    final system = _systemProxyLease;
+    if (system != null || rollback) {
+      if (!rollback) systemProxyPhase.value = .disabling;
       try {
-        await activeSp.restore();
+        if (system != null) await system.restore();
         _systemProxyLease = null;
         chainedUpstream.value = null;
-        systemProxyPhase.value = GlobalTakeoverPhase.off;
+        systemProxyPhase.value = .off;
+        if (!rollback) systemProxyError.value = null;
       } on Object catch (err) {
-        _systemProxyLease = activeSp;
-        systemProxyPhase.value = GlobalTakeoverPhase.restoreFailed;
-        systemProxyError.value = _messageOf(err);
-        keepProxyAlive = true;
+        final message = _messageOf(err);
+        systemProxyPhase.value = .restoreFailed;
+        systemProxyError.value = message;
+        if (!rollback) restoreFailed(message);
       }
-    } else {
-      systemProxyPhase.value = GlobalTakeoverPhase.off;
-      chainedUpstream.value = null;
     }
 
-    if (!keepProxyAlive) {
-      final session = proxySession ?? _proxySession;
-      _proxySession = null;
-      if (session != null) {
-        await session.close();
-      }
-      await _closeAllGatewaysLocked();
-      phase.value = GlobalProxyPhase.stopped;
-    } else {
-      phase.value = _proxySession != null
-          ? GlobalProxyPhase.running
-          : GlobalProxyPhase.stopped;
+    if (_tunLease != null || _systemProxyLease != null) {
+      phase.value = _proxySession == null ? .stopped : .running;
+      return;
     }
+    final proxy = _proxySession;
+    _proxySession = null;
+    if (proxy != null) await proxy.close();
+    await _closeAllGatewaysLocked();
+    if (!rollback) {
+      _clearGatewayRuntimes();
+      sendBytesPerSecond.value = 0;
+      receiveBytesPerSecond.value = 0;
+    }
+    phase.value = .stopped;
+    if (!rollback) error.value = null;
   }
 
   /// 运行中或停止时均可切换「系统代理」开关。
-  Future<void> setSystemProxyEnabled(bool enabled) => _enqueue(() async {
+  Future<void> setSystemProxyEnabled(bool enabled) => _opQueue.run(() async {
     if (_daemon case final daemon?) {
-      try {
-        final res = await daemon.request('proxy.set_system_proxy', {
-          'enabled': enabled,
-        });
-        if (!_disposed) {
-          _applyDaemonState(res, applyDaemonConfig: true);
-        }
-      } on DaemonException catch (err) {
-        await _refreshDaemonStatusSafely(daemon);
-        throw _mapDaemonException(err);
-      }
-      return;
+      return _daemonCommand(
+        daemon,
+        'proxy.set_system_proxy',
+        params: {'enabled': enabled},
+        adoptConfig: true,
+      );
     }
     final current = config.value;
     if (!isRunning || _proxySession == null) {
@@ -1429,56 +1294,12 @@ class GlobalDynamicProxyController extends GetxController {
         systemProxyError.value = msg;
         throw const SystemProxyException(msg);
       }
-      final next = current.copyWith(autoSystemProxy: true);
-      systemProxyPhase.value = GlobalTakeoverPhase.enabling;
-      systemProxyError.value = null;
-      SystemProxyLease? lease;
-      try {
-        // 先退出网卡独立分流。macOS 还会撤回临时例外，避免写入上游快照。
-        if (tunActive && current.mode == ProxyMode.rule) {
-          await _reconfigureTunLocked(
-            configOverride: next,
-            keepControlAddresses: true,
-          );
-          if (!isRunning) return;
-        }
-        final listenerConfig = next.toListenerProxyConfig();
-        final previewUpstream = await backend.inspectUpstream(listenerConfig);
-        if (!isRunning) return;
-        if (previewUpstream != null) {
-          await _syncRustRoutesLocked(
-            configOverride: next,
-            upstreamOverride: previewUpstream,
-          );
-        }
-        if (!isRunning) return;
-        lease = backend.createLease(listenerConfig);
-        await lease.enable();
-        final applied = lease.chainedUpstream;
-        _systemProxyLease = lease;
-        chainedUpstream.value = applied;
-        await _setConfigPreference(next);
-        if (tunActive && _tunLease != null) {
-          await _reconfigureTunLocked(
-            configOverride: next,
-            upstreamOverride: applied,
-          );
-        }
-        await _syncRustRoutesLocked(
-          configOverride: next,
-          upstreamOverride: applied,
-        );
-        systemProxyPhase.value = GlobalTakeoverPhase.active;
-      } on Object catch (err) {
-        await _resumeWithoutSystemProxy(lease, current, error: err);
-        rethrow;
-      }
-    } else {
-      final next = current.copyWith(autoSystemProxy: false);
-      systemProxyPhase.value = GlobalTakeoverPhase.disabling;
-      systemProxyError.value = null;
-      await _resumeWithoutSystemProxy(_systemProxyLease, next);
+      return _applySystemProxyLocked(backend, current, replaceChain: false);
     }
+    final next = current.copyWith(autoSystemProxy: false);
+    systemProxyPhase.value = GlobalTakeoverPhase.disabling;
+    systemProxyError.value = null;
+    await _resumeWithoutSystemProxy(_systemProxyLease, next);
   });
 
   Future<void> _resumeWithoutSystemProxy(
@@ -1514,20 +1335,14 @@ class GlobalDynamicProxyController extends GetxController {
   }
 
   /// 切换「串联已有系统代理」，若系统代理正在运行则无缝重应用。
-  Future<void> setChainSystemProxy(bool chain) => _enqueue(() async {
+  Future<void> setChainSystemProxy(bool chain) => _opQueue.run(() async {
     if (_daemon case final daemon?) {
-      try {
-        final res = await daemon.request('proxy.set_chain_system_proxy', {
-          'enabled': chain,
-        });
-        if (!_disposed) {
-          _applyDaemonState(res, applyDaemonConfig: true);
-        }
-      } on DaemonException catch (err) {
-        await _refreshDaemonStatusSafely(daemon);
-        throw _mapDaemonException(err);
-      }
-      return;
+      return _daemonCommand(
+        daemon,
+        'proxy.set_chain_system_proxy',
+        params: {'enabled': chain},
+        adoptConfig: true,
+      );
     }
     final next = config.value.copyWith(chainSystemProxy: chain);
     await _setConfigPreference(next);
@@ -1544,46 +1359,73 @@ class GlobalDynamicProxyController extends GetxController {
       systemProxyError.value = _messageOf(err);
       rethrow;
     }
+    return _applySystemProxyLocked(backend, next, replaceChain: true);
+  });
+
+  Future<void> _applySystemProxyLocked(
+    SystemProxy backend,
+    GlobalDynamicProxyConfig current, {
+    required bool replaceChain,
+  }) async {
+    // 切换串联时新配置已经保存，旧租约已恢复。首次接管要等启用成功后再保存。
+    final next = replaceChain
+        ? current
+        : current.copyWith(autoSystemProxy: true);
     systemProxyPhase.value = GlobalTakeoverPhase.enabling;
+    if (!replaceChain) systemProxyError.value = null;
     SystemProxyLease? lease;
     try {
+      // 先退出网卡独立分流。macOS 还会撤回临时例外，避免写入上游快照。
+      if (!replaceChain && tunActive && current.mode == ProxyMode.rule) {
+        await _reconfigureTunLocked(
+          configOverride: next,
+          keepControlAddresses: true,
+        );
+        if (!isRunning) return;
+      }
       final listenerConfig = next.toListenerProxyConfig();
       final preview = await backend.inspectUpstream(listenerConfig);
       if (!isRunning) return;
-      await _syncRustRoutesLocked(
-        configOverride: next,
-        upstreamOverride: preview,
-        clearUpstream: preview == null,
-      );
+      if (replaceChain || preview != null) {
+        await _syncRustRoutesLocked(
+          configOverride: next,
+          upstreamOverride: preview,
+          clearUpstream: preview == null,
+        );
+      }
       if (!isRunning) return;
       lease = backend.createLease(listenerConfig);
       await lease.enable();
       final applied = lease.chainedUpstream;
       _systemProxyLease = lease;
       chainedUpstream.value = applied;
+      if (!replaceChain) await _setConfigPreference(next);
+      final clear = replaceChain && applied == null;
       if (tunActive && _tunLease != null) {
         await _reconfigureTunLocked(
           configOverride: next,
           upstreamOverride: applied,
-          clearUpstream: applied == null,
+          clearUpstream: clear,
         );
       }
       await _syncRustRoutesLocked(
         configOverride: next,
         upstreamOverride: applied,
-        clearUpstream: applied == null,
+        clearUpstream: clear,
       );
       systemProxyPhase.value = GlobalTakeoverPhase.active;
-      systemProxyError.value = null;
+      if (replaceChain) systemProxyError.value = null;
     } on Object catch (err) {
-      final restored = next.copyWith(autoSystemProxy: false);
+      final restored = replaceChain
+          ? next.copyWith(autoSystemProxy: false)
+          : current;
       await _resumeWithoutSystemProxy(lease, restored, error: err);
       rethrow;
     }
-  });
+  }
 
   /// 运行中或停止时均可切换「虚拟网卡模式」。
-  Future<void> setTunEnabled(bool enabled) => _enqueue(() async {
+  Future<void> setTunEnabled(bool enabled) => _opQueue.run(() async {
     final current = config.value;
     if (enabled && !current.httpEnabled) {
       const msg = '虚拟网卡模式需要启用 HTTP(S)';
@@ -1591,18 +1433,12 @@ class GlobalDynamicProxyController extends GetxController {
       throw const SystemProxyException(msg);
     }
     if (_daemon case final daemon?) {
-      try {
-        final res = await daemon.request('proxy.set_tun_enabled', {
-          'enabled': enabled,
-        });
-        if (!_disposed) {
-          _applyDaemonState(res, applyDaemonConfig: true);
-        }
-      } on DaemonException catch (err) {
-        await _refreshDaemonStatusSafely(daemon);
-        throw _mapDaemonException(err);
-      }
-      return;
+      return _daemonCommand(
+        daemon,
+        'proxy.set_tun_enabled',
+        params: {'enabled': enabled},
+        adoptConfig: true,
+      );
     }
     if (!isRunning || _proxySession == null) {
       await _setConfigPreference(current.copyWith(tunEnabled: enabled));
@@ -1706,7 +1542,7 @@ class GlobalDynamicProxyController extends GetxController {
     bool enabled, {
     GatewayCredentialResolver? resolveCredentials,
     GatewayHostKeyReviewer? reviewHostKey,
-  }) => _enqueue(() async {
+  }) => _opQueue.run(() async {
     final current = config.value;
     final index = current.gateways.indexWhere(
       (entry) => entry.gatewayId == gatewayId,
@@ -1733,23 +1569,18 @@ class GlobalDynamicProxyController extends GetxController {
           resolveCredentials: resolveCredentials,
         );
       }
-      try {
-        _activeHostKeyReviewer = reviewHostKey ?? onReviewHostKey;
-        final res = await daemon.request('proxy.set_gateway_enabled', {
+      return _daemonCommand(
+        daemon,
+        'proxy.set_gateway_enabled',
+        previous: current,
+        reviewer: reviewHostKey ?? onReviewHostKey,
+        params: {
           'gatewayId': gatewayId,
           'enabled': enabled,
           'allowHostKeyPrompt': true,
           'overrideChain': ?overrideChain,
-        });
-        if (!_disposed) _applyDaemonState(res);
-      } on DaemonException catch (err) {
-        await _setConfigPreference(current);
-        await _refreshDaemonStatusSafely(daemon);
-        throw _mapDaemonException(err);
-      } finally {
-        _activeHostKeyReviewer = null;
-      }
-      return;
+        },
+      );
     }
 
     if (!isRunning || _proxySession == null) return;
@@ -1788,38 +1619,27 @@ class GlobalDynamicProxyController extends GetxController {
     String gatewayId, {
     GatewayCredentialResolver? resolveCredentials,
     GatewayHostKeyReviewer? reviewHostKey,
-  }) => _enqueue(() async {
+  }) => _opQueue.run(() async {
+    if (!isRunning || (_daemon == null && _proxySession == null)) return;
+    final host = _gateways.byId(gatewayId);
+    if (host == null) return;
+    if (!_targetsForConfig(config.value).any((h) => h.id == gatewayId)) return;
     if (_daemon case final daemon?) {
-      if (!isRunning) return;
-      final host = _gateways.byId(gatewayId);
-      if (host == null) return;
-      if (!_targetsForConfig(config.value).any((h) => h.id == gatewayId)) {
-        return;
-      }
       final overrideChain = await _prepareSingleDaemonOverride(
         host,
         resolveCredentials: resolveCredentials,
       );
-      try {
-        _activeHostKeyReviewer = reviewHostKey ?? onReviewHostKey;
-        final res = await daemon.request('proxy.reconnect_gateway', {
+      return _daemonCommand(
+        daemon,
+        'proxy.reconnect_gateway',
+        reviewer: reviewHostKey ?? onReviewHostKey,
+        params: {
           'gatewayId': gatewayId,
           'allowHostKeyPrompt': true,
           'overrideChain': ?overrideChain,
-        });
-        if (!_disposed) _applyDaemonState(res);
-      } on DaemonException catch (err) {
-        await _refreshDaemonStatusSafely(daemon);
-        throw _mapDaemonException(err);
-      } finally {
-        _activeHostKeyReviewer = null;
-      }
-      return;
+        },
+      );
     }
-    if (!isRunning || _proxySession == null) return;
-    final host = _gateways.byId(gatewayId);
-    if (host == null) return;
-    if (!_targetsForConfig(config.value).any((h) => h.id == gatewayId)) return;
     await _activateGatewayLocked(
       host,
       previous: config.value,
@@ -1957,16 +1777,12 @@ class GlobalDynamicProxyController extends GetxController {
         _pageGateways.containsKey(gatewayId);
     if (_daemon case final daemon?) {
       await _setConfigPreference(next);
-      try {
-        final res = await daemon.request('proxy.remove_gateway', {
-          'gatewayId': gatewayId,
-        });
-        if (!_disposed) _applyDaemonState(res);
-      } on DaemonException catch (err) {
-        await _setConfigPreference(current);
-        throw _mapDaemonException(err);
-      }
-      return;
+      return _daemonCommand(
+        daemon,
+        'proxy.remove_gateway',
+        previous: current,
+        params: {'gatewayId': gatewayId},
+      );
     }
     if (isRunning && current.hasGateway(gatewayId)) {
       await _disconnectGatewayLocked(gatewayId);
@@ -2006,24 +1822,20 @@ class GlobalDynamicProxyController extends GetxController {
       );
       if (!isRunning) return false;
     }
-    final gwCancel = _gatewayCancels[host.id] = Completer<void>();
+    final gwCancel = _gatewayCancel = Completer<void>();
     final effectiveCancel = cancelled == null
         ? gwCancel.future
         : Future.any([cancelled, gwCancel.future]);
     try {
-      final SshGateway? resolved;
-      if (resolveCredentials != null) {
-        resolved = await resolveCredentials(host);
-      } else {
-        resolved = await _resolveSavedCredentialsSilently(host);
-      }
+      final resolved =
+          await (resolveCredentials ?? _resolveSavedCredentialsSilently)(host);
       if (gwCancel.isCompleted) return false;
       if (resolved == null) {
         _setGatewayRuntime(
           host.id,
           ProxyGatewayRuntime(
             gatewayId: host.id,
-            phase: ProxyGatewayPhase.failed,
+            phase: .failed,
             error: '未完成网关认证或凭据缺失',
           ),
         );
@@ -2061,7 +1873,7 @@ class GlobalDynamicProxyController extends GetxController {
         cancelled: effectiveCancel,
         verifyHostKey: (offered) async {
           final displayGateway =
-              resolved!.chain
+              resolved.chain
                   .where(
                     (hop) =>
                         hop.host.hostname == offered.hostname &&
@@ -2120,9 +1932,7 @@ class GlobalDynamicProxyController extends GetxController {
       );
       return false;
     } finally {
-      if (identical(_gatewayCancels[host.id], gwCancel)) {
-        _gatewayCancels.remove(host.id);
-      }
+      _gatewayCancel = null;
     }
   }
 
@@ -2194,26 +2004,31 @@ class GlobalDynamicProxyController extends GetxController {
     return accepted;
   }
 
-  void _watchSshGateway(String gatewayId, ProxyGatewaySession session) {
+  // 入队前过滤已结束的旧连接。排队期间会话仍可能被替换，执行前再次核对。
+  void _watchConnection(
+    Future<void> done,
+    bool Function() current,
+    Future<void> Function(Object? error) ended,
+  ) {
+    void enqueue(Object? error) {
+      if (_disposed || !current()) return;
+      unawaited(
+        _opQueue.run(() async {
+          if (current()) await ended(error);
+        }),
+      );
+    }
+
     unawaited(
-      session.done.then(
-        (_) => _handleGatewayDrop(gatewayId, session, null),
-        onError: (Object err) => _handleGatewayDrop(gatewayId, session, err),
-      ),
+      done.then((_) => enqueue(null), onError: (Object err) => enqueue(err)),
     );
   }
 
-  void _handleGatewayDrop(
-    String gatewayId,
-    ProxyGatewaySession session,
-    Object? err,
-  ) {
-    if (_disposed || !identical(_sshConnections[gatewayId]?.session, session)) {
-      return;
-    }
-    unawaited(
-      _enqueue(() async {
-        if (!identical(_sshConnections[gatewayId]?.session, session)) return;
+  void _watchSshGateway(String gatewayId, ProxyGatewaySession session) {
+    _watchConnection(
+      session.done,
+      () => identical(_sshConnections[gatewayId]?.session, session),
+      (err) async {
         _sshConnections.remove(gatewayId);
         if (!isRunning || _proxySession == null) return;
         _setGatewayRuntime(
@@ -2234,37 +2049,23 @@ class GlobalDynamicProxyController extends GetxController {
         } on Object catch (err) {
           error.value = _messageOf(err);
         }
-      }),
+      },
     );
   }
 
   void _watchProxySession(GlobalDynamicProxySession session) {
-    unawaited(
-      session.done.then(
-        (_) => _handleProxySessionEnded(session, null),
-        onError: (Object err) => _handleProxySessionEnded(session, err),
-      ),
-    );
-  }
-
-  void _handleProxySessionEnded(
-    GlobalDynamicProxySession session,
-    Object? err,
-  ) {
-    if (_disposed || !identical(_proxySession, session)) return;
-    unawaited(
-      _enqueue(() async {
-        if (!identical(_proxySession, session)) return;
-        _proxySession = null;
-        final reason = err == null ? '动态代理监听已断开' : _messageOf(err);
-        try {
-          await _stopLocked();
-        } on Object {
-          // Restore errors are already recorded on tunError / systemProxyError.
-        }
-        error.value = reason;
-      }),
-    );
+    _watchConnection(session.done, () => identical(_proxySession, session), (
+      err,
+    ) async {
+      _proxySession = null;
+      final reason = err == null ? '动态代理监听已断开' : _messageOf(err);
+      try {
+        await _stopLocked();
+      } on Object {
+        // Restore errors are already recorded on tunError / systemProxyError.
+      }
+      error.value = reason;
+    });
   }
 
   void _watchTunLease(ProxyTunLease lease) {
@@ -2272,7 +2073,7 @@ class GlobalDynamicProxyController extends GetxController {
       lease.done.then((_) {
         if (_disposed || !identical(_tunLease, lease)) return;
         unawaited(
-          _enqueue(() async {
+          _opQueue.run(() async {
             if (!identical(_tunLease, lease)) return;
             try {
               await lease.restore();
@@ -2297,33 +2098,25 @@ class GlobalDynamicProxyController extends GetxController {
   }
 
   Future<void> _disconnectGatewayLocked(String gatewayId) async {
-    final cancel = _gatewayCancels.remove(gatewayId);
-    if (cancel != null && !cancel.isCompleted) cancel.complete();
     _pageGateways.remove(gatewayId);
     final ssh = _sshConnections.remove(gatewayId)?.session;
-    if (ssh != null) {
-      try {
-        await ssh.close();
-      } on Object {
-        // Ignore teardown errors for already dropped SSH sessions.
-      }
+    if (ssh != null) await _closeSshGateway(ssh);
+  }
+
+  Future<void> _closeSshGateway(ProxyGatewaySession session) async {
+    try {
+      await session.close();
+    } on Object {
+      // 远端可能已断开。
     }
   }
 
   Future<void> _closeAllGatewaysLocked() async {
-    for (final cancel in _gatewayCancels.values.toList()) {
-      if (!cancel.isCompleted) cancel.complete();
-    }
-    _gatewayCancels.clear();
     _pageGateways.clear();
     final connections = _sshConnections.values.toList();
     _sshConnections.clear();
     for (final connection in connections) {
-      try {
-        await connection.session.close();
-      } on Object {
-        // Ignore teardown errors during shutdown.
-      }
+      await _closeSshGateway(connection.session);
     }
   }
 
@@ -2516,6 +2309,19 @@ class GlobalDynamicProxyController extends GetxController {
     _trafficTimer = null;
   }
 
+  bool _updateGatewayTraffic(String id, int sent, int received) {
+    final runtime = _gatewayRuntimes[id];
+    if (runtime == null ||
+        (runtime.sentBytes == sent && runtime.receivedBytes == received)) {
+      return false;
+    }
+    _gatewayRuntimes[id] = runtime.copyWith(
+      sentBytes: sent,
+      receivedBytes: received,
+    );
+    return true;
+  }
+
   Future<void> _pollTraffic() async {
     final session = _proxySession;
     if (_disposed || session == null || !isRunning) return;
@@ -2525,31 +2331,21 @@ class GlobalDynamicProxyController extends GetxController {
         return;
       }
       final now = DateTime.now();
-      final elapsedMs = _lastSampleAt == null
-          ? 0
-          : now.difference(_lastSampleAt!).inMilliseconds;
-      if (elapsedMs > 0) {
-        final dSent = (snapshot.sent - _lastSent).clamp(0, 1 << 60);
-        final dRecv = (snapshot.received - _lastReceived).clamp(0, 1 << 60);
-        sendBytesPerSecond.value = (dSent * 1000) ~/ elapsedMs;
-        receiveBytesPerSecond.value = (dRecv * 1000) ~/ elapsedMs;
+      if (_lastSample case final last?) {
+        final ms = now.difference(last.at).inMilliseconds;
+        if (ms > 0) {
+          int rate(int delta) => delta.clamp(0, 1 << 60) * 1000 ~/ ms;
+          sendBytesPerSecond.value = rate(snapshot.sent - last.sent);
+          receiveBytesPerSecond.value = rate(snapshot.received - last.received);
+        }
       }
-      _lastSent = snapshot.sent;
-      _lastReceived = snapshot.received;
-      _lastSampleAt = now;
+      _lastSample = (sent: snapshot.sent, received: snapshot.received, at: now);
       totalSentBytes.value = snapshot.sent;
       totalReceivedBytes.value = snapshot.received;
 
       var updated = false;
       for (final gw in snapshot.gateways) {
-        final existing = _gatewayRuntimes[gw.gatewayId];
-        if (existing != null &&
-            (existing.sentBytes != gw.sent ||
-                existing.receivedBytes != gw.received)) {
-          _gatewayRuntimes[gw.gatewayId] = existing.copyWith(
-            sentBytes: gw.sent,
-            receivedBytes: gw.received,
-          );
+        if (_updateGatewayTraffic(gw.gatewayId, gw.sent, gw.received)) {
           updated = true;
         }
       }
@@ -2600,17 +2396,16 @@ class GlobalDynamicProxyController extends GetxController {
   }) async {
     if (_disposed) return;
     try {
-      final latest = await daemon.request('proxy.status');
-      if (!_disposed) {
-        _applyDaemonState(latest, applyDaemonConfig: applyDaemonConfig);
-      }
+      _applyDaemonState(
+        await daemon.request('proxy.status'),
+        applyDaemonConfig: applyDaemonConfig,
+      );
     } on Object {
       // Ignore secondary refresh errors.
     }
   }
 
   void _handleDaemonEvent(DaemonEvent event) {
-    if (_disposed) return;
     switch (event.event) {
       case 'proxy.state':
         _applyDaemonState(event.data, persistConfigChanges: true);
@@ -2618,6 +2413,9 @@ class GlobalDynamicProxyController extends GetxController {
         _applyDaemonTraffic(event.data);
     }
   }
+
+  static T? _named<T extends Enum>(List<T> values, String? name) =>
+      values.firstWhereOrNull((value) => value.name == name);
 
   void _applyDaemonState(
     Map<String, dynamic> data, {
@@ -2635,74 +2433,55 @@ class GlobalDynamicProxyController extends GetxController {
       _daemonSharedNetworkHelper.value = sharedHelper;
     }
 
-    final rawPhase = data['phase'] as String? ?? 'stopped';
     phase.value =
-        GlobalProxyPhase.values.where((p) => p.name == rawPhase).firstOrNull ??
+        _named(GlobalProxyPhase.values, data['phase'] as String?) ??
         GlobalProxyPhase.stopped;
     error.value = data['error'] as String?;
 
-    final rawSpPhase = data['systemProxyPhase'] as String? ?? 'off';
     systemProxyPhase.value =
-        GlobalTakeoverPhase.values
-            .where((p) => p.name == rawSpPhase)
-            .firstOrNull ??
+        _named(
+          GlobalTakeoverPhase.values,
+          data['systemProxyPhase'] as String?,
+        ) ??
         GlobalTakeoverPhase.off;
     systemProxyError.value = data['systemProxyError'] as String?;
-    chainedUpstream.value = _parseDaemonUpstream(data['chainedUpstream']);
+    chainedUpstream.value = decodeUpstreamProxy(
+      data['chainedUpstream'],
+      fromDaemon: true,
+    );
 
-    final rawTunPhase = data['tunPhase'] as String? ?? 'off';
     tunPhase.value =
-        GlobalTakeoverPhase.values
-            .where((p) => p.name == rawTunPhase)
-            .firstOrNull ??
+        _named(GlobalTakeoverPhase.values, data['tunPhase'] as String?) ??
         GlobalTakeoverPhase.off;
     tunError.value = data['tunError'] as String?;
 
     if (data['tunInstallation'] case final String instName) {
-      final parsedInst = ProxyTunInstallation.values
-          .where((v) => v.name == instName)
-          .firstOrNull;
+      final parsedInst = _named(ProxyTunInstallation.values, instName);
       if (parsedInst != null) tunInstallation.value = parsedInst;
     }
     if (data.containsKey('tunInstallationAction')) {
-      final rawAction = data['tunInstallationAction'] as String?;
-      tunInstallationAction.value = rawAction == null
-          ? null
-          : TunInstallationAction.values
-                .where((v) => v.name == rawAction)
-                .firstOrNull;
+      tunInstallationAction.value = _named(
+        TunInstallationAction.values,
+        data['tunInstallationAction'] as String?,
+      );
     }
 
-    if (data['totalSentBytes'] case final num sent) {
-      totalSentBytes.value = sent.toInt();
-    }
-    if (data['totalReceivedBytes'] case final num recv) {
-      totalReceivedBytes.value = recv.toInt();
-    }
-    if (data['sendBytesPerSecond'] case final num sBps) {
-      sendBytesPerSecond.value = sBps.toInt();
-    }
-    if (data['receiveBytesPerSecond'] case final num rBps) {
-      receiveBytesPerSecond.value = rBps.toInt();
-    }
+    _applyTrafficTotals(data);
 
     if (data['runtimes'] case final Map<String, dynamic> rawRuntimes) {
       final next = <String, ProxyGatewayRuntime>{};
       for (final entry in rawRuntimes.entries) {
         final val = entry.value;
         if (val is! Map<String, dynamic>) continue;
-        final gwPhaseName = val['phase'] as String? ?? 'idle';
         final gwPhase =
-            ProxyGatewayPhase.values
-                .where((p) => p.name == gwPhaseName)
-                .firstOrNull ??
+            _named(ProxyGatewayPhase.values, val['phase'] as String?) ??
             ProxyGatewayPhase.idle;
         next[entry.key] = ProxyGatewayRuntime(
           gatewayId: entry.key,
           phase: gwPhase,
           error: val['error'] as String?,
-          hostKeyReview: _parseHostKeyReview(val['hostKeyReview']),
-          hostKeyFailure: _parseHostKeyReview(val['hostKeyFailure']),
+          hostKeyReview: decodeDaemonHostKeyReview(val['hostKeyReview']),
+          hostKeyFailure: decodeDaemonHostKeyReview(val['hostKeyFailure']),
           sentBytes: (val['sentBytes'] as num?)?.toInt() ?? 0,
           receivedBytes: (val['receivedBytes'] as num?)?.toInt() ?? 0,
         );
@@ -2724,21 +2503,18 @@ class GlobalDynamicProxyController extends GetxController {
     final shouldAdoptConfig =
         applyDaemonConfig ||
         (persistConfigChanges && data['configChanged'] == true);
-    if (shouldAdoptConfig && data['config'] is Map<String, dynamic>) {
-      final parsed = GlobalDynamicProxyConfig.fromJson(
-        data['config'] as Map<String, dynamic>,
-      );
+    if (data['config'] case final Map<String, dynamic> raw
+        when shouldAdoptConfig) {
+      final parsed = GlobalDynamicProxyConfig.fromJson(raw);
       if (parsed != config.value) {
         _hasPersistedConfig = true;
-        _userModifiedConfig = true;
         config.value = parsed;
         unawaited(_persistConfig(parsed));
       }
     }
   }
 
-  void _applyDaemonTraffic(Map<String, dynamic> data) {
-    if (_disposed) return;
+  void _applyTrafficTotals(Map<String, dynamic> data) {
     if (data['totalSentBytes'] case final num sent) {
       totalSentBytes.value = sent.toInt();
     }
@@ -2751,6 +2527,11 @@ class GlobalDynamicProxyController extends GetxController {
     if (data['receiveBytesPerSecond'] case final num rBps) {
       receiveBytesPerSecond.value = rBps.toInt();
     }
+  }
+
+  void _applyDaemonTraffic(Map<String, dynamic> data) {
+    if (_disposed) return;
+    _applyTrafficTotals(data);
     if (data['gateways'] case final List<dynamic> list) {
       var updated = false;
       for (final item in list) {
@@ -2759,15 +2540,7 @@ class GlobalDynamicProxyController extends GetxController {
         final sent = (item['sentBytes'] as num?)?.toInt();
         final recv = (item['receivedBytes'] as num?)?.toInt();
         if (id == null || sent == null || recv == null) continue;
-        final existing = _gatewayRuntimes[id];
-        if (existing != null &&
-            (existing.sentBytes != sent || existing.receivedBytes != recv)) {
-          _gatewayRuntimes[id] = existing.copyWith(
-            sentBytes: sent,
-            receivedBytes: recv,
-          );
-          updated = true;
-        }
+        if (_updateGatewayTraffic(id, sent, recv)) updated = true;
       }
       if (updated) _gatewayTrafficVersion.value++;
     }
@@ -2794,75 +2567,6 @@ class GlobalDynamicProxyController extends GetxController {
     return false;
   }
 
-  static HostKeyReview? _parseHostKeyReview(Object? raw) {
-    if (raw is! Map<String, dynamic>) return null;
-    final presented = _parseHostKeyRecord(raw['presented']);
-    if (presented == null) return null;
-    final trusted = _parseHostKeyRecord(raw['trusted']);
-    return HostKeyReview(presented: presented, trusted: trusted);
-  }
-
-  static SshHostKey? _parseHostKeyRecord(Object? raw) {
-    if (raw is! Map<String, dynamic>) return null;
-    final hostname = raw['hostname'];
-    final port = raw['port'];
-    final keyType = raw['keyType'];
-    final fingerprint = raw['fingerprint'];
-    if (hostname is! String ||
-        port is! num ||
-        keyType is! String ||
-        fingerprint is! String) {
-      return null;
-    }
-    return SshHostKey(
-      hostname: hostname,
-      port: port.toInt(),
-      keyType: keyType,
-      fingerprint: fingerprint,
-    );
-  }
-
-  static UpstreamProxyConfig? _parseDaemonUpstream(Object? raw) {
-    if (raw is! Map<Object?, Object?>) return null;
-    final http = _parseDaemonUpstreamEndpoint(raw['http']);
-    final https = _parseDaemonUpstreamEndpoint(raw['https']);
-    final socks5 = _parseDaemonUpstreamEndpoint(raw['socks5']);
-    if (http == null && https == null && socks5 == null) return null;
-    final rawBypass = raw['bypass'];
-    final bypass = <String>[
-      if (rawBypass is List<Object?>)
-        for (final item in rawBypass)
-          if (item is String && item.trim().isNotEmpty) item.trim(),
-    ];
-    return UpstreamProxyConfig(
-      http: http,
-      https: https,
-      socks5: socks5,
-      bypass: List.unmodifiable(bypass),
-      excludeSimpleHostnames: raw['excludeSimpleHostnames'] == true,
-    );
-  }
-
-  static UpstreamProxyEndpoint? _parseDaemonUpstreamEndpoint(Object? raw) {
-    if (raw is! Map<Object?, Object?>) return null;
-    final protoName = raw['protocol'];
-    final host = raw['host'];
-    final port = raw['port'];
-    if (protoName is! String || host is! String || port is! num) return null;
-    final trimmedHost = host.trim();
-    final portInt = port.toInt();
-    if (trimmedHost.isEmpty || portInt < 1 || portInt > 65535) return null;
-    final protocol = UpstreamProxyProtocol.values
-        .where((p) => p.name == protoName)
-        .firstOrNull;
-    if (protocol == null) return null;
-    return UpstreamProxyEndpoint(
-      protocol: protocol,
-      host: trimmedHost,
-      port: portInt,
-    );
-  }
-
   Future<void> _handleDaemonCallback(
     DaemonClient daemon,
     DaemonCallback callback,
@@ -2871,107 +2575,54 @@ class GlobalDynamicProxyController extends GetxController {
       case 'ui.proxy_host_key_review':
         final gatewayId = callback.params['gatewayId'];
         final hopHostId = callback.params['hopHostId'] as String?;
-        final hostname = callback.params['hostname'];
-        final port = callback.params['port'];
-        final keyType = callback.params['keyType'];
-        final fingerprint = callback.params['fingerprint'];
-        if (gatewayId is! String ||
-            hostname is! String ||
-            port is! num ||
-            keyType is! String ||
-            fingerprint is! String) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
-        }
-        final presented = SshHostKey(
-          hostname: hostname,
-          port: port.toInt(),
-          keyType: keyType,
-          fingerprint: fingerprint,
-        );
+        if (gatewayId is! String) return callback.replyApproval(daemon, false);
+        final presented = decodeDaemonHostKey(callback.params);
+        if (presented == null) return callback.replyApproval(daemon, false);
         final stored = await _knownHosts?.find(
           presented.hostname,
           presented.port,
           protocol: presented.protocol,
         );
-        if (_disposed) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
-        }
-        if (stored != null && stored.matches(presented)) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': true},
-          );
-          return;
-        }
-        final review = HostKeyReview(presented: presented, trusted: stored);
-        if (review.hasChanged) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
+        if (_disposed) return callback.replyApproval(daemon, false);
+        if (stored != null) {
+          return callback.replyApproval(daemon, stored.matches(presented));
         }
         final reviewer = _activeHostKeyReviewer ?? onReviewHostKey;
-        if (reviewer == null) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
-        }
+        if (reviewer == null) return callback.replyApproval(daemon, false);
         final displayHost =
             (hopHostId != null ? _gateways.byId(hopHostId) : null) ??
             _gateways.byId(gatewayId) ??
             Host(
               id: hopHostId ?? gatewayId,
-              name: hostname,
-              hostname: hostname,
-              port: port.toInt(),
+              name: presented.hostname,
+              hostname: presented.hostname,
+              port: presented.port,
               username: '',
             );
-        final accepted = await reviewer(displayHost, review);
+        final accepted = await reviewer(
+          displayHost,
+          HostKeyReview(presented: presented),
+        );
         if (accepted && !_disposed && _knownHosts != null) {
           await _knownHosts.trustIfAbsent(presented);
         }
-        await daemon.replyCallback(
-          callback.id,
-          result: {'approved': accepted && !_disposed},
-        );
+        await callback.replyApproval(daemon, accepted && !_disposed);
       case 'ui.resolve_gateway_credentials':
         final gatewayId = callback.params['gatewayId'];
-        if (gatewayId is! String || gatewayId.isEmpty) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'cancelled': true},
-          );
-          return;
-        }
+        Future<void> cancel() => daemon.replyCallback(
+          callback.id,
+          result: const {'cancelled': true},
+        );
+        if (gatewayId is! String || gatewayId.isEmpty) return cancel();
         final host = _gateways.byId(gatewayId);
-        if (host == null) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'cancelled': true},
-          );
-          return;
-        }
+        if (host == null) return cancel();
         try {
           await _syncGatewaySecrets?.call(gatewayId);
           final resolved = onResolveGatewayCredentials != null
               ? await onResolveGatewayCredentials!(host)
               : await _resolveSavedCredentialsSilently(host);
           if (_disposed || resolved == null) {
-            await daemon.replyCallback(
-              callback.id,
-              result: const {'cancelled': true},
-            );
+            await cancel();
             return;
           }
           await daemon.replyCallback(
@@ -2979,10 +2630,7 @@ class GlobalDynamicProxyController extends GetxController {
             result: {'overrideChain': encodeDaemonGatewayOverride(resolved)},
           );
         } on Object {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'cancelled': true},
-          );
+          await cancel();
         }
     }
   }

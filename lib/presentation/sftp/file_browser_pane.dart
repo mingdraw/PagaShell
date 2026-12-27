@@ -29,21 +29,13 @@ enum FileBrowserSide { local, remote }
 
 enum _FileSortField { name, size, modified }
 
-class _FileToolbarAction {
-  const _FileToolbarAction(
-    this.id,
-    this.label,
-    this.icon,
-    this.onPressed, {
-    this.active = false,
-  });
-
-  final String id;
-  final String label;
-  final AppIcons icon;
-  final VoidCallback? onPressed;
-  final bool active;
-}
+class const _FileToolbarAction(
+  final String id,
+  final String label,
+  final AppIcons icon,
+  final VoidCallback? onPressed, {
+  final bool active = false,
+});
 
 typedef FileBrowserEntry = FileEntry;
 
@@ -92,116 +84,64 @@ class _FileSelection extends UnmodifiableListView<FileEntry> {
 }
 
 /// 仅用于本标签页两侧之间的文件拖放，携带拖动开始时的绝对路径。
-class FileTransferDrag {
-  const FileTransferDrag({
-    required this.sessionId,
-    this.peerId,
-    this.rightId,
-    required this.source,
-    required this.path,
-    required this.name,
-    this.selectedFiles,
-    this.isDirectory = false,
-  });
-
-  final String sessionId;
-  final String? peerId;
-  final String? rightId;
-  final FileBrowserSide source;
-  final String path;
-  final String name;
-  final List<FileBrowserEntry>? selectedFiles;
-  final bool isDirectory;
-
+class const FileTransferDrag({
+  required final String sessionId,
+  final String? peerId,
+  final String? rightId,
+  required final FileBrowserSide source,
+  required final String path,
+  required final String name,
+  final List<FileBrowserEntry>? selectedFiles,
+  final bool isDirectory = false,
+}) {
   List<FileBrowserEntry> get files =>
       selectedFiles ??
       [FileBrowserEntry(name: name, path: path, isDir: isDirectory, size: 0)];
 }
 
-class FileBrowserPane extends StatefulWidget {
-  const FileBrowserPane({
-    required this.sessionId,
-    this.peerId,
-    this.rightId,
-    this.serviceName,
-    this.transferService,
-    this.transferEnabled = true,
-    this.endpointSelector,
-    this.onPasswordGrant,
-    this.passwordGranted = false,
-    required this.side,
-    required this.cwd,
-    required this.entries,
-    required this.loading,
-    required this.error,
-    required this.onNavigate,
-    required this.onRefresh,
-    required this.onOpen,
-    required this.onTransfer,
-    required this.onDrop,
-    this.onPathSubmitted,
-    this.onDismissError,
-    this.onUp,
-    this.onBrowse,
-    this.onAuthorize,
-    this.onUpload,
-    this.onUploadDirectory,
-    this.onMkdir,
-    this.onRename,
-    this.onDelete,
-    this.onEditText,
-    this.onEditPermissions,
-    this.recentDirectories = const [],
-    this.roots = const [],
-    this.onMove,
-    this.showHidden = false,
-    this.onShowHiddenChanged,
-    this.active = true,
-    this.focusOnActivate = false,
-    this.onExternalDrop,
-    super.key,
-  });
-
-  final String sessionId;
-  final String? peerId;
-  final String? rightId;
-  final String? serviceName;
-  final String? transferService;
-  final Widget? endpointSelector;
-  final VoidCallback? onPasswordGrant;
-  final bool passwordGranted;
-  final FileBrowserSide side;
-  final String cwd;
-  final List<FileBrowserEntry> entries;
-  final bool loading;
-  final String? error;
-  final ValueChanged<String> onNavigate;
-  final ValueChanged<String>? onPathSubmitted;
-  final VoidCallback onRefresh;
-  final VoidCallback? onDismissError;
-  final ValueChanged<FileBrowserEntry> onOpen;
-  final bool transferEnabled;
-  final ValueChanged<List<FileBrowserEntry>> onTransfer;
-  final void Function(FileTransferDrag data, String directory) onDrop;
-  final VoidCallback? onUp;
-  final VoidCallback? onBrowse;
-  final VoidCallback? onAuthorize;
-  final VoidCallback? onUpload;
-  final VoidCallback? onUploadDirectory;
-  final VoidCallback? onMkdir;
-  final ValueChanged<FileBrowserEntry>? onRename;
-  final ValueChanged<List<FileBrowserEntry>>? onDelete;
-  final ValueChanged<FileBrowserEntry>? onEditText;
-  final ValueChanged<FileBrowserEntry>? onEditPermissions;
-  final List<String> recentDirectories;
-  final List<String> roots;
-  final void Function(FileTransferDrag data, String directory)? onMove;
-  final bool showHidden;
-  final ValueChanged<bool>? onShowHiddenChanged;
+class const FileBrowserPane({
+  required final String sessionId,
+  final String? peerId,
+  final String? rightId,
+  final String? serviceName,
+  final String? transferService,
+  final bool transferEnabled = true,
+  final Widget? endpointSelector,
+  final VoidCallback? onPasswordGrant,
+  final bool passwordGranted = false,
+  required final FileBrowserSide side,
+  required final String cwd,
+  required final List<FileBrowserEntry> entries,
+  required final bool loading,
+  required final String? error,
+  required final ValueChanged<String> onNavigate,
+  required final VoidCallback onRefresh,
+  required final ValueChanged<FileBrowserEntry> onOpen,
+  required final ValueChanged<List<FileBrowserEntry>> onTransfer,
+  required final void Function(FileTransferDrag data, String directory) onDrop,
+  final ValueChanged<String>? onPathSubmitted,
+  final VoidCallback? onDismissError,
+  final VoidCallback? onUp,
+  final VoidCallback? onBrowse,
+  final VoidCallback? onAuthorize,
+  final VoidCallback? onUpload,
+  final VoidCallback? onUploadDirectory,
+  final VoidCallback? onMkdir,
+  final ValueChanged<FileBrowserEntry>? onRename,
+  final ValueChanged<List<FileBrowserEntry>>? onDelete,
+  final ValueChanged<FileBrowserEntry>? onEditText,
+  final ValueChanged<FileBrowserEntry>? onEditPermissions,
+  final List<String> recentDirectories = const [],
+  final List<String> roots = const [],
+  final void Function(FileTransferDrag data, String directory)? onMove,
+  final bool showHidden = false,
+  final ValueChanged<bool>? onShowHiddenChanged,
+  final bool active = true,
+  final bool focusOnActivate = false,
+  final void Function(List<DropItem> files, String directory)? onExternalDrop,
+  super.key,
+}) extends StatefulWidget {
   bool get _showAll => onShowHiddenChanged == null || showHidden;
-  final bool active;
-  final bool focusOnActivate;
-  final void Function(List<DropItem> files, String directory)? onExternalDrop;
 
   @override
   State<FileBrowserPane> createState() => _FileBrowserPaneState();
@@ -235,16 +175,18 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   (String, FileBrowserSide, bool, bool, bool, String?, String?, String?)?
   _listLayout;
   late Widget _listView;
-  int? _selectionPointer;
-  Offset? _selectionOrigin;
-  Offset? _selectionPosition;
-  final _selectionRect = ValueNotifier(Rect.zero);
-  _FileSelection _selectionBeforeDrag = _FileSelection.empty;
-  int? _selectionAnchorBeforeDrag;
-  int _selectionFocusBeforeDrag = 0;
-  bool _selectionDragging = false;
-  bool _selectionToggle = false;
-  bool _selectionAdditive = false;
+  ({
+    int pointer,
+    Offset origin,
+    _FileSelection selection,
+    int? anchor,
+    int focus,
+    bool toggle,
+    bool extend,
+  })?
+  _drag;
+  Offset _pointerPosition = Offset.zero;
+  final _selectionRect = ValueNotifier<Rect?>(null);
   Timer? _selectionScrollTimer;
 
   String get sessionId => widget.sessionId;
@@ -397,7 +339,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
   }
 
   void _showEntries(List<_FileRow> rows, {bool subset = false}) {
-    if (_selectionPointer != null) _resetSelectionDrag();
+    if (_drag != null) _resetSelectionDrag();
     final previous = entries;
     if (identical(rows, previous)) return;
     entries = rows;
@@ -451,9 +393,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     _focusedIndex = 0;
     final rows = _matches(subset ? entries : _orderedEntries);
     // 空目录仍需切换“无匹配文件”提示。拖选期间需清除选框。
-    if (rows.isNotEmpty &&
-        identical(rows, entries) &&
-        _selectionPointer == null) {
+    if (rows.isNotEmpty && identical(rows, entries) && _drag == null) {
       return;
     }
     setState(() => _showEntries(rows, subset: subset));
@@ -548,7 +488,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
         !widget.active ||
         loading ||
         error != null ||
-        _selectionPointer != null) {
+        _drag != null) {
       return;
     }
     final box = _selectionViewport;
@@ -569,39 +509,42 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     }
     _focus.requestFocus();
     final keyboard = HardwareKeyboard.instance;
+    final toggle = keyboard.isMetaPressed || keyboard.isControlPressed;
+    final extend = toggle || keyboard.isShiftPressed;
     setState(() {
-      _selectionPointer = event.pointer;
-      _selectionOrigin = local + Offset(0, offset);
-      _selectionPosition = event.position;
-      _selectionBeforeDrag = _selected;
-      _selectionAnchorBeforeDrag = _anchor;
-      _selectionFocusBeforeDrag = _focusedIndex;
-      _selectionToggle = keyboard.isMetaPressed || keyboard.isControlPressed;
-      _selectionAdditive = keyboard.isShiftPressed;
-      if (!_selectionToggle && !_selectionAdditive) _clearSelection();
+      _drag = (
+        pointer: event.pointer,
+        origin: local + Offset(0, offset),
+        selection: _selected,
+        anchor: _anchor,
+        focus: _focusedIndex,
+        toggle: toggle,
+        extend: extend,
+      );
+      _pointerPosition = event.position;
+      if (!extend) _clearSelection();
     });
   }
 
   void _moveSelection(PointerMoveEvent event) {
-    if (_selectionPointer != event.pointer) return;
-    _selectionPosition = event.position;
+    if (_drag?.pointer != event.pointer) return;
+    _pointerPosition = event.position;
     _updateSelectionRect();
     _updateSelectionScrolling();
   }
 
   void _updateSelectionRect() {
     final box = _selectionViewport;
-    final origin = _selectionOrigin;
-    final position = _selectionPosition;
-    if (box == null || origin == null || position == null) return;
-    final local = box.globalToLocal(position);
+    final drag = _drag;
+    if (box == null || drag == null) return;
+    final origin = drag.origin;
+    final local = box.globalToLocal(_pointerPosition);
     final offset = _scroll.hasClients ? _scroll.offset : 0.0;
-    if (!_selectionDragging &&
+    if (_selectionRect.value == null &&
         (local + Offset(0, offset) - origin).distance <
             AppTheme.fileSelectionDragThreshold) {
       return;
     }
-    _selectionDragging = true;
     final point = Offset(
       local.dx.clamp(0.0, box.size.width),
       local.dy.clamp(0.0, box.size.height) + offset,
@@ -621,28 +564,22 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
       _range(
         first,
         end,
-        base: _selectionToggle || _selectionAdditive
-            ? _selectionBeforeDrag
-            : null,
-        toggle: _selectionToggle,
+        base: drag.extend ? drag.selection : null,
+        toggle: drag.toggle,
       ),
     );
   }
 
   void _selectionScrolled() {
-    if (mounted && _selectionDragging) _updateSelectionRect();
+    if (mounted && _selectionRect.value != null) _updateSelectionRect();
   }
 
   double _selectionScrollDelta() {
     final box = _selectionViewport;
-    final position = _selectionPosition;
-    if (!_selectionDragging ||
-        !_scroll.hasClients ||
-        box == null ||
-        position == null) {
+    if (_selectionRect.value == null || !_scroll.hasClients || box == null) {
       return 0;
     }
-    final point = box.globalToLocal(position);
+    final point = box.globalToLocal(_pointerPosition);
     if (point.dx < 0 || point.dx > box.size.width) return 0;
     const edge = AppTheme.fileSelectionEdgeExtent;
     final delta = point.dy < edge
@@ -658,61 +595,46 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     return delta.clamp(-edge, edge);
   }
 
-  void _updateSelectionScrolling() {
-    if (_selectionScrollDelta() == 0) {
+  void _updateSelectionScrolling([Timer? tick]) {
+    final delta = mounted ? _selectionScrollDelta() : 0.0;
+    if (delta == 0) {
       _selectionScrollTimer?.cancel();
       _selectionScrollTimer = null;
-      return;
+    } else if (tick == null) {
+      _selectionScrollTimer ??= Timer.periodic(
+        AppTheme.fileSelectionScrollInterval,
+        _updateSelectionScrolling,
+      );
+    } else {
+      final position = _scroll.position;
+      _scroll.jumpTo(
+        (position.pixels + delta).clamp(
+          position.minScrollExtent,
+          position.maxScrollExtent,
+        ),
+      );
     }
-    _selectionScrollTimer ??= Timer.periodic(
-      AppTheme.fileSelectionScrollInterval,
-      (_) {
-        final delta = _selectionScrollDelta();
-        if (!mounted || delta == 0) {
-          _selectionScrollTimer?.cancel();
-          _selectionScrollTimer = null;
-          return;
-        }
-        final position = _scroll.position;
-        _scroll.jumpTo(
-          (position.pixels + delta).clamp(
-            position.minScrollExtent,
-            position.maxScrollExtent,
-          ),
-        );
-      },
-    );
   }
 
   void _resetSelectionDrag() {
     _selectionScrollTimer?.cancel();
     _selectionScrollTimer = null;
-    _selectionPointer = null;
-    _selectionOrigin = null;
-    _selectionPosition = null;
-    _selectionRect.value = Rect.zero;
-    _selectionBeforeDrag = _FileSelection.empty;
-    _selectionAnchorBeforeDrag = null;
-    _selectionDragging = false;
+    _drag = null;
+    _selectionRect.value = null;
   }
 
-  void _endSelection(PointerUpEvent event) {
-    if (_selectionPointer != event.pointer) return;
+  void _finishSelection(PointerEvent event) {
+    final drag = _drag;
+    if (drag == null || drag.pointer != event.pointer) return;
     setState(() {
-      if (_selectionDragging && _selected.isNotEmpty) {
+      if (event is PointerCancelEvent) {
+        _selection.value = drag.selection;
+        _anchor = drag.anchor;
+        _focusedIndex = drag.focus;
+      } else if (_selectionRect.value != null && _selected.isNotEmpty) {
         _focusedIndex = _selected.edges.last - 1;
         _anchor = _selected.edges.first;
       }
-      _resetSelectionDrag();
-    });
-  }
-
-  void _cancelSelection(PointerCancelEvent event) {
-    if (_selectionPointer != event.pointer) return;
-    setState(() {
-      _selection.value = _selectionBeforeDrag;
-      _anchor = _selectionAnchorBeforeDrag;
-      _focusedIndex = _selectionFocusBeforeDrag;
       _resetSelectionDrag();
     });
   }
@@ -1479,8 +1401,8 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
           behavior: HitTestBehavior.opaque,
           onPointerDown: _beginSelection,
           onPointerMove: _moveSelection,
-          onPointerUp: _endSelection,
-          onPointerCancel: _cancelSelection,
+          onPointerUp: _finishSelection,
+          onPointerCancel: _finishSelection,
           child: Stack(
             fit: StackFit.expand,
             clipBehavior: Clip.hardEdge,
@@ -1505,14 +1427,16 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
                 )
               else
                 _fileRows(showSize, showModified),
-              if (_selectionPointer != null)
+              if (_drag != null)
                 ValueListenableBuilder(
                   valueListenable: _selectionRect,
                   builder: (_, selection, child) {
-                    final rect = selection.intersect(
+                    final rect = selection?.intersect(
                       Offset.zero & constraints.biggest,
                     );
-                    if (rect.isEmpty) return const SizedBox.shrink();
+                    if (rect == null || rect.isEmpty) {
+                      return const SizedBox.shrink();
+                    }
                     return Positioned.fromRect(rect: rect, child: child!);
                   },
                   child: IgnorePointer(
@@ -1540,7 +1464,7 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
     final browser = Focus(
       focusNode: _focus,
       onFocusChange: (focused) {
-        if (!focused && _selectionPointer != null) {
+        if (!focused && _drag != null) {
           setState(_resetSelectionDrag);
         }
       },
@@ -2189,17 +2113,11 @@ class _FileBrowserPaneState extends State<FileBrowserPane> {
 
 /// Wait for the gesture to resolve so a row and its surrounding list cannot
 /// both open a menu when the secondary button is held down.
-class _FileContextMenu extends StatelessWidget {
-  const _FileContextMenu({
-    required this.items,
-    required this.child,
-    this.enabled = true,
-  });
-
-  final List<shadcn.MenuItem> Function() items;
-  final Widget child;
-  final bool enabled;
-
+class const _FileContextMenu({
+  required final List<shadcn.MenuItem> Function() items,
+  required final Widget child,
+  final bool enabled = true,
+}) extends StatelessWidget {
   void _show(BuildContext context, Offset position) {
     final menu = items();
     shadcn.showDropdown<void>(

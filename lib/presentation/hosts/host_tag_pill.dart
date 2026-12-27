@@ -7,30 +7,18 @@ import '../theme/app_theme.dart';
 /// 统一标签微型胶囊组件：支持标准与紧凑（侧边栏）尺寸、可选软淡色、选中高亮及点击/移除交互。
 ///
 /// 胶囊淡色仅作用于标签自身，绝不影响关联服务的图标色标。
-class HostTagPill extends StatelessWidget {
-  const HostTagPill({
-    required this.label,
-    this.colorValue,
-    this.compact = false,
-    this.selected = false,
-    this.count,
-    this.onTap,
-    this.onRemove,
-    this.maxWidth,
-    this.tooltip,
-    super.key,
-  });
-
-  final String label;
-  final int? colorValue;
-  final bool compact;
-  final bool selected;
-  final int? count;
-  final VoidCallback? onTap;
-  final VoidCallback? onRemove;
-  final double? maxWidth;
-  final String? tooltip;
-
+class const HostTagPill({
+  required final String label,
+  final int? colorValue,
+  final bool compact = false,
+  final bool selected = false,
+  final int? count,
+  final VoidCallback? onTap,
+  final VoidCallback? onRemove,
+  final double? maxWidth,
+  final String? tooltip,
+  super.key,
+}) extends StatelessWidget {
   static final _hanText = RegExp(r'\p{Script=Han}', unicode: true);
 
   @override
@@ -126,16 +114,11 @@ class HostTagPill extends StatelessWidget {
 }
 
 /// 侧边栏单行溢出标签指示（如 `+2`），悬停显示完整标签列表。
-class HostTagOverflowPill extends StatelessWidget {
-  const HostTagOverflowPill({
-    required this.overflowCount,
-    required this.allTags,
-    super.key,
-  });
-
-  final int overflowCount;
-  final List<String> allTags;
-
+class const HostTagOverflowPill({
+  required final int overflowCount,
+  required final List<String> allTags,
+  super.key,
+}) extends StatelessWidget {
   static const _padding = EdgeInsets.symmetric(horizontal: 5);
   static const _textStyle = TextStyle(
     fontSize: 10,

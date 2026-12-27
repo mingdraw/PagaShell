@@ -16,15 +16,10 @@ bool isZipBytes(Uint8List bytes) =>
     bytes[2] == 0x03 &&
     bytes[3] == 0x04;
 
-class ZipArchiveResult {
-  const ZipArchiveResult({
-    required this.files,
-    required this.encryptedEntryCount,
-  });
-
-  final List<ImportedConfigFile> files;
-  final int encryptedEntryCount;
-}
+class const ZipArchiveResult({
+  required final List<ImportedConfigFile> files,
+  required final int encryptedEntryCount,
+});
 
 /// Safe read-only ZIP extractor supporting Store (0) and Deflate (8) entries
 /// with bounded entry count, size caps, and path traversal checks.

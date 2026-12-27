@@ -34,24 +34,18 @@ typedef ReviewCodeBash = Future<SshExecCollectedResult> Function(
   bool Function() allowed,
 );
 
-class RemoteCodeFailure implements Exception {
-  const RemoteCodeFailure(this.code);
-  final String code;
-}
+class const RemoteCodeFailure(final String code) implements Exception;
 
-class _CacheItem {
-  _CacheItem(this.session, this.data, this.cost, this.at);
-  final Session session;
-  final Object data;
-  final int cost;
-  final Duration at;
-}
+class _CacheItem(
+  final Session session,
+  final Object data,
+  final int cost,
+  final Duration at,
+);
 
 /// Bounded, connection-scoped memory. No workspace mirror or disk cache.
-class RemoteCodeTools extends GetxController {
-  RemoteCodeTools(this.enabled, this._sessions);
-  final RxBool enabled;
-  final SessionController _sessions;
+class RemoteCodeTools(final RxBool enabled, final SessionController _sessions)
+    extends GetxController {
   final _elapsed = Stopwatch()..start();
   static const _capacity = 12 * 1024 * 1024;
   static const _fresh = Duration(seconds: 5);

@@ -46,7 +46,7 @@ impl OpaquePixels {
 pub(crate) enum SnapshotMode {
     FlutterAtlas,
     NativePacked,
-    #[cfg(any(test, target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     NativeBorrow,
 }
 
@@ -426,6 +426,13 @@ impl FrameEncoder {
         !regions.is_empty()
     }
 
+    fn dirty_count(&self) -> usize {
+        self.dirty[self.dirty_span.clone()]
+            .iter()
+            .filter(|&&bit| bit)
+            .count()
+    }
+
     fn region_area(&self) -> Option<usize> {
         let regions = self.regions.as_deref()?;
         if regions.is_empty() {
@@ -446,10 +453,7 @@ impl FrameEncoder {
             return None;
         }
         if regions.len() > 8 {
-            let affected = self.dirty[self.dirty_span.clone()]
-                .iter()
-                .filter(|&&bit| bit)
-                .count();
+            let affected = self.dirty_count();
             if regions.len() > affected * 2 || area > affected * usize::from(TILE_SIZE).pow(2) {
                 return None;
             }
@@ -460,20 +464,18 @@ impl FrameEncoder {
     // The native texture copies exact pixels. Flutter also repaints the
     // neighboring pixel affected by interpolation and samples a one-pixel
     // gutter around that expanded destination.
-    fn pack_regions(&mut self, native: bool) -> Option<(u16, u16)> {
-        let area = self.region_area()?;
-        let regions = self.regions.as_mut()?;
+    fn pack_regions(&mut self, native: bool, area: usize) -> Option<(u16, u16)> {
         let gutter = u16::from(!native);
-        let mut width = regions.iter().map(|tile| tile.width).max()?;
         let desktop = usize::from(self.width) * usize::from(self.height);
         let mut limit = desktop;
-        if !native {
+        let mut width;
+        if native {
+            width = self.regions.as_ref()?.iter().map(|tile| tile.width).max()?;
+        } else {
             // Only switch to overlays for a substantial reduction. Include
             // padding and empty space in the final cost check below.
-            let cells = self.dirty[self.dirty_span.clone()]
-                .iter()
-                .filter(|&&v| v)
-                .count();
+            let cells = self.dirty_count();
+            let regions = self.regions.as_mut()?;
             // A single window or stripe can be drawn directly instead of as
             // hundreds of sprites. Other layouts must save at least half.
             limit = desktop.min(cells * usize::from(ATLAS_CELL_SIZE).pow(2));
@@ -504,7 +506,7 @@ impl FrameEncoder {
             }
         }
         let (mut x, mut y, mut height) = (0u16, 0u16, 0u16);
-        for tile in regions {
+        for tile in self.regions.as_mut()? {
             let columns = tile.width + gutter * 2;
             if columns > width - x {
                 x = 0;
@@ -522,10 +524,7 @@ impl FrameEncoder {
         if native && size > area * 2 {
             // Allow extra padding only when the original tile atlas would
             // still be at least twice as large.
-            let count = self.dirty[self.dirty_span.clone()]
-                .iter()
-                .filter(|&&v| v)
-                .count();
+            let count = self.dirty_count();
             if size * 2 > count * usize::from(TILE_SIZE).pow(2) {
                 return None;
             }
@@ -567,116 +566,13 @@ impl FrameEncoder {
             .unwrap_or(1)
     }
 
-    // Check required byte size before mutating dirty flags or sequence so a
-    // NeedFrameSpace retry never loses dirty regions.
-    fn estimate_dimensions(&self, width: u16, height: u16, after: u32, native: bool) -> (u16, u16) {
-        let need_base = self.width != width || self.height != height || after != self.sequence;
-        let has_pixels = need_base || !self.dirty_span.is_empty() || self.dirty.is_empty();
-        if !has_pixels {
+    /// Native and Flutter destinations use the same full-frame and tile fallback.
+    fn fallback_dimensions(&self) -> (u16, u16) {
+        if self.dirty_span.is_empty() && !self.dirty.is_empty() {
             return (0, 0);
         }
-        if need_base {
-            return (width, height);
-        }
-        if let Some(area) = self.region_area() {
-            if let Some(source_regions) = self.regions.as_ref() {
-                let mut regions: Vec<DesktopTile> = source_regions
-                    .iter()
-                    .map(|t| DesktopTile {
-                        x: t.x,
-                        y: t.y,
-                        width: t.width,
-                        height: t.height,
-                        source_x: t.source_x,
-                        source_y: t.source_y,
-                    })
-                    .collect();
-                let gutter = u16::from(!native);
-                let mut pack_w = regions.iter().map(|t| t.width).max().unwrap_or(0);
-                let desktop = usize::from(self.width) * usize::from(self.height);
-                let mut limit = desktop;
-                let mut ok = true;
-                if !native {
-                    let cells = self.dirty[self.dirty_span.clone()]
-                        .iter()
-                        .filter(|&&v| v)
-                        .count();
-                    limit = desktop.min(cells * usize::from(ATLAS_CELL_SIZE).pow(2));
-                    if regions.len() > 1 {
-                        limit /= 2;
-                    }
-                    if area >= limit {
-                        ok = false;
-                    } else {
-                        let mut padded = 0usize;
-                        pack_w = 0;
-                        for tile in &mut regions {
-                            let right = (tile.x + tile.width).saturating_add(1).min(self.width);
-                            let bottom = (tile.y + tile.height).saturating_add(1).min(self.height);
-                            tile.x = tile.x.saturating_sub(1);
-                            tile.y = tile.y.saturating_sub(1);
-                            tile.width = right - tile.x;
-                            tile.height = bottom - tile.y;
-                            match tile.width.checked_add(2) {
-                                Some(w) => pack_w = pack_w.max(w),
-                                None => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            padded +=
-                                (usize::from(tile.width) + 2) * (usize::from(tile.height) + 2);
-                        }
-                        if padded >= limit {
-                            ok = false;
-                        } else if regions.len() > 1 {
-                            pack_w = pack_w.max(padded.isqrt() as u16);
-                        }
-                    }
-                }
-                if ok {
-                    let (mut x, mut y, mut pack_h) = (0u16, 0u16, 0u16);
-                    for tile in &regions {
-                        let columns = tile.width + gutter * 2;
-                        if columns > pack_w - x {
-                            x = 0;
-                            y = pack_h;
-                        }
-                        let Some(next_h) = y
-                            .checked_add(tile.height)
-                            .and_then(|v| v.checked_add(gutter * 2))
-                        else {
-                            ok = false;
-                            break;
-                        };
-                        x += columns;
-                        pack_h = pack_h.max(next_h);
-                    }
-                    if ok {
-                        let size = usize::from(pack_w) * usize::from(pack_h);
-                        if size < limit && (native || pack_w.max(pack_h) <= 4096) {
-                            let allow_native = if native && size > area * 2 {
-                                let count = self.dirty[self.dirty_span.clone()]
-                                    .iter()
-                                    .filter(|&&v| v)
-                                    .count();
-                                size * 2 <= count * usize::from(TILE_SIZE).pow(2)
-                            } else {
-                                true
-                            };
-                            if allow_native {
-                                return (pack_w, pack_h);
-                            }
-                        }
-                    }
-                }
-            }
-        }
         if self.dirty_span.len() < self.dirty.len() || self.dirty.contains(&false) {
-            let count = self.dirty[self.dirty_span.clone()]
-                .iter()
-                .filter(|&&v| v)
-                .count();
+            let count = self.dirty_count();
             if count > 0 {
                 let columns = Self::atlas_columns(count);
                 return (
@@ -685,7 +581,7 @@ impl FrameEncoder {
                 );
             }
         }
-        (width, height)
+        (self.width, self.height)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -699,15 +595,34 @@ impl FrameEncoder {
         native: bool,
         destination: Option<&mut Box<dyn FrameDestination>>,
     ) -> Result<(DesktopFrame, bool), usize> {
+        // Pack once. A bounded destination may need to retry, so retain the
+        // exact, unpadded regions until capacity is known. Dirty bits, cursor
+        // and sequence are only consumed by take_frame after this check.
+        let current = (width, height, after) == (self.width, self.height, self.sequence);
+        let area = if current { self.region_area() } else { None };
+        let mut original = None;
+        let packed = area.and_then(|area| {
+            if destination.is_some() {
+                let tiles = self.regions.as_ref()?;
+                original = Some(tiles.iter().map(|tile| DesktopTile { ..*tile }).collect());
+            }
+            self.pack_regions(native, area)
+        });
         if let Some(dst) = destination.as_deref() {
-            let (est_w, est_h) = self.estimate_dimensions(width, height, after, native);
-            let required = usize::from(est_w) * usize::from(est_h) * 4;
+            let (w, h) = if current {
+                packed.unwrap_or_else(|| self.fallback_dimensions())
+            } else {
+                (width, height)
+            };
+            let required = usize::from(w) * usize::from(h) * 4;
             if required > dst.capacity() {
+                if let Some(tiles) = original {
+                    self.regions = Some(tiles);
+                }
                 return Err(required);
             }
         }
         let raw_copy = matches!(layout, Some(OpaquePixels::Rgba)) || (native && layout.is_some());
-        let packed = self.pack_regions(native);
         let mode = if packed.is_some() {
             DamageMode::Regions
         } else {
@@ -855,6 +770,10 @@ impl FrameEncoder {
         Ok((frame, false))
     }
 }
+
+#[cfg(test)]
+#[path = "desktop_frame_destination_tests.rs"]
+mod destination_tests;
 
 #[cfg(test)]
 mod tests {

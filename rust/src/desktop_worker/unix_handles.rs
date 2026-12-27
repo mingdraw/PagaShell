@@ -3,14 +3,14 @@
 //! persistent file containing pixels is visible to another session.
 use std::{
     io::{self, IoSlice, IoSliceMut},
-    mem::{size_of, MaybeUninit},
+    mem::MaybeUninit,
     os::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::net::{UnixDatagram, UnixStream},
     },
     ptr::NonNull,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
     },
 };
@@ -30,6 +30,7 @@ use tokio::{
     process::Command,
 };
 
+use super::frame_buffer::{FrameWriter, HEADER};
 use super::wire::{MapOffer, MAX_FRAME_BYTES};
 
 const OFFERS: RawFd = 3;
@@ -205,18 +206,12 @@ pub(super) fn accept_tunnel(tag: u64) -> Result<tokio::net::UnixStream> {
     )?))?)
 }
 
-const HEADER: usize = size_of::<AtomicU32>();
-
-struct Mapping {
+pub(super) struct FrameMapping {
     base: NonNull<u8>,
-    capacity: usize,
+    pub(super) capacity: usize,
 }
 
-// The frame mutex owns this view. A new poll starts only after the previous
-// upload has finished, or after the old mapping has been retired.
-unsafe impl Send for Mapping {}
-
-impl Mapping {
+impl FrameMapping {
     fn map(fd: &OwnedFd, capacity: usize) -> Result<Self> {
         ensure!(
             (1..=MAX_FRAME_BYTES).contains(&capacity),
@@ -241,17 +236,12 @@ impl Mapping {
         Ok(Self { base, capacity })
     }
 
-    fn sequence(&self) -> &AtomicU32 {
-        // mmap is page aligned and the header is always accessed atomically.
-        unsafe { AtomicU32::from_ptr(self.base.as_ptr().cast()) }
-    }
-
-    fn pixels(&self) -> *mut u8 {
-        unsafe { self.base.as_ptr().add(HEADER) }
+    pub(super) fn as_ptr(&self) -> *mut u8 {
+        self.base.as_ptr()
     }
 }
 
-impl Drop for Mapping {
+impl Drop for FrameMapping {
     fn drop(&mut self) {
         let _ = unsafe { mm::munmap(self.base.as_ptr().cast(), HEADER + self.capacity) };
     }
@@ -259,7 +249,7 @@ impl Drop for Mapping {
 
 pub(super) struct FrameReader {
     fd: Arc<OwnedFd>,
-    view: Mapping,
+    pub(super) view: FrameMapping,
 }
 
 impl FrameReader {
@@ -281,15 +271,11 @@ impl FrameReader {
         )?;
         shm::unlink(name.as_str())?;
         fs::ftruncate(&fd, (HEADER + capacity) as u64)?;
-        let view = Mapping::map(&fd, capacity)?;
+        let view = FrameMapping::map(&fd, capacity)?;
         Ok(Self {
             fd: Arc::new(fd),
             view,
         })
-    }
-
-    pub(super) fn capacity(&self) -> usize {
-        self.view.capacity
     }
 
     pub(super) fn pending_offer(&self, job: &Arc<WorkerJob>) -> PendingMapOffer {
@@ -307,84 +293,14 @@ impl FrameReader {
             capacity: self.capacity() as u32,
         })
     }
-
-    pub(super) fn pixels(&self, len: usize, sequence: u32) -> Result<&[u8]> {
-        ensure!(
-            len <= self.capacity() && sequence != 0,
-            "桌面会话进程画面无效"
-        );
-        if len == 0 {
-            return Ok(&[]);
-        }
-        ensure!(
-            self.view.sequence().load(Ordering::Acquire) == sequence,
-            "桌面会话进程画面未就绪"
-        );
-        // The caller holds the slot until this borrow ends. Cancellation
-        // retires the complete mapping instead of reusing the buffer.
-        Ok(unsafe { std::slice::from_raw_parts(self.view.pixels(), len) })
-    }
-}
-
-pub(super) struct FrameWriter(Arc<std::sync::Mutex<Mapping>>);
-
-struct SharedFrameDestination {
-    mapping: Arc<std::sync::Mutex<Mapping>>,
-    capacity: usize,
-}
-
-impl crate::desktop_frame::FrameDestination for SharedFrameDestination {
-    fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    fn publish_with(
-        &mut self,
-        len: usize,
-        sequence: u32,
-        write: &mut dyn FnMut(&mut [u8]),
-    ) -> bool {
-        if len > self.capacity {
-            return false;
-        }
-        let guard = self.mapping.lock().unwrap_or_else(|e| e.into_inner());
-        if len > 0 {
-            let slice = unsafe { std::slice::from_raw_parts_mut(guard.pixels(), len) };
-            write(slice);
-            guard.sequence().store(sequence, Ordering::Release);
-        }
-        true
-    }
 }
 
 impl FrameWriter {
     pub(super) fn accept(offer: MapOffer) -> Result<Self> {
-        Ok(Self(Arc::new(std::sync::Mutex::new(Mapping::map(
+        Ok(Self::new(FrameMapping::map(
             &take(offer.handle)?,
             offer.capacity as usize,
-        )?))))
-    }
-
-    pub(super) fn capacity(&self) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).capacity
-    }
-
-    pub(super) fn destination(&self) -> Box<dyn crate::desktop_frame::FrameDestination> {
-        let capacity = self.capacity();
-        Box::new(SharedFrameDestination {
-            mapping: Arc::clone(&self.0),
-            capacity,
-        })
-    }
-
-    pub(super) fn publish(&mut self, bytes: &[u8], sequence: u32) {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(bytes.len() <= guard.capacity);
-        if !bytes.is_empty() {
-            // Only the worker writes, and only when granted a frame credit.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), guard.pixels(), bytes.len()) };
-            guard.sequence().store(sequence, Ordering::Release);
-        }
+        )?))
     }
 }
 
@@ -401,15 +317,29 @@ mod tests {
         first.offer(&job)?;
         let offer = second.offer(&job)?;
         let fd = receive(&socket.unwrap(), offer.handle)?;
-        let mut writer = FrameWriter(Arc::new(std::sync::Mutex::new(Mapping::map(
-            &fd,
-            offer.capacity as usize,
-        )?)));
+        let mut writer = FrameWriter::new(FrameMapping::map(&fd, offer.capacity as usize)?);
+        assert_eq!(
+            second.pixels(0, 0).unwrap_err().to_string(),
+            "桌面会话进程画面无效"
+        );
+        assert!(second.pixels(0, 1)?.is_empty());
         writer.publish(&[1, 2, 3, 4], 1);
         assert_eq!(second.pixels(4, 1)?, [1, 2, 3, 4]);
-        assert!(second.pixels(4, 2).is_err());
+        assert_eq!(
+            second.pixels(4, 2).unwrap_err().to_string(),
+            "桌面会话进程画面未就绪"
+        );
         assert!(first.pixels(4, 1).is_err());
         assert!(second.pixels(4097, 1).is_err());
+        let mut destination = writer.destination();
+        drop(writer);
+        assert_eq!(destination.capacity(), 4096);
+        assert!(!destination.publish_with(4097, 2, &mut |_| panic!("oversized write")));
+        assert!(destination.publish_with(0, 2, &mut |_| panic!("empty write")));
+        assert_eq!(second.pixels(4, 1)?, [1, 2, 3, 4]);
+        assert!(destination.publish_with(4, 2, &mut |dst| dst.copy_from_slice(&[5, 6, 7, 8])));
+        assert_eq!(second.pixels(4, 2)?, [5, 6, 7, 8]);
+        assert!(second.pixels(4, 1).is_err());
         Ok(())
     }
 

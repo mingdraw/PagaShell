@@ -126,6 +126,22 @@ void main() {
     );
     expect(passwordField.controller.text, isEmpty);
 
+    // 清除后又输入再删空，恢复为保留原密码，不能意外丢失凭据。
+    await tester.tap(find.byKey(const ValueKey('proxy-password-clear')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('proxy-password')), 'x');
+    await tester.enterText(find.byKey(const ValueKey('proxy-password')), '');
+    await tester.pumpAndSettle();
+    expect(find.text('将在保存后清除已保存密码'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('proxy-save')));
+    await tester.pumpAndSettle();
+    expect(
+      await binding.secretStore.read(
+        settingsRepo.proxySettings.passwordSecretRef,
+      ),
+      'secret-pass',
+    );
+
     // 清除已保存密码并再次保存。
     await tester.tap(find.byKey(const ValueKey('proxy-password-clear')));
     await tester.pumpAndSettle();

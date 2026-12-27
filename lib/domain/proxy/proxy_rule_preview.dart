@@ -6,53 +6,29 @@ enum ProxyPreviewRoute { gateway, direct, needsDns }
 
 typedef ProxyRulePreview = ({ProxyPreviewRoute route, ProxyRule? rule});
 
-class GlobalProxyGatewayRules {
-  const GlobalProxyGatewayRules({
-    required this.gatewayId,
-    required this.gatewayName,
-    required this.rules,
-    this.available = true,
-  });
+class const GlobalProxyGatewayRules({
+  required final String gatewayId,
+  required final String gatewayName,
+  required final List<ProxyRule> rules,
+  final bool available = true,
+});
 
-  final String gatewayId;
-  final String gatewayName;
-  final List<ProxyRule> rules;
-  final bool available;
-}
+class const GlobalProxyRulePreview({
+  required final ProxyPreviewRoute route,
+  final String? gatewayId,
+  final String? gatewayName,
+  final ProxyRule? rule,
+  final bool gatewayUnavailable = false,
+});
 
-class GlobalProxyRulePreview {
-  const GlobalProxyRulePreview({
-    required this.route,
-    this.gatewayId,
-    this.gatewayName,
-    this.rule,
-    this.gatewayUnavailable = false,
-  });
-
-  final ProxyPreviewRoute route;
-  final String? gatewayId;
-  final String? gatewayName;
-  final ProxyRule? rule;
-  final bool gatewayUnavailable;
-}
-
-class ProxyRuleConflict {
-  const ProxyRuleConflict({
-    required this.gatewayId,
-    required this.ruleIndex,
-    required this.rule,
-    required this.shadowedByGatewayId,
-    required this.shadowedByGatewayName,
-    required this.shadowedByRule,
-  });
-
-  final String gatewayId;
-  final int ruleIndex;
-  final ProxyRule rule;
-  final String shadowedByGatewayId;
-  final String shadowedByGatewayName;
-  final ProxyRule shadowedByRule;
-}
+class const ProxyRuleConflict({
+  required final String gatewayId,
+  required final int ruleIndex,
+  required final ProxyRule rule,
+  required final String shadowedByGatewayId,
+  required final String shadowedByGatewayName,
+  required final ProxyRule shadowedByRule,
+});
 
 /// Mirrors the Rust router. Domain rules precede IP rules for a hostname.
 /// DNS answers are supplied by the caller; a preview never makes a request.

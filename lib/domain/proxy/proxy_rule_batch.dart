@@ -2,12 +2,10 @@ import 'dart:io';
 
 import '../entities/proxy_config.dart';
 
-class ProxyRuleBatchException implements Exception {
-  const ProxyRuleBatchException({required this.line, required this.message});
-
-  final int line;
-  final String message;
-
+class const ProxyRuleBatchException({
+  required final int line,
+  required final String message,
+}) implements Exception {
   @override
   String toString() => 'Line $line: $message';
 }

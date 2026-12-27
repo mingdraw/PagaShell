@@ -10,6 +10,7 @@ import '../../domain/proxy/system_proxy.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/x11_forwarding.dart';
 import '../../domain/tray/system_tray.dart';
+import '../../src/serial_queue.dart';
 import '../forward/global_port_forward_controller.dart';
 import '../forward/x11_forwarding_controller.dart';
 import '../proxy/global_dynamic_proxy_controller.dart';
@@ -23,16 +24,14 @@ enum BackgroundService { dynamicProxy, portForward, x11 }
 ///
 /// 汇总端口转发、X11 转发、动态代理与活动会话状态，驱动托盘提示和上下文菜单，
 /// 并将菜单交互分派到对应业务控制器或主窗口壳层回调。
-class SystemTrayController extends GetxController {
-  SystemTrayController({
-    required this._tray,
-    required this._settings,
-    required this._sessions,
-    this._globalProxy,
-    this._globalForward,
-    this._x11,
-  });
-
+class SystemTrayController({
+  required final SystemTray _tray,
+  required final SettingsController _settings,
+  required final SessionController _sessions,
+  final GlobalDynamicProxyController? _globalProxy,
+  final GlobalPortForwardController? _globalForward,
+  final X11ForwardingController? _x11,
+}) extends GetxController {
   static const actionShowWindow = 'window.show';
   static const actionHideWindow = 'window.hide';
   static const actionStopAllForwards = 'forward.stopAll';
@@ -58,13 +57,6 @@ class SystemTrayController extends GetxController {
   static const _maxListedServiceSessions = 10;
   static const _maxListedInteractiveSessions = 12;
 
-  final SystemTray _tray;
-  final SettingsController _settings;
-  final SessionController _sessions;
-  final GlobalDynamicProxyController? _globalProxy;
-  final GlobalPortForwardController? _globalForward;
-  final X11ForwardingController? _x11;
-
   final windowHiddenInTray = false.obs;
 
   Future<void> Function()? onShowWindow;
@@ -78,7 +70,7 @@ class SystemTrayController extends GetxController {
 
   final _workers = <Worker>[];
   Future<void>? _startup;
-  Future<void> _syncQueue = Future<void>.value();
+  final _syncQueue = SerialQueue();
   bool _syncScheduled = false;
   bool _disposed = false;
   bool _initialized = false;
@@ -162,7 +154,7 @@ class SystemTrayController extends GetxController {
     if (_startup case final startup?) {
       await startup;
     }
-    await _syncQueue;
+    await _syncQueue.done;
     await _tray.setBackgroundMode(false);
     await _tray.dispose();
   }
@@ -173,14 +165,9 @@ class SystemTrayController extends GetxController {
     super.onClose();
   }
 
-  Future<void> _syncNow() {
-    final task = _syncQueue.then((_) async {
-      if (_disposed) return;
-      await _tray.update(buildTrayState());
-    });
-    _syncQueue = task.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return task;
-  }
+  Future<void> _syncNow() => _syncQueue.run(() async {
+    if (!_disposed) await _tray.update(buildTrayState());
+  });
 
   /// 关闭窗口提示和托盘绿点共用实时状态，打开工具页或正在连接不算运行中。
   Set<BackgroundService> get runningServices =>
@@ -294,13 +281,27 @@ class SystemTrayController extends GetxController {
     );
   }
 
+  Iterable<SystemTrayMenuItem> _listedItems<T>(
+    List<T> entries,
+    SystemTrayMenuItem Function(T) item, {
+    int limit = _maxListedServiceSessions,
+  }) sync* {
+    final overflow = entries.length - limit;
+    for (final entry in entries.take(limit)) {
+      yield item(entry);
+    }
+    if (overflow > 0) {
+      yield SystemTrayMenuItem.info(
+        '还有 @count 项…'.trParams({'count': '$overflow'}),
+      );
+    }
+  }
+
   SystemTrayMenuItem _buildGlobalForwardMenuItem(
     GlobalPortForwardController global,
     PortForwardSummary summary,
   ) {
     final services = global.configuredServices;
-    final listed = services.take(_maxListedServiceSessions);
-    final overflow = services.length - _maxListedServiceSessions;
     final runningCount = summary.running;
     final busyCount = summary.busy;
     final activeCount = runningCount + busyCount;
@@ -312,30 +313,26 @@ class SystemTrayController extends GetxController {
     return SystemTrayMenuItem.submenu(
       label: header,
       children: [
-        for (final (:host, :entry) in listed)
-          () {
-            final runtime = global.runtimeOf(host.id);
-            final ports = _summarizeForwardPorts(entry.ports);
-            final base = ports == null ? host.name : '${host.name} ($ports)';
-            final suffix = switch (runtime.phase) {
-              PortForwardServicePhase.connecting => '连接中'.tr,
-              PortForwardServicePhase.stopping => '停止中'.tr,
-              PortForwardServicePhase.failed => '失败'.tr,
-              PortForwardServicePhase.ready when runtime.hasPortLevelError =>
-                '异常'.tr,
-              _ => null,
-            };
-            return SystemTrayMenuItem.checkbox(
-              id: '$globalForwardServicePrefix${host.id}',
-              label: suffix == null ? base : '$base · $suffix',
-              checked: runtime.phase == PortForwardServicePhase.ready,
-              enabled: runtime.phase != PortForwardServicePhase.stopping,
-            );
-          }(),
-        if (overflow > 0)
-          SystemTrayMenuItem.info(
-            '还有 @count 项…'.trParams({'count': '$overflow'}),
-          ),
+        ..._listedItems(services, (service) {
+          final (:host, :entry) = service;
+          final runtime = global.runtimeOf(host.id);
+          final ports = _summarizeForwardPorts(entry.ports);
+          final base = ports == null ? host.name : '${host.name} ($ports)';
+          final suffix = switch (runtime.phase) {
+            PortForwardServicePhase.connecting => '连接中'.tr,
+            PortForwardServicePhase.stopping => '停止中'.tr,
+            PortForwardServicePhase.failed => '失败'.tr,
+            PortForwardServicePhase.ready when runtime.hasPortLevelError =>
+              '异常'.tr,
+            _ => null,
+          };
+          return SystemTrayMenuItem.checkbox(
+            id: '$globalForwardServicePrefix${host.id}',
+            label: suffix == null ? base : '$base · $suffix',
+            checked: runtime.phase == PortForwardServicePhase.ready,
+            enabled: runtime.phase != PortForwardServicePhase.stopping,
+          );
+        }),
         if (services.isNotEmpty) const SystemTrayMenuItem.separator(),
         if (activeCount > 0)
           SystemTrayMenuItem.action(
@@ -367,16 +364,17 @@ class SystemTrayController extends GetxController {
       _ when terminals.isNotEmpty => 'X11 转发（连接异常）'.tr,
       _ => 'X11 转发（未运行）'.tr,
     };
-    final overflow = services.length - _maxListedServiceSessions;
     return SystemTrayMenuItem.submenu(
       label: header,
       children: [
-        for (final host in services.take(_maxListedServiceSessions))
-          _x11ServiceItem(host, terminals[host.id], x11.isPreparing(host.id)),
-        if (overflow > 0)
-          SystemTrayMenuItem.info(
-            '还有 @count 项…'.trParams({'count': '$overflow'}),
+        ..._listedItems(
+          services,
+          (host) => _x11ServiceItem(
+            host,
+            terminals[host.id],
+            x11.isPreparing(host.id),
           ),
+        ),
         if (services.isNotEmpty) const SystemTrayMenuItem.separator(),
         if (count > 0 || busy)
           SystemTrayMenuItem.action(
@@ -425,51 +423,29 @@ class SystemTrayController extends GetxController {
     final installed =
         global.tunInstallation.value == ProxyTunInstallation.installed;
     final gateways = global.configuredGateways;
-    final listed = gateways.take(_maxListedServiceSessions);
-    final overflow = gateways.length - _maxListedServiceSessions;
-
-    final header = needsRestore
-        ? '动态代理（待恢复）'.tr
-        : switch (phase) {
-            GlobalProxyPhase.starting => '动态代理（启动中）'.tr,
-            GlobalProxyPhase.stopping => '动态代理（停止中）'.tr,
-            GlobalProxyPhase.stopped => '动态代理（未运行）'.tr,
-            GlobalProxyPhase.running =>
-              counts!.failed > 0
-                  ? '动态代理（运行中 · @count 异常）'.trParams({
-                      'count': '${counts.failed}',
-                    })
-                  : counts.connected > 0
-                  ? '动态代理（运行中 · @count 网关）'.trParams({
-                      'count': '${counts.connected}',
-                    })
-                  : '动态代理（运行中）'.tr,
-          };
-
-    final portParts = <String>[
+    final ports = [
       if (cfg.httpEnabled) 'HTTP :${cfg.httpPort}',
       if (cfg.socks5Enabled) 'SOCKS5 :${cfg.socks5Port}',
-    ];
-    final statusLine = needsRestore
-        ? '状态：系统代理或虚拟网卡待恢复'.tr
-        : switch (phase) {
-            GlobalProxyPhase.starting => '状态：正在启动…'.tr,
-            GlobalProxyPhase.stopping => '状态：正在停止…'.tr,
-            GlobalProxyPhase.stopped => '状态：未运行'.tr,
-            GlobalProxyPhase.running =>
-              portParts.isEmpty
-                  ? '状态：运行中'.tr
-                  : '${'状态：运行中'.tr}（${portParts.join(' · ')}）',
-          };
-
-    final toggleLabel = needsRestore
-        ? '重试停止动态代理'.tr
-        : switch (phase) {
-            GlobalProxyPhase.running => '停止动态代理'.tr,
-            GlobalProxyPhase.starting => '取消启动'.tr,
-            GlobalProxyPhase.stopping => '正在停止…'.tr,
-            GlobalProxyPhase.stopped => '启动动态代理'.tr,
-          };
+    ].join(' · ');
+    final (header, statusLine, toggleLabel) = switch (phase) {
+      _ when needsRestore => (
+        '动态代理（待恢复）'.tr,
+        '状态：系统代理或虚拟网卡待恢复'.tr,
+        '重试停止动态代理'.tr,
+      ),
+      GlobalProxyPhase.starting => ('动态代理（启动中）'.tr, '状态：正在启动…'.tr, '取消启动'.tr),
+      GlobalProxyPhase.stopping => ('动态代理（停止中）'.tr, '状态：正在停止…'.tr, '正在停止…'.tr),
+      GlobalProxyPhase.stopped => ('动态代理（未运行）'.tr, '状态：未运行'.tr, '启动动态代理'.tr),
+      GlobalProxyPhase.running => (
+        counts!.failed > 0
+            ? '动态代理（运行中 · @count 异常）'.trParams({'count': '${counts.failed}'})
+            : counts.connected > 0
+            ? '动态代理（运行中 · @count 网关）'.trParams({'count': '${counts.connected}'})
+            : '动态代理（运行中）'.tr,
+        ports.isEmpty ? '状态：运行中'.tr : '${'状态：运行中'.tr}（$ports）',
+        '停止动态代理'.tr,
+      ),
+    };
 
     return SystemTrayMenuItem.submenu(
       label: header,
@@ -497,18 +473,16 @@ class SystemTrayController extends GetxController {
         ),
         if (gateways.isNotEmpty) ...[
           const SystemTrayMenuItem.separator(),
-          for (final (:host, :entry) in listed)
-            _gatewayMenuItem(
+          ..._listedItems(
+            gateways,
+            (gateway) => _gatewayMenuItem(
               global,
-              host,
+              gateway.host,
               checked: cfg.mode == ProxyMode.global
-                  ? cfg.globalGatewayId == host.id
-                  : entry.enabled,
+                  ? cfg.globalGatewayId == gateway.host.id
+                  : gateway.entry.enabled,
             ),
-          if (overflow > 0)
-            SystemTrayMenuItem.info(
-              '还有 @count 项…'.trParams({'count': '$overflow'}),
-            ),
+          ),
         ],
         const SystemTrayMenuItem.separator(),
         SystemTrayMenuItem.action(
@@ -577,8 +551,6 @@ class SystemTrayController extends GetxController {
     if (activeProxies.isEmpty) {
       return SystemTrayMenuItem.info('动态代理：未运行'.tr);
     }
-    final listed = activeProxies.take(_maxListedServiceSessions);
-    final overflow = activeProxies.length - _maxListedServiceSessions;
     final canStop = activeProxies.any((s) => s.phase != SessionPhase.stopping);
     final systemProxyStatus = _proxyFeatureStatus(
       activeProxies,
@@ -597,15 +569,13 @@ class SystemTrayController extends GetxController {
     return SystemTrayMenuItem.submenu(
       label: '动态代理（@count 运行中）'.trParams({'count': '${activeProxies.length}'}),
       children: [
-        for (final session in listed)
-          SystemTrayMenuItem.action(
+        ..._listedItems(
+          activeProxies,
+          (session) => SystemTrayMenuItem.action(
             id: '$sessionFocusPrefix${session.id}',
             label: _formatProxySessionLabel(session),
           ),
-        if (overflow > 0)
-          SystemTrayMenuItem.info(
-            '还有 @count 项…'.trParams({'count': '$overflow'}),
-          ),
+        ),
         const SystemTrayMenuItem.separator(),
         SystemTrayMenuItem.info(systemProxyStatus),
         SystemTrayMenuItem.info(tunStatus),
@@ -626,35 +596,31 @@ class SystemTrayController extends GetxController {
     required String enablingLabel,
     required String disabledLabel,
   }) {
-    final matching = [
-      for (final session in activeProxies)
-        if (enabledInConfig(session.host.proxyConfig)) session,
-    ];
-    if (matching.isEmpty) return disabledLabel.tr;
-    final active = matching.any(
-      (session) =>
-          session.phase == SessionPhase.ready ||
+    var enabled = false;
+    for (final session in activeProxies) {
+      if (!enabledInConfig(session.host.proxyConfig)) continue;
+      if (session.phase == SessionPhase.ready ||
           session.phase == SessionPhase.stopping ||
-          _sessions.proxyNeedsCleanup(session.id),
-    );
-    return (active ? enabledLabel : enablingLabel).tr;
+          _sessions.proxyNeedsCleanup(session.id)) {
+        return enabledLabel.tr;
+      }
+      enabled = true;
+    }
+    return (enabled ? enablingLabel : disabledLabel).tr;
   }
 
   SystemTrayMenuItem _buildInteractiveSessionsMenuItem(List<Session> sessions) {
-    final listed = sessions.take(_maxListedInteractiveSessions);
-    final overflow = sessions.length - _maxListedInteractiveSessions;
     return SystemTrayMenuItem.submenu(
       label: '活动会话（@count）'.trParams({'count': '${sessions.length}'}),
       children: [
-        for (final session in listed)
-          SystemTrayMenuItem.action(
+        ..._listedItems(
+          sessions,
+          (session) => SystemTrayMenuItem.action(
             id: '$sessionFocusPrefix${session.id}',
             label: _formatInteractiveSessionLabel(session),
           ),
-        if (overflow > 0)
-          SystemTrayMenuItem.info(
-            '还有 @count 项…'.trParams({'count': '$overflow'}),
-          ),
+          limit: _maxListedInteractiveSessions,
+        ),
       ],
     );
   }
@@ -713,22 +679,13 @@ class SystemTrayController extends GetxController {
   }
 
   String? _summarizeProxyConfig(ProxyConfig config) {
-    final parts = <String>[];
-    if (config.httpEnabled || config.httpsEnabled) {
-      final port = !config.httpEnabled && config.httpsEnabled
-          ? config.httpsPort
-          : config.httpPort;
-      parts.add('HTTP :$port');
-    }
-    if (config.socks5Enabled) {
-      parts.add('SOCKS5 :${config.socks5Port}');
-    }
-    if (config.autoSystemProxy) {
-      parts.add('系统代理'.tr);
-    }
-    if (config.usesTun) {
-      parts.add('虚拟网卡'.tr);
-    }
+    final parts = [
+      if (config.httpEnabled || config.httpsEnabled)
+        'HTTP :${config.httpEnabled ? config.httpPort : config.httpsPort}',
+      if (config.socks5Enabled) 'SOCKS5 :${config.socks5Port}',
+      if (config.autoSystemProxy) '系统代理'.tr,
+      if (config.usesTun) '虚拟网卡'.tr,
+    ];
     return parts.isEmpty ? null : parts.join(' · ');
   }
 
@@ -840,15 +797,13 @@ class SystemTrayController extends GetxController {
       } else {
         await global.startService(hostId);
       }
-    } on SshEngineException catch (error) {
+    } on Object catch (error) {
       await _invokeAsync(() async => onShowWindow?.call());
-      onNoticeError?.call(error.message);
-    } on StateError catch (error) {
-      await _invokeAsync(() async => onShowWindow?.call());
-      onNoticeError?.call(error.message);
-    } on Object {
-      await _invokeAsync(() async => onShowWindow?.call());
-      onNoticeError?.call('端口转发操作失败，请重试');
+      onNoticeError?.call(switch (error) {
+        SshEngineException(:final message) ||
+        StateError(:final message) => message,
+        _ => '端口转发操作失败，请重试',
+      });
     }
   }
 
@@ -889,18 +844,14 @@ class SystemTrayController extends GetxController {
     if (global == null) return;
     try {
       await action(global);
-    } on SystemProxyException catch (error) {
+    } on Object catch (error) {
       await _invokeAsync(() async => onShowWindow?.call());
-      onNoticeError?.call(error.message);
-    } on SshEngineException catch (error) {
-      await _invokeAsync(() async => onShowWindow?.call());
-      onNoticeError?.call(error.message);
-    } on StateError catch (error) {
-      await _invokeAsync(() async => onShowWindow?.call());
-      onNoticeError?.call(error.message);
-    } on Object {
-      await _invokeAsync(() async => onShowWindow?.call());
-      onNoticeError?.call('动态代理操作失败，请重试');
+      onNoticeError?.call(switch (error) {
+        SystemProxyException(:final message) ||
+        SshEngineException(:final message) ||
+        StateError(:final message) => message,
+        _ => '动态代理操作失败，请重试',
+      });
     }
   }
 

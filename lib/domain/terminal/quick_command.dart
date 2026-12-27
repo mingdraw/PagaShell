@@ -1,3 +1,5 @@
+import 'package:collection/collection.dart' show ListEquality;
+
 /// 终端底部常用指令面板的模型、校验逻辑与内置运维指令库。
 class QuickCommand {
   const QuickCommand({
@@ -98,7 +100,7 @@ class QuickCommand {
       other.command == command &&
       other.summary == summary &&
       other.isBuiltIn == isBuiltIn &&
-      _listEquals(other.keywords, keywords);
+      const ListEquality<String>().equals(other.keywords, keywords);
 
   @override
   int get hashCode =>
@@ -204,19 +206,17 @@ class QuickCommandCategory {
       other.id == id &&
       other.builtInId == builtInId &&
       other.title == title &&
-      _listEquals(other.commands, commands);
+      const ListEquality<QuickCommand>().equals(other.commands, commands);
 
   @override
   int get hashCode =>
       Object.hash(id, builtInId, title, Object.hashAll(commands));
 }
 
-class QuickCommandMatch {
-  const QuickCommandMatch({required this.category, required this.command});
-
-  final QuickCommandCategory category;
-  final QuickCommand command;
-}
+class const QuickCommandMatch({
+  required final QuickCommandCategory category,
+  required final QuickCommand command,
+});
 
 abstract final class QuickCommandCatalog {
   static const List<QuickCommandCategory> categories = [
@@ -1288,13 +1288,4 @@ abstract final class QuickCommandCatalog {
     }
     return results;
   }
-}
-
-bool _listEquals<T>(List<T> a, List<T> b) {
-  if (identical(a, b)) return true;
-  if (a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) return false;
-  }
-  return true;
 }

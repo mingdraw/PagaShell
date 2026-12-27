@@ -135,19 +135,12 @@ FirewallSnapshot parseFirewallSnapshot(String raw) {
   }
 }
 
-class _Listener {
-  const _Listener({
-    required this.protocol,
-    required this.port,
-    required this.name,
-    this.pid,
-  });
-
-  final FirewallProtocol protocol;
-  final int port;
-  final String name;
-  final int? pid;
-}
+class const _Listener({
+  required final FirewallProtocol protocol,
+  required final int port,
+  required final String name,
+  final int? pid,
+});
 
 List<_Listener> _parseListeners(List<String> lines) {
   final result = <_Listener>[];
@@ -192,12 +185,10 @@ List<_Listener> _parseListeners(List<String> lines) {
   return result;
 }
 
-class _ProtocolListeners {
-  _ProtocolListeners(this.byPort, this.sortedPorts);
-
-  final Map<int, List<_Listener>> byPort;
-  final List<int> sortedPorts;
-
+class _ProtocolListeners(
+  final Map<int, List<_Listener>> byPort,
+  final List<int> sortedPorts,
+) {
   int lowerBound(int target) {
     var lo = 0;
     var hi = sortedPorts.length;

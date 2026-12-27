@@ -23,25 +23,19 @@ import '../command_palette.dart';
 import '../connect_flow.dart';
 import '../connection_search.dart';
 
-class WelcomeQuickConnect extends StatefulWidget {
-  const WelcomeQuickConnect({
-    required this.focusNode,
-    this.inSidebar = false,
-    super.key,
-  });
-
-  final FocusNode focusNode;
-  final bool inSidebar;
-
+class const WelcomeQuickConnect({
+  required final FocusNode focusNode,
+  final bool inSidebar = false,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<WelcomeQuickConnect> createState() => _WelcomeQuickConnectState();
 }
 
-class _Suggestions {
-  const _Suggestions(this.entries, this.temporary);
-
-  final List<HostSearchEntry> entries;
-  final TemporarySshTarget? temporary;
+class const _Suggestions(
+  final List<HostSearchEntry> entries,
+  final TemporarySshTarget? temporary,
+) {
   int get length => entries.length + (temporary == null ? 0 : 1);
 }
 

@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:math';
 
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:get/get.dart';
@@ -9,26 +7,25 @@ import '../../domain/ai/ai_model.dart';
 import '../../domain/mcp/mcp_models.dart';
 import '../../domain/repositories/ai_settings_repository.dart';
 import '../../domain/vault/secret_store.dart';
+import '../../src/serial_queue.dart';
 import '../settings/settings_load_error.dart';
+import '../settings/src/stored_settings.dart';
 
-class AiSettingsException implements Exception {
-  const AiSettingsException(this.message);
-  final String message;
+class const AiSettingsException(final String message) implements Exception {
   @override
   String toString() => message;
 }
 
-class AiSettingsController extends GetxController {
-  AiSettingsController({required this._repository, required this._secretStore});
-
-  final AiSettingsRepository _repository;
-  final SecretStore _secretStore;
+class AiSettingsController({
+  required final AiSettingsRepository _repository,
+  required final SecretStore _secretStore,
+}) extends GetxController {
   final state = const AiSettings().obs;
   final isLoaded = false.obs;
   final loadFailed = false.obs;
   final loadError = Rxn<SettingsLoadError>();
   late final Future<void> ready = _load();
-  Future<void> _pending = Future<void>.value();
+  final _writes = SerialQueue();
 
   @override
   void onInit() {
@@ -68,28 +65,20 @@ class AiSettingsController extends GetxController {
   Future<void> _queue(
     Future<void> Function() action, {
     bool allowFailedLoad = false,
-  }) {
-    final result = _pending.then((_) async {
-      await ready;
-      if (isClosed) return;
-      if (loadFailed.value && !allowFailedLoad) {
-        throw const AiSettingsException('AI 设置读取失败，请重试');
-      }
-      try {
-        await action();
-      } on AiSettingsException {
-        rethrow;
-      } on Object {
-        throw const AiSettingsException('AI 设置保存失败，请重试');
-      }
-    });
-    _pending = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return result;
-  }
-
-  static String _id() => base64UrlEncode(
-    List<int>.generate(18, (_) => Random.secure().nextInt(256)),
-  );
+  }) => _writes.run(() async {
+    await ready;
+    if (isClosed) return;
+    if (loadFailed.value && !allowFailedLoad) {
+      throw const AiSettingsException('AI 设置读取失败，请重试');
+    }
+    try {
+      await action();
+    } on AiSettingsException {
+      rethrow;
+    } on Object {
+      throw const AiSettingsException('AI 设置保存失败，请重试');
+    }
+  });
 
   Future<void> saveModel({
     String? id,
@@ -151,13 +140,12 @@ class AiSettingsController extends GetxController {
       throw const AiSettingsException('请填写有效的模型配置');
     }
     if (id != null && old == null) throw const AiSettingsException('模型配置已不存在');
-    final key = apiKey?.trim();
-    if ((key == null || key.isEmpty) &&
-        (old == null || !old.allowsSavedKey(format, baseUrl))) {
+    final key = apiKey?.trim() ?? '';
+    final replacingKey = key.isNotEmpty;
+    if (!replacingKey && !(old?.allowsSavedKey(format, baseUrl) ?? false)) {
       throw const AiSettingsException('请输入 API Key');
     }
-    final replacingKey = key != null && key.isNotEmpty;
-    final ref = replacingKey ? 'ai-api-${_id()}' : old!.secretRef;
+    final ref = replacingKey ? 'ai-api-${newSettingsId()}' : old!.secretRef;
     final keyHeader = format == AiApiFormat.gemini
         ? geminiApiKeyHeader ??
               old?.geminiApiKeyHeader ??
@@ -175,7 +163,7 @@ class AiSettingsController extends GetxController {
         ? old.cachedModels
         : const <String>[];
     final config = AiModelConfig(
-      id: old?.id ?? _id(),
+      id: old?.id ?? newSettingsId(),
       name: name.trim(),
       format: format,
       baseUrl: baseUrl.trim(),
@@ -185,40 +173,36 @@ class AiSettingsController extends GetxController {
       cachedModels: effectiveCachedModels,
     );
     if (replacingKey) {
-      // 先记录新引用再写密文；后续任一步失败或进程退出后仍可发现并清理。
+      // 先记录新引用再写密文，异常退出后也可以恢复清理。
       await _commit(
         state.value.copyWith(
           pendingSecretDeletes: [...state.value.pendingSecretDeletes, ref],
         ),
       );
-      try {
-        await _secretStore.put(ref, key);
-      } on Object {
-        await _cleanSecrets();
-        rethrow;
-      }
     }
-    final models = [...state.value.models];
-    if (old == null) {
-      models.add(config);
-    } else {
-      models[models.indexOf(old)] = config;
-    }
-    final next = state.value.copyWith(
-      models: List.unmodifiable(models),
-      selectedModelId: state.value.selectedModel?.id ?? config.id,
-      pendingSecretDeletes: [
-        ...state.value.pendingSecretDeletes.where((pending) => pending != ref),
-        if (replacingKey && old != null) old.secretRef,
-      ],
-    );
     try {
-      await _repository.save(next);
+      if (replacingKey) await _secretStore.put(ref, key);
+      final current = state.value;
+      final models = [...current.models];
+      if (old == null) {
+        models.add(config);
+      } else {
+        models[models.indexOf(old)] = config;
+      }
+      await _commit(
+        current.copyWith(
+          models: List.unmodifiable(models),
+          selectedModelId: current.selectedModel?.id ?? config.id,
+          pendingSecretDeletes: [
+            ...current.pendingSecretDeletes.where((pending) => pending != ref),
+            if (replacingKey && old != null) old.secretRef,
+          ],
+        ),
+      );
     } on Object {
       if (replacingKey) await _cleanSecrets();
       rethrow;
     }
-    if (!isClosed) state.value = next;
     await _cleanSecrets();
   }
 
@@ -305,25 +289,10 @@ class AiSettingsController extends GetxController {
     if (!isClosed) state.value = next;
   }
 
-  /// 删除失败的密文引用保留在设置中，下一次编辑或重新加载时继续清理。
-  Future<void> _cleanSecrets() async {
-    final remaining = <String>[];
-    for (final ref in state.value.pendingSecretDeletes.toSet()) {
-      if (state.value.models.any((m) => m.secretRef == ref)) {
-        continue;
-      }
-      try {
-        await _secretStore.delete(ref);
-      } on Object {
-        remaining.add(ref);
-      }
-    }
-    if (remaining.length != state.value.pendingSecretDeletes.length) {
-      try {
-        await _commit(state.value.copyWith(pendingSecretDeletes: remaining));
-      } on Object {
-        /* 已保存待删引用，重启后重试。 */
-      }
-    }
-  }
+  Future<void> _cleanSecrets() => cleanPendingSecrets(
+    _secretStore,
+    state.value.pendingSecretDeletes,
+    inUse: (ref) => state.value.models.any((model) => model.secretRef == ref),
+    save: (refs) => _commit(state.value.copyWith(pendingSecretDeletes: refs)),
+  );
 }

@@ -52,10 +52,12 @@ class _DelayedMkdirSession extends FakeSftpSession {
   _DelayedMkdirSession({required super.localFiles});
   final allowCreate = Completer<void>();
   bool creating = false;
+  final started = <String>[];
 
   @override
   Future<void> createDir(String path) async {
     creating = true;
+    started.add(path);
     await allowCreate.future;
     await super.createDir(path);
   }
@@ -542,6 +544,39 @@ void main() {
     expect(engine.fs['/home/test/downloads'], isEmpty);
     expect(engine.fs.containsKey('/home/test/downloads/child'), isFalse);
     expect(engine.uploads, isEmpty);
+  });
+
+  test('并行创建子目录时取消，等待本批所有写入且不启动下一批', () async {
+    final files = InMemoryLocalFileRepository();
+    for (var i = 0; i < 11; i++) {
+      await files.createDirectory('/local/downloads/sub$i');
+      await files.createDirectory('/local/downloads/sub$i/empty');
+    }
+    final engine = _DelayedMkdirSession(localFiles: files);
+    final transfers = controller();
+    var released = 0;
+    final task = transfers.startUpload(
+      sessionId: 's',
+      engineSession: engine,
+      localFiles: files,
+      localPath: '/local/downloads',
+      remotePath: '/home/test/logs',
+      isDirectory: true,
+      releaseSource: () async => released++,
+    );
+    await _until(() => engine.started.length == 8);
+    final pending = transfers.cancel(task.id);
+    await Future<void>.delayed(Duration.zero);
+    expect(released, 0);
+    engine.allowCreate.complete();
+    await pending;
+    expect(released, 1);
+    expect(engine.started, [
+      for (var i = 0; i < 8; i++) '/home/test/logs/sub$i',
+    ]);
+    for (final path in engine.started) {
+      expect(engine.fs[path], isEmpty);
+    }
   });
 
   test('扫描目录等待期间取消能及时结束，迟到的目录结果不启动文件', () async {

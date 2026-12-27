@@ -52,16 +52,14 @@ const _kDefaultFontFamilyFallback = [
   'sans-serif',
 ];
 
-class TerminalStyle {
+class const TerminalStyle({
+  final double fontSize = _kDefaultFontSize,
+  final double height = _kDefaultHeight,
+  final String fontFamily = _kDefaultFontFamily,
+  final FontWeight fontWeight = FontWeight.w400,
+  final List<String> fontFamilyFallback = _kDefaultFontFamilyFallback,
+}) {
   static const symbolsFontFamily = 'Symbols Nerd Font';
-
-  const TerminalStyle({
-    this.fontSize = _kDefaultFontSize,
-    this.height = _kDefaultHeight,
-    this.fontFamily = _kDefaultFontFamily,
-    this.fontWeight = FontWeight.w400,
-    this.fontFamilyFallback = _kDefaultFontFamilyFallback,
-  });
 
   factory TerminalStyle.fromTextStyle(TextStyle textStyle) {
     return TerminalStyle(
@@ -76,16 +74,6 @@ class TerminalStyle {
           textStyle.fontFamilyFallback ?? _kDefaultFontFamilyFallback,
     );
   }
-
-  final double fontSize;
-
-  final double height;
-
-  final String fontFamily;
-
-  final FontWeight fontWeight;
-
-  final List<String> fontFamilyFallback;
 
   TextStyle toTextStyle({
     Color? color,

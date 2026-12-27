@@ -1,3 +1,5 @@
+import 'package:collection/collection.dart' show ListEquality;
+
 enum SystemTrayMenuItemKind { normal, checkbox, separator, submenu }
 
 /// 跨平台原生系统托盘菜单项快照（不可变）。
@@ -75,7 +77,7 @@ class SystemTrayMenuItem {
       other.kind == kind &&
       other.enabled == enabled &&
       other.checked == checked &&
-      _listEquals(other.children, children);
+      const ListEquality<SystemTrayMenuItem>().equals(other.children, children);
 
   @override
   int get hashCode =>
@@ -83,36 +85,21 @@ class SystemTrayMenuItem {
 }
 
 /// 托盘图标、提示文案与上下文菜单快照。
-class SystemTrayState {
-  const SystemTrayState({
-    required this.tooltip,
-    required this.items,
-    required this.hasActiveServices,
-  });
-
-  final String tooltip;
-  final List<SystemTrayMenuItem> items;
-  final bool hasActiveServices;
-
+class const SystemTrayState({
+  required final String tooltip,
+  required final List<SystemTrayMenuItem> items,
+  required final bool hasActiveServices,
+}) {
   @override
   bool operator ==(Object other) =>
       other is SystemTrayState &&
       other.tooltip == tooltip &&
       other.hasActiveServices == hasActiveServices &&
-      _listEquals(other.items, items);
+      const ListEquality<SystemTrayMenuItem>().equals(other.items, items);
 
   @override
   int get hashCode =>
       Object.hash(tooltip, hasActiveServices, Object.hashAll(items));
-}
-
-bool _listEquals<T>(List<T> a, List<T> b) {
-  if (identical(a, b)) return true;
-  if (a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) return false;
-  }
-  return true;
 }
 
 /// 桌面系统托盘抽象，便于生产环境对接原生实现并在测试中注入替身。

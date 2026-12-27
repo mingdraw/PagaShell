@@ -11,22 +11,14 @@ import '../components/connection_tree_select_popup.dart';
 import '../theme/app_theme.dart';
 
 /// 只保存网关 ID；空值表示直接连接，弹层展开状态与侧栏独立。
-class GatewaySelectField extends StatelessWidget {
-  const GatewaySelectField({
-    required this.value,
-    required this.onChanged,
-    this.label,
-    this.excludedGatewayIds = const {},
-    this.showChainInLabel = true,
-    super.key,
-  });
-
-  final String? value;
-  final ValueChanged<String?>? onChanged;
-  final String? label;
-  final Set<String> excludedGatewayIds;
-  final bool showChainInLabel;
-
+class const GatewaySelectField({
+  required final String? value,
+  required final ValueChanged<String?>? onChanged,
+  final String? label,
+  final Set<String> excludedGatewayIds = const {},
+  final bool showChainInLabel = true,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Obx(() {
     final gateways = Get.find<GatewayController>();
@@ -84,12 +76,10 @@ class GatewaySelectField extends StatelessWidget {
   });
 }
 
-class _GatewayLabel extends StatelessWidget {
-  const _GatewayLabel({required this.gateway, required this.showChain});
-
-  final Host gateway;
-  final bool showChain;
-
+class const _GatewayLabel({
+  required final Host gateway,
+  required final bool showChain,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final chain = describeGatewayChainById(

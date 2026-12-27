@@ -15,6 +15,41 @@ void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(RustLib.init);
 
+  test('RDP 与 VNC 不能用另一协议的会话编号握手或关闭进程', () async {
+    final desktop = await _openWorker();
+    final remote = await _openVncWorker();
+    final listener = await _listen();
+    final rdpId = desktop.info.sessionId;
+    final vncId = remote.info.sessionId;
+    expect(rdpId, isNot(vncId));
+    await expectLater(
+      _handshake(remote, listener).timeout(_deadline),
+      throwsA(_nativeError('RDP 会话进程已关闭')),
+    );
+    await expectLater(
+      vnc
+          .vncWorkerConnect(
+            sessionId: rdpId,
+            host: InternetAddress.loopbackIPv4.address,
+            port: listener.port,
+            username: '',
+            password: '',
+            audioPlayback: false,
+          )
+          .timeout(_deadline),
+      throwsA(_nativeError('VNC 会话进程已关闭')),
+    );
+    await rdp.desktopDisconnect(sessionId: vncId);
+    await vnc.vncDisconnect(sessionId: rdpId);
+    expect(desktop.exited, isFalse);
+    expect(remote.exited, isFalse);
+    await rdp.desktopDisconnect(sessionId: rdpId);
+    await desktop.waitForExit();
+    expect(remote.exited, isFalse);
+    await vnc.vncDisconnect(sessionId: vncId);
+    await remote.waitForExit();
+  });
+
   test('关闭没有应答的 RDP 进程不会结束另一会话进程', () async {
     final stalled = await _openWorker();
     final healthy = await _openWorker();

@@ -501,19 +501,13 @@ class _ConnectChoice {
   final String identityName;
 }
 
-class _ConnectDialog extends StatefulWidget {
-  const _ConnectDialog({
-    required this.host,
-    required this.canRemember,
-    required this.resolve,
-    this.title,
-  });
-
-  final Host host;
-  final String? title;
-  final bool canRemember;
-  final Future<(Host, SshCredentials)> Function(_ConnectChoice) resolve;
-
+class const _ConnectDialog({
+  required final Host host,
+  required final bool canRemember,
+  required final Future<(Host, SshCredentials)> Function(_ConnectChoice)
+  resolve,
+  final String? title,
+}) extends StatefulWidget {
   @override
   State<_ConnectDialog> createState() => _ConnectDialogState();
 }

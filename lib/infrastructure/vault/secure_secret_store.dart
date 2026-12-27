@@ -8,11 +8,8 @@ import '../../domain/vault/secret_store.dart';
 /// 密码/私钥密文只进操作系统安全存储，绝不明文落盘到应用数据库或日志。
 ///
 /// 钥匙串不可用时明确失败，不伪装保存成功，也不记录平台异常原文。
-class SecureSecretStore implements SecretStore {
-  const SecureSecretStore(this._storage);
-
-  final FlutterSecureStorage _storage;
-
+class const SecureSecretStore(final FlutterSecureStorage _storage)
+    implements SecretStore {
   @override
   Future<void> put(String ref, String secret) async {
     try {

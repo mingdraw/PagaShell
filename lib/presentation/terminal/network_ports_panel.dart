@@ -6,6 +6,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/session/network_ports_controller.dart';
 import '../../domain/ssh/network_ports.dart';
+import '../../domain/ssh/operation_format.dart';
 import '../../domain/ssh/process_manager.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../components/app_copy_button.dart';
@@ -18,22 +19,20 @@ import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
 import 'network_port_termination_dialog.dart';
+import 'operation_card.dart';
 import 'operations_details_scaffold.dart';
 import 'operations_panel.dart';
 import 'process_details_view.dart';
 import 'process_termination_dialog.dart';
 
-class NetworkPortsPanel extends OperationsPanel<NetworkPortsSource> {
-  const NetworkPortsPanel({
-    required super.source,
-    required super.active,
-    super.selectedHost,
-    this.hostname,
-    this.onShowDetails,
-    super.key,
-  });
-  final String? hostname;
-  final ShowOperationsDetails? onShowDetails;
+class const NetworkPortsPanel({
+  required super.source,
+  required super.active,
+  super.selectedHost,
+  final String? hostname,
+  final ShowOperationsDetails? onShowDetails,
+  super.key,
+}) extends OperationsPanel<NetworkPortsSource> {
   @override
   State<NetworkPortsPanel> createState() => _NetworkPortsPanelState();
 }
@@ -231,82 +230,59 @@ class _NetworkPortsPanelState
 
   Widget _card(NetworkPortsController controller, ListeningNetworkPort port) {
     final owners = port.processes.where((item) => item.pid > 0).toList();
-    return Padding(
-      key: ValueKey('network-port-${port.identity}'),
-      padding: const EdgeInsets.only(bottom: 6),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: AppTheme.terminalBackground,
-          border: Border.all(color: AppTheme.terminalBorder),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  _portNumber(port),
-                  const SizedBox(width: 8),
-                  Text(
-                    port.protocol.name.toUpperCase(),
-                    style: panelSecondary.copyWith(
-                      color: port.protocol == NetworkPortProtocol.tcp
-                          ? AppTheme.serverStatusCpuColor
-                          : AppTheme.serverStatusMemoryColor,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(child: _processLink(controller, port, owners)),
-                  const SizedBox(width: 4),
-                  if (owners.isNotEmpty)
-                    SizedBox.square(
-                      dimension: 22,
-                      child: AppCopyButton(
-                        key: ValueKey('network-port-copy-pid-${port.identity}'),
-                        text: owners
-                            .map((owner) => owner.pid)
-                            .toSet()
-                            .join(','),
-                        semanticLabel: '复制进程 ID'.tr,
-                      ),
-                    ),
-                  SizedBox.square(
-                    dimension: 22,
-                    child: port.processes.isEmpty
-                        ? _stopButton(controller, port)
-                        : Obx(() => _stopButton(controller, port)),
-                  ),
-                ],
+    return operationCard('network-port-${port.identity}', [
+      Row(
+        children: [
+          _portNumber(port),
+          const SizedBox(width: 8),
+          Text(
+            port.protocol.name.toUpperCase(),
+            style: panelSecondary.copyWith(
+              color: port.protocol == NetworkPortProtocol.tcp
+                  ? AppTheme.serverStatusCpuColor
+                  : AppTheme.serverStatusMemoryColor,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(child: _processLink(controller, port, owners)),
+          const SizedBox(width: 4),
+          if (owners.isNotEmpty)
+            SizedBox.square(
+              dimension: 22,
+              child: AppCopyButton(
+                key: ValueKey('network-port-copy-pid-${port.identity}'),
+                text: owners.map((owner) => owner.pid).toSet().join(','),
+                semanticLabel: '复制进程 ID'.tr,
               ),
-              for (final address in port.addresses)
-                Padding(
-                  padding: const EdgeInsets.only(top: 5),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        address.ipv6 ? 'IPv6' : 'IPv4',
-                        style: panelSecondary,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: shadcn.SelectableText(
-                          address.endpoint(port.port),
-                          style: panelSecondary.copyWith(
-                            color: AppTheme.terminalForeground,
-                          ),
-                        ),
-                      ),
-                    ],
+            ),
+          SizedBox.square(
+            dimension: 22,
+            child: port.processes.isEmpty
+                ? _stopButton(controller, port)
+                : Obx(() => _stopButton(controller, port)),
+          ),
+        ],
+      ),
+      for (final address in port.addresses)
+        Padding(
+          padding: const EdgeInsets.only(top: 5),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(address.ipv6 ? 'IPv6' : 'IPv4', style: panelSecondary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: shadcn.SelectableText(
+                  address.endpoint(port.port),
+                  style: panelSecondary.copyWith(
+                    color: AppTheme.terminalForeground,
                   ),
                 ),
+              ),
             ],
           ),
         ),
-      ),
-    );
+    ]);
   }
 
   Widget _portNumber(ListeningNetworkPort port) {
@@ -444,23 +420,14 @@ class _NetworkPortsPanelState
     );
     final canStop = controller.canTerminatePort(port);
     final available = widget.active && !_showingTermination && !busy && canStop;
-    final icon = AppIcon(
+    return operationCardButton(
+      'network-port-stop-${port.identity}',
+      '结束全部进程'.tr,
       busy ? AppIcons.hourglass : AppIcons.square,
+      available ? () => unawaited(_requestTermination(controller, port)) : null,
+      tooltip: (canStop ? '结束此端口的全部进程' : '无法核对此端口的全部进程').tr,
       size: 13,
-      color: available ? StatusColors.failed : AppTheme.terminalMutedForeground,
-    );
-    return SizedBox.square(
-      dimension: 22,
-      child: AppIconButton(
-        key: ValueKey('network-port-stop-${port.identity}'),
-        semanticLabel: '结束全部进程'.tr,
-        tooltip: (canStop ? '结束此端口的全部进程' : '无法核对此端口的全部进程').tr,
-        density: shadcn.ButtonDensity.compact,
-        icon: icon,
-        onPressed: available
-            ? () => unawaited(_requestTermination(controller, port))
-            : null,
-      ),
+      color: StatusColors.failed,
     );
   }
 
@@ -484,9 +451,7 @@ class _NetworkPortsPanelState
             ? ProcessTerminationDialog(
                 key: const ValueKey('network-port-terminate-confirmation'),
                 process: processes.single,
-                name: processes.single.name.split('/').last.isEmpty
-                    ? processes.single.name
-                    : processes.single.name.split('/').last,
+                name: processDisplayName(processes.single.name),
               )
             : NetworkPortTerminationDialog(
                 key: const ValueKey('network-port-terminate-confirmation'),

@@ -26,9 +26,11 @@ use russh_sftp::client::{Config as SftpConfig, RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock, Semaphore};
+#[cfg(test)]
+use tokio::sync::Notify;
+use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::processes::{
     decode_process_details, parse_processes, ProcessInformation, ProcessSample, ProcessTable,
@@ -39,7 +41,7 @@ use crate::frb_generated::{RustOpaque, StreamSink};
 use crate::ssh_x11;
 #[cfg(test)]
 use crate::terminal::stream::FRAME_INTERVAL;
-use crate::terminal::stream::{FrameAcks, FramePacer, ShellOutput};
+use crate::terminal::stream::{FrameAcks, FramePacer, Renderer};
 use crate::terminal::TerminalCore;
 
 #[path = "ssh/mosh.rs"]
@@ -326,6 +328,18 @@ struct IncomingRemoteForward {
 
 type RemoteForwardSink = Arc<std::sync::RwLock<Option<mpsc::Sender<IncomingRemoteForward>>>>;
 
+// 连接只有一个所有者。仅 Ready 允许开通道、取句柄或使用 SFTP。
+enum Connection {
+    Pending(Box<PendingSession>),
+    Ready(Box<SessionEntry>),
+}
+
+enum Forwards {
+    Idle,
+    Starting,
+    Running(CancellationToken, JoinHandle<()>),
+}
+
 struct SessionEntry {
     peer: sftp_copy::Peer,
     copy_links: HashMap<u32, Arc<sftp_copy::Link>>,
@@ -343,8 +357,7 @@ struct SessionEntry {
     shell_tx: Option<mpsc::Sender<ShellCmd>>,
     shell_task: Option<JoinHandle<()>>,
     pending_terminal_size: Option<(u32, u32)>,
-    forwards: Option<(watch::Sender<bool>, JoinHandle<()>)>,
-    forwards_starting: bool,
+    forwards: Forwards,
     remote_forwards: RemoteForwardSink,
     sftp_metadata: Arc<Mutex<Option<Arc<SftpSession>>>>,
     transfer_sftp_pool: Vec<PooledTransferSftp>,
@@ -353,9 +366,20 @@ struct SessionEntry {
     sudo_probe_after: [Option<tokio::time::Instant>; 2],
 }
 
-static SESSIONS: LazyLock<Mutex<HashMap<u32, SessionEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SESSIONS: LazyLock<Mutex<HashMap<u32, Connection>>> = LazyLock::new(Default::default);
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+// Only take owned data out of the registry. No channel I/O may hold its lock.
+async fn session_data<T>(id: u32, select: impl FnOnce(&mut SessionEntry) -> T) -> Option<T> {
+    match SESSIONS.lock().await.get_mut(&id)? {
+        Connection::Ready(entry) => Some(select(entry)),
+        Connection::Pending(_) => None,
+    }
+}
+
+async fn session_handle(id: u32) -> Option<Arc<RwLock<Handle<PinningHandler>>>> {
+    session_data(id, |entry| entry.handle.clone()).await
+}
 
 #[derive(Clone)]
 struct TransferCancellation {
@@ -384,13 +408,11 @@ struct PendingSession {
     handle: Arc<RwLock<Handle<PinningHandler>>>,
     gateway_id: Option<u32>,
     fingerprint: String,
-    authenticating: bool,
-    cancelled: Arc<Notify>,
+    // 认证只能领取一次。离开待确认状态时，同时唤醒认证和超时任务。
+    authenticate: Option<CancellationToken>,
+    lifetime: DropGuard,
     remote_forwards: RemoteForwardSink,
 }
-
-static PENDING_SESSIONS: LazyLock<Mutex<HashMap<u32, PendingSession>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct PinningHandler {
     x11: ssh_x11::Gate,
@@ -566,13 +588,9 @@ impl SshGatewayHandle {
 
 #[flutter_rust_bridge::frb(ignore)]
 pub(crate) async fn ssh_gateway_handle(gateway_id: u32) -> Result<SshGatewayHandle> {
-    let handle = SESSIONS
-        .lock()
+    let handle = session_handle(gateway_id)
         .await
-        .get(&gateway_id)
-        .context("网关连接不存在或已关闭")?
-        .handle
-        .clone();
+        .context("网关连接不存在或已关闭")?;
     let gateway = SshGatewayHandle { handle };
     anyhow::ensure!(!gateway.is_closed(), "网关连接不存在或已关闭");
     Ok(gateway)
@@ -673,13 +691,7 @@ async fn handshake_inner(
                 .await
                 .map_err(anyhow::Error::from)
         } else if let Some(id) = gateway_id {
-            let handle = SESSIONS
-                .lock()
-                .await
-                .get(&id)
-                .ok_or_else(|| anyhow!("网关连接不存在或已关闭"))?
-                .handle
-                .clone();
+            let handle = session_handle(id).await.context("网关连接不存在或已关闭")?;
             let channel = handle
                 .read()
                 .await
@@ -732,9 +744,11 @@ async fn handshake_inner(
         key_type: key.algorithm().to_string(),
         fingerprint: fingerprint.clone(),
     };
-    PENDING_SESSIONS.lock().await.insert(
-        result.session_id,
-        PendingSession {
+    let id = result.session_id;
+    let pending = CancellationToken::new();
+    SESSIONS.lock().await.insert(
+        id,
+        Connection::Pending(Box::new(PendingSession {
             host,
             port,
             key: key.clone(),
@@ -744,22 +758,18 @@ async fn handshake_inner(
             handle: Arc::new(RwLock::new(handle)),
             gateway_id,
             fingerprint,
-            authenticating: false,
-            cancelled: Arc::new(Notify::new()),
+            authenticate: Some(pending.clone()),
+            lifetime: pending.clone().drop_guard(),
             remote_forwards,
-        },
+        })),
     );
-    let id = result.session_id;
     // 即使 Dart 侧退出确认页面或异常，也不无限保留未认证连接。
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(180)).await;
-        let pending = PENDING_SESSIONS.lock().await.remove(&id);
-        if let Some(pending) = pending {
-            pending.cancelled.notify_one();
-            disconnect_handle(&pending.handle).await;
-            if let Some(gateway_id) = pending.gateway_id {
-                let _ = ssh_disconnect(gateway_id).await;
-            }
+        if tokio::time::timeout(Duration::from_secs(180), pending.cancelled())
+            .await
+            .is_err()
+        {
+            disconnect(id, Some(&pending)).await;
         }
     });
     Ok(result)
@@ -1042,56 +1052,45 @@ async fn authenticate(
         ),
     };
     let (handle, cancelled, matches) = {
-        let mut pending = PENDING_SESSIONS.lock().await;
-        let entry = pending
-            .get_mut(&session_id)
-            .ok_or_else(|| anyhow!("待确认连接不存在或已超时"))?;
-        if entry.authenticating {
-            return Err(anyhow!("连接正在认证中"));
-        }
-        entry.authenticating = true;
+        let mut sessions = SESSIONS.lock().await;
+        let Some(Connection::Pending(entry)) = sessions.get_mut(&session_id) else {
+            anyhow::bail!("待确认连接不存在或已超时");
+        };
         (
             entry.handle.clone(),
-            entry.cancelled.clone(),
+            entry.authenticate.take().context("连接正在认证中")?,
             entry.fingerprint == expected_fingerprint,
         )
     };
-    if !matches {
-        ssh_disconnect(session_id).await?;
-        return Err(anyhow!("主机指纹不匹配，已拒绝认证"));
-    }
-    let auth = {
+    let result = async {
+        anyhow::ensure!(matches, "主机指纹不匹配，已拒绝认证");
         let mut guard = handle.write().await;
-        tokio::select! {
+        let (auth, signer) = tokio::select! {
             biased;
-            _ = cancelled.notified() => None,
-            result = tokio::time::timeout(Duration::from_secs(timeout), authenticate_inner(&mut guard, username.clone(), credentials)) => Some(result),
-        }
-    };
-    let (auth, signer) = match auth {
-        Some(Ok(Ok(auth))) => auth,
-        Some(Ok(Err(error))) => {
+            _ = cancelled.cancelled() => None,
+            result = tokio::time::timeout(Duration::from_secs(timeout), authenticate_inner(&mut guard, username.clone(), credentials)) => result.ok(),
+        }.context("连接已取消、认证出错或超时")??;
+        anyhow::ensure!(auth.success(), rejection);
+        Ok(signer)
+    }.await;
+    let signer = match result {
+        Ok(signer) => signer,
+        Err(error) => {
             ssh_disconnect(session_id).await?;
             return Err(error);
         }
-        _ => {
-            ssh_disconnect(session_id).await?;
-            return Err(anyhow!("连接已取消、认证出错或超时"));
-        }
     };
-    if !auth.success() {
-        ssh_disconnect(session_id).await?;
-        return Err(anyhow!(rejection));
-    }
 
-    // 与断开操作使用相同锁顺序，避免待认证记录移除与就绪记录插入之间的空隙。
-    let mut pending = PENDING_SESSIONS.lock().await;
-    let entry = pending
-        .remove(&session_id)
-        .ok_or_else(|| anyhow!("连接已取消"))?;
-    SESSIONS.lock().await.insert(
+    // 同一临界区内切换状态，已关闭或已超时的握手不能再发布为可用会话。
+    let mut sessions = SESSIONS.lock().await;
+    anyhow::ensure!(!cancelled.is_cancelled(), "连接已取消");
+    let Some(Connection::Pending(entry)) = sessions.remove(&session_id) else {
+        anyhow::bail!("连接已取消");
+    };
+    drop(entry.lifetime);
+    sessions.insert(
         session_id,
-        SessionEntry {
+        Connection::Ready(Box::new(SessionEntry {
             peer: sftp_copy::Peer::new(entry.host, entry.port, username, entry.key, signer),
             copy_links: HashMap::new(),
             unconfirmed_copy_targets: HashSet::new(),
@@ -1104,26 +1103,22 @@ async fn authenticate(
             shell_tx: None,
             shell_task: None,
             pending_terminal_size: None,
-            forwards: None,
-            forwards_starting: false,
+            forwards: Forwards::Idle,
             remote_forwards: entry.remote_forwards,
             sftp_metadata: Arc::default(),
             transfer_sftp_pool: Vec::new(),
             transfer_sftp_reaper: None,
             status_cache: Arc::default(),
             sudo_probe_after: [None; 2],
-        },
+        })),
     );
     Ok(session_id)
 }
 
 pub(super) async fn recorder(id: u32) -> Result<Arc<crate::terminal::recording::Recorder>> {
-    SESSIONS
-        .lock()
+    session_data(id, |s| s.recorder.clone())
         .await
-        .get(&id)
-        .map(|s| s.recorder.clone())
-        .ok_or_else(|| anyhow!("终端已关闭"))
+        .context("终端已关闭")
 }
 
 /// Open a shell whose raw bytes are parsed and retained entirely in Rust.
@@ -1134,14 +1129,15 @@ pub async fn ssh_start_terminal(
     scrollback: u32,
     output: StreamSink<TerminalFrame>,
 ) -> Result<()> {
-    start_shell_output(
+    start_shell_program(
         session_id,
         cols,
         rows,
-        ShellOutput {
-            core: Box::new(TerminalCore::new(cols, rows, scrollback)),
+        Renderer {
+            scrollback,
             emit: Box::new(move |frame| output.add(frame).is_ok()),
         },
+        ShellProgram::Login,
     )
     .await
 }
@@ -1173,9 +1169,7 @@ pub async fn ssh_probe_x11() -> SshX11Status {
 }
 
 pub async fn ssh_stop_x11(session_id: u32) {
-    if let Some(entry) = SESSIONS.lock().await.get(&session_id) {
-        entry.x11.stop();
-    }
+    session_data(session_id, |entry| entry.x11.stop()).await;
 }
 
 /// 打开无 PTY 的保活会话通道以承载后台 X11 转发，并返回远端自动分配的 DISPLAY。
@@ -1185,13 +1179,11 @@ pub(crate) async fn ssh_start_daemon_x11(
     on_status: impl Fn(SshX11Status) + Send + Sync + 'static,
     on_closed: impl FnOnce() + Send + 'static,
 ) -> Result<Option<Option<String>>> {
-    let (handle, x11) = {
-        let sessions = SESSIONS.lock().await;
-        let entry = sessions
-            .get(&session_id)
-            .ok_or_else(|| anyhow!("会话不存在: {session_id}"))?;
+    let (handle, x11) = session_data(session_id, |entry| {
         (entry.handle.clone(), entry.x11.clone())
-    };
+    })
+    .await
+    .with_context(|| format!("会话不存在: {session_id}"))?;
 
     let mut channel = {
         let guard = handle.read().await;
@@ -1264,7 +1256,7 @@ pub(crate) async fn ssh_start_daemon_x11(
     }
 
     let mut sessions = SESSIONS.lock().await;
-    let Some(entry) = sessions.get_mut(&session_id) else {
+    let Some(Connection::Ready(entry)) = sessions.get_mut(&session_id) else {
         drop(sessions);
         drop(x11_lease);
         on_closed();
@@ -1307,8 +1299,8 @@ pub async fn ssh_start_x11_terminal(
         session_id,
         cols,
         rows,
-        ShellOutput {
-            core: Box::new(TerminalCore::new(cols, rows, scrollback)),
+        Renderer {
+            scrollback,
             emit: Box::new(move |frame| {
                 frames
                     .add(SshX11Event {
@@ -1341,8 +1333,8 @@ pub async fn ssh_start_docker_terminal(
         &container_id,
         cols,
         rows,
-        ShellOutput {
-            core: Box::new(TerminalCore::new(cols, rows, scrollback)),
+        Renderer {
+            scrollback,
             emit: Box::new(move |frame| frames.add(frame).is_ok()),
         },
         Arc::new(move |error| {
@@ -1357,7 +1349,7 @@ async fn start_docker_terminal_output(
     container_id: &str,
     cols: u32,
     rows: u32,
-    output: ShellOutput,
+    output: Renderer,
     report_error: Arc<dyn Fn(anyhow::Error) + Send + Sync>,
 ) {
     let errors = report_error.clone();
@@ -1392,15 +1384,6 @@ async fn start_docker_terminal_output(
     }
 }
 
-async fn start_shell_output(
-    session_id: u32,
-    cols: u32,
-    rows: u32,
-    output: ShellOutput,
-) -> Result<()> {
-    start_shell_program(session_id, cols, rows, output, ShellProgram::Login).await
-}
-
 type ShellExitReporter = Box<dyn FnOnce(u32, Vec<u8>) + Send>;
 
 enum ShellProgram {
@@ -1413,20 +1396,19 @@ async fn start_shell_program(
     session_id: u32,
     cols: u32,
     rows: u32,
-    mut output: ShellOutput,
+    renderer: Renderer,
     program: ShellProgram,
 ) -> Result<()> {
-    let (handle, x11, (cols, rows)) = {
-        let sessions = SESSIONS.lock().await;
-        let entry = sessions
-            .get(&session_id)
-            .ok_or_else(|| anyhow!("会话不存在: {session_id}"))?;
+    let mut output = Box::new(TerminalCore::new(cols, rows, renderer.scrollback));
+    let (handle, x11, (cols, rows)) = session_data(session_id, |entry| {
         (
             entry.handle.clone(),
             entry.x11.clone(),
             entry.pending_terminal_size.unwrap_or((cols, rows)),
         )
-    };
+    })
+    .await
+    .with_context(|| format!("会话不存在: {session_id}"))?;
 
     let mut channel = {
         let guard = handle.read().await;
@@ -1450,9 +1432,9 @@ async fn start_shell_program(
     let (tx, mut rx) = mpsc::channel::<ShellCmd>(64);
     let acks = Arc::<FrameAcks>::default();
     let mut sessions = SESSIONS.lock().await;
-    let entry = sessions
-        .get_mut(&session_id)
-        .ok_or_else(|| anyhow!("会话不存在: {session_id}"))?;
+    let Some(Connection::Ready(entry)) = sessions.get_mut(&session_id) else {
+        anyhow::bail!("会话不存在: {session_id}");
+    };
     // 布局通知可能早于 PTY 就绪。先补发启动期间的最新尺寸，再发布
     // 命令队列，使后续 resize 不会被旧尺寸覆盖。
     if let Some((c, r)) = entry.pending_terminal_size.take() {
@@ -1465,7 +1447,7 @@ async fn start_shell_program(
     // 不必把 Close 排在可能已经填满的输入队列后面。
     let mut pacer = FramePacer::new(acks.clone());
     let ack_registration = FrameAckRegistration::new(session_id, acks);
-    output.core.recorder = Some(entry.recorder.clone());
+    output.recorder = Some(entry.recorder.clone());
     let (mut channel, writer) = channel.split();
     if let Some(prev) = entry.shell_task.take() {
         prev.abort();
@@ -1498,6 +1480,7 @@ async fn start_shell_program(
             // A full russh receive queue blocks its connection loop, including
             // SSH writes. Keep draining it while Dart applies a frame. The
             // terminal's scrollback bounds the retained output.
+            let sync = output.sync_deadline();
             tokio::select! {
                 msg = channel.wait(), if !channel_closed && pending_packet.is_none() => match msg {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
@@ -1531,14 +1514,10 @@ async fn start_shell_program(
                     if batch_end == data.len() { pending_packet = None; }
                     if !replies.is_empty() { outbound.push_back(ShellCmd::Data(replies)); }
                 }
-                _ = tokio::time::sleep(output.sync_remaining().unwrap_or(Duration::ZERO)), if output.synchronizing() => {
+                _ = pacer.due(sync), if sync.is_some() || output.pending() => {
                     let replies = output.expire_sync();
                     if !channel_closed && !replies.is_empty() { outbound.push_back(ShellCmd::Data(replies)); }
-                }
-                _ = pacer.due(), if output.pending() && !output.synchronizing() => {
-                    let replies = output.expire_sync();
-                    if !channel_closed && !replies.is_empty() { outbound.push_back(ShellCmd::Data(replies)); }
-                    if !output.flush(&mut pacer) { break; }
+                    if sync.is_none() && !pacer.flush(&mut output, &renderer.emit) { break; }
                 },
                 result = async { writing.as_mut().unwrap().await }, if !channel_closed && writing.is_some() => {
                     writing = None;
@@ -1584,18 +1563,16 @@ pub async fn ssh_write(session_id: u32, data: Vec<u8>) -> Result<()> {
 
 /// 通知远端终端尺寸变化；shell 尚未就绪时保留最新尺寸，启动后补发。
 pub async fn ssh_resize(session_id: u32, cols: u32, rows: u32) -> Result<()> {
-    let tx = {
-        let mut sessions = SESSIONS.lock().await;
-        let entry = sessions
-            .get_mut(&session_id)
-            .ok_or_else(|| anyhow!("会话不存在: {session_id}"))?;
-        match entry.shell_tx.clone() {
-            Some(tx) => tx,
-            None => {
-                entry.pending_terminal_size = Some((cols, rows));
-                return Ok(());
-            }
+    let Some(tx) = session_data(session_id, |entry| {
+        if entry.shell_tx.is_none() {
+            entry.pending_terminal_size = Some((cols, rows));
         }
+        entry.shell_tx.clone()
+    })
+    .await
+    .with_context(|| format!("会话不存在: {session_id}"))?
+    else {
+        return Ok(());
     };
     tx.send(ShellCmd::Resize(cols, rows))
         .await
@@ -1610,58 +1587,56 @@ pub fn ssh_terminal_ack(session_id: u32, frame_id: u32) {
     }
 }
 
+// Serialize planning, collection and merging per session, including the
+// storage-version check used by incremental samples.
+async fn with_status_output<T>(
+    session_id: u32,
+    merge: impl FnOnce(&mut StatusSampleCache, String, (bool, bool)) -> Result<T>,
+) -> Result<T> {
+    let cache = session_data(session_id, |entry| entry.status_cache.clone())
+        .await
+        .with_context(|| format!("会话不存在: {session_id}"))?;
+    let mut cache = cache.lock().await;
+    let plan = cache.plan(tokio::time::Instant::now());
+    let command = status_sample_command(plan);
+    let (output, code) = read_only_exec(session_id, command, &STATUS_POLICY, STATUS_LIMIT).await?;
+    anyhow::ensure!(code == 0, STATUS_POLICY.connection);
+    let output = String::from_utf8(output).map_err(|_| anyhow!(STATUS_POLICY.incomplete))?;
+    merge(&mut cache, output, plan)
+}
+
 /// Resolve counters and device topology off the UI isolate. A prior sample
 /// from a different SSH connection is discarded even if the host is the same.
 pub async fn ssh_read_status_sample(
     session_id: u32,
     previous: Option<RustOpaque<StatusBaseline>>,
 ) -> Result<StatusSample> {
-    let cache = SESSIONS
-        .lock()
-        .await
-        .get(&session_id)
-        .ok_or_else(|| anyhow!("会话不存在: {session_id}"))?
-        .status_cache
-        .clone();
-    let mut cache = cache.lock().await;
-    let plan = cache.plan(tokio::time::Instant::now());
-    let command = status_sample_command(plan);
-    let (output, code) = read_only_exec(session_id, command, &STATUS_POLICY, STATUS_LIMIT).await?;
-    anyhow::ensure!(code == 0, "无法获取服务状态，请检查远端系统及读取权限");
-    let output = String::from_utf8(output).map_err(|_| anyhow!("服务状态输出格式无效"))?;
-    let skip_storage = !plan.1
-        && cache.storage.is_some()
-        && previous
-            .as_deref()
-            .is_some_and(|p| p.matches_storage_version(session_id, cache.storage_version));
-    let (merged, version) =
-        cache.merge_for_sample(output, plan, tokio::time::Instant::now(), skip_storage)?;
-    parse_status_with_storage_hint(
-        &merged,
-        Some(session_id),
-        previous.as_deref(),
-        version,
-        skip_storage,
-    )
+    with_status_output(session_id, |cache, output, plan| {
+        let skip_storage = !plan.1
+            && cache.storage.is_some()
+            && previous
+                .as_deref()
+                .is_some_and(|p| p.matches_storage_version(session_id, cache.storage_version));
+        let (merged, version) =
+            cache.merge_for_sample(output, plan, tokio::time::Instant::now(), skip_storage)?;
+        parse_status_with_storage_hint(
+            &merged,
+            Some(session_id),
+            previous.as_deref(),
+            version,
+            skip_storage,
+        )
+    })
+    .await
 }
 
 /// 用独立、无 PTY 的 exec 通道执行固定只读采集脚本，不影响交互终端。
 #[flutter_rust_bridge::frb(ignore)]
 pub(crate) async fn ssh_read_server_status(session_id: u32) -> Result<String> {
-    let cache = SESSIONS
-        .lock()
-        .await
-        .get(&session_id)
-        .ok_or_else(|| anyhow!("会话不存在: {session_id}"))?
-        .status_cache
-        .clone();
-    let mut cache = cache.lock().await;
-    let plan = cache.plan(tokio::time::Instant::now());
-    let command = status_sample_command(plan);
-    let (output, code) = read_only_exec(session_id, command, &STATUS_POLICY, STATUS_LIMIT).await?;
-    anyhow::ensure!(code == 0, "无法获取服务状态，请检查远端系统及读取权限");
-    let output = String::from_utf8(output).map_err(|_| anyhow!("服务状态输出格式无效"))?;
-    cache.merge(output, plan, tokio::time::Instant::now())
+    with_status_output(session_id, |cache, output, plan| {
+        cache.merge(output, plan, tokio::time::Instant::now())
+    })
+    .await
 }
 
 const STATUS_LIMIT: usize = 512 * 1024;
@@ -1796,17 +1771,18 @@ pub(super) enum SudoProbe {
 
 pub(super) fn should_probe_sudo(session_id: u32, probe: SudoProbe) -> bool {
     // The cache is advisory. Do not wait for the registry outside the exec deadline.
-    SESSIONS.try_lock().map_or(true, |entries| {
-        entries
-            .get(&session_id)
-            .and_then(|entry| entry.sudo_probe_after[probe as usize])
-            .is_none_or(|after| tokio::time::Instant::now() >= after)
-    })
+    SESSIONS
+        .try_lock()
+        .map_or(true, |entries| match entries.get(&session_id) {
+            Some(Connection::Ready(entry)) => entry.sudo_probe_after[probe as usize]
+                .is_none_or(|after| tokio::time::Instant::now() >= after),
+            _ => true,
+        })
 }
 
 pub(super) fn defer_sudo_probe(session_id: u32, probe: SudoProbe) {
     if let Ok(mut entries) = SESSIONS.try_lock() {
-        if let Some(entry) = entries.get_mut(&session_id) {
+        if let Some(Connection::Ready(entry)) = entries.get_mut(&session_id) {
             entry.sudo_probe_after[probe as usize] =
                 Some(tokio::time::Instant::now() + Duration::from_secs(60));
         }
@@ -1951,23 +1927,15 @@ pub(super) async fn bounded_exec(
     let deadline = policy
         .overall_timeout
         .map(|limit| tokio::time::Instant::now() + limit);
-    let get_handle = async {
-        let sessions = SESSIONS.lock().await;
-        Ok::<_, anyhow::Error>(
-            sessions
-                .get(&session_id)
-                .ok_or_else(|| anyhow!(policy.closed))?
-                .handle
-                .clone(),
-        )
-    };
+    let get_handle = session_handle(session_id);
     let handle = if let Some(deadline) = deadline {
         tokio::time::timeout_at(deadline, get_handle)
             .await
-            .map_err(|_| anyhow!(policy.timeout))??
+            .map_err(|_| anyhow!(policy.timeout))?
     } else {
-        get_handle.await?
-    };
+        get_handle.await
+    }
+    .context(policy.closed)?;
     let step_deadline =
         || deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(8));
     let mut channel = tokio::time::timeout_at(step_deadline(), async {
@@ -2076,13 +2044,9 @@ pub(crate) async fn docker_api_channel(
     session_id: u32,
     command: String,
 ) -> Result<russh::Channel<russh::client::Msg>> {
-    let handle = SESSIONS
-        .lock()
+    let handle = session_handle(session_id)
         .await
-        .get(&session_id)
-        .ok_or_else(|| anyhow!("Docker 操作连接已关闭"))?
-        .handle
-        .clone();
+        .context("Docker 操作连接已关闭")?;
     let channel = handle
         .read()
         .await
@@ -2099,13 +2063,7 @@ pub(crate) async fn docker_api_channel(
 pub(super) async fn open_agent_channel(
     session_id: u32,
 ) -> Result<russh::Channel<russh::client::Msg>> {
-    let handle = SESSIONS
-        .lock()
-        .await
-        .get(&session_id)
-        .ok_or_else(|| anyhow!("SSH 会话已关闭"))?
-        .handle
-        .clone();
+    let handle = session_handle(session_id).await.context("SSH 会话已关闭")?;
     let channel = handle.read().await.channel_open_session().await;
     channel.map_err(|_| anyhow!("无法打开 SSH 后台通道"))
 }
@@ -2123,74 +2081,83 @@ async fn disconnect_handle(handle: &RwLock<Handle<PinningHandler>>) {
 
 /// 关闭会话：结束 shell 通道并断开连接。
 pub async fn ssh_disconnect(session_id: u32) -> Result<()> {
-    let pending = PENDING_SESSIONS.lock().await.remove(&session_id);
-    if let Some(pending) = pending {
-        pending.cancelled.notify_one();
-        disconnect_handle(&pending.handle).await;
-        if let Some(id) = pending.gateway_id {
-            Box::pin(ssh_disconnect(id)).await?;
-        }
-    }
-    let entry = {
-        let mut sessions = SESSIONS.lock().await;
-        let entry = sessions.remove(&session_id);
-        if let Some(session) = &entry {
-            for (id, link) in &session.copy_links {
-                link.retire();
-                if let Some(other) = sessions.get_mut(id) {
-                    other.copy_links.remove(&session_id);
+    disconnect(session_id, None).await;
+    Ok(())
+}
+
+// 先从注册表移交所有权，再释放资源。逐级关闭专用跳板，避免递归异步调用。
+async fn disconnect(mut session_id: u32, mut expired: Option<&CancellationToken>) {
+    loop {
+        let connection = {
+            let mut sessions = SESSIONS.lock().await;
+            // 定时器可能在等待锁时遇到认证完成，不能误删刚就绪的连接。
+            if expired.take().is_some_and(CancellationToken::is_cancelled) {
+                return;
+            }
+            let Some(connection) = sessions.remove(&session_id) else {
+                return;
+            };
+            if let Connection::Ready(session) = &connection {
+                for (id, link) in &session.copy_links {
+                    link.retire();
+                    if let Some(Connection::Ready(other)) = sessions.get_mut(id) {
+                        other.copy_links.remove(&session_id);
+                    }
                 }
             }
-        }
-        entry
-    };
-    if let Some(entry) = entry {
-        if let Some((_, cancel)) = entry.mosh {
-            cancel.cancel();
-        }
-        entry.x11.stop();
-        super::agent_ops::close_session(session_id);
-        super::paga_code::close_session(session_id);
-        super::docker::close_logs_for_session(session_id).await;
-        *entry.remote_forwards.write().unwrap() = None;
-        if let Some((cancel, mut task)) = entry.forwards {
-            let _ = cancel.send(true);
-            if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                let _ = task.await;
+            connection
+        };
+        let (handle, gateway) = match connection {
+            Connection::Pending(entry) => {
+                drop(entry.lifetime);
+                (entry.handle, entry.gateway_id)
             }
-        }
-        if let Some(task) = entry.shell_task {
-            task.abort();
-            let _ = task.await;
-        }
-        if let Some(reaper) = entry.transfer_sftp_reaper {
-            reaper.abort();
-        }
-        for pooled in entry.transfer_sftp_pool {
-            let _ = pooled.transport.session.close_session();
-        }
-        let _ = entry.recorder.stop().await;
-        futures_util::future::join_all(entry.copy_links.values().map(|link| link.wait_closed()))
-            .await;
-        disconnect_handle(&entry.handle).await;
-        if let Some(id) = entry.gateway_id {
-            Box::pin(ssh_disconnect(id)).await?;
-        }
+            Connection::Ready(entry) => {
+                if let Some((_, cancel)) = entry.mosh {
+                    cancel.cancel();
+                }
+                entry.x11.stop();
+                super::agent_ops::close_session(session_id);
+                super::paga_code::close_session(session_id);
+                super::docker::close_logs_for_session(session_id).await;
+                *entry.remote_forwards.write().unwrap() = None;
+                if let Forwards::Running(cancel, mut task) = entry.forwards {
+                    cancel.cancel();
+                    if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                        .await
+                        .is_err()
+                    {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                }
+                if let Some(task) = entry.shell_task {
+                    task.abort();
+                    let _ = task.await;
+                }
+                if let Some(reaper) = entry.transfer_sftp_reaper {
+                    reaper.abort();
+                }
+                for pooled in entry.transfer_sftp_pool {
+                    let _ = pooled.transport.session.close_session();
+                }
+                let _ = entry.recorder.stop().await;
+                futures_util::future::join_all(
+                    entry.copy_links.values().map(|link| link.wait_closed()),
+                )
+                .await;
+                (entry.handle, entry.gateway_id)
+            }
+        };
+        disconnect_handle(&handle).await;
+        let Some(id) = gateway else { return };
+        session_id = id;
     }
-    Ok(())
 }
 
 #[flutter_rust_bridge::frb(ignore)]
 pub(crate) async fn ssh_session_is_alive(session_id: u32) -> bool {
-    let handle = {
-        let guard = SESSIONS.lock().await;
-        guard.get(&session_id).map(|entry| entry.handle.clone())
-    };
-    let Some(handle) = handle else {
+    let Some(handle) = session_handle(session_id).await else {
         return false;
     };
     let guard = handle.read().await;
@@ -2251,68 +2218,52 @@ pub(crate) async fn start_port_forwards(
 ) -> Result<()> {
     let (local_specs, remote_specs) = validate_forward_specs(ports)?;
 
-    let (handle, remote_forwards_sink) = {
-        let mut sessions = SESSIONS.lock().await;
-        let entry = sessions
-            .get_mut(&session_id)
-            .ok_or_else(|| anyhow!("会话已关闭"))?;
-        if entry.forwards.is_some() || entry.forwards_starting {
-            return Err(anyhow!("端口转发已启动"));
-        }
-        entry.forwards_starting = true;
-        (entry.handle.clone(), entry.remote_forwards.clone())
-    };
+    let (handle, remote_forwards_sink) = session_data(session_id, |entry| {
+        anyhow::ensure!(matches!(entry.forwards, Forwards::Idle), "端口转发已启动");
+        entry.forwards = Forwards::Starting;
+        Ok((entry.handle.clone(), entry.remote_forwards.clone()))
+    })
+    .await
+    .context("会话已关闭")??;
 
-    let bound_local = match bind_local_forward_ports(local_specs).await {
-        Ok(bound) => bound,
+    let setup = async {
+        let bound = bind_local_forward_ports(local_specs).await?;
+        let incoming = (!remote_specs.is_empty()).then(|| {
+            let (tx, rx) = mpsc::channel(MAX_FORWARD_CONNECTIONS);
+            *remote_forwards_sink.write().unwrap() = Some(tx);
+            rx
+        });
+        register_remote_forwards(&handle, &remote_specs).await?;
+        Ok((bound, incoming))
+    }
+    .await;
+    let (bound_local, remote_rx) = match setup {
+        Ok(ports) => ports,
         Err(error) => {
-            clear_forwards_starting(session_id).await;
+            *remote_forwards_sink.write().unwrap() = None;
+            session_data(session_id, |entry| entry.forwards = Forwards::Idle).await;
             return Err(error);
         }
     };
 
-    let (remote_rx, registered_remote) = if remote_specs.is_empty() {
-        (None, Vec::new())
-    } else {
-        let (tx, rx) = mpsc::channel(MAX_FORWARD_CONNECTIONS);
-        *remote_forwards_sink.write().unwrap() = Some(tx);
-        match register_remote_forwards(&handle, remote_specs).await {
-            Ok(registered) => (Some(rx), registered),
-            Err(error) => {
-                *remote_forwards_sink.write().unwrap() = None;
-                drop(rx);
-                drop(bound_local);
-                clear_forwards_starting(session_id).await;
-                return Err(error);
-            }
-        }
-    };
-
     let mut sessions = SESSIONS.lock().await;
-    let Some(entry) = sessions.get_mut(&session_id) else {
+    let Some(Connection::Ready(entry)) = sessions.get_mut(&session_id) else {
         drop(sessions);
         *remote_forwards_sink.write().unwrap() = None;
         drop(remote_rx);
-        cancel_remote_forwards(&handle, &registered_remote).await;
+        cancel_remote_forwards(&handle, &remote_specs).await;
         drop(bound_local);
         return Err(anyhow!("会话已关闭"));
     };
-    entry.forwards_starting = false;
-    entry.forwards = Some(spawn_port_forwards(
+    entry.forwards = spawn_port_forwards(
         bound_local,
-        registered_remote,
+        remote_specs,
         remote_rx,
         remote_forwards_sink,
         handle,
         emit,
-    ));
+    );
     Ok(())
-}
-
-async fn clear_forwards_starting(session_id: u32) {
-    if let Some(entry) = SESSIONS.lock().await.get_mut(&session_id) {
-        entry.forwards_starting = false;
-    }
 }
 
 fn validate_forward_specs(
@@ -2388,10 +2339,9 @@ fn remote_bind_error(port: u16, error: russh::Error) -> anyhow::Error {
 
 async fn register_remote_forwards(
     handle: &Arc<RwLock<Handle<PinningHandler>>>,
-    remote_specs: Vec<ForwardPortSpec>,
-) -> Result<Vec<ForwardPortSpec>> {
-    let mut registered = Vec::with_capacity(remote_specs.len());
-    for spec in remote_specs {
+    remote_specs: &[ForwardPortSpec],
+) -> Result<()> {
+    for (index, spec) in remote_specs.iter().enumerate() {
         let result = tokio::time::timeout(FORWARD_OPEN_TIMEOUT, async {
             let guard = handle.read().await;
             if guard.is_closed() {
@@ -2403,20 +2353,14 @@ async fn register_remote_forwards(
                 .map_err(|err| remote_bind_error(spec.listen_port, err))?;
             Ok::<_, anyhow::Error>(())
         })
-        .await;
-        match result {
-            Ok(Ok(())) => registered.push(spec),
-            Ok(Err(error)) => {
-                cancel_remote_forwards(handle, &registered).await;
-                return Err(error);
-            }
-            Err(_) => {
-                cancel_remote_forwards(handle, &registered).await;
-                return Err(anyhow!("请求远端监听端口 {} 超时", spec.listen_port));
-            }
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("请求远端监听端口 {} 超时", spec.listen_port)));
+        if let Err(error) = result {
+            cancel_remote_forwards(handle, &remote_specs[..index]).await;
+            return Err(error);
         }
     }
-    Ok(registered)
+    Ok(())
 }
 
 async fn cancel_remote_forwards(
@@ -2447,30 +2391,31 @@ fn spawn_port_forwards(
     remote_forwards_sink: RemoteForwardSink,
     handle: Arc<RwLock<Handle<PinningHandler>>>,
     emit: impl Fn(PortForwardEvent) -> bool + Send + Sync + 'static,
-) -> (watch::Sender<bool>, JoinHandle<()>) {
-    let (cancel, mut cancelled) = watch::channel(false);
+) -> Forwards {
+    let cancel = CancellationToken::new();
     let stop = cancel.clone();
-    let emit = Arc::new(emit);
-    let slots = Arc::new(Semaphore::new(MAX_FORWARD_CONNECTIONS));
     let task = tokio::spawn(async move {
         let mut listeners = JoinSet::new();
+        let emit = Arc::new(emit);
+        let slots = Arc::new(Semaphore::new(MAX_FORWARD_CONNECTIONS));
+        let route = |spec| {
+            Arc::new(ForwardRoute {
+                spec,
+                has_error: AtomicBool::new(false),
+                emit: emit.clone(),
+                slots: slots.clone(),
+                stop: stop.clone(),
+            })
+        };
         for (listener, port) in bound_local {
-            let handle = handle.clone();
-            let emit = emit.clone();
-            let cancelled = cancelled.clone();
-            let slots = slots.clone();
-            listeners.spawn(forward_listener(
-                listener, port, handle, cancelled, slots, emit,
-            ));
+            listeners.spawn(forward_listener(listener, route(port), handle.clone()));
         }
         if let Some(incoming) = remote_rx {
-            listeners.spawn(remote_forward_dispatcher(
-                incoming,
-                registered_remote.clone(),
-                cancelled.clone(),
-                slots.clone(),
-                emit.clone(),
-            ));
+            let routes = registered_remote
+                .iter()
+                .map(|spec| (spec.listen_port, route(spec.clone())))
+                .collect();
+            listeners.spawn(remote_forward_dispatcher(incoming, routes, stop.clone()));
         }
         if emit(PortForwardEvent {
             kind: "ready".into(),
@@ -2491,13 +2436,13 @@ fn spawn_port_forwards(
                 }
             };
             tokio::select! {
-                _ = cancelled.changed() => {},
+                _ = stop.cancelled() => {},
                 _ = listeners.join_next() => {},
                 _ = monitor => {},
             }
         }
         *remote_forwards_sink.write().unwrap() = None;
-        let _ = stop.send(true);
+        stop.cancel();
         while listeners.join_next().await.is_some() {}
         cancel_remote_forwards(&handle, &registered_remote).await;
         emit(PortForwardEvent {
@@ -2507,154 +2452,135 @@ fn spawn_port_forwards(
             message: None,
         });
     });
-    (cancel, task)
+    Forwards::Running(cancel, task)
+}
+
+// 每条端口规则独立记录故障。两个方向共享整个会话的并发额度和关闭信号。
+struct ForwardRoute {
+    spec: ForwardPortSpec,
+    has_error: AtomicBool,
+    emit: Arc<dyn Fn(PortForwardEvent) -> bool + Send + Sync>,
+    slots: Arc<Semaphore>,
+    stop: CancellationToken,
+}
+
+impl ForwardRoute {
+    fn report(&self, error: Option<String>) {
+        let failed = error.is_some();
+        let was_failed = self.has_error.swap(failed, Ordering::AcqRel);
+        if !failed && !was_failed {
+            return;
+        }
+        (self.emit)(PortForwardEvent {
+            kind: if failed {
+                "connectionError"
+            } else {
+                "connectionRecovered"
+            }
+            .into(),
+            direction: Some(self.spec.direction),
+            listen_port: Some(self.spec.listen_port),
+            message: error,
+        });
+    }
+
+    fn permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.slots
+            .clone()
+            .try_acquire_owned()
+            .inspect_err(|_| {
+                self.report(Some("端口转发并发连接数已达上限".into()));
+            })
+            .ok()
+    }
+
+    async fn relay(
+        &self,
+        mut socket: tokio::net::TcpStream,
+        mut stream: russh::ChannelStream<client::Msg>,
+    ) {
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => {},
+            _ = tokio::io::copy_bidirectional_with_sizes(
+                &mut socket, &mut stream, FORWARD_BUFFER, FORWARD_BUFFER,
+            ) => {},
+        }
+    }
 }
 
 async fn forward_listener(
     listener: TcpListener,
-    port: ForwardPortSpec,
+    route: Arc<ForwardRoute>,
     handle: Arc<RwLock<Handle<PinningHandler>>>,
-    mut cancelled: watch::Receiver<bool>,
-    slots: Arc<Semaphore>,
-    emit: Arc<impl Fn(PortForwardEvent) -> bool + Send + Sync + 'static>,
 ) {
     let mut connections = JoinSet::new();
-    let has_error = Arc::new(AtomicBool::new(false));
-    while !*cancelled.borrow() {
+    while !route.stop.is_cancelled() {
         tokio::select! {
-            _ = cancelled.changed() => break,
+            _ = route.stop.cancelled() => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
             accepted = listener.accept() => {
-                let (mut socket, peer) = match accepted {
+                let (socket, peer) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) if crate::proxy::is_transient_accept_error(&error) => {
                         tokio::select! {
                             biased;
-                            _ = cancelled.changed() => break,
+                            _ = route.stop.cancelled() => break,
                             _ = tokio::time::sleep(crate::proxy::ACCEPT_RETRY_DELAY) => continue,
                         }
                     }
                     Err(_) => break,
                 };
-                let Ok(permit) = slots.clone().try_acquire_owned() else {
-                    has_error.store(true, Ordering::Release);
-                    emit(PortForwardEvent {
-                        kind: "connectionError".into(),
-                        direction: Some(ForwardPortDirection::Local),
-                        listen_port: Some(port.listen_port),
-                        message: Some("端口转发并发连接数已达上限".into()),
-                    });
-                    continue;
-                };
+                let Some(permit) = route.permit() else { continue };
                 let _ = socket.set_nodelay(true);
                 let handle = handle.clone();
-                let port = port.clone();
-                let emit = emit.clone();
-                let mut cancelled = cancelled.clone();
-                let has_error = has_error.clone();
+                let route = route.clone();
                 connections.spawn(async move {
                     let _permit = permit;
-                    let connect = async {
-                        let channel = tokio::time::timeout(FORWARD_OPEN_TIMEOUT, async {
-                            let guard = handle.read().await;
-                            if guard.is_closed() {
-                                return Err(anyhow!("网关连接不存在或已关闭"));
-                            }
-                            guard
-                                .channel_open_direct_tcpip(
-                                    port.target_host,
-                                    u32::from(port.target_port),
-                                    peer.ip().to_string(),
-                                    u32::from(peer.port()),
-                                )
-                                .await
-                                .map_err(|_| anyhow!("无法通过网关建立隧道，请检查网关转发权限和目标地址"))
-                        })
-                        .await
-                        .map_err(|_| anyhow!("目标端口连接超时"))??;
-                        Ok::<_, anyhow::Error>(channel.into_stream())
-                    };
-                    let mut remote = tokio::select! {
-                        biased;
-                        _ = cancelled.changed() => return,
-                        result = connect => match result {
-                            Ok(stream) => {
-                                if has_error.swap(false, Ordering::AcqRel) {
-                                    emit(PortForwardEvent {
-                                        kind: "connectionRecovered".into(),
-                                        direction: Some(ForwardPortDirection::Local),
-                                        listen_port: Some(port.listen_port),
-                                        message: None,
-                                    });
-                                }
-                                stream
-                            }
-                            Err(error) => {
-                                if !*cancelled.borrow() {
-                                    has_error.store(true, Ordering::Release);
-                                    let detail = error.to_string();
-                                    let first_line = detail.lines().next().unwrap_or(&detail).to_owned();
-                                    emit(PortForwardEvent {
-                                        kind: "connectionError".into(),
-                                        direction: Some(ForwardPortDirection::Local),
-                                        listen_port: Some(port.listen_port),
-                                        message: Some(first_line),
-                                    });
-                                }
-                                return;
-                            }
-                        },
-                    };
-                    let relay = async {
-                        let _ = tokio::io::copy_bidirectional_with_sizes(
-                            &mut socket,
-                            &mut remote,
-                            FORWARD_BUFFER,
-                            FORWARD_BUFFER,
-                        )
-                        .await;
-                    };
+                    let port = &route.spec;
+                    let connect = tokio::time::timeout(FORWARD_OPEN_TIMEOUT, async {
+                        let guard = handle.read().await;
+                        if guard.is_closed() {
+                            return Err("网关连接不存在或已关闭");
+                        }
+                        guard
+                            .channel_open_direct_tcpip(
+                                port.target_host.clone(),
+                                u32::from(port.target_port),
+                                peer.ip().to_string(),
+                                u32::from(peer.port()),
+                            )
+                            .await
+                            .map_err(|_| "无法通过网关建立隧道，请检查网关转发权限和目标地址")
+                    });
                     tokio::select! {
                         biased;
-                        _ = cancelled.changed() => {},
-                        _ = relay => {},
+                        _ = route.stop.cancelled() => {},
+                        result = connect => match result.unwrap_or(Err("目标端口连接超时")) {
+                            Ok(channel) => {
+                                route.report(None);
+                                route.relay(socket, channel.into_stream()).await;
+                            }
+                            Err(message) if !route.stop.is_cancelled() => route.report(Some(message.into())),
+                            Err(_) => {}
+                        },
                     }
                 });
             }
         }
     }
-    connections.abort_all();
-    while connections.join_next().await.is_some() {}
-}
-
-struct RemoteForwardRoute {
-    spec: ForwardPortSpec,
-    has_error: Arc<AtomicBool>,
+    connections.shutdown().await;
 }
 
 async fn remote_forward_dispatcher(
     mut incoming: mpsc::Receiver<IncomingRemoteForward>,
-    registered_remote: Vec<ForwardPortSpec>,
-    mut cancelled: watch::Receiver<bool>,
-    slots: Arc<Semaphore>,
-    emit: Arc<impl Fn(PortForwardEvent) -> bool + Send + Sync + 'static>,
+    routes: HashMap<u16, Arc<ForwardRoute>>,
+    stop: CancellationToken,
 ) {
-    let routes: HashMap<u16, RemoteForwardRoute> = registered_remote
-        .into_iter()
-        .map(|spec| {
-            (
-                spec.listen_port,
-                RemoteForwardRoute {
-                    spec,
-                    has_error: Arc::new(AtomicBool::new(false)),
-                },
-            )
-        })
-        .collect();
     let mut connections = JoinSet::new();
-    while !*cancelled.borrow() {
+    while !stop.is_cancelled() {
         tokio::select! {
-            _ = cancelled.changed() => break,
+            _ = stop.cancelled() => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
             maybe_req = incoming.recv() => {
                 let Some(req) = maybe_req else {
@@ -2672,105 +2598,50 @@ async fn remote_forward_dispatcher(
                         .await;
                     continue;
                 };
-                let spec = route.spec.clone();
-                let has_error = route.has_error.clone();
-                let Ok(permit) = slots.clone().try_acquire_owned() else {
-                    has_error.store(true, Ordering::Release);
-                    emit(PortForwardEvent {
-                        kind: "connectionError".into(),
-                        direction: Some(ForwardPortDirection::Remote),
-                        listen_port: Some(spec.listen_port),
-                        message: Some("端口转发并发连接数已达上限".into()),
-                    });
+                let Some(permit) = route.permit() else {
                     req.reply
                         .reject(russh::ChannelOpenFailure::ResourceShortage)
                         .await;
                     continue;
                 };
-                let emit = emit.clone();
-                let mut cancelled = cancelled.clone();
+                let route = route.clone();
                 connections.spawn(async move {
                     let _permit = permit;
+                    let spec = &route.spec;
                     let connect = tokio::time::timeout(
                         FORWARD_OPEN_TIMEOUT,
                         tokio::net::TcpStream::connect((spec.target_host.as_str(), spec.target_port)),
                     );
-                    let mut local_socket = tokio::select! {
+                    let result = tokio::select! {
                         biased;
-                        _ = cancelled.changed() => {
-                            req.reply
-                                .reject(russh::ChannelOpenFailure::ConnectFailed)
-                                .await;
-                            return;
-                        }
+                        _ = route.stop.cancelled() => Err(None),
                         result = connect => match result {
-                            Ok(Ok(socket)) => socket,
-                            Ok(Err(err)) => {
-                                req.reply
-                                    .reject(russh::ChannelOpenFailure::ConnectFailed)
-                                    .await;
-                                if !*cancelled.borrow() {
-                                    has_error.store(true, Ordering::Release);
-                                    emit(PortForwardEvent {
-                                        kind: "connectionError".into(),
-                                        direction: Some(ForwardPortDirection::Remote),
-                                        listen_port: Some(spec.listen_port),
-                                        message: Some(format!(
-                                            "无法连接本地目标 {}:{} ({err})",
-                                            spec.target_host, spec.target_port
-                                        )),
-                                    });
-                                }
-                                return;
-                            }
-                            Err(_) => {
-                                req.reply
-                                    .reject(russh::ChannelOpenFailure::ConnectFailed)
-                                    .await;
-                                if !*cancelled.borrow() {
-                                    has_error.store(true, Ordering::Release);
-                                    emit(PortForwardEvent {
-                                        kind: "connectionError".into(),
-                                        direction: Some(ForwardPortDirection::Remote),
-                                        listen_port: Some(spec.listen_port),
-                                        message: Some("本地目标端口连接超时".into()),
-                                    });
-                                }
-                                return;
-                            }
+                            Ok(Ok(socket)) => Ok(socket),
+                            Ok(Err(err)) => Err(Some(format!(
+                                "无法连接本地目标 {}:{} ({err})", spec.target_host, spec.target_port
+                            ))),
+                            Err(_) => Err(Some("本地目标端口连接超时".into())),
                         },
                     };
-                    let _ = local_socket.set_nodelay(true);
-                    if has_error.swap(false, Ordering::AcqRel) {
-                        emit(PortForwardEvent {
-                            kind: "connectionRecovered".into(),
-                            direction: Some(ForwardPortDirection::Remote),
-                            listen_port: Some(spec.listen_port),
-                            message: None,
-                        });
-                    }
-                    req.reply.accept().await;
-                    let mut remote_stream = req.channel.into_stream();
-                    let relay = async {
-                        let _ = tokio::io::copy_bidirectional_with_sizes(
-                            &mut local_socket,
-                            &mut remote_stream,
-                            FORWARD_BUFFER,
-                            FORWARD_BUFFER,
-                        )
-                        .await;
+                    let socket = match result {
+                        Ok(socket) => socket,
+                        Err(message) => {
+                            req.reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+                            if message.is_some() && !route.stop.is_cancelled() {
+                                route.report(message);
+                            }
+                            return;
+                        }
                     };
-                    tokio::select! {
-                        biased;
-                        _ = cancelled.changed() => {},
-                        _ = relay => {},
-                    }
+                    let _ = socket.set_nodelay(true);
+                    route.report(None);
+                    req.reply.accept().await;
+                    route.relay(socket, req.channel.into_stream()).await;
                 });
             }
         }
     }
-    connections.abort_all();
-    while connections.join_next().await.is_some() {}
+    connections.shutdown().await;
 }
 
 const SSH_CONNECTION_CLOSED: &str = "SSH连接已断开，请刷新重新连接";
@@ -2779,14 +2650,9 @@ async fn new_sftp_session<T, F: Future<Output = Result<T>>>(
     session_id: u32,
     initialize: impl FnOnce(russh::ChannelStream<client::Msg>) -> F,
 ) -> Result<T> {
-    let handle = {
-        let sessions = SESSIONS.lock().await;
-        sessions
-            .get(&session_id)
-            .ok_or_else(|| anyhow!(SSH_CONNECTION_CLOSED))?
-            .handle
-            .clone()
-    };
+    let handle = session_handle(session_id)
+        .await
+        .context(SSH_CONNECTION_CLOSED)?;
 
     let result = async {
         let guard = handle.read().await;
@@ -2820,13 +2686,9 @@ async fn with_metadata_sftp<T, F: Future<Output = Result<T>>>(
     opens_handle: bool,
     operation: impl FnOnce(Arc<SftpSession>) -> F,
 ) -> Result<T> {
-    let (handle, cache) = {
-        let sessions = SESSIONS.lock().await;
-        let session = sessions
-            .get(&session_id)
-            .ok_or_else(|| anyhow!(SSH_CONNECTION_CLOSED))?;
-        (session.handle.clone(), session.sftp_metadata.clone())
-    };
+    let (handle, cache) = session_data(session_id, |s| (s.handle.clone(), s.sftp_metadata.clone()))
+        .await
+        .context(SSH_CONNECTION_CLOSED)?;
     anyhow::ensure!(!handle.read().await.is_closed(), SSH_CONNECTION_CLOSED);
     let sftp = {
         let mut slot = cache.lock().await;
@@ -3085,20 +2947,64 @@ pub async fn sftp_download(
     resume: bool,
     progress: StreamSink<TransferProgress>,
 ) {
+    transfer_single(
+        session_id,
+        transfer_id,
+        &local_path,
+        &remote_path,
+        TransferMode {
+            upload: false,
+            resume,
+        },
+        progress,
+    )
+    .await;
+}
+
+struct TransferMode {
+    upload: bool,
+    resume: bool,
+}
+
+impl TransferMode {
+    async fn run(
+        &self,
+        sftp: &mut TransferSftp,
+        cancel: &CancellationToken,
+        local_path: &str,
+        remote_path: &str,
+        progress: &(impl Fn(TransferProgress) + Sync),
+    ) -> Result<()> {
+        sftp.session.set_timeout(sftp_copy::relay::QUEUE_DEADLINE);
+        if self.upload {
+            upload_inner(sftp, cancel, local_path, remote_path, self.resume, progress).await
+        } else {
+            download_inner(sftp, cancel, remote_path, local_path, self.resume, progress).await
+        }
+    }
+}
+
+async fn transfer_single(
+    session_id: u32,
+    transfer_id: u32,
+    local_path: &str,
+    remote_path: &str,
+    mode: TransferMode,
+    progress: StreamSink<TransferProgress>,
+) {
     let cancel = register_transfer(transfer_id).await;
     let result = async {
+        if mode.upload {
+            session_data(session_id, |entry| entry.check_write_target(remote_path))
+                .await
+                .context(SSH_CONNECTION_CLOSED)??;
+        }
         let mut sftp = TransferSftp::acquire(session_id, &cancel).await?;
-        let outcome = download_inner(
-            &mut sftp,
-            &cancel,
-            &remote_path,
-            &local_path,
-            resume,
-            &|event| {
+        let outcome = mode
+            .run(&mut sftp, &cancel, local_path, remote_path, &|event| {
                 let _ = progress.add(event);
-            },
-        )
-        .await;
+            })
+            .await;
         if outcome.is_ok() {
             sftp.release().await;
         } else {
@@ -3132,7 +3038,7 @@ fn spawn_transfer_sftp_reaper(session_id: u32) -> JoinHandle<()> {
         loop {
             tokio::time::sleep(TRANSFER_SFTP_IDLE_TTL).await;
             let mut sessions = SESSIONS.lock().await;
-            let Some(entry) = sessions.get_mut(&session_id) else {
+            let Some(Connection::Ready(entry)) = sessions.get_mut(&session_id) else {
                 break;
             };
             prune_expired_transfer_sftp(&mut entry.transfer_sftp_pool);
@@ -3162,12 +3068,12 @@ impl TransferSftp {
 
     async fn acquire(id: u32, cancel: &CancellationToken) -> Result<Self> {
         anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
-        let cached = {
-            let mut sessions = SESSIONS.lock().await;
-            let entry = sessions.get_mut(&id).context(SSH_CONNECTION_CLOSED)?;
+        let cached = session_data(id, |entry| {
             prune_expired_transfer_sftp(&mut entry.transfer_sftp_pool);
             entry.transfer_sftp_pool.pop()
-        };
+        })
+        .await
+        .context(SSH_CONNECTION_CLOSED)?;
         if let Some(pooled) = cached {
             let mut transport = pooled.transport;
             transport.session.set_timeout(TRANSFER_STALL.as_secs());
@@ -3185,7 +3091,7 @@ impl TransferSftp {
         self.reused = false;
         self.session.set_timeout(TRANSFER_STALL.as_secs());
         let mut sessions = SESSIONS.lock().await;
-        if let Some(entry) = sessions.get_mut(&id) {
+        if let Some(Connection::Ready(entry)) = sessions.get_mut(&id) {
             prune_expired_transfer_sftp(&mut entry.transfer_sftp_pool);
             if entry.transfer_sftp_pool.len() < TRANSFER_SFTP_POOL_MAX {
                 entry.transfer_sftp_pool.push(PooledTransferSftp {
@@ -3249,6 +3155,24 @@ impl TransferSftp {
         })
     }
 
+    // Only retry the first open on a stale pooled channel, before transferring any data.
+    async fn reconnect_for_open(
+        &mut self,
+        cancel: &CancellationToken,
+        error: anyhow::Error,
+    ) -> Result<()> {
+        if !self.reused || cancel.is_cancelled() || !sftp_channel_failed(&error) {
+            return Err(error);
+        }
+        let Some(id) = self.ssh_session else {
+            return Err(error);
+        };
+        let _ = self.session.close_session();
+        *self = Self::connect(id, cancel).await?;
+        self.session.set_timeout(sftp_copy::relay::QUEUE_DEADLINE);
+        Ok(())
+    }
+
     async fn read(&self, handle: &SftpHandle, offset: u64, len: u32) -> Result<Vec<u8>> {
         match self.session.read(handle, offset, len).await {
             Ok(data) => {
@@ -3305,152 +3229,118 @@ impl TransferSftp {
     }
 }
 
-async fn open_download_once(
-    session: &RawSftpSession,
-    remote_path: &str,
-    cancel: &CancellationToken,
-) -> Result<(FileAttributes, SftpHandle)> {
-    let (meta_res, open_res) = tokio::join!(
-        transfer_io(cancel, session.stat(remote_path)),
-        transfer_io(
-            cancel,
-            session.open(remote_path, OpenFlags::READ, FileAttributes::empty()),
-        ),
-    );
-    match (meta_res, open_res) {
-        (Ok(meta), Ok(opened)) => Ok((meta.attrs, opened.handle)),
-        (Err(error), Ok(opened)) => {
-            if !sftp_channel_failed(&error) {
-                transfer_cleanup(session.close(&opened.handle)).await;
-            }
-            Err(error).context("读取远程文件信息失败")
-        }
-        (Ok(_), Err(error)) => Err(error).context("打开远程文件失败"),
-        (Err(error), Err(_)) => Err(error).context("读取远程文件信息失败"),
+fn file_progress(transferred: u64, total: u64, completed: bool) -> TransferProgress {
+    TransferProgress {
+        route: None,
+        transferred,
+        total,
+        verifying: false,
+        completed,
     }
 }
 
-async fn open_download_retry_reused(
+fn progress_reporter(
+    start: u64,
+    total: u64,
+    route: Option<SftpCopyRoute>,
+    progress: &(dyn Fn(TransferProgress) + Sync),
+) -> impl FnMut(u64) + '_ {
+    let mut last = start;
+    let mut at = tokio::time::Instant::now();
+    move |transferred| {
+        if transferred > last
+            && (at.elapsed() >= PROGRESS_EMIT_INTERVAL
+                || (last == start && transferred - last >= PROGRESS_EMIT_EVERY))
+        {
+            let now = tokio::time::Instant::now();
+            progress(TransferProgress {
+                route,
+                ..file_progress(transferred, total, false)
+            });
+            last = transferred;
+            // Relay timing excludes time spent in the UI callback.
+            at = if route.is_some() {
+                tokio::time::Instant::now()
+            } else {
+                now
+            };
+        }
+    }
+}
+
+async fn open_download(
     sftp: &mut TransferSftp,
     remote_path: &str,
-    queue_deadline: u64,
     cancel: &CancellationToken,
 ) -> Result<(FileAttributes, SftpHandle)> {
-    let first = open_download_once(&sftp.session, remote_path, cancel).await;
-    match first {
-        Ok(pair) => Ok(pair),
-        Err(error) if sftp.reused && !cancel.is_cancelled() && sftp_channel_failed(&error) => {
-            let Some(id) = sftp.ssh_session else {
-                return Err(error);
-            };
-            let _ = sftp.session.close_session();
-            *sftp = TransferSftp::connect(id, cancel).await?;
-            sftp.session.set_timeout(queue_deadline);
-            open_download_once(&sftp.session, remote_path, cancel).await
+    let attempt = async |session: &RawSftpSession| {
+        let (meta_res, open_res) = tokio::join!(
+            transfer_io(cancel, session.stat(remote_path)),
+            transfer_io(
+                cancel,
+                session.open(remote_path, OpenFlags::READ, FileAttributes::empty()),
+            ),
+        );
+        match (meta_res, open_res) {
+            (Ok(meta), Ok(opened)) => Ok((meta.attrs, opened.handle)),
+            (Err(error), Ok(opened)) => {
+                if !sftp_channel_failed(&error) {
+                    transfer_cleanup(session.close(&opened.handle)).await;
+                }
+                Err(error).context("读取远程文件信息失败")
+            }
+            (Ok(_), Err(error)) => Err(error).context("打开远程文件失败"),
+            (Err(error), Err(_)) => Err(error).context("读取远程文件信息失败"),
         }
-        Err(error) => Err(error),
+    };
+    match attempt(&sftp.session).await {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            sftp.reconnect_for_open(cancel, error).await?;
+            attempt(&sftp.session).await
+        }
     }
 }
 
-async fn open_upload_once(
-    session: &RawSftpSession,
+async fn open_upload(
+    sftp: &mut TransferSftp,
     remote_path: &str,
     resume: bool,
     cancel: &CancellationToken,
 ) -> Result<SftpHandle> {
-    let open = |flags| session.open(remote_path, flags, FileAttributes::empty());
-    if resume {
-        match transfer_io(cancel, open(OpenFlags::READ | OpenFlags::WRITE)).await {
-            Ok(file) => Ok(file.handle),
-            Err(error) if is_missing_remote_file(&error) => transfer_io(
+    let attempt = async |session: &RawSftpSession| {
+        let open = |flags| session.open(remote_path, flags, FileAttributes::empty());
+        if resume {
+            match transfer_io(cancel, open(OpenFlags::READ | OpenFlags::WRITE)).await {
+                Ok(file) => Ok(file.handle),
+                Err(error) if is_missing_remote_file(&error) => transfer_io(
+                    cancel,
+                    open(
+                        OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                    ),
+                )
+                .await
+                .map(|file| file.handle)
+                .context("创建远程文件失败"),
+                Err(error) => Err(error).context("打开远程文件失败"),
+            }
+        } else {
+            transfer_io(
                 cancel,
-                open(OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE),
+                open(OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE),
             )
             .await
             .map(|file| file.handle)
-            .context("创建远程文件失败"),
-            Err(error) => Err(error).context("打开远程文件失败"),
+            .context("创建远程文件失败")
         }
-    } else {
-        transfer_io(
-            cancel,
-            open(OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE),
-        )
-        .await
-        .map(|file| file.handle)
-        .context("创建远程文件失败")
-    }
-}
-
-async fn open_upload_retry_reused(
-    sftp: &mut TransferSftp,
-    remote_path: &str,
-    resume: bool,
-    queue_deadline: u64,
-    cancel: &CancellationToken,
-) -> Result<SftpHandle> {
-    let first = open_upload_once(&sftp.session, remote_path, resume, cancel).await;
-    match first {
-        Ok(handle) => Ok(handle),
-        Err(error) if sftp.reused && !cancel.is_cancelled() && sftp_channel_failed(&error) => {
-            let Some(id) = sftp.ssh_session else {
-                return Err(error);
-            };
-            let _ = sftp.session.close_session();
-            *sftp = TransferSftp::connect(id, cancel).await?;
-            sftp.session.set_timeout(queue_deadline);
-            open_upload_once(&sftp.session, remote_path, resume, cancel).await
+    };
+    match attempt(&sftp.session).await {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            sftp.reconnect_for_open(cancel, error).await?;
+            attempt(&sftp.session).await
         }
-        Err(error) => Err(error),
     }
-}
-
-#[cfg(test)]
-async fn transfer_download(
-    sftp: &TransferSftp,
-    cancel: &CancellationToken,
-    remote_path: &str,
-    local_path: &str,
-    resume: bool,
-    progress: &(impl Fn(TransferProgress) + Sync),
-) -> Result<()> {
-    let queue_deadline = TRANSFER_STALL
-        .as_secs()
-        .saturating_mul(sftp_copy::relay::MAX_WINDOW as u64);
-    sftp.session.set_timeout(queue_deadline);
-    let result = async {
-        let (meta_res, open_res) = tokio::join!(
-            transfer_io(cancel, sftp.session.stat(remote_path)),
-            transfer_io(
-                cancel,
-                sftp.session
-                    .open(remote_path, OpenFlags::READ, FileAttributes::empty()),
-            ),
-        );
-        let (meta, remote) = match (meta_res, open_res) {
-            (Ok(meta), Ok(opened)) => (meta.attrs, opened.handle),
-            (Err(error), Ok(opened)) => {
-                transfer_cleanup(sftp.session.close(&opened.handle)).await;
-                return Err(error).context("读取远程文件信息失败");
-            }
-            (Ok(_), Err(error)) => return Err(error).context("打开远程文件失败"),
-            (Err(error), Err(_)) => return Err(error).context("读取远程文件信息失败"),
-        };
-        download_body(
-            sftp,
-            cancel,
-            remote_path,
-            local_path,
-            resume,
-            meta,
-            remote,
-            progress,
-        )
-        .await
-    }
-    .await;
-    let _ = sftp.session.close_session();
-    result
 }
 
 async fn download_inner(
@@ -3461,36 +3351,8 @@ async fn download_inner(
     resume: bool,
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
-    let queue_deadline = TRANSFER_STALL
-        .as_secs()
-        .saturating_mul(sftp_copy::relay::MAX_WINDOW as u64);
-    sftp.session.set_timeout(queue_deadline);
-    let (meta, remote) =
-        open_download_retry_reused(sftp, remote_path, queue_deadline, cancel).await?;
-    download_body(
-        sftp,
-        cancel,
-        remote_path,
-        local_path,
-        resume,
-        meta,
-        remote,
-        progress,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn download_body(
-    sftp: &TransferSftp,
-    cancel: &CancellationToken,
-    remote_path: &str,
-    local_path: &str,
-    resume: bool,
-    meta: FileAttributes,
-    remote: SftpHandle,
-    progress: &(impl Fn(TransferProgress) + Sync),
-) -> Result<()> {
+    let (meta, remote) = open_download(sftp, remote_path, cancel).await?;
+    let sftp = &*sftp;
     let total = meta.size.unwrap_or(0);
     let mut local = if resume {
         match tokio::fs::OpenOptions::new()
@@ -3534,13 +3396,7 @@ async fn download_body(
         if local_changed(&before, &after) || remote_changed(&meta, &source) {
             return Err(anyhow!("续传期间文件已变化，请重新发起传输"));
         }
-        progress(TransferProgress {
-            route: None,
-            transferred: offset,
-            total,
-            verifying: false,
-            completed: false,
-        });
+        progress(file_progress(offset, total, false));
         offset
     } else {
         0
@@ -3551,56 +3407,11 @@ async fn download_body(
     let mut local = BufWriter::with_capacity(TRANSFER_FILE_BUFFER, local);
     let transfer_result: Result<()> = match meta.size {
         Some(end) => {
-            let pipe_blocks = (sftp_copy::relay::PIPE_BYTES / (sftp.read_len as usize).max(1))
-                .clamp(
-                    sftp_copy::relay::MIN_PIPE_BLOCKS,
-                    sftp_copy::relay::MAX_PIPE_BLOCKS,
-                );
-            let (tx, mut rx) = mpsc::channel(pipe_blocks);
-            let read_task = async {
-                let tx = tx;
-                let mut window = sftp_copy::relay::Window::new(sftp.read_len as usize);
-                let mut next_offset = start;
-                loop {
-                    while next_offset < end && !window.full() {
-                        anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
-                        let len = (end - next_offset).min(u64::from(sftp.read_len)) as u32;
-                        let req_offset = next_offset;
-                        window
-                            .submit(async move {
-                                Ok((
-                                    req_offset,
-                                    len,
-                                    sftp.read(remote_ref, req_offset, len).await?,
-                                ))
-                            })
-                            .await;
-                        next_offset += u64::from(len);
-                    }
-                    if window.is_empty() {
-                        break;
-                    }
-                    let (req_offset, len, data) =
-                        window.next(cancel).await.context("读取远程文件失败")?;
-                    while next_offset < end && !window.full() {
-                        anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
-                        let len = (end - next_offset).min(u64::from(sftp.read_len)) as u32;
-                        let req_offset = next_offset;
-                        window
-                            .submit(async move {
-                                Ok((
-                                    req_offset,
-                                    len,
-                                    sftp.read(remote_ref, req_offset, len).await?,
-                                ))
-                            })
-                            .await;
-                        next_offset += u64::from(len);
-                    }
-                    let bytes = sftp
-                        .finish_block(cancel, remote_ref, req_offset, len, data)
-                        .await
-                        .context("读取远程文件失败")?;
+            use sftp_copy::relay::{pipe_blocks, ReadMode, Reader};
+            let (tx, mut rx) = mpsc::channel(pipe_blocks(sftp.read_len as usize));
+            let read_task = async move {
+                let mut reader = Reader::new(sftp, remote_ref, start, end, ReadMode::Download);
+                while let Some(bytes) = reader.next(cancel).await? {
                     if tx.send(bytes).await.is_err() {
                         break;
                     }
@@ -3609,8 +3420,7 @@ async fn download_body(
                 Ok::<_, anyhow::Error>(())
             };
             let write_task = async {
-                let mut last_emit = start;
-                let mut last_emit_at = tokio::time::Instant::now();
+                let mut report = progress_reporter(start, total, None, progress);
                 while let Some(bytes) = rx.recv().await {
                     if cancel.is_cancelled() {
                         drop(rx);
@@ -3618,19 +3428,7 @@ async fn download_body(
                     }
                     local.write_all(&bytes).await.context("写入本地文件失败")?;
                     transferred += bytes.len() as u64;
-                    if last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
-                        || (last_emit == start && transferred - last_emit >= PROGRESS_EMIT_EVERY)
-                    {
-                        last_emit = transferred;
-                        last_emit_at = tokio::time::Instant::now();
-                        progress(TransferProgress {
-                            route: None,
-                            transferred,
-                            total,
-                            verifying: false,
-                            completed: false,
-                        });
-                    }
+                    report(transferred);
                 }
                 Ok::<_, anyhow::Error>(())
             };
@@ -3638,8 +3436,7 @@ async fn download_body(
             read_res.and(write_res)
         }
         None => {
-            let mut last_emit = start;
-            let mut last_emit_at = tokio::time::Instant::now();
+            let mut report = progress_reporter(start, total, None, progress);
             loop {
                 if cancel.is_cancelled() {
                     break Err(anyhow!("传输已取消"));
@@ -3652,19 +3449,7 @@ async fn download_body(
                 }
                 local.write_all(&bytes).await.context("写入本地文件失败")?;
                 transferred += bytes.len() as u64;
-                if last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
-                    || (last_emit == start && transferred - last_emit >= PROGRESS_EMIT_EVERY)
-                {
-                    last_emit = transferred;
-                    last_emit_at = tokio::time::Instant::now();
-                    progress(TransferProgress {
-                        route: None,
-                        transferred,
-                        total,
-                        verifying: false,
-                        completed: false,
-                    });
-                }
+                report(transferred);
             }
         }
     };
@@ -3682,13 +3467,7 @@ async fn download_body(
         return Err(anyhow!("远程文件已变化，下载未完成"));
     }
     close_res.context("关闭远程文件失败")?;
-    progress(TransferProgress {
-        route: None,
-        transferred,
-        total,
-        verifying: false,
-        completed: true,
-    });
+    progress(file_progress(transferred, total, true));
     Ok(())
 }
 
@@ -3703,97 +3482,18 @@ pub async fn sftp_upload(
     resume: bool,
     progress: StreamSink<TransferProgress>,
 ) {
-    let cancel = register_transfer(transfer_id).await;
-    let result = async {
-        SESSIONS
-            .lock()
-            .await
-            .get(&session_id)
-            .context(SSH_CONNECTION_CLOSED)?
-            .check_write_target(&remote_path)?;
-        let mut sftp = TransferSftp::acquire(session_id, &cancel).await?;
-        let outcome = upload_inner(
-            &mut sftp,
-            &cancel,
-            &local_path,
-            &remote_path,
+    transfer_single(
+        session_id,
+        transfer_id,
+        &local_path,
+        &remote_path,
+        TransferMode {
+            upload: true,
             resume,
-            &|event| {
-                let _ = progress.add(event);
-            },
-        )
-        .await;
-        if outcome.is_ok() {
-            sftp.release().await;
-        } else {
-            let _ = sftp.session.close_session();
-        }
-        outcome
-    }
+        },
+        progress,
+    )
     .await;
-    finish_transfer(session_id, transfer_id, progress, result).await;
-}
-
-#[cfg(test)]
-async fn transfer_upload(
-    sftp: &TransferSftp,
-    cancel: &CancellationToken,
-    local_path: &str,
-    remote_path: &str,
-    resume: bool,
-    progress: &(impl Fn(TransferProgress) + Sync),
-) -> Result<()> {
-    let queue_deadline = TRANSFER_STALL
-        .as_secs()
-        .saturating_mul(sftp_copy::relay::MAX_WINDOW as u64);
-    sftp.session.set_timeout(queue_deadline);
-    let result = async {
-        let local = tokio::fs::File::open(local_path)
-            .await
-            .context("打开本地文件失败")?;
-        let source_before = local.metadata().await.context("读取本地文件信息失败")?;
-        let open = |flags| {
-            sftp.session
-                .open(remote_path, flags, FileAttributes::empty())
-        };
-        let remote = if resume {
-            match transfer_io(cancel, open(OpenFlags::READ | OpenFlags::WRITE)).await {
-                Ok(file) => file,
-                Err(error) if is_missing_remote_file(&error) => transfer_io(
-                    cancel,
-                    open(
-                        OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
-                    ),
-                )
-                .await
-                .context("创建远程文件失败")?,
-                Err(error) => return Err(error).context("打开远程文件失败"),
-            }
-        } else {
-            transfer_io(
-                cancel,
-                open(OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE),
-            )
-            .await
-            .context("创建远程文件失败")?
-        }
-        .handle;
-        upload_body(
-            sftp,
-            cancel,
-            remote_path,
-            local,
-            source_before,
-            remote,
-            resume,
-            progress,
-        )
-        .await
-    }
-    .await;
-    // 包括断线重连触发的取消：只释放资源，不删除已写入的目标文件。
-    let _ = sftp.session.close_session();
-    result
 }
 
 async fn upload_inner(
@@ -3804,40 +3504,11 @@ async fn upload_inner(
     resume: bool,
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
-    let queue_deadline = TRANSFER_STALL
-        .as_secs()
-        .saturating_mul(sftp_copy::relay::MAX_WINDOW as u64);
-    sftp.session.set_timeout(queue_deadline);
-    let local = tokio::fs::File::open(local_path)
+    let mut local = tokio::fs::File::open(local_path)
         .await
         .context("打开本地文件失败")?;
     let source_before = local.metadata().await.context("读取本地文件信息失败")?;
-    let remote =
-        open_upload_retry_reused(sftp, remote_path, resume, queue_deadline, cancel).await?;
-    upload_body(
-        sftp,
-        cancel,
-        remote_path,
-        local,
-        source_before,
-        remote,
-        resume,
-        progress,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn upload_body(
-    sftp: &TransferSftp,
-    cancel: &CancellationToken,
-    remote_path: &str,
-    mut local: tokio::fs::File,
-    source_before: std::fs::Metadata,
-    remote: SftpHandle,
-    resume: bool,
-    progress: &(impl Fn(TransferProgress) + Sync),
-) -> Result<()> {
+    let remote = open_upload(sftp, remote_path, resume, cancel).await?;
     let total = source_before.len();
     let start = if resume {
         let target_before = transfer_io(cancel, sftp.session.stat(remote_path))
@@ -3863,29 +3534,15 @@ async fn upload_body(
         {
             return Err(anyhow!("续传期间文件已变化，请重新发起传输"));
         }
-        progress(TransferProgress {
-            route: None,
-            transferred: offset,
-            total,
-            verifying: false,
-            completed: false,
-        });
+        progress(file_progress(offset, total, false));
         offset
     } else {
         0
     };
 
-    // Raw WRITE includes the packet length, type, request id, handle, offset and data length.
-    let chunk = sftp.write_len.min(
-        sftp.packet_len
-            .saturating_sub(25 + remote.as_bytes().len() as u64),
-    ) as usize;
-    anyhow::ensure!(chunk > 0, "SFTP 子系统数据包限制过小");
-    let pipe_blocks = (sftp_copy::relay::PIPE_BYTES / chunk.max(1)).clamp(
-        sftp_copy::relay::MIN_PIPE_BLOCKS,
-        sftp_copy::relay::MAX_PIPE_BLOCKS,
-    );
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(pipe_blocks);
+    let mut writes = sftp_copy::relay::WriteWindow::new(sftp, &remote)?;
+    let chunk = writes.chunk();
+    let (tx, mut rx) = mpsc::channel(sftp_copy::relay::pipe_blocks(chunk));
     let mut reader = BufReader::with_capacity(TRANSFER_FILE_BUFFER, local);
     let read_file = async {
         let tx = tx;
@@ -3920,98 +3577,7 @@ async fn upload_body(
         drop(tx);
         Ok::<_, anyhow::Error>(reader.into_inner())
     };
-    let mut writes = sftp_copy::relay::WriteWindow::new(chunk);
-    let write_remote = async {
-        let mut sent = start;
-        let mut last_emit = start;
-        let mut last_emit_at = tokio::time::Instant::now();
-        let mut eof = false;
-        let mut block = Vec::<u8>::new();
-        let mut pos = 0usize;
-        while !eof || pos < block.len() || !writes.is_empty() {
-            anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
-            while writes
-                .try_next()
-                .await
-                .context("写入远程文件失败")?
-                .is_some()
-            {}
-            while !writes.full() {
-                while pos >= block.len() {
-                    match rx.try_recv() {
-                        Ok(data) => {
-                            block = data;
-                            pos = 0;
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            eof = true;
-                            break;
-                        }
-                    }
-                }
-                if pos >= block.len() {
-                    break;
-                }
-                anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
-                let take = (block.len() - pos).min(chunk);
-                let end = sent + take as u64;
-                let ack = sftp
-                    .session
-                    .write_nowait(remote.as_bytes(), sent, &block[pos..pos + take])
-                    .context("写入远程文件失败")?;
-                writes.submit(ack, end);
-                sent = end;
-                pos += take;
-                if sent > last_emit
-                    && (last_emit_at.elapsed() >= PROGRESS_EMIT_INTERVAL
-                        || (last_emit == start && sent - last_emit >= PROGRESS_EMIT_EVERY))
-                {
-                    last_emit = sent;
-                    last_emit_at = tokio::time::Instant::now();
-                    progress(TransferProgress {
-                        route: None,
-                        transferred: sent,
-                        total,
-                        verifying: false,
-                        completed: false,
-                    });
-                }
-            }
-            if eof && pos >= block.len() && writes.is_empty() {
-                break;
-            }
-            if pos >= block.len() && !eof && !writes.full() {
-                if writes.is_empty() {
-                    match rx.recv().await {
-                        Some(data) => {
-                            block = data;
-                            pos = 0;
-                        }
-                        None => eof = true,
-                    }
-                } else {
-                    tokio::select! {
-                        ack = writes.next(cancel) => {
-                            ack.context("写入远程文件失败")?;
-                        }
-                        data = rx.recv() => {
-                            match data {
-                                Some(data) => {
-                                    block = data;
-                                    pos = 0;
-                                }
-                                None => eof = true,
-                            }
-                        }
-                    }
-                }
-            } else if !writes.is_empty() {
-                writes.next(cancel).await.context("写入远程文件失败")?;
-            }
-        }
-        Ok::<_, anyhow::Error>(sent)
-    };
+    let write_remote = writes.write_from(&mut rx, cancel, start, total, None, progress);
     let joined = tokio::try_join!(read_file, write_remote);
     let (local, transferred) = match joined {
         Ok(pair) => pair,
@@ -4032,13 +3598,7 @@ async fn upload_body(
     if transferred != total || local_changed(&source_before, &source_after) {
         return Err(anyhow!("本地文件已变化，上传未完成"));
     }
-    progress(TransferProgress {
-        route: None,
-        transferred,
-        total,
-        verifying: false,
-        completed: true,
-    });
+    progress(file_progress(transferred, total, true));
     Ok(())
 }
 
@@ -4195,12 +3755,10 @@ async fn unregister_transfer(transfer_id: u32) {
 }
 
 async fn shell_tx(session_id: u32) -> Result<mpsc::Sender<ShellCmd>> {
-    SESSIONS
-        .lock()
+    session_data(session_id, |e| e.shell_tx.clone())
         .await
-        .get(&session_id)
-        .and_then(|e| e.shell_tx.clone())
-        .ok_or_else(|| anyhow!("终端未启动或会话不存在: {session_id}"))
+        .flatten()
+        .with_context(|| format!("终端未启动或会话不存在: {session_id}"))
 }
 
 #[cfg(test)]
@@ -4234,27 +3792,31 @@ pub(super) mod tests {
         let mut pacer = FramePacer::new(acks.clone());
         let started = tokio::time::Instant::now();
         // 空闲后的首帧（如按键回显）立即发出。
-        pacer.due().await;
+        pacer.due(None).await;
         assert_eq!(started.elapsed(), Duration::ZERO);
 
         // 同步更新未结束、没有帧可发时只按最短间隔重试，不进入等待 ack。
         pacer.attempted();
-        pacer.due().await;
+        pacer.due(None).await;
         assert_eq!(started.elapsed(), FRAME_INTERVAL);
 
         // 即使等待很久也不放行；错误序号不能解除背压。
         pacer.attempted();
         let first = pacer.begin_frame();
-        assert!(tokio::time::timeout(Duration::from_secs(5), pacer.due())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), pacer.due(None))
+                .await
+                .is_err()
+        );
         acks.ack(first + 1);
-        assert!(tokio::time::timeout(Duration::from_secs(1), pacer.due())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), pacer.due(None))
+                .await
+                .is_err()
+        );
         acks.ack(first);
         let released = tokio::time::Instant::now();
-        pacer.due().await;
+        pacer.due(None).await;
         assert_eq!(released.elapsed(), Duration::ZERO);
 
         // 重复旧 ack 不会误放行下一帧；快速 ack 仍保留最短间隔。
@@ -4262,11 +3824,11 @@ pub(super) mod tests {
         let second = pacer.begin_frame();
         let sent = tokio::time::Instant::now();
         acks.ack(first);
-        assert!(tokio::time::timeout(FRAME_INTERVAL / 2, pacer.due())
+        assert!(tokio::time::timeout(FRAME_INTERVAL / 2, pacer.due(None))
             .await
             .is_err());
         acks.ack(second);
-        pacer.due().await;
+        pacer.due(None).await;
         assert_eq!(sent.elapsed(), FRAME_INTERVAL);
 
         // ack 早于等待开始也不会丢失（状态在原子量里，不依赖唤醒时序）。
@@ -4275,7 +3837,7 @@ pub(super) mod tests {
         let sent = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(100)).await;
         acks.ack(third);
-        pacer.due().await;
+        pacer.due(None).await;
         assert_eq!(sent.elapsed(), Duration::from_millis(100));
     }
 
@@ -4284,35 +3846,32 @@ pub(super) mod tests {
         let acks = Arc::new(FrameAcks::default());
         let mut pacer = FramePacer::new(acks.clone());
         let immediate_ack = acks.clone();
-        let mut output = ShellOutput {
-            core: Box::new(TerminalCore::new(20, 3, 10)),
-            emit: Box::new(move |frame| {
-                immediate_ack.ack(frame.frame_id);
-                true
-            }),
-        };
-        assert!(output.flush(&mut pacer));
+        let mut output = TerminalCore::new(20, 3, 10);
+        assert!(pacer.flush(&mut output, &move |frame| {
+            immediate_ack.ack(frame.frame_id);
+            true
+        }));
         assert!(!acks.is_waiting());
-        pacer.due().await;
+        pacer.due(None).await;
 
         let (tx, mut frames) = mpsc::unbounded_channel();
-        let mut output = ShellOutput {
-            core: Box::new(TerminalCore::new(20, 3, 10)),
-            emit: Box::new(move |frame| tx.send(frame).is_ok()),
-        };
+        let mut output = TerminalCore::new(20, 3, 10);
+        let emit = move |frame| tx.send(frame).is_ok();
         output.feed(b"first");
-        assert!(output.flush(&mut pacer));
+        assert!(pacer.flush(&mut output, &emit));
         let first = frames.recv().await.unwrap();
         output.feed(b"\x1b[?2026h-final");
         output.finish();
         assert!(output.pending());
-        assert!(tokio::time::timeout(Duration::from_secs(1), pacer.due())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), pacer.due(None))
+                .await
+                .is_err()
+        );
         assert!(frames.try_recv().is_err());
         acks.ack(first.frame_id);
-        pacer.due().await;
-        assert!(output.flush(&mut pacer));
+        pacer.due(None).await;
+        assert!(pacer.flush(&mut output, &emit));
         let final_frame = frames.recv().await.unwrap();
         assert!(frame_text(&final_frame).contains("first-final"));
         assert!(!output.pending());
@@ -4904,13 +4463,11 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             .to_string()
             .contains(&blocked_any.to_string()));
         assert!(TcpListener::bind(("0.0.0.0", local_port)).await.is_ok());
-        assert!(SESSIONS
-            .lock()
-            .await
-            .get(&session_id)
-            .unwrap()
-            .forwards
-            .is_none());
+        assert!(
+            session_data(session_id, |entry| matches!(entry.forwards, Forwards::Idle))
+                .await
+                .unwrap()
+        );
         assert!(
             start_port_forwards(session_id, vec![mapping.clone(), mapping], |_| true)
                 .await
@@ -5248,6 +4805,48 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         echo_task.abort();
     }
 
+    #[test]
+    fn capacity_is_shared_but_recovery_is_per_forward_rule() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let route = |direction| {
+            let tx = tx.clone();
+            ForwardRoute {
+                spec: ForwardPortSpec {
+                    direction,
+                    listen_port: 2300,
+                    target_host: "localhost".into(),
+                    target_port: 2200,
+                    bind_host: "127.0.0.1".into(),
+                },
+                has_error: AtomicBool::new(false),
+                emit: Arc::new(move |event| tx.send(event).is_ok()),
+                slots: slots.clone(),
+                stop: CancellationToken::new(),
+            }
+        };
+        let local = route(ForwardPortDirection::Local);
+        let remote = route(ForwardPortDirection::Remote);
+        let busy = local.permit().unwrap();
+        for _ in 0..2 {
+            assert!(remote.permit().is_none());
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.kind, "connectionError");
+            assert_eq!(event.direction, Some(ForwardPortDirection::Remote));
+            assert_eq!(event.listen_port, Some(2300));
+        }
+        local.report(None);
+        assert!(events.try_recv().is_err());
+        drop(busy);
+        let _permit = remote.permit().unwrap();
+        remote.report(None);
+        remote.report(None);
+        let recovered = events.try_recv().unwrap();
+        assert_eq!(recovered.kind, "connectionRecovered");
+        assert_eq!(recovered.direction, Some(ForwardPortDirection::Remote));
+        assert!(events.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn mixed_local_and_remote_forwards_share_port_number_independently() {
         let echo = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -5428,12 +5027,11 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         );
         assert!(TcpListener::bind(("127.0.0.1", local_port)).await.is_ok());
 
-        {
-            let sessions = SESSIONS.lock().await;
-            let entry = sessions.get(&session_id).unwrap();
-            assert!(entry.forwards.is_none());
-            assert!(!entry.forwards_starting);
-        }
+        assert!(
+            session_data(session_id, |entry| matches!(entry.forwards, Forwards::Idle))
+                .await
+                .unwrap()
+        );
 
         // Duplicate remote port and invalid remote bind_host are also rejected.
         let dup_err = start_port_forwards(
@@ -5792,10 +5390,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                     assert_eq!(auths.load(Ordering::SeqCst), 0);
                 }
             }
-            assert!(!PENDING_SESSIONS
-                .lock()
-                .await
-                .contains_key(&target.session_id));
             assert!(!SESSIONS.lock().await.contains_key(&target.session_id));
             assert!(!SESSIONS.lock().await.contains_key(&gateway_id));
             tokio::time::timeout(Duration::from_secs(2), gateway_task)
@@ -5866,7 +5460,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                     assert_eq!(auths.load(Ordering::SeqCst), 0);
                 }
             }
-            assert!(!PENDING_SESSIONS.lock().await.contains_key(&key.session_id));
             assert!(!SESSIONS.lock().await.contains_key(&key.session_id));
             tokio::time::timeout(Duration::from_secs(3), task)
                 .await
@@ -5926,7 +5519,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             .unwrap()
             .unwrap()
             .is_err());
-        assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
         assert!(!SESSIONS.lock().await.contains_key(&id));
         assert!(!SESSIONS.lock().await.contains_key(&gateway_id));
         tokio::time::timeout(Duration::from_secs(2), gateway_task)
@@ -6017,10 +5609,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 ssh_disconnect(target_id).await.unwrap();
             }
 
-            assert!(!PENDING_SESSIONS
-                .lock()
-                .await
-                .contains_key(&target.session_id));
             assert!(!SESSIONS.lock().await.contains_key(&target.session_id));
             assert!(!SESSIONS.lock().await.contains_key(&hop2_id));
             assert!(!SESSIONS.lock().await.contains_key(&hop1_id));
@@ -6688,7 +6276,9 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             .unwrap();
             // 注册的交互 shell 队列不会被状态采集使用或关闭。
             let (tx, mut rx) = mpsc::channel(4);
-            SESSIONS.lock().await.get_mut(&id).unwrap().shell_tx = Some(tx);
+            session_data(id, |entry| entry.shell_tx = Some(tx))
+                .await
+                .unwrap();
             let result = ssh_read_server_status(id).await;
             if let Some(message) = expected_error {
                 assert_eq!(result.unwrap_err().to_string(), message);
@@ -6818,8 +6408,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 "aabbccddeeff",
                 80,
                 24,
-                ShellOutput {
-                    core: Box::new(TerminalCore::new(80, 24, 100)),
+                Renderer {
+                    scrollback: 100,
                     emit: Box::new(move |frame| frames_tx.send(frame).is_ok()),
                 },
                 Arc::new(move |error| {
@@ -6836,7 +6426,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 frames.recv().await.is_none(),
                 "preflight failure must not emit terminal frames"
             );
-            assert!(SESSIONS.lock().await.get(&id).unwrap().shell_task.is_none());
+            assert!(session_data(id, |entry| entry.shell_task.is_none()).await.unwrap());
             ssh_disconnect(id).await.unwrap();
             task.abort();
         }
@@ -6867,7 +6457,9 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 })
                 .await;
                 let (tx, mut rx) = mpsc::channel(4);
-                SESSIONS.lock().await.get_mut(&id).unwrap().shell_tx = Some(tx);
+                session_data(id, |entry| entry.shell_tx = Some(tx))
+                    .await
+                    .unwrap();
                 for _ in 0..2 {
                     let output = if details {
                         ssh_read_docker_details(id, kind, resource_id.clone()).await
@@ -7243,7 +6835,9 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         }
         let (id, task) = process_test_connection(CronServer(Vec::new())).await;
         let (tx, mut rx) = mpsc::channel(4);
-        SESSIONS.lock().await.get_mut(&id).unwrap().shell_tx = Some(tx);
+        session_data(id, |entry| entry.shell_tx = Some(tx))
+            .await
+            .unwrap();
         let snapshot = ssh_read_crontab(id).await.unwrap();
         assert_eq!(snapshot.content, BEFORE);
         let saved = ssh_write_crontab(id, snapshot.content, AFTER.into())
@@ -7305,7 +6899,9 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             })
             .await;
             let (tx, mut rx) = mpsc::channel(4);
-            SESSIONS.lock().await.get_mut(&id).unwrap().shell_tx = Some(tx);
+            session_data(id, |entry| entry.shell_tx = Some(tx))
+                .await
+                .unwrap();
             let result = ssh_read_network_ports(id).await;
             if let Some(message) = error {
                 assert_eq!(result.err().unwrap().to_string(), message);
@@ -7384,7 +6980,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             })
             .await;
             let (tx, mut rx) = mpsc::channel(4);
-            SESSIONS.lock().await.get_mut(&id).unwrap().shell_tx = Some(tx);
+            session_data(id, |entry| entry.shell_tx = Some(tx)).await.unwrap();
             let result = if terminate {
                 ssh_terminate_process(id, 42, start.into()).await.map(|_| 0)
             } else {
@@ -7428,7 +7024,9 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             })
             .await;
             let (tx, mut rx) = mpsc::channel(4);
-            SESSIONS.lock().await.get_mut(&id).unwrap().shell_tx = Some(tx);
+            session_data(id, |entry| entry.shell_tx = Some(tx))
+                .await
+                .unwrap();
             let result = ssh_read_process_details(id, 1, start.into()).await;
             if let Some(message) = expected_error {
                 assert_eq!(result.unwrap_err().to_string(), message);
@@ -7583,8 +7181,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 id,
                 80,
                 24,
-                ShellOutput {
-                    core: Box::new(TerminalCore::new(80, 24, 100)),
+                Renderer {
+                    scrollback: 100,
                     emit: Box::new(move |frame| frames_tx.send(frame).is_ok()),
                 },
                 ShellProgram::Docker("fixed-docker-terminal-command".into(), Box::new(move |code, diagnostic| {
@@ -7654,8 +7252,8 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 id,
                 80,
                 24,
-                ShellOutput {
-                    core: Box::new(TerminalCore::new(80, 24, 100)),
+                Renderer {
+                    scrollback: 100,
                     emit: Box::new(move |frame| output_tx.send(frame).is_ok()),
                 },
                 ShellProgram::Docker(
@@ -7781,14 +7379,15 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .unwrap();
         let (output_tx, mut output) = mpsc::unbounded_channel();
         allow_open.notify_one();
-        start_shell_output(
+        start_shell_program(
             id,
             80,
             24,
-            ShellOutput {
-                core: Box::new(TerminalCore::new(80, 24, 100)),
+            Renderer {
+                scrollback: 100,
                 emit: Box::new(move |frame| output_tx.send(frame).is_ok()),
             },
+            ShellProgram::Login,
         )
         .await
         .unwrap();
@@ -7889,14 +7488,15 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .unwrap();
         let (output_tx, mut output) = mpsc::unbounded_channel();
         allow_open.notify_one();
-        start_shell_output(
+        start_shell_program(
             id,
             80,
             24,
-            ShellOutput {
-                core: Box::new(TerminalCore::new(80, 24, 100)),
+            Renderer {
+                scrollback: 100,
                 emit: Box::new(move |frame| output_tx.send(frame).is_ok()),
             },
+            ShellProgram::Login,
         )
         .await
         .unwrap();
@@ -8050,12 +7650,12 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         tx.send(ShellCmd::Data(vec![b'x'])).await.unwrap();
         let shell_task = tokio::spawn(std::future::pending::<()>());
         let shell_abort = shell_task.abort_handle();
-        {
-            let mut sessions = SESSIONS.lock().await;
-            let entry = sessions.get_mut(&id).unwrap();
+        session_data(id, |entry| {
             entry.shell_tx = Some(tx);
             entry.shell_task = Some(shell_task);
-        }
+        })
+        .await
+        .unwrap();
         let result = tokio::time::timeout(Duration::from_secs(1), ssh_disconnect(id)).await;
         server_task.abort();
         assert!(
@@ -8095,14 +7695,15 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .unwrap();
         let (output_tx, mut output) = mpsc::unbounded_channel();
         allow_open.notify_one();
-        start_shell_output(
+        start_shell_program(
             id,
             80,
             24,
-            ShellOutput {
-                core: Box::new(TerminalCore::new(80, 24, 10000)),
+            Renderer {
+                scrollback: 10000,
                 emit: Box::new(move |frame| output_tx.send(frame).is_ok()),
             },
+            ShellProgram::Login,
         )
         .await
         .unwrap();
@@ -8205,11 +7806,11 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         assert_eq!(last.trim_front, 24);
         assert_eq!(last.keep_rows, 0);
         assert_eq!(last.append_rows.len(), 10_000 + 24);
-        let shell_abort = SESSIONS.lock().await[&id]
-            .shell_task
-            .as_ref()
-            .unwrap()
-            .abort_handle();
+        let shell_abort = session_data(id, |entry| {
+            entry.shell_task.as_ref().unwrap().abort_handle()
+        })
+        .await
+        .unwrap();
         tokio::time::timeout(Duration::from_secs(1), ssh_disconnect(id))
             .await
             .unwrap()
@@ -8250,14 +7851,15 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .unwrap();
         let (output_tx, mut output) = mpsc::unbounded_channel();
         allow_open.notify_one();
-        start_shell_output(
+        start_shell_program(
             id,
             80,
             24,
-            ShellOutput {
-                core: Box::new(TerminalCore::new(80, 24, 100)),
+            Renderer {
+                scrollback: 100,
                 emit: Box::new(move |frame| output_tx.send(frame).is_ok()),
             },
+            ShellProgram::Login,
         )
         .await
         .unwrap();
@@ -8333,14 +7935,15 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         // Flutter 布局与 FRB 的异步调度可能先于 shell 启动调用。
         ssh_resize(id, 100, 30).await.unwrap();
         ssh_resize(id, 120, 40).await.unwrap();
-        let starting = tokio::spawn(start_shell_output(
+        let starting = tokio::spawn(start_shell_program(
             id,
             80,
             24,
-            ShellOutput {
-                core: Box::new(TerminalCore::new(80, 24, 100)),
+            Renderer {
+                scrollback: 100,
                 emit: Box::new(|_| true),
             },
+            ShellProgram::Login,
         ));
         assert_eq!(
             next_terminal_event(&mut events).await,
@@ -8480,8 +8083,10 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             assert_eq!(agent.requests.lists.load(Ordering::SeqCst), 2);
             assert_eq!(agent.requests.signs.load(Ordering::SeqCst), 1);
             assert_eq!(authentications.load(Ordering::SeqCst), 2);
-            assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
-            assert!(SESSIONS.lock().await.contains_key(&id));
+            assert!(matches!(
+                SESSIONS.lock().await.get(&id),
+                Some(Connection::Ready(_))
+            ));
             ssh_disconnect(id).await.unwrap();
             server.abort();
         }
@@ -8511,7 +8116,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             assert_eq!(agent.requests.lists.load(Ordering::SeqCst), 1);
             assert_eq!(agent.requests.signs.load(Ordering::SeqCst), 0);
             assert_eq!(authentications.load(Ordering::SeqCst), 0);
-            assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
             assert!(!SESSIONS.lock().await.contains_key(&id));
             server.abort();
         }
@@ -8537,7 +8141,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             assert_eq!(agent.requests.lists.load(Ordering::SeqCst), 0);
             assert_eq!(agent.requests.signs.load(Ordering::SeqCst), 0);
             assert_eq!(authentications.load(Ordering::SeqCst), 0);
-            assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
             assert!(!SESSIONS.lock().await.contains_key(&id));
             server.abort();
         }
@@ -8559,8 +8162,10 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .unwrap();
         assert_eq!(id, handshake.session_id);
         assert_eq!(authentications.load(Ordering::SeqCst), 2);
-        assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
-        assert!(SESSIONS.lock().await.contains_key(&id));
+        assert!(matches!(
+            SESSIONS.lock().await.get(&id),
+            Some(Connection::Ready(_))
+        ));
         ssh_disconnect(id).await.unwrap();
         task.abort();
     }
@@ -8584,7 +8189,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             "私钥认证失败，请检查用户名及服务器 authorized_keys 配置"
         );
         assert_eq!(authentications.load(Ordering::SeqCst), 2);
-        assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
         assert!(!SESSIONS.lock().await.contains_key(&id));
         task.abort();
     }
@@ -8605,7 +8209,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .unwrap_err();
         assert_eq!(error.to_string(), "主机指纹不匹配，已拒绝认证");
         assert_eq!(authentications.load(Ordering::SeqCst), 0);
-        assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
         assert!(!SESSIONS.lock().await.contains_key(&id));
         task.abort();
     }
@@ -8625,7 +8228,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .await
         .is_err());
         assert_eq!(authentications.load(Ordering::SeqCst), 0);
-        assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
         assert!(!SESSIONS.lock().await.contains_key(&id));
         task.abort();
     }
@@ -8653,7 +8255,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
                 );
                 assert_eq!(authentications.load(Ordering::SeqCst), 0);
             }
-            assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
             assert!(!SESSIONS.lock().await.contains_key(&id));
             task.abort();
         }
@@ -8687,9 +8288,38 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             .unwrap()
             .unwrap()
             .is_err());
-        assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
         assert!(!SESSIONS.lock().await.contains_key(&id));
         task.abort();
+    }
+
+    async fn pending_lifetime(id: u32) -> CancellationToken {
+        let sessions = SESSIONS.lock().await;
+        let Connection::Pending(entry) = &sessions[&id] else {
+            panic!("expected a pending handshake");
+        };
+        entry.authenticate.clone().unwrap()
+    }
+
+    #[tokio::test]
+    async fn unanswered_handshake_retires_without_another_api_call() {
+        let (port, _, authentications, server) = local_server().await;
+        let id = ssh_handshake("127.0.0.1".into(), port)
+            .await
+            .unwrap()
+            .session_id;
+        let pending = pending_lifetime(id).await;
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(179)).await;
+        assert!(!pending.is_cancelled());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(3), pending.cancelled())
+            .await
+            .unwrap();
+        assert!(!SESSIONS.lock().await.contains_key(&id));
+        assert_eq!(authentications.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 
     #[tokio::test]
@@ -8699,7 +8329,10 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         assert_eq!(handshake.fingerprint, fingerprint);
         assert_eq!(handshake.key_type, "ssh-ed25519");
         assert_eq!(authentications.load(Ordering::SeqCst), 0);
+        let pending = pending_lifetime(handshake.session_id).await;
         assert!(open_sftp(handshake.session_id).await.is_err());
+        assert!(ssh_resize(handshake.session_id, 80, 24).await.is_err());
+        assert!(!ssh_session_is_alive(handshake.session_id).await);
 
         let id = ssh_authenticate(
             handshake.session_id,
@@ -8710,9 +8343,15 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .await
         .unwrap();
         assert_eq!(id, handshake.session_id);
+        assert!(pending.is_cancelled());
+        // A timer that woke before authentication won the lock must not close the live session.
+        disconnect(id, Some(&pending)).await;
+        assert!(ssh_session_is_alive(id).await);
         assert_eq!(authentications.load(Ordering::SeqCst), 1);
-        assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
-        assert!(SESSIONS.lock().await.contains_key(&id));
+        assert!(matches!(
+            SESSIONS.lock().await.get(&id),
+            Some(Connection::Ready(_))
+        ));
         ssh_disconnect(id).await.unwrap();
         task.abort();
     }
@@ -8729,7 +8368,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         )
         .await
         .unwrap();
-        let handle = SESSIONS.lock().await[&id].handle.clone();
+        let handle = session_handle(id).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             let handle = handle.read().await;
             handle.rekey_soon().await.unwrap();
@@ -8810,7 +8449,9 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             sftp_canonicalize(id, ".".into()).await.unwrap(),
             "/gateway-test"
         );
-        let cache = SESSIONS.lock().await[&id].sftp_metadata.clone();
+        let cache = session_data(id, |entry| entry.sftp_metadata.clone())
+            .await
+            .unwrap();
         let first = cache.lock().await.as_ref().unwrap().clone();
         assert_eq!(
             sftp_canonicalize(id, ".".into()).await.unwrap(),
@@ -8827,7 +8468,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         );
         assert!(!Arc::ptr_eq(&first, cache.lock().await.as_ref().unwrap()));
         // 模拟事件循环退出，但注册表仍持有原句柄的断线状态。
-        let handle = SESSIONS.lock().await.get(&id).unwrap().handle.clone();
+        let handle = session_handle(id).await.unwrap();
         handle
             .read()
             .await
@@ -8884,10 +8525,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         .await
         .is_err());
         assert_eq!(authentications.load(Ordering::SeqCst), 0);
-        assert!(!PENDING_SESSIONS
-            .lock()
-            .await
-            .contains_key(&handshake.session_id));
         assert!(!SESSIONS.lock().await.contains_key(&handshake.session_id));
         task.abort();
     }
@@ -8927,6 +8564,10 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         })
         .await
         .unwrap();
+        let duplicate =
+            ssh_authenticate(id, handshake.fingerprint, "test".into(), "secret".into()).await;
+        assert_eq!(duplicate.unwrap_err().to_string(), "连接正在认证中");
+        assert_eq!(authentications.load(Ordering::SeqCst), 1);
         tokio::time::timeout(Duration::from_secs(1), ssh_disconnect(id))
             .await
             .unwrap()
@@ -8936,7 +8577,6 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
             .unwrap()
             .unwrap()
             .is_err());
-        assert!(!PENDING_SESSIONS.lock().await.contains_key(&id));
         assert!(!SESSIONS.lock().await.contains_key(&id));
         task.abort();
     }

@@ -1,11 +1,8 @@
-import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
-
-import 'package:path/path.dart' as path;
 
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/proxy/system_proxy.dart';
+import 'proxy_command.dart';
 import 'system_proxy_backend.dart';
 
 typedef ProxyCommand = Future<ProcessResult> Function(String, List<String>);
@@ -17,46 +14,21 @@ class LinuxSystemProxy implements SystemProxyBackend {
     ProxyCommand? run,
     ProxyExecutable? executable,
     Map<String, String>? environment,
-  }) : _run = run ?? _runCommand,
+  }) : _run =
+           run ??
+           ((file, args) => runProxyCommand(
+             file,
+             args,
+             timeout: const Duration(seconds: 15),
+           )),
        _environment = environment ?? Platform.environment,
-       _executable = executable ?? _findExecutable;
+       _executable = executable ?? findProxyExecutable;
 
   final ProxyCommand _run;
   final ProxyExecutable _executable;
   final Map<String, String> _environment;
   _LinuxProxyChange? _change;
   String? _owner;
-
-  static Future<ProcessResult> _runCommand(
-    String file,
-    List<String> args,
-  ) async {
-    final process = await Process.start(file, args, runInShell: false);
-    final output = process.stdout
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .join();
-    final errors = process.stderr.drain<void>();
-    final code = await process.exitCode.timeout(
-      const Duration(seconds: 15),
-      onTimeout: () async {
-        process.kill(ProcessSignal.sigkill);
-        await process.exitCode;
-        return -1;
-      },
-    );
-    final text = await output;
-    await errors;
-    return ProcessResult(process.pid, code, text, '');
-  }
-
-  static Future<String?> _findExecutable(String name) async {
-    for (final directory in (Platform.environment['PATH'] ?? '').split(':')) {
-      if (directory.isEmpty) continue;
-      final file = path.join(directory, name);
-      if (File(file).existsSync()) return file;
-    }
-    return null;
-  }
 
   Future<String> _command(String file, List<String> args) async {
     final result = await _run(file, args);
@@ -481,25 +453,17 @@ class LinuxSystemProxy implements SystemProxyBackend {
   }
 }
 
-class _LinuxProxyChange {
-  _LinuxProxyChange({
-    required this.desired,
-    required this.modeKey,
-    required this.coreKeys,
-    required this.usesListener,
-    required this.read,
-    required this.write,
-    required this.extractUpstream,
-    required this.reload,
-  });
-  final Map<String, String?> desired;
-  final String modeKey;
-  final Set<String> coreKeys;
-  final bool Function(Map<String, String?>) usesListener;
-  final Future<String?> Function(String) read;
-  final Future<void> Function(String, String?) write;
-  final UpstreamProxyConfig? Function(Map<String, String?>) extractUpstream;
-  final Future<void> Function() reload;
+class _LinuxProxyChange({
+  required final Map<String, String?> desired,
+  required final String modeKey,
+  required final Set<String> coreKeys,
+  required final bool Function(Map<String, String?>) usesListener,
+  required final Future<String?> Function(String) read,
+  required final Future<void> Function(String, String?) write,
+  required final UpstreamProxyConfig? Function(Map<String, String?>)
+  extractUpstream,
+  required final Future<void> Function() reload,
+}) {
   Map<String, String?>? _before;
   final Set<String> _attempted = {};
 

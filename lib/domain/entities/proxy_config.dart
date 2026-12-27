@@ -6,11 +6,10 @@ enum ProxyMode { rule, global }
 
 enum ProxyRuleType { ip, domainExact, domainPrefix, domainSuffix }
 
-class ProxyRule {
-  const ProxyRule({required this.type, required this.value});
-  final ProxyRuleType type;
-  final String value;
-
+class const ProxyRule({
+  required final ProxyRuleType type,
+  required final String value,
+}) {
   /// 单行编辑仍可热更新。清空输入框和批量编辑也不能减少生效中的规则。
   static void checkRemoval(
     List<ProxyRule> active,
@@ -77,33 +76,19 @@ class ProxyRule {
 }
 
 /// 本机显式代理入口。HTTPS 表示 CONNECT 隧道，不终止网站 TLS。
-class ProxyConfig {
-  const ProxyConfig({
-    this.mode = ProxyMode.global,
-    this.httpEnabled = true,
-    this.httpPort = 18080,
-    this.httpsEnabled = true,
-    this.httpsPort = 18080,
-    this.socks5Enabled = false,
-    this.socks5Port = 1080,
-    this.autoSystemProxy = false,
-    this.chainSystemProxy = true,
-    this.tunEnabled = false,
-    this.rules = const [],
-  });
-
-  final ProxyMode mode;
-  final bool httpEnabled;
-  final int httpPort;
-  final bool httpsEnabled;
-  final int httpsPort;
-  final bool socks5Enabled;
-  final int socks5Port;
-  final bool autoSystemProxy;
-  final bool chainSystemProxy;
-  final bool tunEnabled;
-  final List<ProxyRule> rules;
-
+class const ProxyConfig({
+  final ProxyMode mode = ProxyMode.global,
+  final bool httpEnabled = true,
+  final int httpPort = 18080,
+  final bool httpsEnabled = true,
+  final int httpsPort = 18080,
+  final bool socks5Enabled = false,
+  final int socks5Port = 1080,
+  final bool autoSystemProxy = false,
+  final bool chainSystemProxy = true,
+  final bool tunEnabled = false,
+  final List<ProxyRule> rules = const [],
+}) {
   bool get usesTun => tunEnabled;
 
   void validate({bool forStart = false}) {

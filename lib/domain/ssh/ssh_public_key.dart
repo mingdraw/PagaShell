@@ -37,21 +37,13 @@ enum SshKeyAlgorithm {
 }
 
 /// 本地生成的 SSH 密钥对（私钥仅存于内存，禁止序列化入日志或普通存储）。
-class GeneratedSshKeyPair {
-  const GeneratedSshKeyPair({
-    required this.privateKeyPem,
-    required this.publicKeyOpenSsh,
-    required this.fingerprintSha256,
-    required this.algorithm,
-    this.comment = '',
-  });
-
-  final String privateKeyPem;
-  final String publicKeyOpenSsh;
-  final String fingerprintSha256;
-  final String algorithm;
-  final String comment;
-
+class const GeneratedSshKeyPair({
+  required final String privateKeyPem,
+  required final String publicKeyOpenSsh,
+  required final String fingerprintSha256,
+  required final String algorithm,
+  final String comment = '',
+}) {
   SshPublicKeyInfo get publicKeyInfo => SshPublicKeyInfo(
     publicKeyOpenSsh: publicKeyOpenSsh,
     fingerprintSha256: fingerprintSha256,
@@ -69,19 +61,12 @@ class GeneratedSshKeyPair {
 }
 
 /// 由私钥派生或从 `.pub` 文件解析出的 SSH 公钥摘要。
-class SshPublicKeyInfo {
-  const SshPublicKeyInfo({
-    required this.publicKeyOpenSsh,
-    required this.fingerprintSha256,
-    required this.algorithm,
-    this.comment = '',
-  });
-
-  final String publicKeyOpenSsh;
-  final String fingerprintSha256;
-  final String algorithm;
-  final String comment;
-
+class const SshPublicKeyInfo({
+  required final String publicKeyOpenSsh,
+  required final String fingerprintSha256,
+  required final String algorithm,
+  final String comment = '',
+}) {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -108,23 +93,14 @@ class SshPublicKeyInfo {
 enum PublicKeyDeployStatus { deployed, alreadyPresent }
 
 /// 远端主机 `~/.ssh/*.pub` 中的公钥条目（不含私钥内容）。
-class RemotePublicKeyEntry {
-  const RemotePublicKeyEntry({
-    required this.fileName,
-    required this.remotePath,
-    required this.publicKeyOpenSsh,
-    required this.fingerprintSha256,
-    required this.algorithm,
-    this.comment = '',
-  });
-
-  final String fileName;
-  final String remotePath;
-  final String publicKeyOpenSsh;
-  final String fingerprintSha256;
-  final String algorithm;
-  final String comment;
-
+class const RemotePublicKeyEntry({
+  required final String fileName,
+  required final String remotePath,
+  required final String publicKeyOpenSsh,
+  required final String fingerprintSha256,
+  required final String algorithm,
+  final String comment = '',
+}) {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||

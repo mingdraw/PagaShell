@@ -25,72 +25,71 @@ typedef _MentionOption = ({
   bool selected,
 });
 
-class _ContextOptions {
-  const _ContextOptions({
-    this.sessions = const [],
-    this.projects,
-    this.searchedProjects = false,
-  });
+// 序号按全部可用会话计算。搜索过滤和拖入单个会话都不改变序号。
+class _SessionLabels {
+  final _titles = <String, int>{};
+  final _counts = <String, int>{};
+  final _desktop = '远程桌面'.tr;
+  final _terminal = '终端'.tr;
 
-  final List<_MentionOption> sessions;
+  (String, int) add(Session session) {
+    final title = session.title;
+    final type = session.kind == SessionKind.remoteDesktop
+        ? _desktop
+        : _terminal;
+    final label = '$title · $type';
+    _titles[title] = (_titles[title] ?? 0) + 1;
+    final ordinal = _counts[label] = (_counts[label] ?? 0) + 1;
+    return (label, ordinal);
+  }
+
+  String display((String, int) entry) {
+    final (label, ordinal) = entry;
+    return _counts[label]! > 1 ? '$label · $ordinal' : label;
+  }
+
+  bool ambiguous(String title) => (_titles[title] ?? 0) > 1;
+}
+
+class const _ContextOptions({
+  final List<_MentionOption> sessions = const [],
   // null 隐藏项目分组，空列表仍提供项目管理入口。
-  final List<CodeProject>? projects;
-  final bool searchedProjects;
-
+  final List<CodeProject>? projects,
+  final bool searchedProjects = false,
+}) {
   int get count => sessions.length + (projects?.length ?? 0);
 }
 
 /// 输入 @ 或点击 +，在同一弹层中选择会话或远端项目。
-class AgentSessionInput extends StatefulWidget {
-  const AgentSessionInput({
-    required this.agent,
-    required this.controller,
-    required this.focusNode,
-    required this.modeControls,
-    required this.sendButton,
-    required this.onSend,
-    this.primary = false,
-    super.key,
-  });
-
+class const AgentSessionInput({
+  required final AgentController agent,
+  required final AgentInputController controller,
+  required final FocusNode focusNode,
+  required final Widget modeControls,
+  required final Widget sendButton,
+  required final VoidCallback onSend,
+  final bool primary = false,
+  super.key,
+}) extends StatefulWidget {
   /// Compute the same disambiguated `@reference` label used by the mention
   /// popover so drag-and-drop attaches identical inline references.
   static String referenceForSession(
     Session session,
     List<Session> selectableSessions,
   ) {
-    final titles = <String, int>{};
-    final counts = <String, int>{};
-    final desktop = '远程桌面'.tr;
-    final terminal = '终端'.tr;
-    String? matchedLabel;
-    int? matchedOrdinal;
+    final labels = _SessionLabels();
+    (String, int)? match;
     for (final item in selectableSessions) {
-      final title = item.title;
-      final label =
-          '$title · ${item.kind == SessionKind.remoteDesktop ? desktop : terminal}';
-      titles[title] = (titles[title] ?? 0) + 1;
-      final ordinal = counts[label] = (counts[label] ?? 0) + 1;
+      final entry = labels.add(item);
       if (identical(item, session) ||
-          (matchedLabel == null && item.id == session.id)) {
-        matchedLabel = label;
-        matchedOrdinal = ordinal;
+          (match == null && item.id == session.id)) {
+        match = entry;
       }
     }
-    if (matchedLabel == null || matchedOrdinal == null) return session.title;
-    if ((titles[session.title] ?? 0) <= 1) return session.title;
-    return (counts[matchedLabel] ?? 0) > 1
-        ? '$matchedLabel · $matchedOrdinal'
-        : matchedLabel;
+    return match != null && labels.ambiguous(session.title)
+        ? labels.display(match)
+        : session.title;
   }
-
-  final AgentController agent;
-  final AgentInputController controller;
-  final FocusNode focusNode;
-  final Widget modeControls;
-  final Widget sendButton;
-  final VoidCallback onSend;
-  final bool primary;
 
   @override
   State<AgentSessionInput> createState() => AgentSessionInputState();
@@ -107,11 +106,9 @@ class AgentSessionInputState extends State<AgentSessionInput> {
   final _scroll = ScrollController(keepScrollOffset: false);
   final _projectScroll = ScrollController(keepScrollOffset: false);
   final _highlight = ValueNotifier<int>(-1);
-  TextEditingValue? _lastValue;
+  ({TextEditingValue draft, List<Object?> keys})? _request;
   ({int start, String? untilEdited})? _dismissedQuery;
   TextEditingValue? _buttonRequest;
-  List<Object?> _lastOptions = [];
-  int _revision = 0;
   late Worker _referencesWorker;
 
   @override
@@ -223,9 +220,7 @@ class AgentSessionInputState extends State<AgentSessionInput> {
       return;
     }
     setState(() {
-      // Esc 或取消项目确认后草稿可以完全相同，重新打开仍需同步候选和高亮。
-      _lastValue = null;
-      // 每次点击保留独立快照，旧弹层的关闭回调不清除新的打开请求。
+      // 相同草稿也可以重开。以点击快照区分请求，旧弹层关闭时不清除新请求。
       _buttonRequest = widget.controller.value.copyWith();
       _dismissedQuery = null;
     });
@@ -285,37 +280,42 @@ class AgentSessionInputState extends State<AgentSessionInput> {
     );
   }
 
+  TextSelection _selection(TextEditingValue value) => value.selection.isValid
+      ? value.selection
+      : TextSelection.collapsed(offset: value.text.length);
+
+  ({TextEditingValue draft, TextRange? query})? get _insertion {
+    final draft = widget.controller.value;
+    if (_request?.draft != draft || _composing(draft)) return null;
+    final query = _query(draft);
+    if (query == null && !_requestedByButton(draft)) return null;
+    return (
+      draft: draft,
+      query: query == null
+          ? null
+          : TextRange(start: query.start, end: query.end),
+    );
+  }
+
   void _chooseSession(_MentionOption option) {
-    final value = widget.controller.value;
-    final query = _query(value);
-    if (_composing(value) ||
-        (query == null && !_requestedByButton(value)) ||
-        _lastValue != value ||
-        !widget.agent.canReferenceSession(option.session)) {
+    final target = _insertion;
+    if (target == null || !widget.agent.canReferenceSession(option.session)) {
       return;
     }
     _buttonRequest = null;
     _popover.close();
-    final selection = value.selection.isValid
-        ? value.selection
-        : TextSelection.collapsed(offset: value.text.length);
     widget.controller.insertSession(
       option.session,
       option.reference,
-      query == null
-          ? TextRange(start: selection.start, end: selection.end)
-          : TextRange(start: query.start, end: query.end),
+      target.query ?? _selection(target.draft),
     );
     widget.focusNode.requestFocus();
   }
 
   void _chooseProject(CodeProject project) {
     final workspace = widget.agent.projects;
-    final value = widget.controller.value;
-    final query = _query(value);
-    if (_composing(value) ||
-        (query == null && !_requestedByButton(value)) ||
-        _lastValue != value ||
+    final target = _insertion;
+    if (target == null ||
         widget.agent.project != null ||
         workspace == null ||
         !workspace.enabled.value ||
@@ -323,8 +323,8 @@ class AgentSessionInputState extends State<AgentSessionInput> {
       return;
     }
     // @ 选择项目时仅移除查询。已绑定 SSH 的草稿不跨会话带入项目。
-    final draft = query != null && widget.controller.mentions.isEmpty
-        ? value.replaced(TextRange(start: query.start, end: query.end), '')
+    final draft = target.query != null && widget.controller.mentions.isEmpty
+        ? target.draft.replaced(target.query!, '')
         : null;
     _dismissPopover(untilEdited: true);
     unawaited(
@@ -366,9 +366,7 @@ class AgentSessionInputState extends State<AgentSessionInput> {
 
   void _newline() {
     final value = widget.controller.value;
-    final selection = value.selection.isValid
-        ? value.selection
-        : TextSelection.collapsed(offset: value.text.length);
+    final selection = _selection(value);
     widget.controller.value = TextEditingValue(
       text: value.text.replaceRange(selection.start, selection.end, '\n'),
       selection: TextSelection.collapsed(offset: selection.start + 1),
@@ -618,34 +616,95 @@ class AgentSessionInputState extends State<AgentSessionInput> {
     Set<String> selected,
     List<String> terms,
   ) {
-    final titles = <String, int>{}, counts = <String, int>{};
-    final matches = <(Session, String, int)>[];
-    final desktop = '远程桌面'.tr;
-    final terminal = '终端'.tr;
-    // 序号按全部可用会话计算，按地址筛选后仍能准确引用同名项。
+    final labels = _SessionLabels();
+    final matches = <(Session, (String, int))>[];
     for (final session in sessions) {
-      final title = session.title;
-      final label =
-          '$title · ${session.kind == SessionKind.remoteDesktop ? desktop : terminal}';
-      titles[title] = (titles[title] ?? 0) + 1;
-      final ordinal = counts[label] = (counts[label] ?? 0) + 1;
+      final entry = labels.add(session);
       if (terms.isEmpty ||
           terms.every(
-            '$title ${session.host.address}'.toLowerCase().contains,
+            '${session.title} ${session.host.address}'.toLowerCase().contains,
           )) {
-        matches.add((session, label, ordinal));
+        matches.add((session, entry));
       }
     }
     return matches.map((match) {
-      final (session, label, ordinal) = match;
-      final display = counts[label]! > 1 ? '$label · $ordinal' : label;
+      final (session, entry) = match;
+      final display = labels.display(entry);
       return (
         session: session,
         label: display,
-        reference: titles[session.title]! > 1 ? display : session.title,
+        reference: labels.ambiguous(session.title) ? display : session.title,
         selected: selected.contains(session.id),
       );
     }).toList();
+  }
+
+  void _updateOptions(
+    TextEditingValue value,
+    bool inProject,
+    bool projectsEnabled,
+  ) {
+    final agent = widget.agent;
+    final query = inProject ? null : _query(value);
+    final byButton = !inProject && _requestedByButton(value);
+    final active = byButton || query != null;
+    // 普通编辑不遍历会话，也不排帧回调。退出搜索时仍需关闭上一批候选。
+    if (!active &&
+        !inProject &&
+        _buttonRequest == null &&
+        _request?.keys.isNotEmpty != true) {
+      return;
+    }
+
+    final projects = active && projectsEnabled
+        ? agent.projects!.projects.toList()
+        : null;
+    final sessions = active ? agent.selectableSessions : const <Session>[];
+    final selected = active ? agent.selectedSessions() : const <Session>[];
+    final keys = <Object?>[
+      if (active || inProject) ...[
+        query,
+        if (byButton) ObjectKey(_buttonRequest),
+        if (projects != null) ...[
+          '远端项目'.tr,
+          for (final target in projects) ObjectKey(target),
+        ],
+        // Session.== 不比较连接句柄，同 ID 重连必须替换候选。
+        for (final session in sessions) ObjectKey(session),
+        for (final session in selected) session.id,
+        '会话'.tr,
+      ],
+    ];
+    if (_request?.draft == value && listEquals(_request?.keys, keys)) return;
+    final request = _request = (draft: value, keys: keys);
+    final terms = byButton || query == null || query.query.isEmpty
+        ? const <String>[]
+        : query.query.split(_termsPattern);
+    final matches = sessions.isEmpty
+        ? const <_MentionOption>[]
+        : _search(sessions, {
+            for (final session in selected) session.id,
+          }, terms);
+    final filtered = terms.isEmpty
+        ? projects
+        : projects?.where((target) {
+            final text = '${target.name} ${target.selector} ${target.address}'
+                .toLowerCase();
+            return terms.every(text.contains);
+          }).toList();
+    // 输入关键词后只显示有匹配项的分组，空查询保留「管理项目」。
+    final hideEmpty = terms.isNotEmpty && filtered?.isEmpty == true;
+    final options = _ContextOptions(
+      sessions: matches,
+      projects: hideEmpty ? null : filtered,
+      searchedProjects: projects?.isNotEmpty == true,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || request != _request) return;
+      _highlight.value = options.count == 0 ? -1 : 0;
+      _options.value = options;
+      _syncPopover();
+    });
   }
 
   @override
@@ -656,63 +715,9 @@ class AgentSessionInputState extends State<AgentSessionInput> {
     builder: (context, value, _) => Obx(() {
       final agent = widget.agent;
       final project = agent.project;
-      final query = project == null ? _query(value) : null;
-      final byButton = project == null && _requestedByButton(value);
       final workspace = agent.projects;
       final projectsEnabled = workspace != null && workspace.enabled.value;
-      final projects = (byButton || query != null) && projectsEnabled
-          ? workspace.projects.toList()
-          : null;
-      final selected = agent.selectedSessions();
-      final sessions = query == null && !byButton
-          ? const <Session>[]
-          : agent.selectableSessions;
-      final identities = <Object?>[
-        query,
-        byButton,
-        if (projects != null) ...[
-          '远端项目'.tr,
-          for (final target in projects) ObjectKey(target),
-        ],
-        // Session.== 不比较连接句柄，同 ID 重连必须替换候选。
-        for (final session in sessions) ObjectKey(session),
-        for (final session in selected) session.id,
-        '会话'.tr,
-      ];
-      if (_lastValue != value || !listEquals(_lastOptions, identities)) {
-        _lastValue = value;
-        _lastOptions = identities;
-        final revision = ++_revision;
-        final terms = byButton || query == null || query.query.isEmpty
-            ? const <String>[]
-            : query.query.split(_termsPattern);
-        final matches = sessions.isEmpty
-            ? const <_MentionOption>[]
-            : _search(sessions, {
-                for (final session in selected) session.id,
-              }, terms);
-        final filtered = terms.isEmpty
-            ? projects
-            : projects?.where((target) {
-                final text =
-                    '${target.name} ${target.selector} ${target.address}'
-                        .toLowerCase();
-                return terms.every(text.contains);
-              }).toList();
-        // 输入关键词后只显示有匹配项的分组，空查询保留「管理项目」。
-        final hideEmpty = terms.isNotEmpty && filtered?.isEmpty == true;
-        final options = _ContextOptions(
-          sessions: matches,
-          projects: hideEmpty ? null : filtered,
-          searchedProjects: projects?.isNotEmpty == true,
-        );
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || revision != _revision) return;
-          _highlight.value = options.count == 0 ? -1 : 0;
-          _options.value = options;
-          _syncPopover();
-        });
-      }
+      _updateOptions(value, project != null, projectsEnabled);
       final header = project == null
           ? null
           : Padding(

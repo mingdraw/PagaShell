@@ -6,17 +6,15 @@ import '../components/app_icon.dart';
 import '../theme/app_theme.dart';
 
 /// 服务、会话、联想列表和工具入口共用的图标底板。
-class WorkbenchIconWell extends StatelessWidget {
-  const WorkbenchIconWell({
-    required this.icon,
-    required this.color,
-    this.tinted = false,
-    this.size = 32,
-    this.iconSize = 16,
-    this.radius = 8,
-    super.key,
-  });
-
+class const WorkbenchIconWell({
+  required final AppIcons icon,
+  required final Color color,
+  final bool tinted = false,
+  final double size = 32,
+  final double iconSize = 16,
+  final double radius = 8,
+  super.key,
+}) extends StatelessWidget {
   /// 默认图标与地址文字采用相同对比度，悬停也不覆盖用户设置的色标。
   factory WorkbenchIconWell.service(
     BuildContext context, {
@@ -34,13 +32,6 @@ class WorkbenchIconWell extends StatelessWidget {
     tinted: host.colorValue != null || active,
     size: size,
   );
-
-  final AppIcons icon;
-  final Color color;
-  final bool tinted;
-  final double size;
-  final double iconSize;
-  final double radius;
 
   @override
   Widget build(BuildContext context) {

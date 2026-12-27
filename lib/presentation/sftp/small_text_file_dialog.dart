@@ -9,23 +9,18 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../../domain/entities/small_text_file.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../components/app_dialog.dart';
+import '../components/src/confirmation_dialog.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 
-class SmallTextFileDialog extends StatefulWidget {
-  const SmallTextFileDialog({
-    required this.name,
-    required this.path,
-    required this.read,
-    required this.save,
-    super.key,
-  });
-
-  final String name;
-  final String path;
-  final Future<SmallTextFile> Function() read;
-  final Future<void> Function(SmallTextFile original, String text) save;
-
+class const SmallTextFileDialog({
+  required final String name,
+  required final String path,
+  required final Future<SmallTextFile> Function() read,
+  required final Future<void> Function(SmallTextFile original, String text)
+  save,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<SmallTextFileDialog> createState() => _SmallTextFileDialogState();
 }
@@ -87,19 +82,10 @@ class _SmallTextFileDialogState extends State<SmallTextFileDialog> {
     _confirming = true;
     try {
       return await AppNavigation.dialog<bool>(
-            AppDialog(
-              title: Text('放弃未保存的修改？'.tr),
+            confirmationDialog(
+              title: '放弃未保存的修改？'.tr,
               content: Text('未保存的修改将丢失。'.tr),
-              actions: [
-                shadcn.OutlineButton(
-                  onPressed: () => AppNavigation.closeDialog(result: false),
-                  child: Text('取消'.tr),
-                ),
-                shadcn.PrimaryButton(
-                  onPressed: () => AppNavigation.closeDialog(result: true),
-                  child: Text('放弃修改'.tr),
-                ),
-              ],
+              action: '放弃修改'.tr,
             ),
           ) ==
           true;

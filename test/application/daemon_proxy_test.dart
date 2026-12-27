@@ -577,6 +577,28 @@ void main() {
       // Live toggles & config mutations.
       await controller.changeTunInstallation(install: true);
       expect(controller.tunInstallation.value, ProxyTunInstallation.installed);
+      controller.tunInstallationAction.value = TunInstallationAction.update;
+      daemon.emitEvent('proxy.state', {
+        'phase': 'unknown',
+        'systemProxyPhase': 'unknown',
+        'tunPhase': 'unknown',
+        'tunInstallation': 'unknown',
+        'tunInstallationAction': 'unknown',
+        'totalSentBytes': 12.5,
+        'runtimes': {
+          'gw-1': {'phase': 'unknown'},
+        },
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.phase.value, GlobalProxyPhase.stopped);
+      expect(controller.systemProxyPhase.value, GlobalTakeoverPhase.off);
+      expect(controller.tunPhase.value, GlobalTakeoverPhase.off);
+      expect(controller.tunInstallation.value, ProxyTunInstallation.installed);
+      expect(controller.tunInstallationAction.value, isNull);
+      expect(controller.runtimeOf('gw-1').phase, ProxyGatewayPhase.idle);
+      expect(controller.totalSentBytes.value, 12);
+      daemon.emitEvent('proxy.state', snapshot());
+      await Future<void>.delayed(Duration.zero);
 
       await controller.setSystemProxyEnabled(true);
       expect(controller.systemProxyPhase.value, GlobalTakeoverPhase.active);

@@ -39,6 +39,7 @@ import 'rdp_settings_section.dart';
 import 'settings_page_layout.dart';
 import 'settings_switch.dart';
 import 'shortcut_settings_section.dart';
+import 'src/load_failure.dart';
 import 'ssh_agent_settings_section.dart';
 import 'terminal_settings_section.dart';
 import 'trusted_hosts_settings_section.dart';
@@ -56,6 +57,12 @@ class SettingsPage extends StatefulWidget {
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
+enum _ModelAction { save, test }
+
+enum _SavedPassword { none, saved, clear }
+
+typedef _Feedback = ({bool success, String message});
+
 class _SettingsPageState extends State<SettingsPage> {
   late final _sessions = Get.find<SessionController>();
   final _form = GlobalKey<FormState>();
@@ -66,40 +73,32 @@ class _SettingsPageState extends State<SettingsPage> {
   late final _appSettings = Get.find<SettingsController>();
   late final _settings = Get.find<AiSettingsController>();
   AiModelConfig? _config;
-  bool _aiHydrated = false;
-  bool _proxyHydrated = false;
 
   final _proxyForm = GlobalKey<FormState>();
   final _proxyAddress = TextEditingController();
   final _proxyUsername = TextEditingController();
   final _proxyPassword = TextEditingController();
-  AppProxyMode _proxyMode = AppProxyMode.auto;
-  AppProxyProtocol _proxyProtocol = AppProxyProtocol.http;
-  bool _hasSavedProxyPassword = false;
-  bool _clearSavedProxyPassword = false;
+  AppProxyMode? _proxyMode;
+  late AppProxyProtocol _proxyProtocol;
+  _SavedPassword _password = _SavedPassword.none;
   bool _obscureProxyPassword = true;
-  bool _updatingProxy = false;
-  String? _proxyError;
-  String? _proxySuccess;
+  _Feedback? _proxyFeedback;
 
   AiApiFormat _format = AiApiFormat.openai;
   GeminiApiKeyHeader _geminiApiKeyHeader = GeminiApiKeyHeader.xGoogApiKey;
   String _lastModelText = '';
-  bool _updating = false;
-  bool _saving = false;
-  bool _testing = false;
-  bool _refreshing = false;
+  bool _syncing = false;
+  _ModelAction? _action;
   bool _obscureKey = true;
   bool _showAllModels = false;
-  int _refreshGeneration = 0;
-  List<String> _models = const [];
-  String? _modelsError;
-  String? _error;
-  String? _success;
+  AsyncSnapshot<List<String>> _catalog = const AsyncSnapshot.nothing();
+  _Feedback? _modelFeedback;
+
+  bool get _refreshing => _catalog.connectionState == ConnectionState.waiting;
+  List<String> get _models => _catalog.data ?? const [];
 
   bool get _busy =>
-      _saving ||
-      _testing ||
+      _action != null ||
       _appSettings.savingProxySettings.value ||
       _appSettings.savingQuickCommands.value;
 
@@ -113,102 +112,86 @@ class _SettingsPageState extends State<SettingsPage> {
     _proxyAddress.addListener(_proxyFieldChanged);
     _proxyUsername.addListener(_proxyFieldChanged);
     _proxyPassword.addListener(_proxyPasswordChanged);
-    if (_appSettings.isLoaded.value) {
-      _hydrateProxy();
+    _loadFields(
+      _appSettings.isLoaded.value ? null : _appSettings.ready,
+      _hydrateProxy,
+    );
+    _loadFields(_settings.isLoaded.value ? null : _settings.ready, _hydrateAi);
+  }
+
+  void _loadFields(Future<void>? ready, VoidCallback hydrate) {
+    if (ready == null) {
+      hydrate();
     } else {
       unawaited(
-        _appSettings.ready.then((_) {
-          if (mounted) setState(_hydrateProxy);
-        }),
-      );
-    }
-    if (_settings.isLoaded.value) {
-      _hydrateAi();
-    } else {
-      unawaited(
-        _settings.ready.then((_) {
-          if (mounted) setState(_hydrateAi);
+        ready.then((_) {
+          if (mounted) setState(hydrate);
         }),
       );
     }
   }
 
   void _hydrateAi() {
-    _config = _settings.state.value.apiConfig;
-    _syncAiFields(_config);
-    _models = List.of(_config?.cachedModels ?? const []);
-    _aiHydrated = true;
-  }
-
-  void _hydrateProxy() {
-    _syncProxyFields(_appSettings.proxySettings.value);
-    _proxyHydrated = true;
-  }
-
-  void _syncAiFields(AiModelConfig? config) {
-    _updating = true;
+    final config = _settings.state.value.apiConfig;
+    _config = config;
+    _syncing = true;
     _format = config?.format ?? AiApiFormat.openai;
     _geminiApiKeyHeader =
         config?.geminiApiKeyHeader ?? GeminiApiKeyHeader.xGoogApiKey;
     _url.text = config?.baseUrl ?? '';
-    _model.text = config?.model ?? '';
-    _lastModelText = _model.text;
-    _updating = false;
+    _model.text = _lastModelText = config?.model ?? '';
+    _catalog = AsyncSnapshot.withData(
+      ConnectionState.done,
+      List.of(config?.cachedModels ?? const <String>[]),
+    );
+    _syncing = false;
   }
 
-  void _syncProxyFields(AppProxySettings settings) {
-    _updatingProxy = true;
+  void _hydrateProxy() {
+    final settings = _appSettings.proxySettings.value;
+    _syncing = true;
     _proxyMode = settings.mode;
     _proxyProtocol = settings.protocol;
     _proxyAddress.text = settings.address;
     _proxyUsername.text = settings.username;
     _proxyPassword.clear();
-    _hasSavedProxyPassword = settings.hasSavedPassword;
-    _clearSavedProxyPassword = false;
-    _updatingProxy = false;
+    _password = settings.hasSavedPassword
+        ? _SavedPassword.saved
+        : _SavedPassword.none;
+    _syncing = false;
   }
 
   void _proxyFieldChanged() {
-    if (_updatingProxy) return;
-    if (_proxyError != null || _proxySuccess != null) {
-      setState(() {
-        _proxyError = null;
-        _proxySuccess = null;
-      });
+    if (!_syncing && _proxyFeedback != null) {
+      setState(() => _proxyFeedback = null);
     }
   }
 
   void _proxyPasswordChanged() {
-    if (_updatingProxy) return;
+    if (_syncing) return;
     setState(() {
-      if (_proxyPassword.text.isNotEmpty) {
-        _clearSavedProxyPassword = false;
+      if (_proxyPassword.text.isNotEmpty && _password == _SavedPassword.clear) {
+        _password = _SavedPassword.saved;
       }
-      _proxyError = null;
-      _proxySuccess = null;
+      _proxyFeedback = null;
     });
   }
 
   void _invalidateModels() {
-    if (_updating) return;
-    ++_refreshGeneration;
+    if (_syncing) return;
     setState(() {
-      _models = const [];
-      _modelsError = null;
-      _refreshing = false;
+      _catalog = const AsyncSnapshot.withData(ConnectionState.done, []);
       _showAllModels = false;
-      _success = null;
-      _error = null;
+      _modelFeedback = null;
     });
   }
 
   void _modelChanged() {
-    if (_updating || _lastModelText == _model.text) return;
+    if (_syncing || _lastModelText == _model.text) return;
     _lastModelText = _model.text;
     setState(() {
       _showAllModels = false;
-      _success = null;
-      _error = null;
+      _modelFeedback = null;
     });
   }
 
@@ -216,13 +199,6 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
-    _url.removeListener(_invalidateModels);
-    _key.removeListener(_invalidateModels);
-    _model.removeListener(_modelChanged);
-    _modelFocus.removeListener(_focusChanged);
-    _proxyAddress.removeListener(_proxyFieldChanged);
-    _proxyUsername.removeListener(_proxyFieldChanged);
-    _proxyPassword.removeListener(_proxyPasswordChanged);
     _modelFocus.dispose();
     for (final controller in [
       _url,
@@ -241,67 +217,96 @@ class _SettingsPageState extends State<SettingsPage> {
     if (_busy) return;
     setState(() {
       _proxyMode = mode;
-      _proxyError = null;
-      _proxySuccess = null;
+      _proxyFeedback = null;
     });
   }
 
   Future<void> _saveProxy() async {
-    if (_busy) return;
-    if (_proxyMode == AppProxyMode.manual &&
+    final mode = _proxyMode;
+    if (_busy || mode == null) return;
+    if (mode == AppProxyMode.manual &&
         !(_proxyForm.currentState?.validate() ?? false)) {
       return;
     }
-    setState(() {
-      _proxyError = null;
-      _proxySuccess = null;
-    });
+    setState(() => _proxyFeedback = null);
     try {
       await _appSettings.saveProxySettings(
-        mode: _proxyMode,
+        mode: mode,
         protocol: _proxyProtocol,
         address: _proxyAddress.text,
         username: _proxyUsername.text,
         password: _proxyPassword.text,
-        clearPassword: _clearSavedProxyPassword,
+        clearPassword: _password == _SavedPassword.clear,
       );
       if (!mounted) return;
-      _syncProxyFields(_appSettings.proxySettings.value);
-      setState(() => _proxySuccess = '代理设置已保存');
+      setState(() {
+        _hydrateProxy();
+        _proxyFeedback = (success: true, message: '代理设置已保存');
+      });
     } on ProxySettingsException catch (e) {
-      if (mounted) setState(() => _proxyError = e.message);
+      if (mounted) {
+        setState(() => _proxyFeedback = (success: false, message: e.message));
+      }
     }
   }
 
-  Future<void> _save() async {
-    if (_busy || !_form.currentState!.validate()) return;
+  Future<void> _submit(_ModelAction action) async {
+    final save = action == _ModelAction.save;
+    if (_busy || save && !_form.currentState!.validate()) return;
     _modelFocus.unfocus();
-    ++_refreshGeneration;
     setState(() {
-      _saving = true;
-      _refreshing = false;
-      _error = null;
-      _success = null;
+      _action = action;
+      if (_refreshing) {
+        _catalog = const AsyncSnapshot.withData(ConnectionState.done, []);
+      }
+      _modelFeedback = null;
     });
     try {
-      await _settings.saveApi(
-        format: _format,
-        baseUrl: _url.text,
-        defaultModel: _model.text,
-        apiKey: _key.text,
-        geminiApiKeyHeader: _geminiApiKeyHeader,
-        cachedModels: _models,
-      );
-      if (!mounted) return;
-      _config = _settings.state.value.apiConfig;
-      _updating = true;
-      _key.clear();
-      _updating = false;
-      setState(() => _success = 'AI 设置已保存');
-    } on AiSettingsException catch (e) {
-      if (mounted) setState(() => _error = e.message);
+      if (save) {
+        await _settings.saveApi(
+          format: _format,
+          baseUrl: _url.text,
+          defaultModel: _model.text,
+          apiKey: _key.text,
+          geminiApiKeyHeader: _geminiApiKeyHeader,
+          cachedModels: _models,
+        );
+        if (!mounted) return;
+        _config = _settings.state.value.apiConfig;
+        _syncing = true;
+        _key.clear();
+        _syncing = false;
+      } else {
+        await Get.find<AgentController>().testConnection(
+          AiModelConfig(
+            id: _config?.id ?? '',
+            name: _format.label,
+            format: _format,
+            baseUrl: _url.text.trim(),
+            model: _model.text.trim(),
+            secretRef: _config?.secretRef ?? '',
+            geminiApiKeyHeader: _geminiApiKeyHeader,
+          ),
+          apiKey: _key.text,
+        );
+      }
+      if (mounted) {
+        _modelFeedback = (
+          success: true,
+          message: save ? 'AI 设置已保存' : 'AI 模型连接成功',
+        );
+      }
+    } on Object catch (e) {
+      final message = switch ((action, e)) {
+        (_ModelAction.save, AiSettingsException(:final message)) => message,
+        (_ModelAction.test, AgentApiException(:final message)) => message,
+        (_ModelAction.test, _) => 'AI 请求失败，请检查模型配置或凭据存储',
+        _ => null,
+      };
+      if (message == null) rethrow;
+      if (mounted) _modelFeedback = (success: false, message: message);
     } finally {
-      if (mounted) setState(() => _saving = false);
+      if (mounted) setState(() => _action = null);
     }
   }
 
@@ -311,47 +316,11 @@ class _SettingsPageState extends State<SettingsPage> {
   bool get _canReuseAiKey =>
       _config?.allowsSavedKey(_format, _url.text) ?? false;
 
-  Future<void> _test() async {
-    if (_busy) return;
-    _modelFocus.unfocus();
-    ++_refreshGeneration;
-    setState(() {
-      _testing = true;
-      _refreshing = false;
-      _success = null;
-      _error = null;
-    });
-    try {
-      await Get.find<AgentController>().testConnection(
-        AiModelConfig(
-          id: _config?.id ?? '',
-          name: _format.label,
-          format: _format,
-          baseUrl: _url.text.trim(),
-          model: _model.text.trim(),
-          secretRef: _config?.secretRef ?? '',
-          geminiApiKeyHeader: _geminiApiKeyHeader,
-        ),
-        apiKey: _key.text,
-      );
-      if (mounted) setState(() => _success = 'AI 模型连接成功');
-    } on AgentApiException catch (e) {
-      if (mounted) setState(() => _error = e.message);
-    } on Object {
-      if (mounted) setState(() => _error = 'AI 请求失败，请检查模型配置或凭据存储');
-    } finally {
-      if (mounted) setState(() => _testing = false);
-    }
-  }
-
   Future<void> _refreshModels() async {
     if (_busy || _refreshing) return;
-    final generation = ++_refreshGeneration;
-    setState(() {
-      _refreshing = true;
-      _modelsError = null;
-      _models = const [];
-    });
+    final request = AsyncSnapshot<List<String>>.waiting();
+    bool current() => mounted && identical(_catalog, request);
+    setState(() => _catalog = request);
     try {
       final models = await Get.find<AgentController>().fetchModels(
         format: _format,
@@ -361,7 +330,7 @@ class _SettingsPageState extends State<SettingsPage> {
         geminiApiKeyHeader: _geminiApiKeyHeader,
       );
       final ids = models.map((model) => model.id).toList();
-      if (!mounted || generation != _refreshGeneration) return;
+      if (!current()) return;
       final saved = _config;
       if (saved != null &&
           _key.text.trim().isEmpty &&
@@ -371,27 +340,39 @@ class _SettingsPageState extends State<SettingsPage> {
               AiModelConfig.modelsEndpoint(_url.text, format: _format)) {
         try {
           await _settings.updateCachedModels(saved.id, ids);
-          if (mounted && generation == _refreshGeneration) {
+          if (current()) {
             _config = _settings.state.value.apiConfig;
           }
         } on Object {
           // 缓存保存失败不阻断当前表单下拉选择。
         }
       }
-      if (!mounted || generation != _refreshGeneration) return;
+      if (!current()) return;
       setState(() {
-        _models = ids;
+        _catalog = ids.isEmpty
+            ? const AsyncSnapshot.withError(
+                ConnectionState.done,
+                '服务商未返回可用模型，可手动填写模型 ID',
+              )
+            : AsyncSnapshot.withData(ConnectionState.done, ids);
         _showAllModels = true;
-        if (_models.isEmpty) _modelsError = '服务商未返回可用模型，可手动填写模型 ID';
       });
-      if (_models.isNotEmpty) _modelFocus.requestFocus();
+      if (ids.isNotEmpty) _modelFocus.requestFocus();
     } on AgentApiException catch (e) {
-      if (mounted && generation == _refreshGeneration) {
-        setState(() => _modelsError = e.message);
+      if (current()) {
+        setState(
+          () => _catalog = AsyncSnapshot.withError(
+            ConnectionState.done,
+            e.message,
+          ),
+        );
       }
     } finally {
-      if (mounted && generation == _refreshGeneration) {
-        setState(() => _refreshing = false);
+      if (current()) {
+        setState(
+          () =>
+              _catalog = const AsyncSnapshot.withData(ConnectionState.done, []),
+        );
       }
     }
   }
@@ -465,37 +446,28 @@ class _SettingsPageState extends State<SettingsPage> {
   });
 
   Widget _aiModelSection(BuildContext context, {required bool busy}) {
-    if (!_aiHydrated) {
+    if (_catalog.connectionState == ConnectionState.none) {
       return const Center(child: shadcn.CircularProgressIndicator());
     }
     if (!_settings.loadFailed.value) return _aiForm(context, busy: busy);
-    return Column(
-      children: [
-        Text('AI 设置读取失败，请重试'.tr),
-        if (_settings.loadError.value case final failure?) ...[
-          const SizedBox(height: 6),
-          Text(
-            failure.key.trParams(failure.params),
-            style: TextStyle(
-              fontSize: 12,
-              color: shadcn.Theme.of(context).colorScheme.mutedForeground,
-            ),
-          ),
-        ],
-        const SizedBox(height: 12),
-        shadcn.OutlineButton(
-          onPressed: () async {
-            try {
-              await _settings.reload();
-              if (mounted) setState(_hydrateAi);
-            } on Object {
-              AppNotice.error('AI 设置读取失败，请重试');
-            }
-          },
-          child: Text('重试'.tr),
-        ),
-      ],
+    return SettingsLoadFailure(
+      message: 'AI 设置读取失败，请重试',
+      failure: _settings.loadError.value,
+      onRetry: () => _reload(_settings.reload, _hydrateAi, 'AI 设置读取失败，请重试'),
     );
+  }
+
+  Future<void> _reload(
+    Future<void> Function() load,
+    VoidCallback hydrate,
+    String message,
+  ) async {
+    try {
+      await load();
+      if (mounted) setState(hydrate);
+    } on Object {
+      AppNotice.error(message);
+    }
   }
 
   Widget _formFooter({
@@ -537,20 +509,16 @@ class _SettingsPageState extends State<SettingsPage> {
     ),
   );
 
-  Widget? _feedbackBanner(
-    BuildContext context,
-    String? error,
-    String? success,
-  ) {
-    if (error != null) {
+  Widget? _feedbackBanner(BuildContext context, _Feedback? feedback) {
+    if (feedback == null) return null;
+    if (!feedback.success) {
       return Text(
-        error.tr,
+        feedback.message.tr,
         style: TextStyle(
           color: shadcn.Theme.of(context).colorScheme.destructive,
         ),
       );
     }
-    if (success == null) return null;
     return Row(
       children: [
         const AppIcon(
@@ -559,7 +527,7 @@ class _SettingsPageState extends State<SettingsPage> {
           color: StatusColors.ready,
         ),
         const SizedBox(width: 8),
-        Expanded(child: Text(success.tr)),
+        Expanded(child: Text(feedback.message.tr)),
       ],
     );
   }
@@ -569,40 +537,23 @@ class _SettingsPageState extends State<SettingsPage> {
     required bool busy,
     required bool saving,
   }) {
-    if (!_proxyHydrated) {
+    final mode = _proxyMode;
+    if (mode == null) {
       return const Center(child: shadcn.CircularProgressIndicator());
     }
     if (_appSettings.proxyLoadFailed.value) {
-      return Column(
-        children: [
-          Text('代理设置读取失败，请重试'.tr),
-          if (_appSettings.proxyLoadError.value case final failure?) ...[
-            const SizedBox(height: 6),
-            Text(
-              failure.key.trParams(failure.params),
-              style: TextStyle(
-                fontSize: 12,
-                color: shadcn.Theme.of(context).colorScheme.mutedForeground,
-              ),
-            ),
-          ],
-          const SizedBox(height: 12),
-          shadcn.OutlineButton(
-            onPressed: () async {
-              try {
-                await _appSettings.reloadProxySettings();
-                if (mounted) setState(_hydrateProxy);
-              } on Object {
-                AppNotice.error('代理设置读取失败，请重试');
-              }
-            },
-            child: Text('重试'.tr),
-          ),
-        ],
+      return SettingsLoadFailure(
+        message: '代理设置读取失败，请重试',
+        failure: _appSettings.proxyLoadError.value,
+        onRetry: () => _reload(
+          _appSettings.reloadProxySettings,
+          _hydrateProxy,
+          '代理设置读取失败，请重试',
+        ),
       );
     }
     final muted = shadcn.Theme.of(context).colorScheme.mutedForeground;
-    final modeHint = switch (_proxyMode) {
+    final modeHint = switch (mode) {
       AppProxyMode.auto => '自动使用系统代理，未配置系统代理时直接连接。',
       AppProxyMode.off => '不使用代理，直接发起网络请求。',
       AppProxyMode.manual => '通过指定的代理服务器发起应用内网络请求。',
@@ -614,9 +565,9 @@ class _SettingsPageState extends State<SettingsPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           AppRadioCardField<AppProxyMode>(
-            key: ValueKey('proxy-mode-${_proxyMode.name}'),
+            key: ValueKey('proxy-mode-${mode.name}'),
             label: '代理模式'.tr,
-            initialValue: _proxyMode,
+            initialValue: mode,
             items: [
               AppRadioCardOption(
                 value: AppProxyMode.auto,
@@ -638,7 +589,7 @@ class _SettingsPageState extends State<SettingsPage> {
             modeHint.tr,
             style: TextStyle(fontSize: 12, height: 1.6, color: muted),
           ),
-          if (_proxyMode == AppProxyMode.manual) ...[
+          if (mode == AppProxyMode.manual) ...[
             const SizedBox(height: 20),
             AppSelectField<AppProxyProtocol>(
               key: ValueKey('proxy-protocol-${_proxyProtocol.name}'),
@@ -654,8 +605,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       if (value == null) return;
                       setState(() {
                         _proxyProtocol = value;
-                        _proxyError = null;
-                        _proxySuccess = null;
+                        _proxyFeedback = null;
                       });
                     },
             ),
@@ -701,8 +651,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 labelText: '密码'.tr,
                 hintText: '可选'.tr,
                 labelTrailing:
-                    _hasSavedProxyPassword &&
-                        !_clearSavedProxyPassword &&
+                    _password == _SavedPassword.saved &&
                         _proxyPassword.text.isEmpty
                     ? AppIconButton(
                         key: const ValueKey('proxy-password-clear'),
@@ -715,19 +664,16 @@ class _SettingsPageState extends State<SettingsPage> {
                         onPressed: busy
                             ? null
                             : () => setState(() {
-                                _clearSavedProxyPassword = true;
-                                _proxyError = null;
-                                _proxySuccess = null;
+                                _password = _SavedPassword.clear;
+                                _proxyFeedback = null;
                               }),
                       )
                     : null,
-                helperText:
-                    (_clearSavedProxyPassword
-                            ? '将在保存后清除已保存密码'
-                            : _hasSavedProxyPassword
-                            ? '留空则保持不变'
-                            : '仅加密保存在本机，留空表示无需认证')
-                        .tr,
+                helperText: switch (_password) {
+                  _SavedPassword.clear => '将在保存后清除已保存密码'.tr,
+                  _SavedPassword.saved => '留空则保持不变'.tr,
+                  _SavedPassword.none => '仅加密保存在本机，留空表示无需认证'.tr,
+                },
                 suffixIcon: AppIconButton(
                   key: const ValueKey('proxy-password-visibility'),
                   density: shadcn.ButtonDensity.compact,
@@ -748,7 +694,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ],
           _formFooter(
-            feedback: _feedbackBanner(context, _proxyError, _proxySuccess),
+            feedback: _feedbackBanner(context, _proxyFeedback),
             actions: [
               shadcn.PrimaryButton(
                 key: const ValueKey('proxy-save'),
@@ -925,10 +871,10 @@ class _SettingsPageState extends State<SettingsPage> {
                 : null,
           ),
         ),
-        if (_modelsError != null) ...[
+        if (_catalog.error case final String error) ...[
           const SizedBox(height: 8),
           Text(
-            _modelsError!.tr,
+            error.tr,
             style: TextStyle(
               fontSize: 12,
               color: shadcn.Theme.of(context).colorScheme.destructive,
@@ -936,17 +882,17 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ],
         _formFooter(
-          feedback: _feedbackBanner(context, _error, _success),
+          feedback: _feedbackBanner(context, _modelFeedback),
           actions: [
             shadcn.OutlineButton(
               key: const ValueKey('ai-model-test'),
-              onPressed: busy ? null : _test,
-              child: Text((_testing ? '正在测试' : '测试连接').tr),
+              onPressed: busy ? null : () => _submit(.test),
+              child: Text((_action == _ModelAction.test ? '正在测试' : '测试连接').tr),
             ),
             shadcn.PrimaryButton(
               key: const ValueKey('ai-model-save'),
-              onPressed: busy ? null : _save,
-              child: Text((_saving ? '保存中' : '保存').tr),
+              onPressed: busy ? null : () => _submit(.save),
+              child: Text((_action == _ModelAction.save ? '保存中' : '保存').tr),
             ),
           ],
         ),
@@ -955,12 +901,10 @@ class _SettingsPageState extends State<SettingsPage> {
   );
 }
 
-class _RemoteCodeSettings extends StatelessWidget {
-  const _RemoteCodeSettings({required this.access, required this.onManage});
-
-  final McpAccessMode? access;
-  final VoidCallback? onManage;
-
+class const _RemoteCodeSettings({
+  required final McpAccessMode? access,
+  required final VoidCallback? onManage,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hint = TextStyle(
@@ -1027,10 +971,8 @@ class _RemoteCodeSettings extends StatelessWidget {
   }
 }
 
-class _ExperimentalSettings extends StatelessWidget {
-  const _ExperimentalSettings(this.settings);
-  final SettingsController settings;
-
+class const _ExperimentalSettings(final SettingsController settings)
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Obx(() {
     final loading = !settings.isLoaded.value;
@@ -1076,10 +1018,7 @@ class _ExperimentalSettings extends StatelessWidget {
   });
 }
 
-class _ModePreview extends StatelessWidget {
-  const _ModePreview(this.mode);
-  final WorkspaceMode mode;
-
+class const _ModePreview(final WorkspaceMode mode) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -1126,16 +1065,11 @@ class _ModePreview extends StatelessWidget {
   }
 }
 
-class _GeneralSettings extends StatelessWidget {
-  const _GeneralSettings({required this.onLocaleChanged});
-
-  final VoidCallback onLocaleChanged;
-
+class const _GeneralSettings({required final VoidCallback onLocaleChanged})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final settings = Get.find<SettingsController>();
-    final muted = shadcn.Theme.of(context).colorScheme.mutedForeground;
-    final trayLabel = '关闭时最小化到托盘'.tr;
     return Obx(
       () => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1151,26 +1085,17 @@ class _GeneralSettings extends StatelessWidget {
                   compact: true,
                   initialValue: settings.themeMode.value,
                   items: [
-                    AppRadioCardOption(
-                      value: AppThemeMode.system,
-                      icon: AppIcons.monitor,
-                      child: Text('自动'.tr),
-                    ),
-                    AppRadioCardOption(
-                      value: AppThemeMode.light,
-                      icon: AppIcons.sun,
-                      child: Text('浅色'.tr),
-                    ),
-                    AppRadioCardOption(
-                      value: AppThemeMode.dark,
-                      icon: AppIcons.moon,
-                      child: Text('深色'.tr),
-                    ),
-                    AppRadioCardOption(
-                      value: AppThemeMode.glass,
-                      icon: AppIcons.layers,
-                      child: Text('玻璃'.tr),
-                    ),
+                    for (final (mode, icon, label) in const [
+                      (AppThemeMode.system, AppIcons.monitor, '自动'),
+                      (AppThemeMode.light, AppIcons.sun, '浅色'),
+                      (AppThemeMode.dark, AppIcons.moon, '深色'),
+                      (AppThemeMode.glass, AppIcons.layers, '玻璃'),
+                    ])
+                      AppRadioCardOption(
+                        value: mode,
+                        icon: icon,
+                        child: Text(label.tr),
+                      ),
                   ],
                   onChanged: (value) async {
                     try {
@@ -1259,52 +1184,14 @@ class _GeneralSettings extends StatelessWidget {
           ),
           SettingsSectionCard(
             title: '窗口行为',
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            trayLabel,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            '开启后，关闭窗口会将应用隐藏到系统托盘，端口转发、X11 转发和动态代理将继续运行。'.tr,
-                            style: TextStyle(fontSize: 12, color: muted),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 16),
-                    Semantics(
-                      label: trayLabel,
-                      child: shadcn.Switch(
-                        key: const ValueKey('minimize-to-tray-on-close'),
-                        value: settings.minimizeToTrayOnClose.value,
-                        onChanged: settings.savingMinimizeToTrayOnClose.value
-                            ? null
-                            : (value) async {
-                                try {
-                                  await settings.setMinimizeToTrayOnClose(
-                                    value,
-                                  );
-                                } on Object {
-                                  AppNotice.error('保存失败，请重试');
-                                }
-                              },
-                      ),
-                    ),
-                  ],
-                ),
-              ],
+            child: SettingsSwitch(
+              id: 'minimize-to-tray-on-close',
+              label: '关闭时最小化到托盘'.tr,
+              description: '开启后，关闭窗口会将应用隐藏到系统托盘，端口转发、X11 转发和动态代理将继续运行。'.tr,
+              value: settings.minimizeToTrayOnClose.value,
+              onChanged: settings.savingMinimizeToTrayOnClose.value
+                  ? null
+                  : settings.setMinimizeToTrayOnClose,
             ),
           ),
         ],

@@ -5,6 +5,7 @@ import '../ssh_tool_import.dart';
 import '../zip_archive_reader.dart';
 import 'electerm_parser.dart';
 import 'finalshell_parser.dart';
+import 'import_batch.dart';
 import 'mobaxterm_parser.dart';
 import 'openssh_tool_parser.dart';
 import 'parser_helpers.dart';
@@ -31,90 +32,41 @@ SshToolImportPreview parseSshToolImport({
   final effectiveSource = source == SshImportSource.auto
       ? _detectSource(files)
       : source;
-  return switch (effectiveSource) {
-    SshImportSource.auto || SshImportSource.openSsh => parseOpenSshToolImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.xshell => parseXshellImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.finalShell => parseFinalShellImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.putty => parsePuttyRegImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.mobaxterm => parseMobaxtermImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.termius => parseTermiusOrTableImport(
-      files,
-      source: SshImportSource.termius,
-      localUsername: localUsername,
-    ),
-    SshImportSource.tabby => parseTabbyImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.royalTsx => parseRoyalTsxImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.secureCrt => parseSecureCrtImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.windTerm => parseWindTermImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.electerm => parseElectermImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.fileZilla => parseFileZillaImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.winScp => parseWinScpImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.mRemoteNg => parseMRemoteNgImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.superPutty => parseSuperPuttyImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.remmina => parseRemminaImport(
-      files,
-      localUsername: localUsername,
-    ),
-    SshImportSource.genericTable => parseTermiusOrTableImport(
-      files,
-      source: SshImportSource.genericTable,
-      localUsername: localUsername,
-    ),
+  final parse = switch (effectiveSource) {
+    SshImportSource.auto || SshImportSource.openSsh => parseOpenSshToolImport,
+    SshImportSource.xshell => parseXshellImport,
+    SshImportSource.finalShell => parseFinalShellImport,
+    SshImportSource.putty => parsePuttyRegImport,
+    SshImportSource.mobaxterm => parseMobaxtermImport,
+    SshImportSource.tabby => parseTabbyImport,
+    SshImportSource.royalTsx => parseRoyalTsxImport,
+    SshImportSource.secureCrt => parseSecureCrtImport,
+    SshImportSource.windTerm => parseWindTermImport,
+    SshImportSource.electerm => parseElectermImport,
+    SshImportSource.fileZilla => parseFileZillaImport,
+    SshImportSource.winScp => parseWinScpImport,
+    SshImportSource.mRemoteNg => parseMRemoteNgImport,
+    SshImportSource.superPutty => parseSuperPuttyImport,
+    SshImportSource.remmina => parseRemminaImport,
+    SshImportSource.termius || SshImportSource.genericTable =>
+      (List<ImportedConfigFile> items, {required String localUsername}) =>
+          parseTermiusOrTableImport(
+            items,
+            source: effectiveSource,
+            localUsername: localUsername,
+          ),
   };
+  return parse(files, localUsername: localUsername);
 }
 
 SshImportSource _detectSource(List<ImportedConfigFile> files) {
   final extensions = files.map((file) => file.extension).toSet();
 
   // Only unmistakable single-tool extensions skip content inspection.
-  if (extensions.contains('xsh') || extensions.contains('xts')) {
+  if (const ['xsh', 'xts'].any(extensions.contains)) {
     return SshImportSource.xshell;
   }
-  if (extensions.contains('rtsx') ||
-      extensions.contains('rtsz') ||
-      extensions.contains('rjson')) {
+  if (const ['rtsx', 'rtsz', 'rjson'].any(extensions.contains)) {
     return SshImportSource.royalTsx;
   }
   if (extensions.contains('mxtsessions')) return SshImportSource.mobaxterm;
@@ -125,23 +77,19 @@ SshImportSource _detectSource(List<ImportedConfigFile> files) {
     if (isZipBytes(file.bytes)) {
       final zip = readZipArchive(
         file.bytes,
-        entryFilter: (path) {
-          final lower = path.toLowerCase();
-          return lower.endsWith('.xsh') ||
-              lower.endsWith('.rtsx') ||
-              lower.endsWith('.xml') ||
-              lower.endsWith('.rjson') ||
-              lower.endsWith('.json');
-        },
+        entryFilter: (path) => const [
+          '.xsh',
+          '.rtsx',
+          '.xml',
+          '.rjson',
+          '.json',
+        ].any(path.toLowerCase().endsWith),
       );
       if (zip.files.any((inner) => inner.extension == 'xsh')) {
         return SshImportSource.xshell;
       }
       if (zip.files.any(
-        (inner) =>
-            inner.extension == 'rtsx' ||
-            inner.extension == 'xml' ||
-            inner.extension == 'rjson',
+        (inner) => const {'rtsx', 'xml', 'rjson'}.contains(inner.extension),
       )) {
         return SshImportSource.royalTsx;
       }
@@ -150,8 +98,7 @@ SshImportSource _detectSource(List<ImportedConfigFile> files) {
 
   for (final file in files) {
     final name = file.fileName.toLowerCase();
-    final text = decodeConfigText(file.bytes);
-    final trimmed = text.trimLeft();
+    final trimmed = decodeConfigText(file.bytes).trimLeft();
 
     if (trimmed.contains('[CONNECTION]') &&
         (trimmed.contains('[SessionInfo]') ||
@@ -165,10 +112,7 @@ SshImportSource _detectSource(List<ImportedConfigFile> files) {
       return SshImportSource.putty;
     }
     if (trimmed.contains('[Bookmarks') &&
-        (trimmed.contains('#109#') ||
-            trimmed.contains('#91#') ||
-            trimmed.contains('#128#') ||
-            trimmed.contains('SubRep='))) {
+        const ['#109#', '#91#', '#128#', 'SubRep='].any(trimmed.contains)) {
       return SshImportSource.mobaxterm;
     }
     if (trimmed.contains('[remmina]')) {
@@ -203,8 +147,8 @@ SshImportSource _detectSource(List<ImportedConfigFile> files) {
       if (detectedJson != null) return detectedJson;
     }
     if (extensions.contains('csv') || _looksLikeCsv(trimmed)) {
-      if (trimmed.toLowerCase().contains('hostname/ip') ||
-          trimmed.toLowerCase().startsWith('groups,label,')) {
+      final lower = trimmed.toLowerCase();
+      if (lower.contains('hostname/ip') || lower.startsWith('groups,label,')) {
         return SshImportSource.termius;
       }
       return SshImportSource.genericTable;
@@ -226,26 +170,27 @@ SshImportSource _detectSource(List<ImportedConfigFile> files) {
 SshImportSource? _detectJsonSource(String trimmed, String fileName) {
   try {
     final Object? decoded = jsonDecode(trimmed);
+    const finalShellKeys = [
+      'conection_type',
+      'secret_key_id',
+      'parent_id',
+      'user_name',
+    ];
     if (decoded is List<Object?>) {
-      for (final item in decoded) {
-        final map = asJsonMap(item);
-        if (map == null) continue;
-        if (map.containsKey('session.target') ||
-            map.containsKey('session.protocol')) {
-          return SshImportSource.windTerm;
-        }
-        if (map.containsKey('conection_type') ||
-            map.containsKey('secret_key_id') ||
-            map.containsKey('parent_id') ||
-            map.containsKey('user_name')) {
-          return SshImportSource.finalShell;
-        }
-        if (map.containsKey('connectionHoppings')) {
-          return SshImportSource.electerm;
-        }
-        return SshImportSource.genericTable;
+      // Only the first object participates in detection. The list format
+      // recognizes fewer FinalShell markers than an individual export.
+      final first = jsonObjects(decoded).firstOrNull;
+      if (first == null) return SshImportSource.genericTable;
+      if (first.containsKey('session.target') ||
+          first.containsKey('session.protocol')) {
+        return SshImportSource.windTerm;
       }
-      return SshImportSource.genericTable;
+      if (finalShellKeys.any(first.containsKey)) {
+        return SshImportSource.finalShell;
+      }
+      return first.containsKey('connectionHoppings')
+          ? SshImportSource.electerm
+          : SshImportSource.genericTable;
     }
     final map = asJsonMap(decoded);
     if (map == null) return null;
@@ -260,11 +205,8 @@ SshImportSource? _detectJsonSource(String trimmed, String fileName) {
             trimmed.contains('session.target'))) {
       return SshImportSource.windTerm;
     }
-    if (map.containsKey('conection_type') ||
+    if (finalShellKeys.any(map.containsKey) ||
         map.containsKey('connection_type') ||
-        map.containsKey('secret_key_id') ||
-        map.containsKey('parent_id') ||
-        map.containsKey('user_name') ||
         map.containsKey('auth_type') ||
         map.containsKey('authentication_type') ||
         fileName.endsWith('_connect_config.json')) {
@@ -273,13 +215,6 @@ SshImportSource? _detectJsonSource(String trimmed, String fileName) {
     if (map.containsKey('hosts') && map.containsKey('groups')) {
       return SshImportSource.termius;
     }
-    if (map.containsKey('hosts') ||
-        map.containsKey('servers') ||
-        map.containsKey('sessions') ||
-        map.containsKey('connections') ||
-        map.containsKey('host')) {
-      return SshImportSource.genericTable;
-    }
     return SshImportSource.genericTable;
   } on FormatException {
     return null;
@@ -287,11 +222,8 @@ SshImportSource? _detectJsonSource(String trimmed, String fileName) {
 }
 
 bool _looksLikeCsv(String trimmed) {
-  final firstLine = trimmed.split(RegExp(r'[\r\n]+')).firstOrNull ?? '';
-  final lower = firstLine.toLowerCase();
-  return (firstLine.contains(',') || firstLine.contains(';')) &&
-      (lower.contains('host') ||
-          lower.contains('ip') ||
-          lower.contains('地址') ||
-          lower.contains('server'));
+  final end = trimmed.indexOf(RegExp(r'[\r\n]'));
+  final header = (end < 0 ? trimmed : trimmed.substring(0, end)).toLowerCase();
+  return (header.contains(',') || header.contains(';')) &&
+      const ['host', 'ip', '地址', 'server'].any(header.contains);
 }

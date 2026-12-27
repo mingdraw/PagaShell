@@ -10,29 +10,22 @@ import '../../domain/repositories/settings_repository.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/x11_forwarding.dart';
+import '../../src/serial_queue.dart';
 import '../daemon/daemon_connect_override.dart';
+import '../daemon/daemon_host_key.dart';
 import '../daemon/host_secret_callback.dart';
 import '../hosts/host_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 
-class DaemonX11Runtime {
-  const DaemonX11Runtime({
-    required this.hostId,
-    required this.status,
-    this.display,
-    this.error,
-    this.hostKeyFailure,
-    this.active = false,
-  });
-
-  final String hostId;
-  final X11Status status;
-  final String? display;
-  final String? error;
-  final HostKeyReview? hostKeyFailure;
-  final bool active;
-
+class const DaemonX11Runtime({
+  required final String hostId,
+  required final X11Status status,
+  final String? display,
+  final String? error,
+  final HostKeyReview? hostKeyFailure,
+  final bool active = false,
+}) {
   bool get isForwarding => active && status.isForwarding;
 }
 
@@ -68,7 +61,7 @@ class X11ForwardingController extends GetxController {
   final displayStatus = Rxn<X11Status>();
   final loadFailed = false.obs;
   late final Future<void> ready = _load();
-  late Future<void> _writes = ready;
+  late final _writes = SerialQueue(ready);
   Future<void>? _checkingDisplay;
   StreamSubscription<DaemonEvent>? _daemonEventsSub;
   StreamSubscription<DaemonCallback>? _daemonCallbacksSub;
@@ -205,29 +198,26 @@ class X11ForwardingController extends GetxController {
       );
 
   // Serialize quick add, reorder and delete gestures, including during load.
-  Future<void> _write(List<String> Function(List<String>) change) {
-    final next = _writes.then<void>((_) async {
-      if (loadFailed.value) await _load();
-      if (loadFailed.value) throw StateError('无法读取 X11 服务列表');
-      if (isClosed) return;
-      final updated = change(_ids.toList());
-      if (listEquals(updated, _ids)) return;
-      await _settings.saveX11ServiceIds(updated);
-      if (!isClosed) _ids.assignAll(updated);
-      if (_daemon case final daemon?) {
-        try {
-          final status = await daemon.request('x11.sync_config', {
-            'serviceIds': updated,
-          });
-          if (!isClosed) _applyDaemonState(status);
-        } on Object {
-          // 本地服务未连接时不阻断本地配置保存。
+  Future<void> _write(List<String> Function(List<String>) change) =>
+      _writes.run(() async {
+        if (loadFailed.value) await _load();
+        if (loadFailed.value) throw StateError('无法读取 X11 服务列表');
+        if (isClosed) return;
+        final updated = change(_ids.toList());
+        if (listEquals(updated, _ids)) return;
+        await _settings.saveX11ServiceIds(updated);
+        if (!isClosed) _ids.assignAll(updated);
+        if (_daemon case final daemon?) {
+          try {
+            final status = await daemon.request('x11.sync_config', {
+              'serviceIds': updated,
+            });
+            if (!isClosed) _applyDaemonState(status);
+          } on Object {
+            // 本地服务未连接时不阻断本地配置保存。
+          }
         }
-      }
-    });
-    _writes = next.catchError((Object _) {});
-    return next;
-  }
+      });
 
   Future<void> addService(String id, {int? insertAt}) async {
     await _write((ids) {
@@ -297,7 +287,7 @@ class X11ForwardingController extends GetxController {
     bool current() => !isClosed && identical(_preparing[id], token);
     try {
       // A removal may already be committing while the previous row is visible.
-      await _writes;
+      await _writes.done;
       if (!current() || !_ids.contains(id)) return;
       // 从托盘直接启动时可能从未打开过中心。检查失败时显示诊断，不发起 SSH 登录。
       if (checkDisplayFirst) {
@@ -412,7 +402,7 @@ class X11ForwardingController extends GetxController {
         status: status,
         display: val['display'] as String?,
         error: val['error'] as String?,
-        hostKeyFailure: _parseHostKeyFailure(val['hostKeyFailure']),
+        hostKeyFailure: decodeDaemonHostKeyReview(val['hostKeyFailure']),
         active: val['active'] == true,
       );
     }
@@ -427,34 +417,6 @@ class X11ForwardingController extends GetxController {
     return null;
   }
 
-  static HostKeyReview? _parseHostKeyFailure(Object? raw) {
-    if (raw is! Map<String, dynamic>) return null;
-    final presented = _parseHostKeyRecord(raw['presented']);
-    if (presented == null) return null;
-    final trusted = _parseHostKeyRecord(raw['trusted']);
-    return HostKeyReview(presented: presented, trusted: trusted);
-  }
-
-  static SshHostKey? _parseHostKeyRecord(Object? raw) {
-    if (raw is! Map<String, dynamic>) return null;
-    final hostname = raw['hostname'];
-    final port = raw['port'];
-    final keyType = raw['keyType'];
-    final fingerprint = raw['fingerprint'];
-    if (hostname is! String ||
-        port is! num ||
-        keyType is! String ||
-        fingerprint is! String) {
-      return null;
-    }
-    return SshHostKey(
-      hostname: hostname,
-      port: port.toInt(),
-      keyType: keyType,
-      fingerprint: fingerprint,
-    );
-  }
-
   Future<void> _handleDaemonCallback(
     DaemonClient daemon,
     DaemonCallback callback,
@@ -462,86 +424,40 @@ class X11ForwardingController extends GetxController {
     switch (callback.method) {
       case 'ui.x11_host_key_review':
         final hostId = callback.params['hostId'];
-        final hostname = callback.params['hostname'];
-        final port = callback.params['port'];
-        final keyType = callback.params['keyType'];
-        final fingerprint = callback.params['fingerprint'];
-        if (hostId is! String ||
-            hostname is! String ||
-            port is! num ||
-            keyType is! String ||
-            fingerprint is! String) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
-        }
-        final presented = SshHostKey(
-          hostname: hostname,
-          port: port.toInt(),
-          keyType: keyType,
-          fingerprint: fingerprint,
-        );
-        final stored = await _knownHosts?.find(
+        if (hostId is! String) return callback.replyApproval(daemon, false);
+        final presented = decodeDaemonHostKey(callback.params);
+        if (presented == null) return callback.replyApproval(daemon, false);
+        final repository = _knownHosts;
+        final stored = await repository?.find(
           presented.hostname,
           presented.port,
           protocol: presented.protocol,
         );
-        if (isClosed) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
+        if (isClosed) return callback.replyApproval(daemon, false);
+        if (stored != null) {
+          return callback.replyApproval(daemon, stored.matches(presented));
         }
-        if (stored != null && stored.matches(presented)) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': true},
-          );
-          return;
-        }
-        final review = HostKeyReview(presented: presented, trusted: stored);
         final reviewer = onReviewHostKey;
         final targetHost = _hosts.byId(hostId);
-        if (review.hasChanged || reviewer == null || targetHost == null) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
+        if (reviewer == null || targetHost == null) {
+          return callback.replyApproval(daemon, false);
         }
-        final trusted = await reviewer(targetHost, review);
-        if (!trusted || isClosed) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
+        final trusted = await reviewer(
+          targetHost,
+          HostKeyReview(presented: presented),
+        );
+        if (!trusted || isClosed) return callback.replyApproval(daemon, false);
+        if (repository != null && !await repository.trustIfAbsent(presented)) {
+          final latest = await repository.find(
+            presented.hostname,
+            presented.port,
+            protocol: presented.protocol,
           );
-          return;
-        }
-        final repository = _knownHosts;
-        if (repository != null) {
-          final saved = await repository.trustIfAbsent(presented);
-          if (!saved) {
-            final latest = await repository.find(
-              presented.hostname,
-              presented.port,
-              protocol: presented.protocol,
-            );
-            if (latest != null && !latest.matches(presented)) {
-              await daemon.replyCallback(
-                callback.id,
-                result: const {'approved': false},
-              );
-              return;
-            }
+          if (latest != null && !latest.matches(presented)) {
+            return callback.replyApproval(daemon, false);
           }
         }
-        await daemon.replyCallback(
-          callback.id,
-          result: const {'approved': true},
-        );
+        await callback.replyApproval(daemon, true);
       case 'ui.resolve_host_secrets':
         if (!handleResolveHostSecrets) return;
         final syncFn = _syncHostSecrets;

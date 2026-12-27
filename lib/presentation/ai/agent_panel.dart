@@ -20,12 +20,12 @@ import '../../domain/entities/host.dart';
 import '../../domain/entities/host_tree_item.dart';
 import '../../domain/entities/settings_tab.dart';
 import '../components/app_copy_button.dart';
-import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_list_row.dart';
 import '../components/app_menu.dart';
 import '../components/app_panel_drill_down.dart';
+import '../components/src/confirmation_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../settings/settings_page.dart';
@@ -43,20 +43,22 @@ import 'agent_session_actions.dart';
 import 'agent_session_input.dart';
 import 'agent_welcome.dart';
 
-class AgentPanel extends StatefulWidget {
-  const AgentPanel({
-    this.onShowHistory,
-    this.onShowStatus,
-    this.floatingTitle,
-    super.key,
-  });
-  final VoidCallback? onShowHistory;
-  final ValueChanged<Session>? onShowStatus;
-  final Widget? floatingTitle;
+class const AgentPanel({
+  final VoidCallback? onShowHistory,
+  final ValueChanged<Session>? onShowStatus,
+  final Widget? floatingTitle,
+  super.key,
+}) extends StatefulWidget {
   bool get primary => onShowHistory != null;
   double get _titleInset => floatingTitle == null ? 0 : AppTheme.aiTitleHeight;
   @override
   State<AgentPanel> createState() => AgentPanelState();
+}
+
+// The active request identifies the listener and guards late connection results.
+class _OpeningHost(final String name, final String? newHostId) {
+  late final Worker worker;
+  bool pending = false;
 }
 
 class AgentPanelState extends State<AgentPanel> {
@@ -76,15 +78,10 @@ class AgentPanelState extends State<AgentPanel> {
   bool _bottomScheduled = false;
   bool _confirmingFullAccess = false;
   bool _showingHistory = false;
-  String? _openingHostName;
-  bool _openingHostKeyPending = false;
-  int _dropOpenRevision = 0;
-  Worker? _dropSessionWorker;
-  String? _attachingId;
+  _OpeningHost? _opening;
 
-  bool attachingHost(String id) => _attachingId == id;
-  bool get canRestoreConversation =>
-      _input.text.isEmpty && _attachingId == null && _openingHostName == null;
+  bool attachingHost(String id) => _opening?.newHostId == id;
+  bool get canRestoreConversation => _input.text.isEmpty && _opening == null;
 
   void focusInput() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -96,12 +93,7 @@ class AgentPanelState extends State<AgentPanel> {
   }
 
   void resetDraft() {
-    ++_dropOpenRevision;
-    _dropSessionWorker?.dispose();
-    _dropSessionWorker = null;
-    _attachingId = null;
-    _openingHostName = null;
-    _openingHostKeyPending = false;
+    _clearOpening();
     _closeHistory(clearDraft: true);
     _scrollToBottom();
   }
@@ -138,9 +130,7 @@ class AgentPanelState extends State<AgentPanel> {
   void _closeHistory({bool clearDraft = false}) {
     if (clearDraft) _input.clear();
     setState(() => _showingHistory = false);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && !_showingHistory) _focus.requestFocus();
-    });
+    focusInput();
   }
 
   @override
@@ -152,13 +142,12 @@ class AgentPanelState extends State<AgentPanel> {
       if (_showingHistory && mounted) _closeHistory();
     });
     _entries = ever(_agent.entries, (_) {
+      if (!mounted) return;
       if (_agent.entries.isEmpty) {
-        if (!_stickToBottom.value && mounted) {
-          _stickToBottom.value = true;
-        }
-        return;
+        _stickToBottom.value = true;
+      } else {
+        _scheduleScrollToBottom();
       }
-      _scheduleScrollToBottom();
     });
     _scheduleScrollToBottom();
   }
@@ -169,14 +158,11 @@ class AgentPanelState extends State<AgentPanel> {
     if (!position.hasContentDimensions) return;
     // A wheel or trackpad can move only a few pixels per event. Even this
     // small move away from the bottom must cancel a pending follow.
-    final atBottom = position.extentAfter <= _bottomTolerance;
-    if (atBottom != _stickToBottom.value) {
-      _stickToBottom.value = atBottom;
-    }
+    _stickToBottom.value = position.extentAfter <= _bottomTolerance;
   }
 
   void _scrollToBottom() {
-    if (!_stickToBottom.value) _stickToBottom.value = true;
+    _stickToBottom.value = true;
     _scheduleScrollToBottom();
   }
 
@@ -212,7 +198,7 @@ class AgentPanelState extends State<AgentPanel> {
 
   @override
   void dispose() {
-    _dropSessionWorker?.dispose();
+    _clearOpening();
     _entries.dispose();
     _projectChanges.dispose();
     _scroll.removeListener(_onScroll);
@@ -297,48 +283,9 @@ class AgentPanelState extends State<AgentPanel> {
     _focus.requestFocus();
   }
 
-  void _watchOpeningSession(
-    SessionController sessions,
-    String sessionId,
-    String hostName,
-  ) {
-    final revision = ++_dropOpenRevision;
-    _dropSessionWorker?.dispose();
-    _attachingId = null;
-    if (mounted) {
-      setState(() {
-        _openingHostName = hostName;
-        _openingHostKeyPending = false;
-      });
-    }
-    void check() {
-      if (!mounted || revision != _dropOpenRevision) return;
-      final current = sessions.sessionById(sessionId);
-      if (current == null ||
-          !current.phase.isAlive ||
-          current.phase == SessionPhase.ready) {
-        _dropSessionWorker?.dispose();
-        _dropSessionWorker = null;
-        setState(() {
-          _openingHostName = null;
-          _openingHostKeyPending = false;
-        });
-        if (current != null && _agent.canReferenceSession(current)) {
-          attachSession(current);
-        } else if (widget.primary && current?.phase == SessionPhase.failed) {
-          sessions.activate(sessionId);
-        }
-        return;
-      }
-      final pending = current.phase == SessionPhase.hostKeyPending;
-      if (pending != _openingHostKeyPending) {
-        setState(() => _openingHostKeyPending = pending);
-        if (widget.primary && pending) sessions.activate(sessionId);
-      }
-    }
-
-    _dropSessionWorker = ever(sessions.sessions, (_) => check());
-    check();
+  void _clearOpening() {
+    _opening?.worker.dispose();
+    _opening = null;
   }
 
   /// Open (or reuse/focus) a configured service and attach its `@session`
@@ -371,54 +318,61 @@ class AgentPanelState extends State<AgentPanel> {
     final alive = sessions.sessions.firstWhereOrNull(
       (s) => matches(s) && s.phase.isAlive,
     );
-    if (alive != null) {
-      if (!widget.primary) sessions.activate(alive.id);
-      _watchOpeningSession(sessions, alive.id, host.name);
-      return;
+    if (alive != null && !widget.primary) sessions.activate(alive.id);
+    if (!mounted) return;
+
+    _clearOpening();
+    final opening = _OpeningHost(
+      host.name,
+      alive == null ? effectiveHost.id : null,
+    );
+    final existingIds = {
+      if (alive == null)
+        for (final s in sessions.sessions) s.id,
+    };
+    bool current() => mounted && identical(_opening, opening);
+    Session? createdIn(SessionPhase phase) =>
+        sessions.sessions.firstWhereOrNull(
+          (s) => !existingIds.contains(s.id) && matches(s) && s.phase == phase,
+        );
+
+    void check() {
+      if (!current()) return;
+      final session = alive == null
+          ? createdIn(SessionPhase.hostKeyPending)
+          : sessions.sessionById(alive.id);
+      // A reused session has no connect future. Its state drives completion.
+      if (alive != null &&
+          (session == null ||
+              !session.phase.isAlive ||
+              session.phase == SessionPhase.ready)) {
+        setState(_clearOpening);
+        if (session != null && _agent.canReferenceSession(session)) {
+          attachSession(session);
+        } else if (widget.primary && session?.phase == SessionPhase.failed) {
+          sessions.activate(alive.id);
+        }
+        return;
+      }
+      final pending = session?.phase == SessionPhase.hostKeyPending;
+      if (opening.pending == pending) return;
+      setState(() => opening.pending = pending);
+      // SSH 指纹确认在终端页内，不能让它留在已收起的工作区里。
+      if (widget.primary && pending) sessions.activate(session!.id);
     }
 
-    final revision = ++_dropOpenRevision;
-    _dropSessionWorker?.dispose();
-    _dropSessionWorker = null;
-    if (mounted) {
-      setState(() {
-        _openingHostName = host.name;
-        _openingHostKeyPending = false;
-      });
+    opening.worker = ever(sessions.sessions, (_) => check());
+    setState(() => _opening = opening);
+    if (alive != null) {
+      check();
+      return;
     }
-    final existingIds = {for (final s in sessions.sessions) s.id};
-    final worker = ever(sessions.sessions, (_) {
-      if (!mounted || revision != _dropOpenRevision) return;
-      final pending = sessions.sessions.firstWhereOrNull(
-        (s) =>
-            !existingIds.contains(s.id) &&
-            matches(s) &&
-            s.phase == SessionPhase.hostKeyPending,
-      );
-      if ((pending != null) != _openingHostKeyPending) {
-        setState(() => _openingHostKeyPending = pending != null);
-        // SSH 指纹确认在终端页内，不能让它留在已收起的工作区里。
-        if (widget.primary && pending != null) sessions.activate(pending.id);
-      }
-    });
-    _dropSessionWorker = worker;
-    _attachingId = effectiveHost.id;
     try {
       await connectToHost(context, host);
+      if (!current()) return;
     } finally {
-      if (revision == _dropOpenRevision) _attachingId = null;
-      if (identical(_dropSessionWorker, worker)) {
-        worker.dispose();
-        _dropSessionWorker = null;
-      }
-      if (mounted && revision == _dropOpenRevision) {
-        setState(() {
-          _openingHostName = null;
-          _openingHostKeyPending = false;
-        });
-      }
+      if (current()) setState(_clearOpening);
     }
-    if (!mounted || revision != _dropOpenRevision) return;
     final opened =
         sessions.sessions.firstWhereOrNull(
           (s) =>
@@ -435,12 +389,7 @@ class AgentPanelState extends State<AgentPanel> {
     if (opened != null) {
       attachSession(opened);
     } else if (widget.primary) {
-      final failed = sessions.sessions.firstWhereOrNull(
-        (s) =>
-            !existingIds.contains(s.id) &&
-            matches(s) &&
-            s.phase == SessionPhase.failed,
-      );
+      final failed = createdIn(SessionPhase.failed);
       if (failed != null) sessions.activate(failed.id);
     }
   }
@@ -807,7 +756,10 @@ class AgentPanelState extends State<AgentPanel> {
                   ),
                   itemCount: rows.length,
                   findChildIndexCallback: (key) => rowIndices[key],
-                  itemBuilder: (context, index) => _messageRow(rows[index]),
+                  itemBuilder: (context, index) {
+                    final row = rows[index];
+                    return KeyedSubtree(key: row.key, child: row.build());
+                  },
                 ),
               ),
               Positioned(
@@ -874,17 +826,17 @@ class AgentPanelState extends State<AgentPanel> {
               ),
       ),
       _AgentRequestNotice(agent: _agent),
-      if (_openingHostName case final openingName?)
+      if (_opening case final opening?)
         Container(
           key: const ValueKey('agent-opening-host'),
           margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           decoration: BoxDecoration(
-            color: _openingHostKeyPending
+            color: opening.pending
                 ? AppTheme.serverStatusWarningColor.withValues(alpha: 0.08)
                 : AppTheme.surface(context),
             border: Border.all(
-              color: _openingHostKeyPending
+              color: opening.pending
                   ? AppTheme.serverStatusWarningColor.withValues(alpha: 0.35)
                   : AppTheme.border(context),
             ),
@@ -892,7 +844,7 @@ class AgentPanelState extends State<AgentPanel> {
           ),
           child: Row(
             children: [
-              _openingHostKeyPending
+              opening.pending
                   ? const AppIcon(
                       AppIcons.shieldAlert,
                       size: 14,
@@ -902,15 +854,13 @@ class AgentPanelState extends State<AgentPanel> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  (_openingHostKeyPending
-                          ? '正在等待确认「@name」的主机指纹…'
-                          : '正在打开「@name」…')
-                      .trParams({'name': openingName}),
+                  (opening.pending ? '正在等待确认「@name」的主机指纹…' : '正在打开「@name」…')
+                      .trParams({'name': opening.name}),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 12,
-                    color: _openingHostKeyPending
+                    color: opening.pending
                         ? AppTheme.serverStatusWarningColor
                         : colors.foreground,
                   ),
@@ -1198,23 +1148,15 @@ class AgentPanelState extends State<AgentPanel> {
       _confirmingFullAccess = true;
       try {
         final confirmed = await AppNavigation.dialog<bool>(
-          AppDialog(
-            title: Text('启用完全访问？'.tr),
+          confirmationDialog(
+            title: '启用完全访问？'.tr,
             content: Text(
               '本地白名单内的只读命令可直接在引用的 SSH 终端运行。本地无法判断的命令会交给当前模型复核，可能产生费用。模型确认只读后在后台执行，变更仍需批准。'
                   .tr,
             ),
-            actions: [
-              shadcn.OutlineButton(
-                onPressed: () => AppNavigation.closeDialog(result: false),
-                child: Text('取消'.tr),
-              ),
-              shadcn.DestructiveButton(
-                key: const ValueKey('agent-confirm-full-access'),
-                onPressed: () => AppNavigation.closeDialog(result: true),
-                child: Text('启用完全访问'.tr),
-              ),
-            ],
+            action: '启用完全访问'.tr,
+            actionKey: const ValueKey('agent-confirm-full-access'),
+            destructive: true,
           ),
         );
         if (!mounted || confirmed != true) return;
@@ -1609,101 +1551,81 @@ class AgentPanelState extends State<AgentPanel> {
         if (user != null && inProcess) {
           if (!started) {
             started = true;
-            rows.add(
-              _AgentMessageRow.header(user, (
-                finished: finished,
-                running: state == AgentRequestState.running,
-                expanded: expanded,
-                toggleOwner: pending ? null : owner,
-                status: user == paused ? '等待继续'.tr : null,
-              )),
-            );
+            rows.add((
+              key: ValueKey(user),
+              build: () => Padding(
+                padding: EdgeInsets.only(bottom: expanded ? 4 : 8),
+                child: _AgentProcessHeader(
+                  entry: user,
+                  running: state == AgentRequestState.running,
+                  expanded: expanded,
+                  status: user == paused ? '等待继续'.tr : null,
+                  onPressed: pending
+                      ? null
+                      : () => _toggleActivity(
+                          owner!,
+                          !expanded,
+                          finished: finished,
+                        ),
+                ),
+              ),
+            ));
           }
           if (!expanded) continue;
         }
         // 只把连续的思考和工具记录放进同一条时间线。命令及输出仍用原卡片。
-        final group = [entry];
+        final key = ObjectKey(entry);
         if (entry.kind.isActivity) {
+          final group = [entry];
           while (i < end && entries[i].kind.isActivity) {
             group.add(entries[i++]);
           }
+          final open = _activityExpanded[entry] ?? false;
+          rows.add((
+            key: key,
+            build: () => _AgentActivityTimeline(
+              entries: group,
+              expanded: open,
+              onPressed: () => _toggleActivity(entry, !open),
+            ),
+          ));
+        } else if (widget.primary &&
+            finished &&
+            entry == reply &&
+            user.hadSessionReferences) {
+          rows.add((
+            key: key,
+            build: () => Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _entry(entry),
+                AgentSessionActions(
+                  links: user.sessionLinks,
+                  onShowStatus: widget.onShowStatus,
+                  onMention: () => _sessionInput.currentState?.openMentions(),
+                ),
+              ],
+            ),
+          ));
+        } else {
+          rows.add((key: key, build: () => _entry(entry)));
         }
-        rows.add(
-          _AgentMessageRow(
-            group,
-            request:
-                widget.primary &&
-                    finished &&
-                    entry == reply &&
-                    user.hadSessionReferences
-                ? user
-                : null,
-          ),
-        );
       }
       start = end;
     }
     return rows;
   }
 
-  Widget _messageRow(_AgentMessageRow row) {
-    final entry = row.group.first;
-    if (row.header case final header?) {
-      final owner = header.toggleOwner;
-      return Padding(
-        key: row.key,
-        padding: EdgeInsets.only(bottom: header.expanded ? 4 : 8),
-        child: _AgentProcessHeader(
-          entry: entry,
-          running: header.running,
-          expanded: header.expanded,
-          status: header.status,
-          onPressed: owner == null
-              ? null
-              : () => _toggleActivity(
-                  owner,
-                  !header.expanded,
-                  finished: header.finished,
-                ),
-        ),
-      );
-    }
-    final expanded = _activityExpanded[entry] ?? false;
-    final child = entry.kind.isActivity
-        ? _AgentActivityTimeline(
-            entries: row.group,
-            expanded: expanded,
-            onPressed: () => _toggleActivity(entry, !expanded),
-          )
-        : _entry(entry);
-    if (row.request case final request?) {
-      return Column(
-        key: row.key,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          child,
-          AgentSessionActions(
-            links: request.sessionLinks,
-            onShowStatus: widget.onShowStatus,
-            onMention: () => _sessionInput.currentState?.openMentions(),
-          ),
-        ],
-      );
-    }
-    return KeyedSubtree(key: row.key, child: child);
-  }
-
   Widget _entry(AgentEntry entry) {
-    if (entry.command != null) {
-      final proposal = entry.command!;
+    if (entry.command case final proposal?) {
       return AgentCommandCard(
         key: ObjectKey(proposal),
         proposal: proposal,
         agent: _agent,
       );
     }
-    if (entry.archivedCommand != null) {
-      return ArchivedCommandCard(command: entry.archivedCommand!);
+    if (entry.archivedCommand case final command?) {
+      return ArchivedCommandCard(command: command);
     }
     if (entry.fileChange case final change?) {
       return AgentFileChangeCard(
@@ -1843,11 +1765,8 @@ class AgentPanelState extends State<AgentPanel> {
   }
 }
 
-class _AgentActivityBar extends StatelessWidget {
-  const _AgentActivityBar({required this.agent});
-
-  final AgentController agent;
-
+class const _AgentActivityBar({required final AgentController agent})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -1936,12 +1855,10 @@ class _AgentActivityBar extends StatelessWidget {
   }
 }
 
-class _AgentThinkingDots extends StatefulWidget {
-  const _AgentThinkingDots({required this.color, this.dotSize = 4.5});
-
-  final Color color;
-  final double dotSize;
-
+class const _AgentThinkingDots({
+  required final Color color,
+  final double dotSize = 4.5,
+}) extends StatefulWidget {
   @override
   State<_AgentThinkingDots> createState() => _AgentThinkingDotsState();
 }
@@ -1991,20 +1908,13 @@ class _AgentThinkingDotsState extends State<_AgentThinkingDots>
   );
 }
 
-class _AgentQueueDock extends StatelessWidget {
-  const _AgentQueueDock({
-    required this.items,
-    required this.onSendNow,
-    required this.onEdit,
-    required this.onDelete,
-  });
-
+class const _AgentQueueDock({
+  required final List<AgentQueuedItem> items,
+  required final ValueChanged<AgentQueuedItem> onSendNow,
+  required final ValueChanged<AgentQueuedItem> onEdit,
+  required final ValueChanged<AgentQueuedItem> onDelete,
+}) extends StatelessWidget {
   static final _lineBreaks = RegExp(r'\s*\n+\s*');
-
-  final List<AgentQueuedItem> items;
-  final ValueChanged<AgentQueuedItem> onSendNow;
-  final ValueChanged<AgentQueuedItem> onEdit;
-  final ValueChanged<AgentQueuedItem> onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -2114,11 +2024,8 @@ class _AgentQueueDock extends StatelessWidget {
   }
 }
 
-class _AgentRequestNotice extends StatelessWidget {
-  const _AgentRequestNotice({required this.agent});
-
-  final AgentController agent;
-
+class const _AgentRequestNotice({required final AgentController agent})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Obx(() {
     // Keep a failure in sight while the next queued message starts. Each
@@ -2171,17 +2078,11 @@ class _AgentRequestNotice extends StatelessWidget {
   });
 }
 
-class _AgentReply extends StatelessWidget {
-  const _AgentReply({
-    required this.entry,
-    required this.primary,
-    required this.onInsertToTerminal,
-  });
-
-  final AgentEntry entry;
-  final bool primary;
-  final ValueChanged<String>? onInsertToTerminal;
-
+class const _AgentReply({
+  required final AgentEntry entry,
+  required final bool primary,
+  required final ValueChanged<String>? onInsertToTerminal,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => RepaintBoundary(
     child: Obx(() {
@@ -2283,29 +2184,16 @@ String _agentElapsedLabel(int? elapsed, {bool running = false}) {
   return '用时 @seconds 秒'.trParams(units);
 }
 
-typedef _AgentProcess = ({
-  bool finished,
-  bool running,
-  bool expanded,
-  AgentEntry? toggleOwner,
-  String? status,
-});
+// 保持惰性构建，索引只需要稳定的行键。
+typedef _AgentMessageRow = ({Key key, Widget Function() build});
 
-class _AgentProcessHeader extends StatefulWidget {
-  const _AgentProcessHeader({
-    required this.entry,
-    required this.running,
-    required this.expanded,
-    required this.status,
-    required this.onPressed,
-  });
-
-  final AgentEntry entry;
-  final bool running;
-  final bool expanded;
-  final String? status;
-  final VoidCallback? onPressed;
-
+class const _AgentProcessHeader({
+  required final AgentEntry entry,
+  required final bool running,
+  required final bool expanded,
+  required final String? status,
+  required final VoidCallback? onPressed,
+}) extends StatefulWidget {
   @override
   State<_AgentProcessHeader> createState() => _AgentProcessHeaderState();
 }
@@ -2327,37 +2215,27 @@ class _AgentProcessHeaderState extends State<_AgentProcessHeader> {
   @override
   void didUpdateWidget(covariant _AgentProcessHeader oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!_shouldTick) {
-      _cancelTimer();
-    } else if (_timer == null || oldWidget.entry != widget.entry) {
+    if (oldWidget.entry != widget.entry || _shouldTick != (_timer != null)) {
       _syncTimer();
     }
   }
 
   void _syncTimer() {
-    _cancelTimer();
+    _timer?.cancel();
+    _timer = null;
     if (!_shouldTick) return;
     final elapsed = widget.entry.turnElapsedMs ?? 0;
     final remainder = elapsed < 0 ? 0 : elapsed % 1000;
     final delayMs = math.max(16, 1000 - remainder);
-    _timer = Timer(Duration(milliseconds: delayMs), _onTick);
-  }
-
-  void _onTick() {
-    _timer = null;
-    if (!mounted) return;
-    setState(() {});
-    _syncTimer();
-  }
-
-  void _cancelTimer() {
-    _timer?.cancel();
-    _timer = null;
+    _timer = Timer(Duration(milliseconds: delayMs), () {
+      setState(() {});
+      _syncTimer();
+    });
   }
 
   @override
   void dispose() {
-    _cancelTimer();
+    _timer?.cancel();
     super.dispose();
   }
 
@@ -2373,36 +2251,13 @@ class _AgentProcessHeaderState extends State<_AgentProcessHeader> {
   );
 }
 
-class _AgentMessageRow {
-  _AgentMessageRow(this.group, {this.request})
-    : key = ObjectKey(group.first),
-      header = null;
-
-  _AgentMessageRow.header(AgentEntry owner, this.header)
-    : group = [owner],
-      request = null,
-      key = ValueKey(owner);
-
-  final List<AgentEntry> group;
-  final AgentEntry? request;
-  final Key key;
-  final _AgentProcess? header;
-}
-
-class _AgentDisclosureButton extends StatelessWidget {
-  const _AgentDisclosureButton({
-    required this.expanded,
-    required this.label,
-    required this.onPressed,
-    this.tabularFigures = false,
-    super.key,
-  });
-
-  final bool expanded;
-  final String label;
-  final VoidCallback? onPressed;
-  final bool tabularFigures;
-
+class const _AgentDisclosureButton({
+  required final bool expanded,
+  required final String label,
+  required final VoidCallback? onPressed,
+  final bool tabularFigures = false,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Semantics(
     expanded: expanded,
@@ -2426,17 +2281,11 @@ class _AgentDisclosureButton extends StatelessWidget {
   );
 }
 
-class _AgentActivityTimeline extends StatelessWidget {
-  const _AgentActivityTimeline({
-    required this.entries,
-    required this.expanded,
-    required this.onPressed,
-  });
-
-  final List<AgentEntry> entries;
-  final bool expanded;
-  final VoidCallback onPressed;
-
+class const _AgentActivityTimeline({
+  required final List<AgentEntry> entries,
+  required final bool expanded,
+  required final VoidCallback onPressed,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
@@ -2471,11 +2320,8 @@ class _AgentActivityTimeline extends StatelessWidget {
   }
 }
 
-class _AgentActivityItem extends StatelessWidget {
-  const _AgentActivityItem({required this.entry, super.key});
-
-  final AgentEntry entry;
-
+class const _AgentActivityItem({required final AgentEntry entry, super.key})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Obx(() {
     final color = shadcn.Theme.of(context).colorScheme.mutedForeground;
@@ -2527,17 +2373,11 @@ class _AgentActivityItem extends StatelessWidget {
   });
 }
 
-class _AgentModelPicker extends StatefulWidget {
-  const _AgentModelPicker({
-    required this.models,
-    required this.selected,
-    required this.onSelected,
-  });
-
-  final List<String> models;
-  final String selected;
-  final ValueChanged<String> onSelected;
-
+class const _AgentModelPicker({
+  required final List<String> models,
+  required final String selected,
+  required final ValueChanged<String> onSelected,
+}) extends StatefulWidget {
   @override
   State<_AgentModelPicker> createState() => _AgentModelPickerState();
 }

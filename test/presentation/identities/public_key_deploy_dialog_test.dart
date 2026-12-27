@@ -142,6 +142,8 @@ class _FakeDeployEngine
   final Map<String, int> failDeployCounts = {};
   final Map<String, List<RemotePublicKeyEntry>> remoteKeysByHostId = {};
   final Map<String, Completer<void>> deployGatesByHostId = {};
+  final remoteReads = <String, Completer<List<RemotePublicKeyEntry>>>{};
+  final pendingDerivations = <String, Completer<void>>{};
 
   @override
   Future<void> validatePrivateKey(
@@ -169,6 +171,7 @@ class _FakeDeployEngine
     String? passphrase,
   }) async {
     final tag = privateKey.contains('second') ? 'Second' : 'Local';
+    if (pendingDerivations[tag] case final gate?) await gate.future;
     return SshPublicKeyInfo(
       publicKeyOpenSsh:
           'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${tag}Key ops@local',
@@ -210,9 +213,11 @@ class _FakeDeployEngine
         }
         return deployStatuses[target.id] ?? PublicKeyDeployStatus.deployed;
       },
-      onListRemoteKeys: (source) async => List<RemotePublicKeyEntry>.of(
-        remoteKeysByHostId[source.id] ?? const [],
-      ),
+      onListRemoteKeys: (source) async =>
+          remoteReads[source.id]?.future ??
+          List<RemotePublicKeyEntry>.of(
+            remoteKeysByHostId[source.id] ?? const [],
+          ),
       onGenerateRemoteKey: (source, algorithm, fileName, comment) async {
         final baseName = (fileName ?? algorithm.defaultFileName).replaceFirst(
           RegExp(r'\.pub$'),
@@ -1250,6 +1255,80 @@ void main() {
     await tester.tap(select);
     await tester.pumpAndSettle();
     expect(secondOption, findsOneWidget);
+  });
+
+  testWidgets('更换源主机后，迟到的旧请求不能清掉新主机公钥或恢复旧选择', (tester) async {
+    await pumpApp(tester);
+    final hosts = Get.find<HostController>();
+    final deploy = Get.find<PublicKeyDeployController>();
+    const first = Host(
+      id: 'first',
+      name: 'A',
+      hostname: 'a.test',
+      username: 'ops',
+    );
+    const second = Host(
+      id: 'second',
+      name: 'B',
+      hostname: 'b.test',
+      username: 'ops',
+    );
+    for (final host in [first, second]) {
+      await hosts.save(host);
+      await hosts.savePassword(host.id, 'test');
+    }
+    final oldKeys = Completer<List<RemotePublicKeyEntry>>();
+    engine.remoteReads[first.id] = oldKeys;
+    engine.remoteKeysByHostId[second.id] = const [
+      RemotePublicKeyEntry(
+        fileName: 'second.pub',
+        remotePath: '~/.ssh/second.pub',
+        publicKeyOpenSsh: 'ssh-ed25519 TEST second',
+        fingerprintSha256: 'SHA256:Second',
+        algorithm: 'ssh-ed25519',
+      ),
+    ];
+    deploy.openDeployCenter(initialSourceHost: first);
+    await tester.pumpAndSettle();
+    expect(find.text('读取中…'), findsOneWidget);
+    deploy.openDeployCenter(initialSourceHost: second);
+    await tester.pumpAndSettle();
+    expect(find.text('second.pub'), findsOneWidget);
+    oldKeys.complete(const []);
+    await tester.pumpAndSettle();
+    expect(find.text('second.pub'), findsOneWidget);
+    expect(find.text('读取中…'), findsNothing);
+    expect(find.byKey(const ValueKey('deploy-target-second')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('旧私钥的解析晚于新私钥完成时仍保留新凭证的公钥', (tester) async {
+    await pumpApp(tester);
+    final identities = Get.find<IdentityController>();
+    final deploy = Get.find<PublicKeyDeployController>();
+    final first = await identities.saveWithPrivateKey(
+      name: 'old',
+      username: 'ops',
+      privateKey: 'first',
+    );
+    final second = await identities.saveWithPrivateKey(
+      name: 'new',
+      username: 'ops',
+      privateKey: 'second',
+    );
+    final gate = Completer<void>();
+    engine.pendingDerivations['Local'] = gate;
+    deploy.openDeployCenter(initialIdentity: first);
+    await tester.pumpAndSettle();
+    expect(find.text('正在解析公钥…'), findsOneWidget);
+    deploy.openDeployCenter(initialIdentity: second);
+    await tester.pumpAndSettle();
+    expect(find.text('SHA256:SecondKeyFingerprint'), findsOneWidget);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('SHA256:SecondKeyFingerprint'), findsOneWidget);
+    expect(find.text('SHA256:LocalKeyFingerprint'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('切换来源模式或更换源主机后重置上次部署结果，禁止跨上下文重试失败项', (tester) async {

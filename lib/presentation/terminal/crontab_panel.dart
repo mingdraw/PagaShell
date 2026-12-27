@@ -14,18 +14,13 @@ import '../theme/app_theme.dart';
 import 'crontab_dialog.dart';
 import 'operations_panel.dart';
 
-class CrontabPanel extends OperationsPanel<CrontabSource> {
-  const CrontabPanel({
-    required super.source,
-    required super.active,
-    required this.hostname,
-    required this.isCurrent,
-    super.key,
-  });
-
-  final String hostname;
-  final bool Function() isCurrent;
-
+class const CrontabPanel({
+  required super.source,
+  required super.active,
+  required final String hostname,
+  required final bool Function() isCurrent,
+  super.key,
+}) extends OperationsPanel<CrontabSource> {
   @override
   State<CrontabPanel> createState() => _CrontabPanelState();
 }

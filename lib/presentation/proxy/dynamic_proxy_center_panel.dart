@@ -20,10 +20,10 @@ import '../components/app_copy_button.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_select_field.dart';
-import '../components/connection_tree_select_popup.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/session_presentation.dart';
+import '../shell/widgets/host_card_panel.dart';
 import '../shell/widgets/reorderable_host_card.dart';
 import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
@@ -32,56 +32,52 @@ import 'proxy_options.dart';
 import 'proxy_rule_editor.dart';
 import 'proxy_rule_preview_dialog.dart';
 import 'proxy_traffic_status.dart';
+import 'src/rule_draft.dart';
 import 'v2ray_extension_dialog.dart';
 
 /// 全局「动态代理」单例面板：统一管理监听入口、系统代理、虚拟网卡及多网关规则分流。
-class DynamicProxyCenterPanel extends StatefulWidget {
-  const DynamicProxyCenterPanel({this.active = true, super.key});
-
-  final bool active;
-
+class const DynamicProxyCenterPanel({final bool active = true, super.key})
+    extends StatefulWidget {
   @override
   State<DynamicProxyCenterPanel> createState() =>
       _DynamicProxyCenterPanelState();
 }
 
-class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
+class _DynamicProxyCenterPanelState
+    extends HostCardPanelState<DynamicProxyCenterPanel>
     with WorkspaceVisibilityObserver<DynamicProxyCenterPanel> {
-  late final GlobalDynamicProxyController _controller;
+  _DynamicProxyCenterPanelState() : super(HostCardGroup.proxy);
+
+  late final _controller = Get.find<GlobalDynamicProxyController>();
   bool _observingTraffic = false;
   final _httpPort = TextEditingController();
   final _socksPort = TextEditingController();
-  final _scroll = ScrollController();
   final _expandedGateways = <String>{};
-  final _cardKeys = <String, GlobalKey>{};
-  final _addGatewayPopover = shadcn.OverlayController();
   Timer? _portSaveTimer;
-  Worker? _configWorker;
-  Worker? _focusWorker;
+  late final Worker _configWorker;
   String? _portError;
-  String? _draggingGatewayId;
+
+  @override
+  List<Host> get availableHosts => _controller.availableGatewaysToAdd;
 
   @override
   void initState() {
     super.initState();
-    _controller = Get.find<GlobalDynamicProxyController>();
     _syncPortInputs(_controller.config.value);
     _configWorker = ever(_controller.config, _syncPortInputs);
-    _focusWorker = ever(_controller.focusedGatewayId, _handleFocusedGateway);
+    listenForFocus(_controller.focusedGatewayId, _revealGateway);
     final initialFocus = _controller.focusedGatewayId.value;
     if (initialFocus != null) {
       _expandedGateways.add(initialFocus);
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _scrollToGateway(initialFocus),
-      );
+      scrollToHost(initialFocus);
     } else if (_controller.orderedGateways.isNotEmpty) {
       _expandedGateways.add(_controller.orderedGateways.first.id);
     }
     unawaited(_controller.refreshTunInstallation());
-    _syncTrafficObserver();
   }
 
-  void _syncTrafficObserver() {
+  @override
+  void onWorkspaceVisibilityChanged() {
     final shouldObserve = widget.active && workspaceVisible;
     if (shouldObserve == _observingTraffic) return;
     _observingTraffic = shouldObserve;
@@ -93,14 +89,9 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
   }
 
   @override
-  void onWorkspaceVisibilityChanged() {
-    _syncTrafficObserver();
-  }
-
-  @override
   void didUpdateWidget(covariant DynamicProxyCenterPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _syncTrafficObserver();
+    onWorkspaceVisibilityChanged();
     if (widget.active && !oldWidget.active) {
       unawaited(_controller.refreshTunInstallation());
     }
@@ -108,17 +99,11 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
 
   @override
   void dispose() {
-    if (_observingTraffic) {
-      _observingTraffic = false;
-      _controller.detachTrafficObserver();
-    }
-    _addGatewayPopover.close();
+    if (_observingTraffic) _controller.detachTrafficObserver();
     _portSaveTimer?.cancel();
-    _configWorker?.dispose();
-    _focusWorker?.dispose();
+    _configWorker.dispose();
     _httpPort.dispose();
     _socksPort.dispose();
-    _scroll.dispose();
     super.dispose();
   }
 
@@ -133,25 +118,9 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
     }
   }
 
-  void _handleFocusedGateway(String? gatewayId) {
-    if (!mounted || gatewayId == null) return;
+  void _revealGateway(String gatewayId) {
     setState(() => _expandedGateways.add(gatewayId));
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _scrollToGateway(gatewayId),
-    );
-  }
-
-  void _scrollToGateway(String gatewayId) {
-    final ctx = _cardKeys[gatewayId]?.currentContext;
-    if (ctx != null && mounted) {
-      unawaited(
-        Scrollable.ensureVisible(
-          ctx,
-          duration: const Duration(milliseconds: 220),
-          alignment: 0.1,
-        ),
-      );
-    }
+    scrollToHost(gatewayId);
   }
 
   void _schedulePortSave() {
@@ -188,20 +157,11 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
       return;
     }
     if (_controller.isRunning || _controller.needsRestoreCleanup) {
-      try {
-        await _controller.stop();
-      } on Object catch (err) {
-        if (mounted) AppNotice.error(_errorText(err));
-      }
+      await _runAction(_controller.stop);
       return;
     }
     await _commitPorts();
-    if (_portError != null) return;
-    try {
-      await _controller.start();
-    } on Object catch (err) {
-      if (mounted) AppNotice.error(_errorText(err));
-    }
+    if (_portError == null) await _runAction(_controller.start);
   }
 
   Future<void> _runAction(Future<void> Function() action) async {
@@ -253,16 +213,12 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
     GlobalProxyRulePreviewDialog(controller: _controller),
   );
 
-  void _handleAddGateway(String gatewayId, {int? insertAt}) {
+  @override
+  void addHost(String gatewayId, {int? insertAt}) {
     unawaited(
       _runAction(() async {
         await _controller.addGateway(gatewayId, insertAt: insertAt);
-        if (mounted) {
-          setState(() => _expandedGateways.add(gatewayId));
-          WidgetsBinding.instance.addPostFrameCallback(
-            (_) => _scrollToGateway(gatewayId),
-          );
-        }
+        if (mounted) _revealGateway(gatewayId);
       }),
     );
   }
@@ -275,32 +231,6 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
       await _controller.removeGateway(host.id);
       if (mounted) setState(() => _expandedGateways.remove(host.id));
     });
-  }
-
-  Future<void> _toggleAddGatewayMenu(BuildContext anchorContext) async {
-    final id = await toggleConnectionTreeMenu(
-      anchorContext,
-      controller: _addGatewayPopover,
-      popupKey: const ValueKey('global-proxy-add-gateway-popover'),
-      popup: ConnectionTreeSelectPopup.gateways(
-        keyPrefix: 'global-proxy-add-gateway',
-        optionKeyPrefix: 'global-proxy-pick-gw',
-        candidates: () => _controller.availableGatewaysToAdd,
-      ),
-    );
-    if (mounted && id != null) _handleAddGateway(id);
-  }
-
-  void _moveGateway(String draggedId, String targetId, {required bool after}) {
-    final next = reorderedHostIds(
-      _controller.orderedGateways,
-      draggedId,
-      targetId,
-      after: after,
-    );
-    if (next != null) {
-      unawaited(_runAction(() => _controller.reorderGateways(next)));
-    }
   }
 
   String _errorText(Object err) => switch (err) {
@@ -341,7 +271,6 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
       final cards = <Widget>[];
       for (final (index, item) in configured.indexed) {
         final host = item.host;
-        final cardKey = _cardKeys.putIfAbsent(host.id, GlobalKey.new);
         final enabled = cfg.mode == ProxyMode.global
             ? cfg.globalGatewayId == host.id
             : item.entry.enabled;
@@ -349,7 +278,14 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
         cards.add(
           _GatewayProxyCard(
             key: ValueKey(host.id),
-            cardKey: cardKey,
+            drag: dragFor(
+              host.id,
+              index,
+              order: () => _controller.orderedGateways,
+              save: (next) => unawaited(
+                _runAction(() => _controller.reorderGateways(next)),
+              ),
+            ),
             host: host,
             upstreamGatewayLabel: upstream == null
                 ? null
@@ -372,44 +308,22 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
                 _expandedGateways.add(host.id);
               }
             }),
-            onToggleEnabled: (next) {
-              if (cfg.mode == ProxyMode.global) {
-                unawaited(
-                  _runAction(
-                    () => _controller.setRoutingMode(
-                      ProxyMode.global,
-                      globalGatewayId: host.id,
-                    ),
-                  ),
-                );
-              } else {
-                unawaited(
-                  _runAction(
-                    () => _controller.setGatewayEnabled(host.id, next),
-                  ),
-                );
-              }
-            },
+            onToggleEnabled: (next) => unawaited(
+              _runAction(
+                () => cfg.mode == ProxyMode.global
+                    ? _controller.setRoutingMode(
+                        ProxyMode.global,
+                        globalGatewayId: host.id,
+                      )
+                    : _controller.setGatewayEnabled(host.id, next),
+              ),
+            ),
             onReconnect: () => unawaited(
               _runAction(() => _controller.reconnectGateway(host.id)),
             ),
             onRemove: enabled && !listenerEditable
                 ? null
                 : () => unawaited(_handleRemoveGateway(host)),
-            dragging: _draggingGatewayId == host.id,
-            onDragStarted: () => setState(() => _draggingGatewayId = host.id),
-            onDragEnded: () {
-              if (mounted && _draggingGatewayId == host.id) {
-                setState(() => _draggingGatewayId = null);
-              }
-            },
-            onAcceptDrop: (draggedId, {required after}) =>
-                _moveGateway(draggedId, host.id, after: after),
-            onAcceptSidebarDrop: (gatewayId, {required after}) =>
-                _handleAddGateway(
-                  gatewayId,
-                  insertAt: after ? index + 1 : index,
-                ),
             onRulesChanged: (rules) => _runAction(
               () => _controller.updateGatewayRules(host.id, rules),
             ),
@@ -417,47 +331,34 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
         );
       }
 
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _buildHeader(
-              context,
-              colors: colors,
-              cfg: cfg,
-              phase: phase,
-              statusLabel: statusLabel,
-              statusColor: statusColor,
-            ),
-            const SizedBox(height: 12),
-            _buildGlobalCard(
-              context,
-              colors: colors,
-              cfg: cfg,
-              gateways: gateways,
-              listenerEditable: listenerEditable,
-            ),
-            const SizedBox(height: 12),
-            _buildGatewaysHeader(
-              colors: colors,
-              cfg: cfg,
-              gateways: gateways,
-              availableGateways: _controller.availableGatewaysToAdd,
-              conflictsCount: conflicts.length,
-              running: running,
-            ),
-            const SizedBox(height: 8),
-            Expanded(
-              child: HostCardList(
-                controller: _scroll,
-                group: HostCardGroup.proxy,
-                onDrop: _handleAddGateway,
-                cards: cards,
-              ),
-            ),
-          ],
-        ),
+      return panel(
+        cards: cards,
+        header: [
+          _buildHeader(
+            context,
+            colors: colors,
+            cfg: cfg,
+            phase: phase,
+            statusLabel: statusLabel,
+            statusColor: statusColor,
+          ),
+          const SizedBox(height: 12),
+          _buildGlobalCard(
+            context,
+            colors: colors,
+            cfg: cfg,
+            gateways: gateways,
+            listenerEditable: listenerEditable,
+          ),
+          const SizedBox(height: 12),
+          _buildGatewaysHeader(
+            colors: colors,
+            cfg: cfg,
+            gateways: gateways,
+            conflictsCount: conflicts.length,
+            running: running,
+          ),
+        ],
       );
     });
   }
@@ -865,7 +766,6 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
     required shadcn.ColorScheme colors,
     required GlobalDynamicProxyConfig cfg,
     required List<Host> gateways,
-    required List<Host> availableGateways,
     required int conflictsCount,
     required bool running,
   }) => Wrap(
@@ -877,16 +777,7 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
         '网关与规则'.tr,
         style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
       ),
-      if (availableGateways.isNotEmpty)
-        Builder(
-          builder: (anchorContext) => shadcn.OutlineButton(
-            key: const ValueKey('global-proxy-add-gateway'),
-            size: shadcn.ButtonSize.small,
-            onPressed: () => unawaited(_toggleAddGatewayMenu(anchorContext)),
-            leading: const AppIcon(AppIcons.plus, size: 13),
-            child: Text('添加网关'.tr),
-          ),
-        ),
+      if (availableHosts.isNotEmpty) addHostButton(),
       if (cfg.mode == ProxyMode.rule && gateways.isNotEmpty)
         Text(
           _gatewayStatusLabel(running),
@@ -898,181 +789,102 @@ class _DynamicProxyCenterPanelState extends State<DynamicProxyCenterPanel>
           style: TextStyle(fontSize: 12, color: colors.mutedForeground),
         ),
       if (conflictsCount > 0)
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-          decoration: BoxDecoration(
-            color: StatusColors.connecting.withValues(alpha: 0.16),
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Text(
-            '@count 条规则被更高优先级网关覆盖'.trParams({'count': '$conflictsCount'}),
-            style: const TextStyle(
-              fontSize: 12,
-              color: StatusColors.connecting,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
+        hostConflictBadge(
+          '@count 条规则被更高优先级网关覆盖'.trParams({'count': '$conflictsCount'}),
         ),
     ],
   );
 }
 
-class _GatewayProxyCard extends StatefulWidget {
-  const _GatewayProxyCard({
-    required this.cardKey,
-    required this.host,
-    required this.rules,
-    required this.index,
-    required this.total,
-    required this.mode,
-    required this.enabled,
-    required this.proxyRunning,
-    required this.runtime,
-    required this.expanded,
-    required this.conflicts,
-    required this.dragging,
-    required this.onToggleExpand,
-    required this.onToggleEnabled,
-    required this.onReconnect,
-    required this.onRemove,
-    required this.onDragStarted,
-    required this.onDragEnded,
-    required this.onAcceptDrop,
-    required this.onAcceptSidebarDrop,
-    required this.onRulesChanged,
-    this.upstreamGatewayLabel,
-    super.key,
-  });
-
-  final GlobalKey cardKey;
-  final Host host;
-  final String? upstreamGatewayLabel;
-  final List<ProxyRule> rules;
-  final int index;
-  final int total;
-  final ProxyMode mode;
-  final bool enabled;
-  final bool proxyRunning;
-  final ProxyGatewayRuntime runtime;
-  final bool expanded;
-  final Map<int, ProxyRuleConflict> conflicts;
-  final bool dragging;
-  final VoidCallback onToggleExpand;
-  final ValueChanged<bool> onToggleEnabled;
-  final VoidCallback onReconnect;
-  final VoidCallback? onRemove;
-  final VoidCallback onDragStarted;
-  final VoidCallback onDragEnded;
-  final void Function(String draggedId, {required bool after}) onAcceptDrop;
-  final void Function(String gatewayId, {required bool after})
-  onAcceptSidebarDrop;
-  final Future<void> Function(List<ProxyRule> rules) onRulesChanged;
-
+class const _GatewayProxyCard({
+  required final HostCardDrag drag,
+  required final Host host,
+  required final List<ProxyRule> rules,
+  required final int index,
+  required final int total,
+  required final ProxyMode mode,
+  required final bool enabled,
+  required final bool proxyRunning,
+  required final ProxyGatewayRuntime runtime,
+  required final bool expanded,
+  required final Map<int, ProxyRuleConflict> conflicts,
+  required final VoidCallback onToggleExpand,
+  required final ValueChanged<bool> onToggleEnabled,
+  required final VoidCallback onReconnect,
+  required final VoidCallback? onRemove,
+  required final Future<void> Function(List<ProxyRule> rules) onRulesChanged,
+  final String? upstreamGatewayLabel,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<_GatewayProxyCard> createState() => _GatewayProxyCardState();
 }
 
-class _GatewayProxyCardState extends State<_GatewayProxyCard> {
-  final _filter = TextEditingController();
-  List<ProxyRuleEditor>? _draft;
-  List<ProxyRuleEditor> get _rows =>
-      _draft ??= widget.rules.map(ProxyRuleEditor.new).toList();
-  Timer? _saveTimer;
-  String? _ruleError;
-  Object? _pendingEdit;
-  bool get _rulesInUse =>
-      widget.mode == ProxyMode.rule && widget.onRemove == null;
+class _GatewayProxyCardState extends State<_GatewayProxyCard>
+    with RuleDraft<_GatewayProxyCard> {
+  @override
+  List<ProxyRule> get sourceRules => widget.rules;
 
   @override
-  void initState() {
-    super.initState();
-    _filter.addListener(_onFilterChanged);
-  }
+  List<ProxyRule> get activeRules =>
+      widget.mode == ProxyMode.rule && widget.onRemove == null
+      ? widget.rules
+      : const [];
 
   @override
   void didUpdateWidget(covariant _GatewayProxyCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (_draft != null &&
-        _pendingEdit == null &&
+    if (hasDraft &&
+        pendingEdit == null &&
         !ProxyRule.sameList(oldWidget.rules, widget.rules) &&
-        (_rows.length != widget.rules.length ||
-            !ProxyRule.sameList(_rows.draft, widget.rules))) {
-      _discardRows();
+        (rows.length != widget.rules.length ||
+            !ProxyRule.sameList(rows.draft, widget.rules))) {
+      resetRows();
+      saveError = null;
     }
-  }
-
-  @override
-  void dispose() {
-    _saveTimer?.cancel();
-    _filter.removeListener(_onFilterChanged);
-    _filter.dispose();
-    for (final row in _draft ?? const <ProxyRuleEditor>[]) {
-      row.dispose();
-    }
-    super.dispose();
-  }
-
-  void _onFilterChanged() {
-    if (mounted) setState(() {});
-  }
-
-  void _discardRows() {
-    _draft?.retire();
-    _draft = null;
-    _ruleError = null;
   }
 
   void _scheduleSave() {
-    _saveTimer?.cancel();
-    _pendingEdit = Object();
+    saveLater(400, _commitRules);
     // 普通输入由当前文本框刷新。只有匹配结果或错误提示可能变化时才刷新卡片。
-    if (_ruleError != null || _filter.text.trim().isNotEmpty) {
-      setState(() => _ruleError = null);
+    if (saveError != null || ruleSearch.text.trim().isNotEmpty) {
+      setState(() => saveError = null);
     }
-    _saveTimer = Timer(const Duration(milliseconds: 400), _commitRules);
   }
 
   Future<void> _commitRules() async {
-    final pending = _pendingEdit;
-    final draft = _rows.draft;
+    final pending = pendingEdit;
+    final draft = rows.draft;
     try {
-      if (_rulesInUse) ProxyRule.checkRemoval(widget.rules, draft);
+      ProxyRule.checkRemoval(activeRules, draft);
       for (final rule in draft) {
         rule.validate();
       }
       await widget.onRulesChanged(draft);
-      if (mounted && pending == _pendingEdit) _pendingEdit = null;
+      if (mounted && pending == pendingEdit) pendingEdit = null;
     } on StateError catch (err) {
-      if (mounted && pending == _pendingEdit) {
-        setState(() => _ruleError = err.message.tr);
+      if (mounted && pending == pendingEdit) {
+        setState(() => saveError = err.message.tr);
       }
     }
   }
 
   void _addRow() {
     setState(() {
-      _rows.add(ProxyRuleEditor());
-      _pendingEdit = Object();
+      rows.add(ProxyRuleEditor());
+      pendingEdit = Object();
     });
   }
 
   void _removeRow(int index) {
-    setState(() => [_rows.removeAt(index)].retire());
+    setState(() => [rows.removeAt(index)].retire());
     _scheduleSave();
   }
 
-  Future<void> _openBatchEdit() async {
-    final edited = await _rows.editBatch(
-      active: _rulesInUse ? widget.rules : const [],
-    );
-    if (edited == null || !mounted) return;
-    _saveTimer?.cancel();
-    setState(() {
-      _discardRows();
-      _draft = edited.map(ProxyRuleEditor.new).toList();
-      _pendingEdit = Object();
-    });
-    await _commitRules();
+  @override
+  Future<void> onBatchChanged() {
+    pendingEdit = Object();
+    return _commitRules();
   }
 
   (String, Color) _statusInfo() {
@@ -1112,8 +924,8 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
         key: ValueKey('global-proxy-gw-drag-${widget.host.id}'),
         data: widget.host.id,
         dragAnchorStrategy: (_, _, _) => ReorderableHostCard.dragAnchor,
-        onDragStarted: widget.onDragStarted,
-        onDragEnd: (_) => widget.onDragEnded(),
+        onDragStarted: widget.drag.start,
+        onDragEnd: (_) => widget.drag.end(),
         feedback: Opacity(
           opacity: 0.92,
           child: ConstrainedBox(
@@ -1174,8 +986,8 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
     final colors = shadcn.Theme.of(context).colorScheme;
     final (statusLabel, statusColor) = _statusInfo();
     late final ruleTypes = ProxyRuleEditor.options();
-    late final visible = _rows.filtered(_filter.text);
-    final lazy = widget.expanded && _rows.length > 24;
+    late final visible = rows.filtered(ruleSearch.text);
+    final lazy = widget.expanded && rows.length > 24;
     const fontSize = AppTheme.inputCompactFontSize;
     final fixedHeight =
         lazy &&
@@ -1212,7 +1024,7 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
                 color: StatusColors.connecting,
               ),
             ),
-          if (!_rulesInUse || rowIndex >= widget.rules.length)
+          if (rowIndex >= activeRules.length)
             AppIconButton(
               key: ValueKey(
                 'global-proxy-rule-remove-${widget.host.id}-$rowIndex',
@@ -1226,12 +1038,12 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
     }
 
     return ReorderableHostCard(
-      cardKey: widget.cardKey,
+      cardKey: widget.drag.key,
       hostId: widget.host.id,
       group: HostCardGroup.proxy,
-      dragging: widget.dragging,
-      onReorder: widget.mode == ProxyMode.rule ? widget.onAcceptDrop : null,
-      onSidebarDrop: widget.onAcceptSidebarDrop,
+      dragging: widget.drag.dragging,
+      onReorder: widget.mode == ProxyMode.rule ? widget.drag.reorder : null,
+      onSidebarDrop: widget.drag.sidebarDrop,
       bodyBuilder: !lazy
           ? null
           : (dropArea) => HostCardRows(
@@ -1352,22 +1164,22 @@ class _GatewayProxyCardState extends State<_GatewayProxyCard> {
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: proxyRuleActions(
                       gatewayId: widget.host.id,
-                      filter: _filter,
+                      filter: ruleSearch,
                       iconColor: colors.mutedForeground,
                       onAdd: _addRow,
-                      onBatch: _openBatchEdit,
+                      onBatch: editBatch,
                     ),
                   ),
-                  if (_ruleError != null)
+                  if (saveError != null)
                     Text(
-                      _ruleError!,
+                      saveError!,
                       style: TextStyle(fontSize: 12, color: colors.destructive),
                     ),
                   if (visible.isEmpty)
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       child: Text(
-                        (_rows.isEmpty ? '尚未配置规则' : '没有匹配的规则').tr,
+                        (rows.isEmpty ? '尚未配置规则' : '没有匹配的规则').tr,
                         style: TextStyle(
                           fontSize: 12,
                           color: colors.mutedForeground,

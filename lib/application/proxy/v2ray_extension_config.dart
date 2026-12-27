@@ -9,12 +9,8 @@ typedef _Json = Map<String, Object?>;
 const _loopback = '127.0.0.1';
 const _invalidConfig = V2RayConfigException('请选择完整的 V2Ray 或 Xray JSON 配置');
 
-class V2RayConfigException implements Exception {
-  const V2RayConfigException(this.message, {this.port});
-
-  final String message;
-  final int? port;
-}
+class const V2RayConfigException(final String message, {final int? port})
+    implements Exception;
 
 /// A V2Ray/Xray JSON export using PagaShell's local TCP listener.
 class V2RayExtensionConfig {

@@ -127,7 +127,7 @@ class SessionController extends GetxController {
   late final StreamSubscription<String?> _activeChanged;
   final _totals = <_HostKey, _HostTotals>{};
   List<Session> _previousSessions = const [];
-  _HostKey? _activeHost, _activeFilePeer;
+  Set<_HostKey> _activeHosts = const {};
 
   static Object hostActivityUpdateId(String hostId, {required bool gateway}) =>
       ('session-host-activity', hostId, gateway);
@@ -136,7 +136,7 @@ class SessionController extends GetxController {
     final key = (hostId, gateway);
     final totals = _totals[key];
     return (
-      active: _activeHost == key || _activeFilePeer == key,
+      active: _activeHosts.contains(key),
       count: totals?.count ?? 0,
       ready: (totals?.ready ?? 0) > 0,
       connecting: (totals?.connecting ?? 0) > 0,
@@ -205,20 +205,18 @@ class SessionController extends GetxController {
       if (reindex) _tabState.indexSessions(snapshot);
     }
     final selected = active == null ? null : _find(active);
-    final right = selected?.fileEndpoints?.right;
-    final left = selected?.fileEndpoints?.left;
-    final key = right == null ? _hostKey(selected) : (right.id, false);
-    final peer = left == null ? null : (left.id, false);
-    if (key != _activeHost) {
-      if (_activeHost case final previous?) track(previous);
-      if (key != null) track(key);
-      _activeHost = key;
+    final endpoints = selected?.fileEndpoints;
+    final highlighted = <_HostKey>{
+      if (endpoints?.right case final right?)
+        (right.id, false)
+      else
+        ?_hostKey(selected),
+      if (endpoints?.left case final left?) (left.id, false),
+    };
+    for (final key in {..._activeHosts, ...highlighted}) {
+      if (_activeHosts.contains(key) != highlighted.contains(key)) track(key);
     }
-    if (peer != _activeFilePeer) {
-      if (_activeFilePeer case final previous?) track(previous);
-      if (peer != null) track(peer);
-      _activeFilePeer = peer;
-    }
+    _activeHosts = highlighted;
     final changed = [
       for (final (id, gateway) in before.keys)
         if (before[(id, gateway)] != hostActivity(id, gateway: gateway))
@@ -235,12 +233,12 @@ class SessionController extends GetxController {
     }
   }
 
-  List<SessionTab> get tabs => _tabState.list();
+  List<SessionTab> get tabs => _tabState.index.tabs;
   String? get activeTabId => tabForSession(activeSessionId.value)?.id;
 
   SessionTab? tabForSession(String? id) => _tabState.forSession(id);
 
-  SessionTab? tabById(String id) => _tabState.byId(id);
+  SessionTab? tabById(String id) => _tabState.index.byTab[id];
 
   Session? sessionById(String id) => _find(id);
 
@@ -261,9 +259,11 @@ class SessionController extends GetxController {
 
   bool _canReuseTerminalConnection(String id) =>
       !_disposed &&
-      _find(id)?.kind.isInteractiveTerminal == true &&
-      _find(id)?.phase == SessionPhase.ready &&
-      _runtimes[id]?.credentials != null;
+      _runtimes[id]?.credentials != null &&
+      switch (_find(id)) {
+        Session(phase: .ready, :final kind) => kind.isInteractiveTerminal,
+        _ => false,
+      };
 
   bool canOpenLocalTerminal() => !_disposed && _localTerminalEngine != null;
 
@@ -335,11 +335,7 @@ class SessionController extends GetxController {
 
   /// 同页签的同主机窗格共用采集连接。混排时随当前主机切换数据源。
   ServerStatusSource? serverStatusSource(String tabId, {String? hostId}) =>
-      _monitoringConnection(
-        tabId,
-        hostId,
-        (session) => session is ServerStatusSource,
-      );
+      _monitoringConnection<ServerStatusSource>(tabId, hostId);
 
   bool canShowServerStatus(String id) {
     final target = _find(id);
@@ -351,37 +347,20 @@ class SessionController extends GetxController {
   }
 
   ProcessManagerSource? processManagerSource(String tabId, {String? hostId}) =>
-      _monitoringConnection(
-        tabId,
-        hostId,
-        (session) => session is ProcessManagerSource,
-      );
+      _monitoringConnection<ProcessManagerSource>(tabId, hostId);
 
   DockerManagerSource? dockerManagerSource(String tabId, {String? hostId}) =>
-      _monitoringConnection(
-        tabId,
-        hostId,
-        (session) => session is DockerManagerSource,
-      );
+      _monitoringConnection<DockerManagerSource>(tabId, hostId);
 
   NetworkPortsSource? networkPortsSource(String tabId, {String? hostId}) =>
-      _monitoringConnection(
-        tabId,
-        hostId,
-        (session) => session is NetworkPortsSource,
-      );
+      _monitoringConnection<NetworkPortsSource>(tabId, hostId);
 
   FirewallSource? firewallSource(String tabId, {String? hostId}) =>
-      _monitoringConnection(
-        tabId,
-        hostId,
-        (session) => session is FirewallSource,
-      );
+      _monitoringConnection<FirewallSource>(tabId, hostId);
 
-  ServerStatusConnection? _monitoringConnection(
+  ServerStatusConnection? _monitoringConnection<S extends Object>(
     String tabId,
     String? hostId,
-    bool Function(SshEngineSession?) supports,
   ) {
     if (_disposed) return null;
     final tab = tabById(tabId);
@@ -397,7 +376,7 @@ class SessionController extends GetxController {
       if (session.host.id != target || session.kind != SessionKind.terminal) {
         continue;
       }
-      if (!supports(session.engineSession)) continue;
+      if (session.engineSession is! S) continue;
       source = session;
       if (id == tab.selectedSessionId) break;
     }
@@ -1078,38 +1057,25 @@ class SessionController extends GetxController {
   Future<void> _startLocalTerminal(String id) async {
     final runtime = _runtimes[id];
     final engine = _localTerminalEngine;
-    if (_disposed || runtime == null || engine == null || _find(id) == null) {
+    final session = _find(id);
+    if (_disposed || runtime == null || engine == null || session == null) {
       return;
     }
-    final session = _find(id)!;
-    await _startStandaloneTerminal(
-      id,
-      runtime,
-      session.isTelnet ? '无法连接 Telnet 服务，请检查地址和端口' : '无法启动本地终端',
-      (cols, rows) => session.isTelnet
-          ? engine.openTelnet(
-              host: session.host.hostname,
-              port: session.host.port,
-              cols: cols,
-              rows: rows,
-            )
-          : engine.open(cols: cols, rows: rows),
+    await runtime.trackOpening(
+      _connectStandaloneTerminal(
+        id,
+        runtime,
+        session.isTelnet ? '无法连接 Telnet 服务，请检查地址和端口' : '无法启动本地终端',
+        (cols, rows) => session.isTelnet
+            ? engine.openTelnet(
+                host: session.host.hostname,
+                port: session.host.port,
+                cols: cols,
+                rows: rows,
+              )
+            : engine.open(cols: cols, rows: rows),
+      ),
     );
-  }
-
-  Future<void> _startStandaloneTerminal(
-    String id,
-    _SessionRuntime runtime,
-    String failure,
-    Future<LocalTerminalProcess> Function(int cols, int rows) open,
-  ) async {
-    final opening = _connectStandaloneTerminal(id, runtime, failure, open);
-    runtime.localOpening = opening;
-    try {
-      await opening;
-    } finally {
-      if (identical(runtime.localOpening, opening)) runtime.localOpening = null;
-    }
   }
 
   static TerminalTargetPlatform _currentTerminalPlatform() {
@@ -1164,30 +1130,13 @@ class SessionController extends GetxController {
               onError: (Object _) {},
             );
       }
-      _listenTerminalFrames(
-        id,
-        display,
-        opened,
-        frames,
-        onError: (error) {
-          _onTerminalFailed(id, display, error, failure);
-        },
-      );
+      _listenTerminalFrames(id, display, opened, frames, failure: failure);
     } on Object catch (error) {
       if (_disposed || _find(id) == null) return;
       if (attached) {
         _onTerminalFailed(id, display, error, failure);
       } else {
-        _update(
-          id,
-          (s) => s.copyWith(
-            phase: SessionPhase.failed,
-            error: _displayFailure(error, failure),
-            hostKeyFailure: error is HostKeyChangedException
-                ? error.review
-                : null,
-          ),
-        );
+        _connectionFailed(id, error, failure);
       }
     } finally {
       if (!attached) {
@@ -1345,21 +1294,21 @@ class SessionController extends GetxController {
   void openWorkbench() => _selectSession(null);
 
   String openRecordings() =>
-      _openTool(recordingsSessionId, SessionKind.recordings, '会话回放');
+      _openTool(recordingsSessionId, .recordings, '会话回放');
 
   /// 关闭标签只销毁视图，连接和 MCP 授权由项目控制器管理。
   String openRemoteCode() =>
-      _openTool(remoteCodeSessionId, SessionKind.remoteCode, '远端代码开发');
+      _openTool(remoteCodeSessionId, .remoteCode, '远端代码开发');
 
   String openX11Center() =>
-      _openTool(globalX11SessionId, SessionKind.x11Forward, 'X11 转发');
+      _openTool(globalX11SessionId, .x11Forward, 'X11 转发');
 
   /// 打开或切换到应用唯一的设置标签。普通入口保留当前分类。
   String openSettings({SettingsTab? tab}) {
     if (tab != null || _find(settingsSessionId) == null) {
       selectSettingsTab(tab ?? SettingsTab.general);
     }
-    return _openTool(settingsSessionId, SessionKind.settings, '设置');
+    return _openTool(settingsSessionId, .settings, '设置');
   }
 
   String _openTool(String id, SessionKind kind, String title) {
@@ -1367,13 +1316,23 @@ class SessionController extends GetxController {
       activate(id);
       return id;
     }
+    final host = Host(
+      id: id,
+      name: title,
+      hostname: switch (kind) {
+        SessionKind.portForward || SessionKind.dynamicProxy => '127.0.0.1',
+        _ => '',
+      },
+      username: kind.isToolPage ? ServiceType.ssh.defaultUsername : '',
+    );
+    return _addIdleTab(id, kind, host);
+  }
+
+  String _addIdleTab(String id, SessionKind kind, Host host) {
+    // 工具页不占用运行时。全局任务的标签关闭后，后台任务仍由对应控制器管理。
+    if (!kind.isToolPage) _runtimes[id] = _SessionRuntime();
     sessions.add(
-      Session(
-        id: id,
-        host: Host(id: id, name: title, hostname: ''),
-        kind: kind,
-        phase: SessionPhase.closed,
-      ),
+      Session(id: id, host: host, kind: kind, phase: SessionPhase.closed),
     );
     _selectSession(id);
     return id;
@@ -1381,83 +1340,17 @@ class SessionController extends GetxController {
 
   void selectSettingsTab(SettingsTab tab) => settingsTab.value = tab;
 
-  /// 打开或切换到全应用唯一的「端口转发」标签页。
-  /// 关闭该标签仅关闭视图，不会停止后台运行的端口转发。
-  String openGlobalPortForward() {
-    final existing = _find(globalPortForwardSessionId);
-    if (existing != null) {
-      activate(existing.id);
-      return existing.id;
-    }
-    _runtimes[globalPortForwardSessionId] = _SessionRuntime();
-    sessions.add(
-      const Session(
-        id: globalPortForwardSessionId,
-        host: Host(
-          id: globalPortForwardSessionId,
-          name: '端口转发',
-          hostname: '127.0.0.1',
-          username: '',
-        ),
-        kind: SessionKind.portForward,
-        phase: SessionPhase.closed,
-      ),
-    );
-    _selectSession(globalPortForwardSessionId);
-    return globalPortForwardSessionId;
-  }
+  /// 复用全局端口转发标签，关闭标签后转发继续运行。
+  String openGlobalPortForward() =>
+      _openTool(globalPortForwardSessionId, .portForward, '端口转发');
 
-  /// 打开或切换到全应用唯一的「免密部署」标签页。
-  /// 关闭该标签仅关闭视图，不会中止后台正在进行的免密部署任务。
-  String openGlobalPublicKeyDeploy() {
-    final existing = _find(globalPublicKeyDeploySessionId);
-    if (existing != null) {
-      activate(existing.id);
-      return existing.id;
-    }
-    _runtimes[globalPublicKeyDeploySessionId] = _SessionRuntime();
-    sessions.add(
-      const Session(
-        id: globalPublicKeyDeploySessionId,
-        host: Host(
-          id: globalPublicKeyDeploySessionId,
-          name: '免密部署',
-          hostname: '',
-          username: '',
-        ),
-        kind: SessionKind.publicKeyDeploy,
-        phase: SessionPhase.closed,
-      ),
-    );
-    _selectSession(globalPublicKeyDeploySessionId);
-    return globalPublicKeyDeploySessionId;
-  }
+  /// 复用全局免密部署标签，关闭标签后部署任务继续执行。
+  String openGlobalPublicKeyDeploy() =>
+      _openTool(globalPublicKeyDeploySessionId, .publicKeyDeploy, '免密部署');
 
-  /// 打开或切换到全应用唯一的「动态代理」标签页。
-  /// 关闭该标签仅关闭视图，不会停止后台运行的全局动态代理。
-  String openGlobalDynamicProxy() {
-    final existing = _find(globalDynamicProxySessionId);
-    if (existing != null) {
-      activate(existing.id);
-      return existing.id;
-    }
-    _runtimes[globalDynamicProxySessionId] = _SessionRuntime();
-    sessions.add(
-      const Session(
-        id: globalDynamicProxySessionId,
-        host: Host(
-          id: globalDynamicProxySessionId,
-          name: '动态代理',
-          hostname: '127.0.0.1',
-          username: '',
-        ),
-        kind: SessionKind.dynamicProxy,
-        phase: SessionPhase.closed,
-      ),
-    );
-    _selectSession(globalDynamicProxySessionId);
-    return globalDynamicProxySessionId;
-  }
+  /// 复用全局动态代理标签，关闭标签后代理继续运行。
+  String openGlobalDynamicProxy() =>
+      _openTool(globalDynamicProxySessionId, .dynamicProxy, '动态代理');
 
   String openProxy(Host host) {
     final existing = findByHost(host.id, kind: SessionKind.dynamicProxy);
@@ -1465,18 +1358,7 @@ class SessionController extends GetxController {
       activate(existing.id);
       return existing.id;
     }
-    final id = 'ssn-${_nextId++}';
-    _runtimes[id] = _SessionRuntime();
-    sessions.add(
-      Session(
-        id: id,
-        host: host,
-        kind: SessionKind.dynamicProxy,
-        phase: SessionPhase.closed,
-      ),
-    );
-    _selectSession(id);
-    return id;
+    return _addIdleTab('ssn-${_nextId++}', SessionKind.dynamicProxy, host);
   }
 
   void updateProxyHost(Host host, {bool allowReady = false}) {
@@ -1488,7 +1370,7 @@ class SessionController extends GetxController {
     }
   }
 
-  bool canHotReloadProxy(String id) {
+  DynamicProxyHotReload? _proxyReloader(String id) {
     final session = _find(id);
     if (_disposed ||
         session == null ||
@@ -1496,32 +1378,19 @@ class SessionController extends GetxController {
         session.phase != SessionPhase.ready ||
         _runtimes[id]?.tunLease != null ||
         proxyNeedsCleanup(id)) {
-      return false;
+      return null;
     }
-    final handle = _runtimes[id]?.proxyHandle ?? session.proxySession;
-    return handle is DynamicProxyHotReload;
+    final Object? handle = _runtimes[id]?.proxyHandle ?? session.proxySession;
+    return handle is DynamicProxyHotReload ? handle : null;
   }
+
+  bool canHotReloadProxy(String id) => _proxyReloader(id) != null;
 
   /// 热更新运行中动态代理的模式与规则，不触碰本地监听端口和系统代理。
   Future<void> applyLiveProxyRouting(String id, ProxyConfig config) async {
-    final session = _find(id);
-    if (_disposed ||
-        session == null ||
-        session.kind != SessionKind.dynamicProxy ||
-        session.phase != SessionPhase.ready ||
-        _runtimes[id]?.tunLease != null ||
-        proxyNeedsCleanup(id)) {
-      throw StateError('请先停止动态代理再编辑配置');
-    }
-    final handle = _runtimes[id]?.proxyHandle ?? session.proxySession;
-    if (handle case final DynamicProxyHotReload reloader) {
-      await reloader.updateRouting(
-        config,
-        upstream: _runtimes[id]?.chainedUpstream,
-      );
-      return;
-    }
-    throw StateError('请先停止动态代理再编辑配置');
+    final reloader = _proxyReloader(id);
+    if (reloader == null) throw StateError('请先停止动态代理再编辑配置');
+    await reloader.updateRouting(config, upstream: _find(id)?.chainedUpstream);
   }
 
   Future<void> startProxy(String id, Host host, {SshGateway? gateway}) async {
@@ -1540,16 +1409,14 @@ class SessionController extends GetxController {
     _update(id, (s) => Session(id: id, host: host, kind: s.kind));
     final cancellation = Completer<void>();
     final completed = Completer<void>();
-    _runtimes[id]?.proxyStarting = completed;
+    _runtimes[id]?.opening = completed.future;
     _runtimes[id]?.connectionCancel = cancellation;
+    bool cancelled() =>
+        cancellation.isCompleted || _disposed || _find(id) == null;
+    bool stopping() => cancelled() || _find(id)?.phase == SessionPhase.stopping;
     try {
       await _proxyHostCleanup[host.id];
-      if (cancellation.isCompleted ||
-          _disposed ||
-          _find(id) == null ||
-          _find(id)?.phase == SessionPhase.stopping) {
-        return;
-      }
+      if (stopping()) return;
       final engine = _engine;
       if (engine is! DynamicProxyEngine) {
         throw const SshEngineException('当前引擎不支持动态代理');
@@ -1566,9 +1433,7 @@ class SessionController extends GetxController {
         }
         _tunOwner.value = id;
         tun = await backend.prepare(host.proxyConfig);
-        if (cancellation.isCompleted || _disposed || _find(id) == null) {
-          return;
-        }
+        if (cancelled()) return;
       }
       UpstreamProxyConfig? previewUpstream;
       if (host.proxyConfig.autoSystemProxy) {
@@ -1578,12 +1443,7 @@ class SessionController extends GetxController {
         }
         // 启动网关与本地监听前先检查系统代理占用并探测可串联的上游代理。
         previewUpstream = await systemProxy.inspectUpstream(host.proxyConfig);
-        if (cancellation.isCompleted ||
-            _disposed ||
-            _find(id) == null ||
-            _find(id)?.phase == SessionPhase.stopping) {
-          return;
-        }
+        if (stopping()) return;
       }
       final tunControlAddresses = await tun?.prepareControlHosts([
         gateway!.chain.first.host.hostname,
@@ -1591,7 +1451,7 @@ class SessionController extends GetxController {
         if (previewUpstream?.https case final endpoint?) endpoint.host,
         if (previewUpstream?.socks5 case final endpoint?) endpoint.host,
       ]);
-      if (cancellation.isCompleted || _disposed || _find(id) == null) return;
+      if (cancelled()) return;
       final proxy = await (engine as DynamicProxyEngine).startProxy(
         host.proxyConfig,
         gateway: gateway,
@@ -1634,7 +1494,6 @@ class SessionController extends GetxController {
             );
           }
         }
-        _runtimes[id]?.chainedUpstream = chainedUpstream;
       }
       if (tun != null && !cancellation.isCompleted) {
         final lease = tun;
@@ -1647,10 +1506,7 @@ class SessionController extends GetxController {
           }),
         );
       }
-      if (cancellation.isCompleted ||
-          _disposed ||
-          _find(id) == null ||
-          _find(id)?.phase == SessionPhase.stopping) {
+      if (stopping()) {
         await _releaseProxyResources(id);
         return;
       }
@@ -1670,20 +1526,16 @@ class SessionController extends GetxController {
         failure = restoreError;
         _runtimes[id]?.proxyRestoreFailed = true;
       }
-      final current = _find(id);
-      if (((_runtimes[id]?.proxyRestoreFailed ?? false) ||
-              !cancellation.isCompleted) &&
-          current != null &&
-          current.phase != SessionPhase.stopping) {
+      final restoreFailed = _runtimes[id]?.proxyRestoreFailed ?? false;
+      if ((restoreFailed || !cancellation.isCompleted) &&
+          _find(id)?.phase != SessionPhase.stopping) {
         _update(
           id,
           (s) => Session(
             id: s.id,
             host: s.host,
             kind: s.kind,
-            phase: (_runtimes[id]?.proxyRestoreFailed ?? false)
-                ? SessionPhase.ready
-                : SessionPhase.failed,
+            phase: restoreFailed ? SessionPhase.ready : SessionPhase.failed,
             error: _displayFailure(failure, '动态代理启动失败，请检查网关配置和网络'),
             proxySession: _runtimes[id]?.proxyHandle,
             hostKeyFailure: e is HostKeyChangedException ? e.review : null,
@@ -1696,7 +1548,7 @@ class SessionController extends GetxController {
       }
       _runtimes[id]?.connectionCancel = null;
       if (!cancellation.isCompleted) cancellation.complete();
-      _runtimes[id]?.proxyStarting = null;
+      _runtimes[id]?.opening = null;
       completed.complete();
     }
   }
@@ -1708,47 +1560,33 @@ class SessionController extends GetxController {
         session.phase == SessionPhase.stopping) {
       return;
     }
-    _update(
-      id,
-      (s) => Session(
-        id: s.id,
-        host: s.host,
-        kind: s.kind,
-        phase: SessionPhase.failed,
-        error: message,
-      ),
-    );
-    try {
-      await _cleanupProxy(session);
-    } on SystemProxyException {
-      // The cleanup error is shown on the retained proxy tab for retry.
-    }
+    await _stopProxy(session, error: message);
   }
 
   Future<void> stopProxy(String id) async {
     final session = _find(id);
-    if (session == null ||
-        session.kind != SessionKind.dynamicProxy ||
-        (!session.phase.isAlive &&
-            _runtimes[id]?.proxyHandle == null &&
-            _runtimes[id]?.hasNetworkProxy != true)) {
-      return;
-    }
+    if (session == null || !_hasRunningProxy(session)) return;
+    await _stopProxy(session);
+  }
+
+  bool _hasRunningProxy(Session s) =>
+      s.kind == SessionKind.dynamicProxy &&
+      (s.phase.isAlive ||
+          _runtimes[s.id]?.proxyHandle != null ||
+          _runtimes[s.id]?.hasNetworkProxy == true);
+
+  Future<void> _stopProxy(Session session, {String? error}) async {
     _update(
-      id,
+      session.id,
       (s) => Session(
         id: s.id,
         host: s.host,
         kind: s.kind,
-        phase: SessionPhase.stopping,
+        phase: error == null ? SessionPhase.stopping : SessionPhase.failed,
+        error: error,
       ),
     );
-    final cancellation = _runtimes[id]?.connectionCancel;
-    if (cancellation != null && !cancellation.isCompleted) {
-      cancellation.complete();
-    }
-    final decision = _runtimes[id]?.takeHostKeyDecision();
-    if (decision != null && !decision.isCompleted) decision.complete(false);
+    if (error == null) _runtimes[session.id]?.cancelConnection();
     try {
       await _cleanupProxy(session);
     } on SystemProxyException {
@@ -1761,13 +1599,12 @@ class SessionController extends GetxController {
     if (existing != null) return existing;
     final hostId = session.host.id;
     final previous = _proxyHostCleanup[hostId];
-    final starting = _runtimes[session.id]?.proxyStarting?.future;
+    final starting = _runtimes[session.id]?.opening;
     final cleanup = () async {
       await previous;
       await starting;
       try {
         await _releaseResources(session);
-        _runtimes[session.id]?.proxyRestoreFailed = false;
         if (_find(session.id)?.phase == SessionPhase.stopping) {
           _update(
             session.id,
@@ -1822,43 +1659,38 @@ class SessionController extends GetxController {
     }
   }
 
+  SshCredentials? _retryCredentials(Session session) => switch (session.kind) {
+    SessionKind.portForward ||
+    SessionKind.dynamicProxy ||
+    SessionKind.publicKeyDeploy => null,
+    final kind when kind.isToolPage => null,
+    _ => _runtimes[session.id]?.credentials,
+  };
+
   bool canRetry(String id) {
     final session = _find(id);
-    if (session?.usesLocalEngine == true) {
-      return canOpenLocalTerminal() &&
-          (session!.phase == SessionPhase.failed ||
-              session.phase == SessionPhase.closed);
+    if (session == null) return false;
+    if (session.usesLocalEngine) {
+      return canOpenLocalTerminal() && !session.phase.isAlive;
     }
-    if (_disposed ||
-        session == null ||
-        session.kind == SessionKind.portForward ||
-        session.kind == SessionKind.dynamicProxy ||
-        session.kind == SessionKind.publicKeyDeploy ||
-        session.kind.isToolPage ||
-        _runtimes[id]?.credentials == null) {
-      return false;
-    }
-    if (session.kind == SessionKind.fileTransfer &&
-        session.engineSession != null) {
-      return !session.phase.isBusy;
-    }
-    return session.phase == SessionPhase.failed ||
-        session.phase == SessionPhase.closed;
+    if (_disposed || _retryCredentials(session) == null) return false;
+    return !session.phase.isAlive ||
+        (session.kind == SessionKind.fileTransfer &&
+            session.engineSession != null &&
+            !session.phase.isBusy);
   }
 
   bool canReconnect(String id) {
     if (canRetry(id)) return true;
     final session = _find(id);
-    if (session?.isTelnet == true && session?.phase == SessionPhase.ready) {
-      return !_disposed;
+    if (_disposed || session == null || session.phase != SessionPhase.ready) {
+      return false;
     }
-    return !_disposed &&
-        session != null &&
-        session.phase == SessionPhase.ready &&
-        (session.kind.isInteractiveTerminal ||
-            session.kind == SessionKind.containerLogs ||
-            session.kind == SessionKind.remoteDesktop) &&
-        _runtimes[id]?.credentials != null;
+    return session.isTelnet ||
+        (_runtimes[id]?.credentials != null &&
+            (session.kind.isInteractiveTerminal ||
+                session.kind == SessionKind.containerLogs ||
+                session.kind == SessionKind.remoteDesktop));
   }
 
   /// 认证失败后先重新输入密码；其他失败或已断开会话沿用当前会话凭据。
@@ -2024,20 +1856,11 @@ class SessionController extends GetxController {
         credentials == null) {
       return Future.error(const SshEngineException('无法重新连接，请关闭文件传输标签后重试'));
     }
-    final pending = _reconnectFileTransfer(
+    return runtime!.fileTransferReconnect = _reconnectFileTransfer(
       session,
       updatedHost ?? session.host,
       credentials,
-    );
-    runtime!.fileTransferReconnect = pending;
-    void clear() {
-      if (identical(runtime.fileTransferReconnect, pending)) {
-        runtime.fileTransferReconnect = null;
-      }
-    }
-
-    unawaited(pending.then((_) => clear(), onError: (Object _) => clear()));
-    return pending;
+    ).whenComplete(() => runtime.fileTransferReconnect = null);
   }
 
   Future<SshEngineSession> _reconnectFileTransfer(
@@ -2099,81 +1922,20 @@ class SessionController extends GetxController {
 
   /// 仅清除本次失败涉及的旧 SSH 指纹，重连后仍须明确确认新指纹。
   Future<void> clearHostKeyAndRetry(String id) async {
-    final session = _find(id);
-    final review = session?.hostKeyFailure;
-    final trusted = review?.trusted;
-    final repository = _knownHosts;
-    final credentials = _runtimes[id]?.credentials;
-    if (_disposed ||
-        session == null ||
-        session.kind == SessionKind.portForward ||
-        session.kind == SessionKind.dynamicProxy ||
-        session.kind == SessionKind.publicKeyDeploy ||
-        session.kind.isToolPage ||
-        session.phase != SessionPhase.failed ||
-        review == null ||
-        !review.hasChanged ||
-        review.presented.isRdp ||
-        trusted == null ||
-        repository == null ||
-        credentials == null) {
-      return;
-    }
-    // 先进入过渡态，重复点击和普通重试不能与删除操作并发。
-    _update(
-      id,
-      (s) => Session(
-        id: s.id,
-        host: s.host,
-        kind: s.kind,
-        phase: SessionPhase.reconnecting,
-        loginUsername: s.loginUsername,
-        x11Status: s.x11Status,
-        dockerTarget: s.dockerTarget,
-        fileTransferDirectory: s.fileTransferDirectory,
-      ),
-    );
-    try {
-      if (!await repository.removeIfMatches(trusted) &&
-          await repository.find(
-                trusted.hostname,
-                trusted.port,
-                protocol: trusted.protocol,
-              ) !=
-              null) {
-        throw const SshEngineException('指纹记录已更新，请重试连接');
-      }
-    } on Object catch (e) {
-      if (!_disposed) {
-        _update(
-          id,
-          (s) => s.copyWith(
-            phase: SessionPhase.failed,
-            error: e is SshEngineException ? e.message : '无法清除主机指纹，请重试',
-            hostKeyFailure: review,
-          ),
-        );
-      }
-      return;
-    }
-    if (_disposed || _find(id) == null) return;
-    await _connect(
-      id,
-      session.host,
-      credentials,
-      passwordRequest: session.passwordRequest,
-    );
+    await _clearFailedHostKey(id, gateway: false);
   }
 
-  /// 仅清除失败网关转发或动态代理会话涉及的旧 SSH 指纹；调用方随后按最新配置重新启动。
-  Future<bool> clearGatewayHostKey(String id) async {
+  /// 清除失败网关的旧指纹后，由调用方按最新配置重新启动。
+  Future<bool> clearGatewayHostKey(String id) =>
+      _clearFailedHostKey(id, gateway: true);
+
+  Future<bool> _clearFailedHostKey(String id, {required bool gateway}) async {
     final session = _find(id);
     final review = session?.hostKeyFailure;
     final trusted = review?.trusted;
     final repository = _knownHosts;
     if (_disposed ||
         session == null ||
-        !session.kind.usesGatewayEndpoint ||
         session.phase != SessionPhase.failed ||
         review == null ||
         !review.hasChanged ||
@@ -2182,16 +1944,23 @@ class SessionController extends GetxController {
         repository == null) {
       return false;
     }
-    _update(
-      id,
-      (s) => Session(
-        id: s.id,
-        host: s.host,
-        kind: s.kind,
-        phase: SessionPhase.reconnecting,
-        loginUsername: s.loginUsername,
-      ),
+    final credentials = _retryCredentials(session);
+    if (gateway ? !session.kind.usesGatewayEndpoint : credentials == null) {
+      return false;
+    }
+
+    Session transition(Session s, SessionPhase phase) => Session(
+      id: s.id,
+      host: s.host,
+      kind: s.kind,
+      phase: phase,
+      loginUsername: s.loginUsername,
+      x11Status: gateway ? null : s.x11Status,
+      dockerTarget: gateway ? null : s.dockerTarget,
+      fileTransferDirectory: gateway ? null : s.fileTransferDirectory,
     );
+    // 先进入过渡态，重复点击和普通重试不能与删除操作并发。
+    _update(id, (s) => transition(s, SessionPhase.reconnecting));
     try {
       if (!await repository.removeIfMatches(trusted) &&
           await repository.find(
@@ -2216,16 +1985,16 @@ class SessionController extends GetxController {
       return false;
     }
     if (_disposed || _find(id) == null) return false;
-    _update(
-      id,
-      (s) => Session(
-        id: s.id,
-        host: s.host,
-        kind: s.kind,
-        phase: SessionPhase.closed,
-        loginUsername: s.loginUsername,
-      ),
-    );
+    if (gateway) {
+      _update(id, (s) => transition(s, SessionPhase.closed));
+    } else {
+      await _connect(
+        id,
+        session.host,
+        credentials!,
+        passwordRequest: session.passwordRequest,
+      );
+    }
     return true;
   }
 
@@ -2352,6 +2121,11 @@ class SessionController extends GetxController {
     final cancellation = Completer<void>();
     final runtime = _runtimes[id];
     runtime?.connectionCancel = cancellation;
+    Future<bool> verify(SshHostKey key) => _verifyHostKey(
+      id,
+      key,
+      connectionCancelled: () => cancellation.isCompleted,
+    );
     try {
       // A disconnected SFTP or X11 tab can retry with its original host snapshot.
       final current = _find(id);
@@ -2389,21 +2163,19 @@ class SessionController extends GetxController {
           confirmHostKey(id, trust: false);
         });
         try {
-          await _startStandaloneTerminal(
-            id,
-            runtime,
-            'Mosh 无法连接，请检查服务器 UDP 端口和防火墙',
-            (cols, rows) => (engine as MoshEngine).connectMosh(
-              host,
-              credentials,
-              verifyHostKey: (key) => _verifyHostKey(
-                id,
-                key,
-                connectionCancelled: () => cancellation.isCompleted,
+          await runtime.trackOpening(
+            _connectStandaloneTerminal(
+              id,
+              runtime,
+              'Mosh 无法连接，请检查服务器 UDP 端口和防火墙',
+              (cols, rows) => (engine as MoshEngine).connectMosh(
+                host,
+                credentials,
+                verifyHostKey: verify,
+                cancelled: cancellation.future,
+                cols: cols,
+                rows: rows,
               ),
-              cancelled: cancellation.future,
-              cols: cols,
-              rows: rows,
             ),
           );
         } finally {
@@ -2449,11 +2221,7 @@ class SessionController extends GetxController {
           desktopHost,
           credentials,
           audioPlaybackOverride: audioPlaybackOverride,
-          verifyHostKey: (key) => _verifyHostKey(
-            id,
-            key,
-            connectionCancelled: () => cancellation.isCompleted,
-          ),
+          verifyHostKey: verify,
           cancelled: cancellation.future,
           gateway: _runtimes[id]?.gateway,
         );
@@ -2474,11 +2242,7 @@ class SessionController extends GetxController {
       final engineSession = await _engine.connect(
         host,
         credentials,
-        verifyHostKey: (key) => _verifyHostKey(
-          id,
-          key,
-          connectionCancelled: () => cancellation.isCompleted,
-        ),
+        verifyHostKey: verify,
         cancelled: cancellation.future,
         gateway: _runtimes[id]?.gateway,
       );
@@ -2489,32 +2253,38 @@ class SessionController extends GetxController {
         return null;
       }
       if (session.kind == SessionKind.containerLogs) {
-        final opening = _startDockerLogConnection(
-          session,
-          runtime!,
-          engineSession,
-          cancellation,
+        await runtime!.trackOpening(
+          _startDockerLogConnection(
+            session,
+            runtime,
+            engineSession,
+            cancellation,
+          ),
         );
-        runtime.dockerLogsOpening = opening;
-        try {
-          await opening;
-        } finally {
-          runtime.dockerLogsOpening = null;
-        }
         return null;
       }
 
       // 文件传输标签持有独立连接，不启动 shell，也不依赖终端退出事件。
-      Terminal? terminal;
-      if (_find(id)!.kind.isInteractiveTerminal) {
+      if (!session.kind.isInteractiveTerminal) {
+        if (session.kind == SessionKind.fileTransfer) {
+          _transfers?.registerService(id, host.id);
+          _transfers?.bindSession(id, engineSession);
+        }
+        _update(
+          id,
+          (s) => s.copyWith(
+            phase: SessionPhase.ready,
+            engineSession: engineSession,
+          ),
+        );
+      } else {
         if (engineSession is! TerminalScreenSource) {
           await engineSession.close();
           throw SshEngineException('终端引擎不支持屏幕帧'.tr);
         }
         final display = Terminal(platform: _currentTerminalPlatform());
-        terminal = display;
         final source = engineSession as TerminalScreenSource;
-        final dockerTarget = _find(id)!.dockerTarget;
+        final dockerTarget = session.dockerTarget;
         if (dockerTarget != null && engineSession is! DockerTerminalSource) {
           display.dispose();
           await engineSession.close();
@@ -2570,32 +2340,16 @@ class SessionController extends GetxController {
           display,
           source,
           frames,
-          onError: dockerTarget != null
-              ? (error) => _onTerminalFailed(id, display, error, '无法打开容器终端，请重试')
+          failure: dockerTarget != null
+              ? '无法打开容器终端，请重试'
               : requestX11
-              ? (error) =>
-                    _onTerminalFailed(id, display, error, '连接失败，请检查连接配置和网络后重试')
+              ? '连接失败，请检查连接配置和网络后重试'
               : null,
-        );
-      }
-
-      if (terminal == null) {
-        if (_find(id)?.kind == SessionKind.fileTransfer) {
-          _transfers?.registerService(id, host.id);
-          _transfers?.bindSession(id, engineSession);
-        }
-        _update(
-          id,
-          (s) => s.copyWith(
-            phase: SessionPhase.ready,
-            engineSession: engineSession,
-          ),
         );
       }
     } on DesktopAuthenticationException catch (e) {
       return e;
     } on Object catch (e) {
-      final message = _displayFailure(e, '连接失败，请检查连接配置和网络后重试');
       if (_find(id) case final session?
           when (session.dockerTarget != null || session.x11Status != null) &&
               session.terminal != null) {
@@ -2606,14 +2360,7 @@ class SessionController extends GetxController {
           session.dockerTarget != null ? '无法打开容器终端，请重试' : '连接失败，请检查连接配置和网络后重试',
         );
       } else {
-        _update(
-          id,
-          (s) => s.copyWith(
-            phase: SessionPhase.failed,
-            error: message,
-            hostKeyFailure: e is HostKeyChangedException ? e.review : null,
-          ),
-        );
+        _connectionFailed(id, e, '连接失败，请检查连接配置和网络后重试');
       }
     } finally {
       if (runtime != null &&
@@ -2625,37 +2372,45 @@ class SessionController extends GetxController {
     return null;
   }
 
+  void _connectionFailed(String id, Object error, String fallback) {
+    _update(
+      id,
+      (s) => s.copyWith(
+        phase: SessionPhase.failed,
+        error: _displayFailure(error, fallback),
+        hostKeyFailure: error is HostKeyChangedException ? error.review : null,
+      ),
+    );
+  }
+
   void _listenTerminalFrames(
     String id,
     Terminal display,
     TerminalScreenSource source,
     Stream<TerminalFrame> frames, {
-    void Function(Object error)? onError,
+    String? failure,
   }) {
     bool current() =>
         !_disposed &&
         !display.isDisposed &&
         identical(_find(id)?.terminal, display);
-    void ended() {
-      if (current()) _onShellEnded(id);
-    }
-
     _runtimes[id]?.outputSubscription = frames
         .asyncMap((frame) async {
-          if (!current()) return frame;
+          if (!current()) return;
           display.applyFrame(frame);
           if (current()) await source.acknowledgeTerminalFrame(frame.frameId);
-          return frame;
         })
         .listen(
           (_) {},
-          onDone: ended,
+          onDone: () {
+            if (current()) _onShellEnded(id);
+          },
           onError: (Object error) {
             if (!current()) return;
-            if (onError == null) {
-              ended();
+            if (failure == null) {
+              _onShellEnded(id);
             } else {
-              onError(error);
+              _onTerminalFailed(id, display, error, failure);
             }
           },
         );
@@ -2668,7 +2423,6 @@ class SessionController extends GetxController {
     Completer<void> cancellation,
   ) async {
     DockerLogSession? logs;
-    var attached = false;
     try {
       if (ssh is! DockerLogsSource) {
         throw const SshEngineException('此连接不支持容器日志');
@@ -2687,10 +2441,9 @@ class SessionController extends GetxController {
         return;
       }
       runtime.dockerLogs = connection;
-      attached = true;
       _update(session.id, (s) => s.copyWith(phase: SessionPhase.ready));
     } finally {
-      if (!attached && logs == null) await _closeDockerLogSsh(ssh);
+      if (logs == null) await _closeDockerLogSsh(ssh);
     }
   }
 
@@ -2923,7 +2676,7 @@ class SessionController extends GetxController {
   void reorder(Iterable<String> ids) {
     final remaining = {for (final session in sessions) session.id: session};
     final reordered = <Session>[];
-    final currentTabs = {for (final tab in tabs) tab.id: tab};
+    final currentTabs = _tabState.index.byTab;
     for (final id in ids) {
       for (final sessionId in currentTabs[id]?.sessionIds ?? [id]) {
         final session = remaining.remove(sessionId);
@@ -2975,15 +2728,12 @@ class SessionController extends GetxController {
   }) {
     final pending = <Future<void>>{};
     final ids = <String>{};
+    Iterable<String> panes(String id) =>
+        (tabById(id) ?? tabForSession(id))?.sessionIds ?? [id];
     final kept = keepSessionId == null
         ? <String>{}
-        : (tabById(keepSessionId) ?? tabForSession(keepSessionId))?.sessionIds
-                  .toSet() ??
-              {keepSessionId};
-    final expandedIds = <String>{
-      for (final id in sessionIds)
-        ...(tabById(id) ?? tabForSession(id))?.sessionIds ?? [id],
-    };
+        : panes(keepSessionId).toSet();
+    final expandedIds = sessionIds.expand(panes).toSet();
     for (final id in expandedIds) {
       if (kept.contains(id)) continue;
       final existing = _runtimes[id]?.tabCloseRequest;
@@ -3043,15 +2793,11 @@ class SessionController extends GetxController {
     return Future.wait(pending).then((_) {});
   }
 
-  bool _needsTabCloseConfirmation(Session session) => switch (session.kind) {
-    SessionKind.dynamicProxy =>
-      session.phase.isAlive ||
-          _runtimes[session.id]?.proxyHandle != null ||
-          _runtimes[session.id]?.hasNetworkProxy == true ||
-          _runtimes[session.id]?.proxyStarting != null ||
-          _runtimes[session.id]?.proxyCleanup != null,
-    _ => false,
-  };
+  bool _needsTabCloseConfirmation(Session session) =>
+      session.kind == SessionKind.dynamicProxy &&
+      (_hasRunningProxy(session) ||
+          _runtimes[session.id]?.opening != null ||
+          _runtimes[session.id]?.proxyCleanup != null);
 
   Future<void> close(String id) => _closeSessions([id]);
 
@@ -3067,7 +2813,7 @@ class SessionController extends GetxController {
         continue;
       }
       final hasProxy = _runtimes[id]?.hasNetworkProxy == true;
-      final pending = _PendingSessionClose(switch (session.kind) {
+      final step = switch (session.kind) {
         SessionKind.dynamicProxy =>
           hasProxy
               ? SessionCloseStep.systemProxy
@@ -3075,9 +2821,10 @@ class SessionController extends GetxController {
         SessionKind.portForward => SessionCloseStep.portForward,
         SessionKind.fileTransfer => SessionCloseStep.fileTransfer,
         _ => SessionCloseStep.connection,
-      });
-      _pendingCloses[id] = pending;
-      waits.add(pending.result.future);
+      };
+      final result = Completer<void>();
+      _pendingCloses[id] = (step: step, result: result);
+      waits.add(result.future);
       closing.add(session);
       if (session.kind != SessionKind.dynamicProxy ||
           (!session.host.proxyConfig.autoSystemProxy && !hasProxy)) {
@@ -3100,7 +2847,9 @@ class SessionController extends GetxController {
   }
 
   void _markCloseStep(String id, SessionCloseStep step) {
-    if (_pendingCloses[id] case final pending?) pending.step = step;
+    if (_pendingCloses[id] case final pending?) {
+      _pendingCloses[id] = (step: step, result: pending.result);
+    }
   }
 
   void _removeSessions(Map<String, String> tabIds) {
@@ -3199,7 +2948,7 @@ class SessionController extends GetxController {
     if (session.kind == SessionKind.containerLogs) {
       final runtime = _runtimes[session.id];
       try {
-        await runtime?.dockerLogsOpening;
+        await runtime?.opening;
       } on Object {
         // Failed openings close their own SSH connections.
       }
@@ -3224,7 +2973,7 @@ class SessionController extends GetxController {
     }
     if (session.usesStandaloneTerminal) {
       final runtime = _runtimes[session.id];
-      await runtime?.localOpening;
+      await runtime?.opening;
       final process = runtime?.localTerminal;
       runtime?.localTerminal = null;
       final outputCancellation = runtime?.cancelOutputSubscription();
@@ -3274,7 +3023,6 @@ class SessionController extends GetxController {
       await lease.restore();
     }
     _runtimes[id]?.systemProxyLease = null;
-    _runtimes[id]?.chainedUpstream = null;
     _runtimes[id]?.proxyRestoreFailed = false;
     _markCloseStep(id, SessionCloseStep.dynamicProxy);
     final proxy = _runtimes[id]?.proxyHandle;

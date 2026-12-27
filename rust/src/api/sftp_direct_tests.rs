@@ -866,7 +866,10 @@ async fn preconnect_opens_one_transport_before_files_exist_and_reuses_the_subsys
     assert!(b.stats.app_writes.lock().unwrap().is_empty());
     b.close().await;
     assert_eq!(a.stats.clients.load(Ordering::SeqCst), 0);
-    assert!(SESSIONS.lock().await[&a.session].copy_links.is_empty());
+    assert_eq!(
+        session_data(a.session, |s| s.copy_links.len()).await,
+        Some(0)
+    );
     a.close().await;
 }
 
@@ -927,7 +930,9 @@ async fn unused_link_expires_but_an_observed_pair_and_its_files_survive_idle_che
         move |r| tx.send(r).is_ok(),
     ));
     assert_eq!(rx.recv().await, Some(SftpCopyRoute::DirectPush));
-    let link = SESSIONS.lock().await[&a.session].copy_links[&b.session].clone();
+    let link = session_data(a.session, |s| s.copy_links[&b.session].clone())
+        .await
+        .unwrap();
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(75)).await;
     tokio::time::resume();
@@ -949,8 +954,14 @@ async fn unused_link_expires_but_an_observed_pair_and_its_files_survive_idle_che
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     link.wait_closed().await;
-    assert!(SESSIONS.lock().await[&a.session].copy_links.is_empty());
-    assert!(SESSIONS.lock().await[&b.session].copy_links.is_empty());
+    assert_eq!(
+        session_data(a.session, |s| s.copy_links.len()).await,
+        Some(0)
+    );
+    assert_eq!(
+        session_data(b.session, |s| s.copy_links.len()).await,
+        Some(0)
+    );
     assert_eq!(a.stats.clients.load(Ordering::SeqCst), 0);
     assert_eq!(preconnect(&a, &b, false).await, SftpCopyRoute::DirectPush);
     assert_eq!(b.stats.transports.load(Ordering::Relaxed), 2);
@@ -979,7 +990,9 @@ async fn cancelling_an_unobserved_preconnection_stops_login_and_never_touches_fi
     tokio::time::timeout(Duration::from_secs(5), b.stats.blocked.notified())
         .await
         .unwrap();
-    let link = SESSIONS.lock().await[&a.session].copy_links[&b.session].clone();
+    let link = session_data(a.session, |s| s.copy_links[&b.session].clone())
+        .await
+        .unwrap();
     cancel.cancel();
     observer.await.unwrap().unwrap();
     link.wait_closed().await;

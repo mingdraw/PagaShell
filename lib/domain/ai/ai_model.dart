@@ -276,27 +276,16 @@ class AiModelConfig {
   }
 }
 
-class AiSettings {
-  const AiSettings({
-    this.models = const [],
-    this.selectedModelId,
-    this.panelVisible = false,
-    this.panelWidth = 360,
-    this.pendingSecretDeletes = const [],
-    this.reasoningEffort = AiReasoningEffort.auto,
-    this.accessMode = AgentAccessMode.requestApproval,
-    this.mcp = const McpServerConfig(),
-  });
-
-  final List<AiModelConfig> models;
-  final String? selectedModelId;
-  final bool panelVisible;
-  final double panelWidth;
-  final List<String> pendingSecretDeletes;
-  final AiReasoningEffort reasoningEffort;
-  final AgentAccessMode accessMode;
-  final McpServerConfig mcp;
-
+class const AiSettings({
+  final List<AiModelConfig> models = const [],
+  final String? selectedModelId,
+  final bool panelVisible = false,
+  final double panelWidth = 360,
+  final List<String> pendingSecretDeletes = const [],
+  final AiReasoningEffort reasoningEffort = AiReasoningEffort.auto,
+  final AgentAccessMode accessMode = AgentAccessMode.requestApproval,
+  final McpServerConfig mcp = const McpServerConfig(),
+}) {
   AiModelConfig? get selectedModel =>
       models.where((m) => m.id == selectedModelId).firstOrNull ??
       models.firstOrNull;

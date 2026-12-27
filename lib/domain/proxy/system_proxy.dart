@@ -1,18 +1,14 @@
+import 'package:collection/collection.dart' show ListEquality;
+
 import '../entities/proxy_config.dart';
 
 enum UpstreamProxyProtocol { http, socks5 }
 
-class UpstreamProxyEndpoint {
-  const UpstreamProxyEndpoint({
-    required this.protocol,
-    required this.host,
-    required this.port,
-  });
-
-  final UpstreamProxyProtocol protocol;
-  final String host;
-  final int port;
-
+class const UpstreamProxyEndpoint({
+  required final UpstreamProxyProtocol protocol,
+  required final String host,
+  required final int port,
+}) {
   String get address => host.contains(':') ? '[$host]:$port' : '$host:$port';
 
   String get displayLabel => switch (protocol) {
@@ -39,21 +35,13 @@ class UpstreamProxyEndpoint {
 
 /// Active system proxy captured before takeover so unmatched requests continue
 /// through the previous system proxy.
-class UpstreamProxyConfig {
-  const UpstreamProxyConfig({
-    this.http,
-    this.https,
-    this.socks5,
-    this.bypass = const [],
-    this.excludeSimpleHostnames = false,
-  });
-
-  final UpstreamProxyEndpoint? http;
-  final UpstreamProxyEndpoint? https;
-  final UpstreamProxyEndpoint? socks5;
-  final List<String> bypass;
-  final bool excludeSimpleHostnames;
-
+class const UpstreamProxyConfig({
+  final UpstreamProxyEndpoint? http,
+  final UpstreamProxyEndpoint? https,
+  final UpstreamProxyEndpoint? socks5,
+  final List<String> bypass = const [],
+  final bool excludeSimpleHostnames = false,
+}) {
   bool get hasEndpoint => http != null || https != null || socks5 != null;
 
   List<String> get hostnames => <String>{
@@ -79,14 +67,6 @@ class UpstreamProxyConfig {
     'excludeSimpleHostnames': excludeSimpleHostnames,
   };
 
-  static bool _sameList(List<String> a, List<String> b) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i] != b[i]) return false;
-    }
-    return true;
-  }
-
   @override
   bool operator ==(Object other) =>
       other is UpstreamProxyConfig &&
@@ -94,7 +74,7 @@ class UpstreamProxyConfig {
       other.https == https &&
       other.socks5 == socks5 &&
       other.excludeSimpleHostnames == excludeSimpleHostnames &&
-      _sameList(other.bypass, bypass);
+      const ListEquality<String>().equals(other.bypass, bypass);
 
   @override
   int get hashCode => Object.hash(
@@ -125,9 +105,7 @@ abstract interface class SystemProxyLease {
   Future<void> restore();
 }
 
-class SystemProxyException implements Exception {
-  const SystemProxyException(this.message);
-  final String message;
+class const SystemProxyException(final String message) implements Exception {
   @override
   String toString() => message;
 }

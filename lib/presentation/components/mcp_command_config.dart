@@ -39,11 +39,8 @@ enum _McpClient {
   };
 }
 
-class McpCommandConfig extends StatefulWidget {
-  const McpCommandConfig({this.project, super.key});
-
-  final CodeProject? project;
-
+class const McpCommandConfig({final CodeProject? project, super.key})
+    extends StatefulWidget {
   @override
   State<McpCommandConfig> createState() => _McpCommandConfigState();
 }

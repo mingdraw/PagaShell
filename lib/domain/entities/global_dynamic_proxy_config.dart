@@ -3,17 +3,11 @@ import 'host.dart';
 import 'proxy_config.dart';
 
 /// 动态代理中心内单个已加入网关的独立配置（归属全局动态代理中心，不随网关实体保存）。
-class GlobalProxyGatewayEntry {
-  const GlobalProxyGatewayEntry({
-    required this.gatewayId,
-    this.enabled = true,
-    this.rules = const [],
-  });
-
-  final String gatewayId;
-  final bool enabled;
-  final List<ProxyRule> rules;
-
+class const GlobalProxyGatewayEntry({
+  required final String gatewayId,
+  final bool enabled = true,
+  final List<ProxyRule> rules = const [],
+}) {
   GlobalProxyGatewayEntry copyWith({bool? enabled, List<ProxyRule>? rules}) =>
       GlobalProxyGatewayEntry(
         gatewayId: gatewayId,

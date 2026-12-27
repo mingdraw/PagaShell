@@ -136,9 +136,7 @@ Future<bool> _confirm(String title, String detail, String action) async =>
     ) ??
     false;
 
-class _Hint extends StatelessWidget {
-  const _Hint(this.text);
-  final String text;
+class const _Hint(final String text) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Text(
     text,
@@ -177,10 +175,8 @@ String _helperSummary(ProjectCapabilities caps, {bool includeId = false}) {
   ].join('  ·  ');
 }
 
-class ProjectCenter extends StatefulWidget {
-  const ProjectCenter(this.workspace, {super.key});
-  final CodeProjectsController workspace;
-
+class const ProjectCenter(final CodeProjectsController workspace, {super.key})
+    extends StatefulWidget {
   @override
   State<ProjectCenter> createState() => _ProjectCenterState();
 }

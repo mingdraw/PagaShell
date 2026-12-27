@@ -9,11 +9,8 @@ import 'drift_tree_save.dart';
 import 'stored_tree_repository.dart';
 
 /// 凭证的 drift(SQLite) 持久化实现（仅元数据；密文在 SecretStore）。
-class DriftIdentityRepository implements IdentityRepository {
-  DriftIdentityRepository(this._db);
-
-  final AppDatabase _db;
-
+class DriftIdentityRepository(final AppDatabase _db)
+    implements IdentityRepository {
   Identity _toEntity(IdentityRow row) => Identity(
     id: row.id,
     name: row.name,

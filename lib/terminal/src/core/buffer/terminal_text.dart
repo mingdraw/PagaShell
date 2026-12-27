@@ -19,13 +19,12 @@ bool _smallLiteral(_SearchPattern? pattern, int rows) =>
     pattern.query.length <= 128 &&
     rows <= 32;
 
-class TerminalTextMatch {
-  const TerminalTextMatch(this.first, this.start, this.last, this.end);
-
-  final BufferLine first;
-  final int start;
-  final BufferLine last;
-  final int end;
+class const TerminalTextMatch(
+  final BufferLine first,
+  final int start,
+  final BufferLine last,
+  final int end,
+) {
   bool get attached => first.attached && last.attached;
 
   bool contains(CellOffset cell) =>
@@ -122,10 +121,9 @@ Future<List<TerminalTextMatch>> searchTerminalText(
 
 /// Reuses an isolate during a search session. Only immutable text crosses the
 /// isolate boundary; cell coordinates are resolved against still-live rows.
-class TerminalTextSearch {
-  TerminalTextSearch({this.timeout = const Duration(milliseconds: 650)});
-
-  final Duration timeout;
+class TerminalTextSearch({
+  final Duration timeout = const Duration(milliseconds: 650),
+}) {
   final _ports = <ReceivePort>{};
   Isolate? _worker;
   Future<SendPort>? _ready;

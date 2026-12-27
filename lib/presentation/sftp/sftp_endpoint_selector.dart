@@ -24,28 +24,17 @@ bool canSelectFilePeer(Host host, String? oppositeId) =>
     host.id != oppositeId;
 
 /// 空栏中的选择按钮与已连接栏的标题共用同一服务树。
-class SftpEndpointSelector extends StatefulWidget {
-  const SftpEndpointSelector({
-    super.key,
-    required this.canSelect,
-    this.right = false,
-    this.empty = false,
-    required this.selected,
-    required this.connectedIds,
-    required this.connecting,
-    required this.onSelected,
-    this.routeMenu,
-  });
-
-  final bool Function(Host) canSelect;
-  final bool right;
-  final bool empty;
-  final Host? selected;
-  final Set<String> connectedIds;
-  final bool connecting;
-  final ValueChanged<Host?> onSelected;
-  final SftpRouteMenu? routeMenu;
-
+class const SftpEndpointSelector({
+  super.key,
+  required final bool Function(Host) canSelect,
+  final bool right = false,
+  final bool empty = false,
+  required final Host? selected,
+  required final Set<String> connectedIds,
+  required final bool connecting,
+  required final ValueChanged<Host?> onSelected,
+  final SftpRouteMenu? routeMenu,
+}) extends StatefulWidget {
   @override
   State<SftpEndpointSelector> createState() => _SftpEndpointSelectorState();
 }
@@ -340,24 +329,15 @@ class _SftpEndpointSelectorState extends State<SftpEndpointSelector> {
 enum _RouteChoice { auto, relay, refresh }
 
 /// 显示当前两栏的路径。实际传输路径仍由每条任务单独报告。
-class SftpRouteMenu extends StatelessWidget {
-  const SftpRouteMenu({
-    super.key,
-    required this.route,
-    required this.leftName,
-    required this.rightName,
-    required this.connected,
-    required this.onRelayChanged,
-    required this.onRefresh,
-  });
-
-  final SftpCopyRoute? route;
-  final String leftName;
-  final String rightName;
-  final bool connected;
-  final ValueChanged<bool> onRelayChanged;
-  final VoidCallback onRefresh;
-
+class const SftpRouteMenu({
+  super.key,
+  required final SftpCopyRoute? route,
+  required final String leftName,
+  required final String rightName,
+  required final bool connected,
+  required final ValueChanged<bool> onRelayChanged,
+  required final VoidCallback onRefresh,
+}) extends StatelessWidget {
   void _open(BuildContext context) {
     final manual = route == SftpCopyRoute.relayManual;
     shadcn.showDropdown<void>(

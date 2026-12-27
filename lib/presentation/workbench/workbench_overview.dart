@@ -18,17 +18,11 @@ enum _SessionGroup {
   };
 }
 
-class _SessionOverview extends StatelessWidget {
-  const _SessionOverview({
-    required this.sessions,
-    required this.selected,
-    required this.onSelect,
-  });
-
-  final List<Session> sessions;
-  final _SessionGroup? selected;
-  final ValueChanged<_SessionGroup> onSelect;
-
+class const _SessionOverview({
+  required final List<Session> sessions,
+  required final _SessionGroup? selected,
+  required final ValueChanged<_SessionGroup> onSelect,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final counts = <_SessionGroup, int>{};

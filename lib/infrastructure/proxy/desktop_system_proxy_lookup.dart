@@ -1,12 +1,10 @@
-import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
-import 'package:path/path.dart' as path;
 
 import '../../domain/entities/app_proxy_settings.dart';
 import '../../domain/proxy/system_proxy_lookup.dart';
+import 'proxy_command.dart';
 
 typedef LookupCommand = Future<ProcessResult> Function(String, List<String>);
 typedef LookupExecutable = Future<String?> Function(String);
@@ -22,8 +20,14 @@ class DesktopSystemProxyLookup implements SystemProxyLookup {
     bool? isMacOS,
     bool? isWindows,
   }) : _environment = environment ?? Platform.environment,
-       _run = run ?? _runCommand,
-       _executable = executable ?? _findExecutable,
+       _run =
+           run ??
+           ((file, args) => runProxyCommand(
+             file,
+             args,
+             timeout: const Duration(seconds: 5),
+           )),
+       _executable = executable ?? findProxyExecutable,
        _isLinux = isLinux ?? Platform.isLinux,
        _isMacOS = isMacOS ?? Platform.isMacOS,
        _isWindows = isWindows ?? Platform.isWindows;
@@ -328,36 +332,5 @@ class DesktopSystemProxyLookup implements SystemProxyLookup {
         .map((item) => _stripGVariant(item) ?? '')
         .where((item) => item.isNotEmpty)
         .toList();
-  }
-
-  static Future<ProcessResult> _runCommand(
-    String file,
-    List<String> args,
-  ) async {
-    final process = await Process.start(file, args, runInShell: false);
-    final output = process.stdout
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .join();
-    final errors = process.stderr.drain<void>();
-    final code = await process.exitCode.timeout(
-      const Duration(seconds: 5),
-      onTimeout: () async {
-        process.kill(ProcessSignal.sigkill);
-        await process.exitCode;
-        return -1;
-      },
-    );
-    final text = await output;
-    await errors;
-    return ProcessResult(process.pid, code, text, '');
-  }
-
-  static Future<String?> _findExecutable(String name) async {
-    for (final directory in (Platform.environment['PATH'] ?? '').split(':')) {
-      if (directory.isEmpty) continue;
-      final file = path.join(directory, name);
-      if (File(file).existsSync()) return file;
-    }
-    return null;
   }
 }

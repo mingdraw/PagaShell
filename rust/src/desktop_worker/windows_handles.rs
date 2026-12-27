@@ -7,12 +7,12 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle},
     ptr::{self, NonNull},
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc,
     },
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -37,6 +37,7 @@ use windows_sys::Win32::{
     },
 };
 
+use super::frame_buffer::{FrameWriter, HEADER};
 use super::wire::{MapOffer, MAX_FRAME_BYTES};
 
 const TUNNEL_PIPE_BUFFER: u32 = 256 * 1024;
@@ -233,37 +234,24 @@ fn owned(handle: RawHandle) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-const HEADER: usize = size_of::<AtomicU32>();
-
-struct View {
+pub(super) struct FrameMapping {
     base: NonNull<u8>,
-    capacity: usize,
+    pub(super) capacity: usize,
 }
 
-// A view is owned by exactly one endpoint and is used under that endpoint's
-// frame mutex. Raw addresses are valid across threads in the same process.
-unsafe impl Send for View {}
-
-impl View {
+impl FrameMapping {
     fn new(mapping: RawHandle, access: FILE_MAP, capacity: usize) -> io::Result<Self> {
         let view = unsafe { MapViewOfFile(mapping, access, 0, 0, HEADER + capacity) };
         let base = NonNull::new(view.Value.cast()).ok_or_else(io::Error::last_os_error)?;
         Ok(Self { base, capacity })
     }
 
-    fn sequence(&self) -> &AtomicU32 {
-        // Windows page-aligns views. Both endpoints access this header only
-        // atomically; newly allocated page-file mappings start zeroed.
-        unsafe { AtomicU32::from_ptr(self.base.as_ptr().cast()) }
-    }
-
-    fn pixels(&self) -> *mut u8 {
-        // Capacity and the header were checked when this mapping was made.
-        unsafe { self.base.as_ptr().add(HEADER) }
+    pub(super) fn as_ptr(&self) -> *mut u8 {
+        self.base.as_ptr()
     }
 }
 
-impl Drop for View {
+impl Drop for FrameMapping {
     fn drop(&mut self) {
         unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -274,7 +262,7 @@ impl Drop for View {
 }
 
 pub(super) struct FrameReader {
-    view: View,
+    pub(super) view: FrameMapping,
     mapping: Arc<OwnedHandle>,
 }
 
@@ -299,13 +287,9 @@ impl FrameReader {
         );
         // AtomicU32::from_ptr requires a view valid for both reads and writes.
         // FrameReader exposes no writes.
-        let view = View::new(mapping.as_raw_handle(), FILE_MAP_WRITE, capacity)
+        let view = FrameMapping::new(mapping.as_raw_handle(), FILE_MAP_WRITE, capacity)
             .context("无法读取 RDP 会话进程帧缓冲")?;
         Ok(Self { view, mapping })
-    }
-
-    pub(super) fn capacity(&self) -> usize {
-        self.view.capacity
     }
 
     pub(super) fn pending_offer(&self, job: &Arc<WorkerJob>) -> PendingMapOffer {
@@ -314,53 +298,6 @@ impl FrameReader {
             mapping: Arc::clone(&self.mapping),
             capacity: self.view.capacity,
         }
-    }
-
-    pub(super) fn pixels(&self, len: usize, sequence: u32) -> Result<&[u8]> {
-        if len > self.view.capacity || sequence == 0 {
-            bail!("RDP 会话进程画面无效");
-        }
-        if len == 0 {
-            return Ok(&[]);
-        }
-        ensure!(
-            self.view.sequence().load(Ordering::Acquire) == sequence,
-            "RDP 会话进程画面未就绪"
-        );
-        // The caller holds or has retired the slot, so the child cannot
-        // rewrite the mapping until this borrow is no longer in use.
-        Ok(unsafe { std::slice::from_raw_parts(self.view.pixels(), len) })
-    }
-}
-
-pub(super) struct FrameWriter(Arc<std::sync::Mutex<View>>);
-
-struct SharedFrameDestination {
-    view: Arc<std::sync::Mutex<View>>,
-    capacity: usize,
-}
-
-impl crate::desktop_frame::FrameDestination for SharedFrameDestination {
-    fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    fn publish_with(
-        &mut self,
-        len: usize,
-        sequence: u32,
-        write: &mut dyn FnMut(&mut [u8]),
-    ) -> bool {
-        if len > self.capacity {
-            return false;
-        }
-        let guard = self.view.lock().unwrap_or_else(|e| e.into_inner());
-        if len > 0 {
-            let slice = unsafe { std::slice::from_raw_parts_mut(guard.pixels(), len) };
-            write(slice);
-            guard.sequence().store(sequence, Ordering::Release);
-        }
-        true
     }
 }
 
@@ -375,32 +312,9 @@ impl FrameWriter {
             (1..=MAX_FRAME_BYTES).contains(&capacity),
             "RDP 会话进程帧缓冲超限"
         );
-        let view = View::new(mapping.as_raw_handle(), FILE_MAP_WRITE, capacity)?;
+        let view = FrameMapping::new(mapping.as_raw_handle(), FILE_MAP_WRITE, capacity)?;
         // A view owns a mapping reference independently of the transferred handle.
-        Ok(Self(Arc::new(std::sync::Mutex::new(view))))
-    }
-
-    pub(super) fn capacity(&self) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).capacity
-    }
-
-    pub(super) fn destination(&self) -> Box<dyn crate::desktop_frame::FrameDestination> {
-        let capacity = self.capacity();
-        Box::new(SharedFrameDestination {
-            view: Arc::clone(&self.0),
-            capacity,
-        })
-    }
-
-    pub(super) fn publish(&mut self, bytes: &[u8], sequence: u32) {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(bytes.len() <= guard.capacity);
-        if !bytes.is_empty() {
-            // No other worker task writes this view. The parent waits for the
-            // matching reply before accessing these bytes.
-            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), guard.pixels(), bytes.len()) };
-            guard.sequence().store(sequence, Ordering::Release);
-        }
+        Ok(Self::new(view))
     }
 }
 
@@ -411,10 +325,18 @@ mod tests {
     #[test]
     fn mapping_reads_only_the_published_frame_and_preserves_previous_readers() {
         let read = FrameReader::new(1024).unwrap();
-        let mut write = FrameWriter(Arc::new(std::sync::Mutex::new(
-            View::new(read.mapping.as_raw_handle(), FILE_MAP_WRITE, 1024).unwrap(),
-        )));
-        assert!(read.pixels(4, 1).is_err());
+        let mut write = FrameWriter::new(
+            FrameMapping::new(read.mapping.as_raw_handle(), FILE_MAP_WRITE, 1024).unwrap(),
+        );
+        assert_eq!(
+            read.pixels(0, 0).unwrap_err().to_string(),
+            "RDP 会话进程画面无效"
+        );
+        assert!(read.pixels(0, 1).unwrap().is_empty());
+        assert_eq!(
+            read.pixels(4, 1).unwrap_err().to_string(),
+            "RDP 会话进程画面未就绪"
+        );
         write.publish(&[1, 2, 3, 255], 1);
         let first = read.pixels(4, 1).unwrap().to_vec();
         write.publish(&[4, 5, 6, 255], 2);

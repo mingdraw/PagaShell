@@ -294,7 +294,11 @@ async fn direct_proxy_dials_the_same_addresses_it_used_for_ip_rules() {
     assert_eq!(&bytes, b"OK");
     // Cache is keyed by hostname only, so querying another port reuses the same IP.
     let other_port = address.port().wrapping_add(1).max(1);
-    let reused = router.resolve("DIRECT.INVALID.", other_port).await.unwrap();
+    let reused = router
+        .dns
+        .resolve("DIRECT.INVALID.", other_port)
+        .await
+        .unwrap();
     assert_eq!(
         reused.as_ref(),
         &[SocketAddr::new(address.ip(), other_port)]
@@ -320,6 +324,40 @@ async fn proxy_modes_require_a_gateway_and_legacy_direct_uses_rules() {
         let error = start(&settings, None, None).await.err().unwrap();
         assert!(error.to_string().contains("所选网关不可用"));
     }
+}
+
+#[tokio::test]
+async fn single_gateway_ignores_multi_routes_but_keeps_validation_order() {
+    let port = port().await;
+    let mut cfg = json!({
+        "httpPort": port, "httpsPort": port,
+        "mode": "rule", "rules": [{"type": "domainExact", "value": "one.internal"}],
+        "globalGatewayId": "other", "gateways": [{"id": ""}, {"id": ""}]
+    });
+    let proxy = start(&cfg.to_string(), None, Some(unavailable_page(1)))
+        .await
+        .unwrap();
+    let routing = proxy.router.current_routing();
+    assert_eq!(
+        routing.global_gateway_id.as_deref(),
+        Some(DEFAULT_GATEWAY_ID)
+    );
+    assert_eq!(routing.gateways.len(), 1);
+    assert!(routing.gateways[0].rules.domain_matches("one.internal"));
+    assert_eq!(proxy.traffic_detail().2[0].0, DEFAULT_GATEWAY_ID);
+    proxy.stop().await;
+    let invalid_multi = start_multi(&cfg.to_string(), vec![]).await.err().unwrap();
+    assert_eq!(invalid_multi.to_string(), "网关标识无效");
+
+    cfg["rules"][0]["value"] = json!("");
+    let invalid_rule = start(&cfg.to_string(), None, None).await.err().unwrap();
+    assert!(invalid_rule.to_string().contains("请填写域名"));
+    cfg["httpPort"] = json!(0);
+    let invalid_binding = start(&cfg.to_string(), Some(1), Some(unavailable_page(1)))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(invalid_binding.to_string(), "网关配置无效");
 }
 
 #[tokio::test]
@@ -962,6 +1000,69 @@ async fn proxy_hot_reload_updates_mode_and_rules_without_dropping_active_tunnels
 }
 
 #[tokio::test]
+async fn a_body_finishing_after_reload_can_never_repopulate_the_new_pool() {
+    timeout(Duration::from_secs(5), async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = origin.local_addr().unwrap();
+        let port = port().await;
+        let config = config(port, "rule", json!([]));
+        let proxy = start(&config, None, Some(unavailable_page(1)))
+            .await
+            .unwrap();
+        let mut browser = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let request = format!("GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        browser.write_all(request.as_bytes()).await.unwrap();
+        let (mut old, _) = origin.accept().await.unwrap();
+        assert!(header(&mut old).await.starts_with("GET / "));
+        old.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nA")
+            .await
+            .unwrap();
+        assert!(header(&mut browser).await.starts_with("HTTP/1.1 200"));
+        assert_eq!(browser.read_u8().await.unwrap(), b'A');
+        proxy.update_routing(&config).unwrap();
+        old.write_all(b"B").await.unwrap();
+        assert_eq!(browser.read_u8().await.unwrap(), b'B');
+        assert_eq!(old.read(&mut [0; 1]).await.unwrap(), 0);
+        browser.write_all(request.as_bytes()).await.unwrap();
+        let (mut fresh, _) = origin.accept().await.unwrap();
+        assert!(header(&mut fresh).await.starts_with("GET / "));
+        fresh
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(header(&mut browser).await.starts_with("HTTP/1.1 204"));
+        proxy.stop().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_pool_bounds_eviction_and_expiry_are_per_route_and_global() {
+    let pool = HttpPool::default();
+    let key = |port| ("localhost".to_owned(), port, false, None);
+    let mut open = Vec::new();
+    for port in std::iter::repeat_n(1, HTTP_POOL_MAX_PER_HOST + 1).chain(2..=65) {
+        let (socket, peer) = tokio::io::duplex(64);
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .unwrap();
+        open.push((connection, peer));
+        pool.put(key(port), sender);
+        if port == 2 {
+            assert_eq!(pool.0.lock().unwrap().len(), HTTP_POOL_MAX_PER_HOST + 1);
+        }
+    }
+    assert_eq!(pool.0.lock().unwrap().len(), HTTP_POOL_MAX_TOTAL);
+    assert!(pool.take(&key(1)).is_none());
+    assert!(pool.take(&key(2)).is_some());
+    tokio::time::advance(HTTP_POOL_IDLE_TTL).await;
+    assert!(pool.take(&key(65)).is_none());
+}
+
+#[tokio::test]
 async fn proxy_http_pool_reuses_keepalive_upstream_and_respects_connection_close() {
     use std::sync::atomic::AtomicUsize;
 
@@ -1077,7 +1178,7 @@ async fn proxy_chains_http_connect_and_socks_to_http_upstream_with_bypass_and_lo
                 let first_line = head.lines().next().unwrap_or("").to_owned();
                 captured.lock().unwrap().push(first_line.clone());
                 if first_line.starts_with("CONNECT ") {
-                    // Send 200 OK + early target greeting in the same write to test PrefixedStream.
+                    // Preserve an early target greeting arriving in the same write as 200 OK.
                     let _ = stream
                         .write_all(
                             b"HTTP/1.1 200 Connection Established\r\n\r\nHELLO-FROM-UPSTREAM:",

@@ -172,25 +172,14 @@ class AppTextFormField extends FormField<String> {
 }
 
 /// 表单文案、标签操作与尾部操作的配置，不依赖 Material InputDecoration。
-class AppInputDecoration {
-  const AppInputDecoration({
-    this.labelText,
-    this.labelTrailing,
-    this.inlineLabel = false,
-    this.fieldDecoration,
-    this.hintText,
-    this.helperText,
-    this.suffixIcon,
-    this.header,
-    this.footer,
-  });
-  final String? labelText;
-  final Widget? labelTrailing;
-  final bool inlineLabel;
-  final BoxDecoration? fieldDecoration;
-  final String? hintText;
-  final String? helperText;
-  final Widget? suffixIcon;
-  final Widget? header;
-  final Widget? footer;
-}
+class const AppInputDecoration({
+  final String? labelText,
+  final Widget? labelTrailing,
+  final bool inlineLabel = false,
+  final BoxDecoration? fieldDecoration,
+  final String? hintText,
+  final String? helperText,
+  final Widget? suffixIcon,
+  final Widget? header,
+  final Widget? footer,
+});

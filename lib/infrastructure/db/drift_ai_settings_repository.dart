@@ -5,9 +5,8 @@ import '../../domain/mcp/mcp_models.dart';
 import '../../domain/repositories/ai_settings_repository.dart';
 import 'app_database.dart';
 
-class DriftAiSettingsRepository implements AiSettingsRepository {
-  DriftAiSettingsRepository(this._db);
-  final AppDatabase _db;
+class DriftAiSettingsRepository(final AppDatabase _db)
+    implements AiSettingsRepository {
   static const settingsKey = 'ai_settings';
 
   @override

@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
+import 'package:pagashell/application/session/firewall_controller.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/firewall.dart';
@@ -100,6 +103,19 @@ class _FakeFirewallSource implements FirewallSource {
   }
 }
 
+class _DelayedFirewallSource extends _FakeFirewallSource {
+  _DelayedFirewallSource() : super(_sampleFirewalldSnapshot());
+
+  final reads = <Completer<FirewallSnapshot>>[];
+
+  @override
+  Future<FirewallSnapshot> readFirewall() {
+    final read = Completer<FirewallSnapshot>();
+    reads.add(read);
+    return read.future;
+  }
+}
+
 FirewallSnapshot _sampleFirewalldSnapshot() => const FirewallSnapshot(
   backend: FirewallBackend.firewalld,
   state: FirewallServiceState.active,
@@ -187,6 +203,51 @@ void main() {
     Get.locale = null;
     Get.fallbackLocale = null;
     Get.clearTranslations();
+  });
+
+  test('防火墙隐藏期间的旧响应失效，显示后只补查一次，关闭后不发布结果', () async {
+    final source = _DelayedFirewallSource();
+    final controller = FirewallController(source: source)..setEnabled(true);
+    controller.setEnabled(false);
+    expect(controller.loading.value, isFalse);
+    controller.setEnabled(true);
+    await controller.refreshPanel();
+    expect(source.reads, hasLength(1));
+    source.reads.single.completeError(const SshEngineException('旧连接'));
+    await Future<void>.delayed(Duration.zero);
+    expect(source.reads, hasLength(2));
+    expect(controller.error.value, isNull);
+    expect(controller.loading.value, isTrue);
+    controller.onClose();
+    source.reads.last.complete(source.snapshot);
+    await Future<void>.delayed(Duration.zero);
+    controller.setEnabled(true);
+    expect(controller.updatedAt.value, isNull);
+    expect(controller.snapshot.value, isNull);
+    expect(source.reads, hasLength(2));
+  });
+
+  test('变更与在途查询重叠时合并手动刷新并读取最新规则', () async {
+    final source = _DelayedFirewallSource();
+    final controller = FirewallController(source: source)..setEnabled(true);
+    addTearDown(controller.onClose);
+    final before = source.snapshot;
+    source.reads.single.complete(before);
+    await Future<void>.delayed(Duration.zero);
+    final reading = controller.refreshFirewall();
+    await controller.deleteRule(before.rules.first);
+    await controller.refreshPanel();
+    expect(controller.busy, isFalse);
+    expect(source.reads, hasLength(2));
+    source.reads.last.complete(before);
+    await reading;
+    expect(source.reads, hasLength(3));
+    source.reads.last.complete(source.snapshot);
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.rules, isNot(contains(before.rules.first)));
+    expect(controller.snapshot.value, same(source.snapshot));
+    expect(controller.loading.value, isFalse);
+    expect(source.reads, hasLength(3));
   });
 
   testWidgets('防火墙面板展示规则、筛选搜索、批量创建、删除及 SSH 警告，不提供编辑', (tester) async {

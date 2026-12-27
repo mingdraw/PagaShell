@@ -30,13 +30,11 @@ class TreeChanges<T> {
 }
 
 /// 服务、网关和凭证共用同级顺序规则，各自保留独立的引用类型和快照。
-abstract class TreeSnapshot<I extends TreeItem, T, N extends TreeNode<I, T>> {
-  TreeSnapshot(this._nodes, this._folderItem, this._entryLabel);
-
-  final Map<I, N> _nodes;
-  final I Function(String) _folderItem;
-  final String _entryLabel;
-
+abstract class TreeSnapshot<I extends TreeItem, T, N extends TreeNode<I, T>>(
+  final Map<I, N> _nodes,
+  final I Function(String) _folderItem,
+  final String _entryLabel,
+) {
   Iterable<N> get nodes => _nodes.values;
   N? operator [](I item) => _nodes[item];
   Folder? folderById(String id) => _nodes[_folderItem(id)]?.folder;

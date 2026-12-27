@@ -1,12 +1,6 @@
 import 'package:pagashell/terminal/src/core/buffer/range.dart';
 
-class CellOffset {
-  final int x;
-
-  final int y;
-
-  const CellOffset(this.x, this.y);
-
+class const CellOffset(final int x, final int y) {
   /// Exclusive boundary after this cell, without wrapping to the next row.
   CellOffset get trailingEdge => CellOffset(x + 1, y);
 

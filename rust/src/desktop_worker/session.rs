@@ -15,15 +15,14 @@ use tokio::{
 
 use super::{
     handles::{FrameReader, PendingTunnel, TunnelPipe},
-    rpc::{Client, Messages, RDP_MESSAGES, VNC_MESSAGES},
+    rpc::{Client, Outgoing, Protocol},
     wire::{Reply, Request, MAX_FRAME_BYTES, VERSION},
 };
 use crate::api::desktop::{
-    DesktopClipboardEvent, DesktopFrame, DesktopHandshake, DesktopInputEvent, DesktopNetworkStats,
+    DesktopClipboardEvent, DesktopFrame, DesktopHandshake, DesktopNetworkStats,
     DesktopWorkerStarted,
 };
 use crate::api::page::PageGateway;
-use crate::api::vnc::VncInputEvent;
 use crate::worker_process::{WorkerJob, WorkerProcess};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(35);
@@ -36,11 +35,9 @@ const CLOSE_WAIT: Duration = Duration::from_millis(350);
 const INITIAL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 static WORKERS: LazyLock<Mutex<HashMap<u32, Arc<Worker>>>> = LazyLock::new(Default::default);
-static VNC_WORKERS: LazyLock<Mutex<HashMap<u32, Arc<Worker>>>> = LazyLock::new(Default::default);
 
 pub(crate) struct Worker {
     client: Client,
-    messages: Messages,
     job: Arc<WorkerJob>,
     exited: watch::Receiver<bool>,
     session_started: AtomicBool,
@@ -49,120 +46,103 @@ pub(crate) struct Worker {
     tunnel_bridge: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-async fn spawn_worker(
-    messages: Messages,
-    session_id: u32,
-    registry: &'static LazyLock<Mutex<HashMap<u32, Arc<Worker>>>>,
-) -> Result<DesktopWorkerStarted> {
-    let WorkerProcess {
-        process_id,
-        input,
-        output,
-        job,
-        monitor,
-    } = WorkerProcess::spawn(
-        "--pagashell-rdp-worker",
-        crate::desktop_diagnostics::frame_metrics_enabled(),
-    )?;
-    let client = Client::start_with_messages(output, input, messages);
-    let observer = client.clone();
-    let exited = monitor.start(async move { observer.stopped().await });
-    let worker = Arc::new(Worker {
-        client,
-        messages,
-        job,
-        exited,
-        session_started: AtomicBool::new(false),
-        closing: AtomicBool::new(false),
-        frame: Mutex::new(None),
-        tunnel_bridge: Mutex::new(None),
-    });
-    let weak = Arc::downgrade(&worker);
-    registry.lock().await.insert(session_id, worker);
-    tokio::spawn(async move {
-        time::sleep(Duration::from_secs(180)).await;
-        if let Some(worker) = weak.upgrade() {
-            if !worker.session_started.load(Ordering::Acquire) {
-                let removed = registry.lock().await.remove(&session_id);
-                if let Some(worker) = removed {
-                    worker.close().await;
-                }
-            }
-        }
-    });
-    Ok(DesktopWorkerStarted {
-        session_id,
-        process_id,
-    })
-}
-
-pub(crate) async fn open() -> Result<DesktopWorkerStarted> {
-    spawn_worker(RDP_MESSAGES, crate::desktop::reserve_session_id(), &WORKERS).await
-}
-
-pub(crate) async fn open_vnc() -> Result<DesktopWorkerStarted> {
-    spawn_worker(VNC_MESSAGES, crate::vnc::reserve_session_id(), &VNC_WORKERS).await
-}
-
 pub(crate) async fn get(id: u32) -> Option<Arc<Worker>> {
     WORKERS.lock().await.get(&id).cloned()
 }
 
-pub(crate) async fn remove(id: u32) -> Option<Arc<Worker>> {
-    WORKERS.lock().await.remove(&id)
+async fn take_worker(id: u32, matches: impl FnOnce(&Arc<Worker>) -> bool) -> Option<Arc<Worker>> {
+    match WORKERS.lock().await.entry(id) {
+        std::collections::hash_map::Entry::Occupied(entry) if matches(entry.get()) => {
+            Some(entry.remove())
+        }
+        _ => None,
+    }
 }
 
-pub(crate) async fn get_vnc(id: u32) -> Option<Arc<Worker>> {
-    VNC_WORKERS.lock().await.get(&id).cloned()
-}
+impl Protocol {
+    pub(crate) async fn get(self, id: u32) -> Option<Arc<Worker>> {
+        get(id)
+            .await
+            .filter(|worker| worker.client.protocol == self)
+    }
 
-pub(crate) async fn remove_vnc(id: u32) -> Option<Arc<Worker>> {
-    VNC_WORKERS.lock().await.remove(&id)
+    pub(crate) async fn disconnect(self, id: u32) {
+        crate::desktop_frame_stream::stop(id, None);
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        crate::desktop_texture::pagashell_rdp_texture_detach(id);
+        match take_worker(id, |w| w.client.protocol == self).await {
+            Some(worker) => worker.close().await,
+            None if self == Self::Vnc => crate::vnc::disconnect(id).await,
+            None => crate::desktop::disconnect(id).await,
+        }
+    }
+
+    pub(crate) async fn open(self) -> Result<DesktopWorkerStarted> {
+        let session_id = crate::desktop_frame::reserve_desktop_session_id();
+        let WorkerProcess {
+            process_id,
+            input,
+            output,
+            job,
+            monitor,
+        } = WorkerProcess::spawn(
+            "--pagashell-rdp-worker",
+            crate::desktop_diagnostics::frame_metrics_enabled(),
+        )?;
+        let client = Client::start(output, input, self);
+        let observer = client.clone();
+        let exited = monitor.start(async move { observer.stopped().await });
+        let worker = Arc::new(Worker {
+            client,
+            job,
+            exited,
+            session_started: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            frame: Mutex::new(None),
+            tunnel_bridge: Mutex::new(None),
+        });
+        let weak = Arc::downgrade(&worker);
+        WORKERS.lock().await.insert(session_id, worker);
+        tokio::spawn(async move {
+            time::sleep(Duration::from_secs(180)).await;
+            if let Some(worker) = take_worker(session_id, |w| {
+                weak.as_ptr() == Arc::as_ptr(w) && !w.session_started.load(Ordering::Acquire)
+            })
+            .await
+            {
+                worker.close().await;
+            }
+        });
+        Ok(DesktopWorkerStarted {
+            session_id,
+            process_id,
+        })
+    }
 }
 
 impl Worker {
-    async fn call(&self, request: Request, timeout: Duration) -> Result<Reply> {
+    fn connected(&self) -> Result<&Client> {
         if self.closing.load(Ordering::Acquire) {
-            return Err(anyhow!(self.messages.closed));
+            return Err(anyhow!(self.client.protocol.closed()));
         }
-        self.client.call(request, timeout).await
-    }
-
-    async fn call_prepared(
-        &self,
-        request: Request,
-        prepare: impl FnOnce(&mut Request) -> Result<()> + Send + 'static,
-        timeout: Duration,
-    ) -> Result<Reply> {
-        if self.closing.load(Ordering::Acquire) {
-            return Err(anyhow!(self.messages.closed));
-        }
-        self.client.call_prepared(request, prepare, timeout).await
-    }
-
-    fn protocol_error(&self) -> anyhow::Error {
-        self.client.stop(self.messages.invalid_reply);
-        anyhow!(self.messages.invalid_reply)
+        Ok(&self.client)
     }
 
     fn start_watchdog(&self) {
         let client = self.client.clone();
-        let invalid_reply = self.messages.invalid_reply;
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = client.stopped() => break,
                     _ = time::sleep(Duration::from_secs(2)) => {}
                 }
-                match client.call(Request::Probe, Duration::from_secs(8)).await {
-                    Ok(Reply::Done) => {}
-                    Ok(_) => {
-                        client.stop(invalid_reply);
-                        break;
-                    }
-                    // Ordinary session disconnects retain their native reason
-                    // for polls. An IPC timeout already stops the process.
-                    Err(_) => break,
+                // Ordinary disconnects retain their native reason for polls.
+                if client
+                    .done(Request::Probe, Duration::from_secs(8))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
         });
@@ -184,31 +164,17 @@ impl Worker {
         Ok(tunnel)
     }
 
-    async fn finish_handshake(&self, id: u32, request: Request) -> Result<DesktopHandshake> {
-        match self.call(request, HANDSHAKE_TIMEOUT).await? {
-            Reply::Handshake(mut handshake) => {
-                handshake.session_id = id;
-                Ok(handshake)
-            }
-            _ => Err(self.protocol_error()),
-        }
-    }
-
-    async fn finish_handshake_prepared(
+    async fn finish_handshake(
         &self,
         id: u32,
-        request: Request,
-        prepare: impl FnOnce(&mut Request) -> Result<()> + Send + 'static,
+        request: impl Into<Outgoing>,
     ) -> Result<DesktopHandshake> {
-        match self
-            .call_prepared(request, prepare, HANDSHAKE_TIMEOUT)
-            .await?
-        {
+        match self.connected()?.call(request, HANDSHAKE_TIMEOUT).await? {
             Reply::Handshake(mut handshake) => {
                 handshake.session_id = id;
                 Ok(handshake)
             }
-            _ => Err(self.protocol_error()),
+            _ => Err(self.client.protocol_error()),
         }
     }
 
@@ -258,21 +224,16 @@ impl Worker {
         let tunnel = self
             .open_ssh_tunnel(ssh_gateway_id, host.clone(), port)
             .await?;
-        self.finish_handshake_prepared(
+        self.finish_handshake(
             id,
-            Request::PrepareTunnel {
-                version: VERSION,
-                host,
-                port,
-                tunnel_handle: 0,
-            },
-            move |request| {
-                let Request::PrepareTunnel { tunnel_handle, .. } = request else {
-                    unreachable!();
-                };
-                *tunnel_handle = tunnel.share()?;
-                Ok(())
-            },
+            Outgoing::Deferred(Box::new(move || {
+                Ok(Request::PrepareTunnel {
+                    version: VERSION,
+                    host,
+                    port,
+                    tunnel_handle: tunnel.share()?,
+                })
+            })),
         )
         .await
     }
@@ -288,31 +249,19 @@ impl Worker {
         ssh_gateway_id: Option<u32>,
         page_gateway: Option<PageGateway>,
     ) -> Result<()> {
-        let reply = if let Some(gateway_id) = ssh_gateway_id {
+        let request = if let Some(gateway_id) = ssh_gateway_id {
             let tunnel = self.open_ssh_tunnel(gateway_id, host, port).await?;
-            let start_watchdog = !self.session_started.swap(true, Ordering::AcqRel);
-            let reply = self
-                .call_prepared(
-                    Request::VncConnectTunnel {
-                        version: VERSION,
-                        username,
-                        password,
-                        audio_playback,
-                        tunnel_handle: 0,
-                    },
-                    move |request| {
-                        let Request::VncConnectTunnel { tunnel_handle, .. } = request else {
-                            unreachable!();
-                        };
-                        *tunnel_handle = tunnel.share()?;
-                        Ok(())
-                    },
-                    HANDSHAKE_TIMEOUT,
-                )
-                .await?;
-            (reply, start_watchdog)
+            Outgoing::Deferred(Box::new(move || {
+                Ok(Request::VncConnectTunnel {
+                    version: VERSION,
+                    username,
+                    password,
+                    audio_playback,
+                    tunnel_handle: tunnel.share()?,
+                })
+            }))
         } else {
-            let request = Request::VncConnect {
+            Outgoing::Ready(Request::VncConnect {
                 version: VERSION,
                 host,
                 port,
@@ -320,76 +269,37 @@ impl Worker {
                 password,
                 audio_playback,
                 page_gateway,
-            };
-            let start_watchdog = !self.session_started.swap(true, Ordering::AcqRel);
-            (self.call(request, HANDSHAKE_TIMEOUT).await?, start_watchdog)
+            })
         };
-        let (reply, start_watchdog) = reply;
-        match reply {
-            Reply::Done => {}
-            _ => return Err(self.protocol_error()),
-        }
-        if start_watchdog {
-            self.start_watchdog();
-        }
-        Ok(())
+        self.start(request, HANDSHAKE_TIMEOUT).await
     }
 
-    pub(crate) async fn authenticate(
-        &self,
-        fingerprint: String,
-        username: String,
-        password: String,
-        domain: String,
-        preferences: crate::rdp::ClientPreferences,
-        gpu_adapter_luid: Option<u64>,
-    ) -> Result<()> {
+    async fn start(&self, request: impl Into<Outgoing>, timeout: Duration) -> Result<()> {
         let start_watchdog = !self.session_started.swap(true, Ordering::AcqRel);
-        match self
-            .call(
-                Request::Authenticate {
-                    fingerprint,
-                    username,
-                    password,
-                    domain,
-                    preferences,
-                    gpu_adapter_luid,
-                },
-                AUTH_TIMEOUT,
-            )
-            .await?
-        {
-            Reply::Done => {}
-            _ => return Err(self.protocol_error()),
-        }
+        self.connected()?.done(request, timeout).await?;
         if start_watchdog {
             self.start_watchdog();
         }
         Ok(())
     }
 
-    pub(crate) async fn vnc_frame(&self, session: u32, after: u32) -> Result<Option<DesktopFrame>> {
-        self.frame_inner(session, true, after).await
+    pub(crate) async fn authenticate(&self, request: Request) -> Result<()> {
+        self.start(request, AUTH_TIMEOUT).await
     }
 
     pub(crate) fn forward_vnc_visibility(&self, session: u32) {
         let mut visibility = crate::desktop_frame_stream::watch_producer_visibility(session);
         let client = self.client.clone();
-        let invalid_reply = self.messages.invalid_reply;
         tokio::spawn(async move {
             loop {
                 let next = *visibility.receiver.borrow_and_update();
                 if let Some(visible) = next {
-                    match client
-                        .call(Request::VncFramesVisible(visible), COMMAND_TIMEOUT)
+                    if client
+                        .done(Request::VncFramesVisible(visible), COMMAND_TIMEOUT)
                         .await
+                        .is_err()
                     {
-                        Ok(Reply::Done) => {}
-                        Ok(_) => {
-                            client.stop(invalid_reply);
-                            break;
-                        }
-                        Err(_) => break,
+                        break;
                     }
                 }
                 tokio::select! {
@@ -402,22 +312,18 @@ impl Worker {
         });
     }
 
-    pub(crate) async fn frame(&self, session: u32, after: u32) -> Result<Option<DesktopFrame>> {
-        self.frame_inner(session, false, after).await
-    }
-
     pub(crate) async fn frame_stream_end(&self) -> anyhow::Error {
         let mut exited = self.exited.clone();
         let _ = exited.wait_for(|exited| *exited).await;
-        anyhow!(self.messages.closed)
+        anyhow!(self.client.protocol.closed())
     }
 
-    async fn frame_inner(
+    pub(crate) async fn frame(
         &self,
         texture_session: u32,
-        is_vnc: bool,
         mut after: u32,
     ) -> Result<Option<DesktopFrame>> {
+        let is_vnc = self.client.protocol == Protocol::Vnc;
         let mut slot = self.frame.lock().await;
         // If this call is cancelled, retire its slot. A later call offers a
         // new mapping instead of reading bytes an in-flight request still owns.
@@ -433,47 +339,37 @@ impl Worker {
                 }
             };
             let native = crate::desktop_texture::Presenter::for_session(texture_session).is_some();
-            let request = Request::Frame {
-                after,
-                native,
-                mapping: None,
+            let request = match pending_offer {
+                Some(offer) => Outgoing::Deferred(Box::new(move || {
+                    Ok(Request::Frame {
+                        after,
+                        native,
+                        mapping: Some(offer.share()?),
+                    })
+                })),
+                None => Outgoing::Ready(Request::Frame {
+                    after,
+                    native,
+                    mapping: None,
+                }),
             };
-            let reply = if let Some(pending) = pending_offer {
-                self.call_prepared(
-                    request,
-                    move |request| {
-                        let Request::Frame { mapping, .. } = request else {
-                            unreachable!();
-                        };
-                        *mapping = Some(pending.share()?);
-                        Ok(())
-                    },
-                    POLL_TIMEOUT,
-                )
-                .await?
-            } else {
-                self.call(request, POLL_TIMEOUT).await?
-            };
+            let reply = self.connected()?.call(request, POLL_TIMEOUT).await?;
+            let is_bgra = matches!(reply, Reply::BgraFrame(_));
             match reply {
-                reply @ (Reply::Frame(Some(_)) | Reply::BgraFrame(_)) => {
-                    let is_bgra = matches!(reply, Reply::BgraFrame(_));
-                    let (Reply::Frame(Some(mut frame)) | Reply::BgraFrame(mut frame)) = reply
-                    else {
-                        unreachable!();
-                    };
+                Reply::Frame(Some(mut frame)) | Reply::BgraFrame(mut frame) => {
                     if is_vnc {
                         crate::vnc::validate_desktop_size(frame.width, frame.height)
                     } else {
                         crate::rdp::validate_desktop_size(frame.width, frame.height)
                     }
-                    .map_err(|_| self.protocol_error())?;
+                    .map_err(|_| self.client.protocol_error())?;
                     let len = usize::from(frame.bitmap_width)
                         .checked_mul(usize::from(frame.bitmap_height))
                         .and_then(|pixels| pixels.checked_mul(4))
-                        .ok_or_else(|| self.protocol_error())?;
+                        .ok_or_else(|| self.client.protocol_error())?;
                     let pixels = current
                         .pixels(len, frame.sequence)
-                        .map_err(|_| self.protocol_error())?;
+                        .map_err(|_| self.client.protocol_error())?;
                     if let Some(presenter) =
                         crate::desktop_texture::Presenter::for_session(texture_session)
                     {
@@ -537,7 +433,7 @@ impl Worker {
                 #[cfg(windows)]
                 Reply::GpuFrame { mut frame, surface } => {
                     crate::rdp::validate_desktop_size(frame.width, frame.height)
-                        .map_err(|_| self.protocol_error())?;
+                        .map_err(|_| self.client.protocol_error())?;
                     let submitted = if let Some(presenter) =
                         crate::desktop_texture::Presenter::for_session(texture_session)
                     {
@@ -579,104 +475,36 @@ impl Worker {
                     // The next request reuses the caller's base sequence, so
                     // abandoning an oversized snapshot cannot lose damage.
                 }
-                _ => return Err(self.protocol_error()),
+                _ => return Err(self.client.protocol_error()),
             }
         }
-        Err(self.protocol_error())
+        Err(self.client.protocol_error())
     }
 
-    async fn done(&self, request: Request) -> Result<()> {
-        match self.call(request, COMMAND_TIMEOUT).await? {
-            Reply::Done => Ok(()),
-            _ => Err(self.protocol_error()),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn vnc_input(
-        &self,
-        kind: u8,
-        code: u32,
-        flags: u16,
-        x: u16,
-        y: u16,
-        text: String,
-    ) -> Result<()> {
-        self.done(Request::VncInput {
-            kind,
-            code,
-            flags,
-            x,
-            y,
-            text,
-        })
-        .await
-    }
-
-    pub(crate) async fn vnc_input_batch(&self, events: Vec<VncInputEvent>) -> Result<()> {
-        self.done(Request::VncInputBatch(events)).await
-    }
-
-    pub(crate) async fn input(
-        &self,
-        kind: u8,
-        code: u16,
-        flags: u16,
-        x: u16,
-        y: u16,
-        text: String,
-    ) -> Result<()> {
-        self.done(Request::Input {
-            kind,
-            code,
-            flags,
-            x,
-            y,
-            text,
-        })
-        .await
-    }
-
-    pub(crate) async fn input_batch(&self, events: Vec<DesktopInputEvent>) -> Result<()> {
-        self.done(Request::InputBatch(events)).await
+    pub(crate) async fn done(&self, request: Request) -> Result<()> {
+        self.connected()?.done(request, COMMAND_TIMEOUT).await
     }
 
     pub(crate) async fn resize(&self, width: u16, height: u16) -> Result<bool> {
         match self
+            .connected()?
             .call(Request::Resize { width, height }, COMMAND_TIMEOUT)
             .await?
         {
             Reply::Resize(sent) => Ok(sent),
-            _ => Err(self.protocol_error()),
+            _ => Err(self.client.protocol_error()),
         }
     }
 
     pub(crate) async fn network_stats(&self) -> Result<DesktopNetworkStats> {
-        match self.call(Request::NetworkStats, COMMAND_TIMEOUT).await? {
+        match self
+            .connected()?
+            .call(Request::NetworkStats, COMMAND_TIMEOUT)
+            .await?
+        {
             Reply::NetworkStats(stats) => Ok(stats),
-            _ => Err(self.protocol_error()),
+            _ => Err(self.client.protocol_error()),
         }
-    }
-
-    pub(crate) async fn set_audio_playback(&self, enabled: bool) -> Result<()> {
-        self.done(Request::SetAudioPlayback(enabled)).await
-    }
-
-    pub(crate) async fn set_quality_mode(&self, mode: u8) -> Result<()> {
-        self.done(Request::SetQualityMode { mode }).await
-    }
-
-    pub(crate) async fn clipboard_active(&self, active: bool, directory: String) -> Result<()> {
-        self.done(Request::ClipboardActive { active, directory })
-            .await
-    }
-
-    pub(crate) async fn clipboard_update(
-        &self,
-        text: Option<String>,
-        files: Vec<String>,
-    ) -> Result<()> {
-        self.done(Request::ClipboardUpdate { text, files }).await
     }
 
     pub(crate) async fn clipboard_event(
@@ -684,38 +512,19 @@ impl Worker {
         after: u32,
     ) -> Result<Option<DesktopClipboardEvent>> {
         match self
+            .connected()?
             .call(Request::ClipboardEvent { after }, POLL_TIMEOUT)
             .await?
         {
             Reply::Clipboard(event) => Ok(event),
-            _ => Err(self.protocol_error()),
+            _ => Err(self.client.protocol_error()),
         }
     }
 
-    pub(crate) async fn clipboard_cancel(&self) -> Result<()> {
-        self.done(Request::ClipboardCancel).await
-    }
-
-    pub(crate) async fn clipboard_request(
-        &self,
-        offer_id: u32,
-        file_list_only: bool,
-    ) -> Result<()> {
-        self.done(Request::ClipboardReadOffer {
-            offer_id,
-            file_list_only,
-        })
-        .await
-    }
-
-    pub(crate) async fn clipboard_prepare_paste(&self) -> Result<()> {
-        self.done(Request::ClipboardPreparePaste).await
-    }
-
-    pub(crate) async fn close(&self) {
+    async fn close(&self) {
         if !self.closing.swap(true, Ordering::AcqRel) {
             let _ = self.client.call(Request::Close, CLOSE_GRACE).await;
-            self.client.stop(self.messages.closed);
+            self.client.stop(self.client.protocol.closed());
         }
         if let Some(bridge) = self.tunnel_bridge.lock().await.take() {
             bridge.abort();

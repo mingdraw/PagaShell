@@ -6,21 +6,14 @@ import '../components/app_list_row.dart';
 import '../theme/app_theme.dart';
 
 /// 工作台分区和 AI 侧栏使用相同的选中线、悬停底色及键盘操作。
-class WorkbenchSectionTab extends StatelessWidget {
-  const WorkbenchSectionTab({
-    required this.tabKey,
-    required this.selected,
-    required this.onPressed,
-    required this.child,
-    this.semanticLabel,
-    super.key,
-  });
-  final Key tabKey;
-  final bool selected;
-  final VoidCallback onPressed;
-  final Widget child;
-  final String? semanticLabel;
-
+class const WorkbenchSectionTab({
+  required final Key tabKey,
+  required final bool selected,
+  required final VoidCallback onPressed,
+  required final Widget child,
+  final String? semanticLabel,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Semantics(
     selected: selected,
@@ -59,18 +52,12 @@ class WorkbenchSectionTab extends StatelessWidget {
 }
 
 /// 快速连接和主对话输入区共用的外框。焦点变化只更新外框，不重建编辑器。
-class WorkbenchCommandSurface extends StatefulWidget {
-  const WorkbenchCommandSurface({
-    required this.surfaceKey,
-    required this.focusNode,
-    required this.child,
-    super.key,
-  });
-
-  final Key surfaceKey;
-  final FocusNode focusNode;
-  final Widget child;
-
+class const WorkbenchCommandSurface({
+  required final Key surfaceKey,
+  required final FocusNode focusNode,
+  required final Widget child,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<WorkbenchCommandSurface> createState() =>
       _WorkbenchCommandSurfaceState();
@@ -187,19 +174,13 @@ class WorkbenchPrimaryButton extends StatelessWidget {
 }
 
 /// 工作台页头以及会话关联的终端、文件和监控操作。
-class WorkbenchActionButton extends StatelessWidget {
-  const WorkbenchActionButton({
-    required this.icon,
-    required this.title,
-    required this.onPressed,
-    this.buttonKey,
-    super.key,
-  });
-  final AppIcons icon;
-  final String title;
-  final VoidCallback onPressed;
-  final Key? buttonKey;
-
+class const WorkbenchActionButton({
+  required final AppIcons icon,
+  required final String title,
+  required final VoidCallback onPressed,
+  final Key? buttonKey,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final border = AppTheme.workbenchBorder(context);

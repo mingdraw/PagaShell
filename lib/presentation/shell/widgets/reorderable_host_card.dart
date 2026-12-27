@@ -5,8 +5,8 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../../domain/entities/host.dart';
 import '../../../domain/entities/host_tree_item.dart';
-import '../../components/app_dialog.dart';
 import '../../components/app_icon.dart';
+import '../../components/src/confirmation_dialog.dart';
 import '../../navigation/app_navigation.dart';
 import '../../theme/app_theme.dart';
 import 'host_tree_drag.dart';
@@ -18,14 +18,12 @@ enum HostCardGroup { forward, proxy, x11 }
 
 Future<bool> confirmHostCardRemoval(Host host, HostCardGroup group) async {
   final confirmed = await AppNavigation.dialog<bool>(
-    AppDialog(
-      title: Text(
-        (switch (group) {
-          HostCardGroup.forward => '从端口转发移出服务「@name」？',
-          HostCardGroup.proxy => '从动态代理移出网关「@name」？',
-          HostCardGroup.x11 => '从 X11 转发移出服务「@name」？',
-        }).trParams({'name': host.name}),
-      ),
+    confirmationDialog(
+      title: (switch (group) {
+        HostCardGroup.forward => '从端口转发移出服务「@name」？',
+        HostCardGroup.proxy => '从动态代理移出网关「@name」？',
+        HostCardGroup.x11 => '从 X11 转发移出服务「@name」？',
+      }).trParams({'name': host.name}),
       content: Text(
         (switch (group) {
           HostCardGroup.forward => '将移除此服务的端口映射，侧栏中的服务会保留。',
@@ -33,18 +31,10 @@ Future<bool> confirmHostCardRemoval(Host host, HostCardGroup group) async {
           HostCardGroup.x11 => '侧栏中的服务和已打开的终端会保留。',
         }).tr,
       ),
-      actions: [
-        shadcn.OutlineButton(
-          key: const ValueKey('host-card-remove-cancel'),
-          onPressed: () => AppNavigation.closeDialog(result: false),
-          child: Text('取消'.tr),
-        ),
-        shadcn.DestructiveButton(
-          key: const ValueKey('host-card-remove-confirm'),
-          onPressed: () => AppNavigation.closeDialog(result: true),
-          child: Text('移出'.tr),
-        ),
-      ],
+      action: '移出'.tr,
+      actionKey: const ValueKey('host-card-remove-confirm'),
+      cancelKey: const ValueKey('host-card-remove-cancel'),
+      destructive: true,
     ),
   );
   return confirmed == true;
@@ -373,31 +363,21 @@ Widget hostCardSummary({
 }
 
 /// 拖放指示线单独刷新，移动指针时复用卡片中的端口或规则编辑器。
-class ReorderableHostCard extends StatefulWidget {
-  const ReorderableHostCard({
-    required this.cardKey,
-    required this.hostId,
-    required this.dragging,
-    required this.onReorder,
-    required this.onSidebarDrop,
-    required this.child,
-    this.bodyBuilder,
-    this.canAcceptService,
-    this.group = HostCardGroup.forward,
-    super.key,
-  });
-
+class const ReorderableHostCard({
+  required final GlobalKey cardKey,
+  required final String hostId,
+  required final bool dragging,
+  required final HostCardDrop? onReorder,
+  required final HostCardDrop onSidebarDrop,
+  required final Widget child,
+  final Widget Function(HostCardDropArea)? bodyBuilder,
+  final bool Function(String)? canAcceptService,
+  final HostCardGroup group = HostCardGroup.forward,
+  super.key,
+}) extends StatefulWidget {
   static const dragAnchor = Offset(16, 16);
-  final GlobalKey cardKey;
-  final String hostId;
-  final bool dragging;
-  final HostCardGroup group;
+
   bool get gateway => group == HostCardGroup.proxy;
-  final bool Function(String)? canAcceptService;
-  final HostCardDrop? onReorder;
-  final HostCardDrop onSidebarDrop;
-  final Widget child;
-  final Widget Function(HostCardDropArea)? bodyBuilder;
 
   @override
   State<ReorderableHostCard> createState() => _ReorderableHostCardState();
@@ -515,24 +495,15 @@ class _ReorderableHostCardState extends State<ReorderableHostCard> {
 }
 
 /// 卡片内的一组编辑行，复用外层滚动视口与整张卡片的拖放判定。
-class HostCardRows extends StatefulWidget {
-  const HostCardRows({
-    required this.count,
-    required this.extent,
-    required this.findIndex,
-    required this.dropArea,
-    required this.buildRow,
-    this.addRepaintBoundaries = true,
-    super.key,
-  });
-
-  final int count;
-  final double? extent;
-  final int? Function(Key) findIndex;
-  final HostCardDropArea dropArea;
-  final Widget Function(int) buildRow;
-  final bool addRepaintBoundaries;
-
+class const HostCardRows({
+  required final int count,
+  required final double? extent,
+  required final int? Function(Key) findIndex,
+  required final HostCardDropArea dropArea,
+  required final Widget Function(int) buildRow,
+  final bool addRepaintBoundaries = true,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<HostCardRows> createState() => _HostCardRowsState();
 }

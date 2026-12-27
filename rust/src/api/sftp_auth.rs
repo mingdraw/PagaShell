@@ -114,11 +114,8 @@ pub(super) struct Socket {
 
 impl Socket {
     pub(super) async fn open(id: u32, workspace: &str) -> Option<Self> {
-        let (handle, gate) = {
-            let sessions = SESSIONS.lock().await;
-            let session = sessions.get(&id)?;
-            (session.handle.clone(), session.copy_sockets.clone())
-        };
+        let (handle, gate) =
+            session_data(id, |s| (s.handle.clone(), s.copy_sockets.clone())).await?;
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).ok()?;
         let path = format!("{workspace}/agent-{}", hex::encode(nonce));

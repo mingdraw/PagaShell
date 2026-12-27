@@ -6,27 +6,20 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../domain/rdp/rdp_engine.dart';
 import '../../domain/vnc/vnc_engine.dart';
-import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_menu.dart';
+import '../components/src/confirmation_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 
 /// Operates on one connection. Only an RDP channel change needs a reconnect.
-class RdpAudioMenu extends StatefulWidget {
-  const RdpAudioMenu({
-    super.key,
-    required this.session,
-    required this.enabled,
-    required this.onMenuVisibilityChanged,
-    this.onReconnect,
-  });
-
-  final RdpAudioSession session;
-  final bool enabled;
-  final ValueChanged<bool> onMenuVisibilityChanged;
-  final Future<void> Function(bool enabled)? onReconnect;
-
+class const RdpAudioMenu({
+  super.key,
+  required final RdpAudioSession session,
+  required final bool enabled,
+  required final ValueChanged<bool> onMenuVisibilityChanged,
+  final Future<void> Function(bool enabled)? onReconnect,
+}) extends StatefulWidget {
   @override
   State<RdpAudioMenu> createState() => _RdpAudioMenuState();
 }
@@ -76,22 +69,13 @@ class _RdpAudioMenuState extends State<RdpAudioMenu> {
 
   Future<bool> _confirmReconnect(bool play) async =>
       await AppNavigation.dialog<bool>(
-        AppDialog(
+        confirmationDialog(
           key: const ValueKey('rdp-audio-reconnect-dialog'),
-          title: Text(play ? '重新连接以接收远端声音？'.tr : '重新连接以停止接收远端声音？'.tr),
+          title: play ? '重新连接以接收远端声音？'.tr : '重新连接以停止接收远端声音？'.tr,
           scrollable: true,
           content: Text('当前 RDP 会话将短暂断开。此次更改仅对本次连接生效，不会修改全局设置。'.tr),
-          actions: [
-            shadcn.OutlineButton(
-              onPressed: () => AppNavigation.closeDialog(result: false),
-              child: Text('取消'.tr),
-            ),
-            shadcn.PrimaryButton(
-              key: const ValueKey('rdp-audio-reconnect'),
-              onPressed: () => AppNavigation.closeDialog(result: true),
-              child: Text('重新连接'.tr),
-            ),
-          ],
+          action: '重新连接'.tr,
+          actionKey: const ValueKey('rdp-audio-reconnect'),
         ),
       ) ==
       true;

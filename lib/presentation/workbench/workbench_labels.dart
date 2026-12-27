@@ -4,10 +4,7 @@ sealed class _LabelEntry {
   const _LabelEntry();
 }
 
-class _LabelHeading extends _LabelEntry {
-  const _LabelHeading(this.title);
-  final String title;
-}
+class const _LabelHeading(final String title) extends _LabelEntry;
 
 /// 标签用名称匹配，服务色标用不透明 ARGB 匹配。标签自身的淡色仅用于绘制。
 class _LabelGroup extends _LabelEntry {
@@ -80,27 +77,16 @@ class _LabelDirectory {
   }
 }
 
-class _LabelBrowser extends StatelessWidget {
-  const _LabelBrowser({
-    required this.directory,
-    required this.selectedId,
-    required this.onSelect,
-    required this.search,
-    required this.index,
-    required this.recentIds,
-    required this.connected,
-    required this.rowHeight,
-  });
-
-  final _LabelDirectory directory;
-  final String? selectedId;
-  final ValueChanged<String> onSelect;
-  final TextEditingController search;
-  final HostSearchIndex<HostSearchEntry> index;
-  final Set<String> recentIds;
-  final Set<String> connected;
-  final double rowHeight;
-
+class const _LabelBrowser({
+  required final _LabelDirectory directory,
+  required final String? selectedId,
+  required final ValueChanged<String> onSelect,
+  required final TextEditingController search,
+  required final HostSearchIndex<HostSearchEntry> index,
+  required final Set<String> recentIds,
+  required final Set<String> connected,
+  required final double rowHeight,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final selected = directory.resolve(selectedId);
@@ -332,19 +318,12 @@ class _LabelBrowser extends StatelessWidget {
   }
 }
 
-class _LabelList extends StatelessWidget {
-  const _LabelList(
-    this.directory,
-    this.selected,
-    this.onSelect, {
-    this.controller,
-  });
-
-  final _LabelDirectory directory;
-  final _LabelGroup selected;
-  final ValueChanged<String> onSelect;
-  final ScrollController? controller;
-
+class const _LabelList(
+  final _LabelDirectory directory,
+  final _LabelGroup selected,
+  final ValueChanged<String> onSelect, {
+  final ScrollController? controller,
+}) extends StatelessWidget {
   static const _halfGap = AppTheme.workbenchOptionGap / 2;
   static const inset = EdgeInsets.symmetric(
     horizontal: 7,
@@ -446,12 +425,8 @@ class _LabelList extends StatelessWidget {
   }
 }
 
-class _LabelIcon extends StatelessWidget {
-  const _LabelIcon(this.group, this.catalog);
-
-  final _LabelGroup group;
-  final HostLabelCatalog catalog;
-
+class const _LabelIcon(final _LabelGroup group, final HostLabelCatalog catalog)
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (group.marker case final color?) {

@@ -23,7 +23,7 @@ pub(super) struct Packet<T> {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct MapOffer {
+pub(crate) struct MapOffer {
     pub handle: u64,
     pub capacity: u32,
 }
@@ -35,7 +35,7 @@ pub(super) struct GpuSurfaceOffer {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) enum Request {
+pub(crate) enum Request {
     Prepare {
         version: u32,
         host: String,

@@ -1,15 +1,9 @@
 /// A single command entry parsed from a shell's saved history.
-class TerminalHistoryEntry {
-  const TerminalHistoryEntry({
-    required this.command,
-    this.executedAt,
-    this.count = 1,
-  });
-
-  final String command;
-  final DateTime? executedAt;
-  final int count;
-
+class const TerminalHistoryEntry({
+  required final String command,
+  final DateTime? executedAt,
+  final int count = 1,
+}) {
   bool get isMultiline => command.contains('\n');
 
   int get lineCount => isMultiline ? '\n'.allMatches(command).length + 1 : 1;
@@ -26,18 +20,12 @@ class TerminalHistoryEntry {
 }
 
 /// Snapshot of saved shell history along with detected shell metadata.
-class TerminalHistorySnapshot {
-  const TerminalHistorySnapshot({
-    required this.entries,
-    this.shell,
-    this.supported = true,
-  });
-
+class const TerminalHistorySnapshot({
+  required final List<TerminalHistoryEntry> entries,
+  final String? shell,
+  final bool supported = true,
+}) {
   static const empty = TerminalHistorySnapshot(entries: []);
-
-  final List<TerminalHistoryEntry> entries;
-  final String? shell;
-  final bool supported;
 
   @override
   bool operator ==(Object other) {

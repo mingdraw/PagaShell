@@ -17,18 +17,12 @@ enum UpdatePhase {
   installing,
 }
 
-class AppUpdateController extends GetxController {
-  AppUpdateController({
-    required this._connect,
-    required this._createDownloadConnect,
-    required this._settings,
-    required this._installer,
-  });
-
-  final GetConnect _connect;
-  final GetConnect Function() _createDownloadConnect;
-  final SettingsController _settings;
-  final UpdateInstaller _installer;
+class AppUpdateController({
+  required final GetConnect _connect,
+  required final GetConnect Function() _createDownloadConnect,
+  required final SettingsController _settings,
+  required final UpdateInstaller _installer,
+}) extends GetxController {
   final phase = UpdatePhase.idle.obs;
   final currentVersion = ''.obs;
   final available = Rxn<AppRelease>();

@@ -28,11 +28,10 @@ class SshHostKey {
 }
 
 /// 待用户核验的身份；RDP 可明确确认本次例外，SSH 变更仍拒绝。
-class HostKeyReview {
-  const HostKeyReview({required this.presented, this.trusted});
-
-  final SshHostKey presented;
-  final SshHostKey? trusted;
+class const HostKeyReview({
+  required final SshHostKey presented,
+  final SshHostKey? trusted,
+}) {
   bool get hasChanged => trusted != null && !trusted!.matches(presented);
 }
 

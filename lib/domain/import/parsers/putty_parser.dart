@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import '../config_text_decoder.dart';
 import '../ssh_tool_import.dart';
-import 'parser_helpers.dart';
+import 'import_batch.dart';
 
 SshToolImportPreview parsePuttyRegImport(
   List<ImportedConfigFile> files, {
@@ -12,8 +12,7 @@ SshToolImportPreview parsePuttyRegImport(
     r'^(?:HKEY_CURRENT_USER|HKEY_LOCAL_MACHINE|HKEY_USERS\\[^\\]+)\\Software\\(?:SimonTatham\\PuTTY|9bis\.com\\KiTTY)\\Sessions\\(.+)$',
     caseSensitive: false,
   );
-  final entries = <ImportedServiceEntry>[];
-  var skippedNonSsh = 0;
+  final batch = ImportBatch(SshImportSource.putty, localUsername);
 
   for (final file in files) {
     final sections = _parseRegSections(decodeConfigText(file.bytes));
@@ -28,64 +27,35 @@ SshToolImportPreview parsePuttyRegImport(
       // Skip PuTTY Default Settings and pure color/font preset entries.
       if (rawHost.isEmpty) continue;
 
-      final protocol = (values['protocol'] ?? '').trim().toLowerCase();
-      if (protocol.isNotEmpty && protocol != 'ssh') {
-        skippedNonSsh++;
+      if (batch.skipProtocol(values['protocol']?.trim(), const {'', 'ssh'})) {
         continue;
       }
 
-      enforceEntryCap(entries.length);
-      final parsedHost = parseHostSpec(rawHost);
-      final hostname = parsedHost?.host ?? rawHost;
-      final regUser = (values['username'] ?? '').trim();
-      final username = regUser.isNotEmpty
-          ? regUser
-          : (parsedHost?.user ?? localUsername);
       final rawPort = parseHexOrDecimalInt(
         values['portnumber'],
         hexByDefault: true,
       );
-      final port = (rawPort == null || rawPort == 0)
-          ? (parsedHost?.port ?? 22)
-          : rawPort;
       final keyFile = (values['publickeyfile'] ?? '').trim();
       final rawFolder = (values['folder'] ?? '').trim();
       final folderPath =
           rawFolder.isEmpty || rawFolder.toLowerCase() == 'default'
           ? const <String>[]
           : normalizeFolderSegments([rawFolder]);
-      final note = (values['comment'] ?? values['notes'] ?? '').trim();
-      final displayName = sanitizeDisplayName(
-        decodedName,
-        hostname.isEmpty ? 'PuTTY' : hostname,
-      );
-
-      final endpoint = ImportedEndpoint.tryCreate(
-        alias: displayName,
-        hostname: hostname,
-        username: username,
-        port: port,
-        identityFiles: keyFile.isNotEmpty ? [keyFile] : const [],
-      );
-
-      entries.add(
-        ImportedServiceEntry(
-          name: displayName,
-          source: SshImportSource.putty,
-          endpoint: endpoint,
-          folderPath: folderPath,
-          note: note,
-          issue: endpoint == null ? ImportedServiceIssue.invalidEndpoint : null,
+      batch.add(
+        batch.target(
+          rawHost,
+          name: decodedName,
+          username: values['username']?.trim(),
+          port: rawPort == 0 ? null : rawPort,
+          identityFiles: keyFile.isNotEmpty ? [keyFile] : const [],
+          fallback: 'PuTTY',
         ),
+        folderPath: folderPath,
+        note: (values['comment'] ?? values['notes'] ?? '').trim(),
       );
     }
   }
-
-  return SshToolImportPreview(
-    detectedSource: SshImportSource.putty,
-    entries: List.unmodifiable(entries),
-    skippedNonSshCount: skippedNonSsh,
-  );
+  return batch.preview();
 }
 
 List<({String name, Map<String, String> values})> _parseRegSections(

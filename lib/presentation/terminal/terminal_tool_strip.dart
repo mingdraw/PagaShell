@@ -8,29 +8,17 @@ import '../settings/shortcut_bindings.dart';
 import '../theme/app_theme.dart';
 
 /// The button, overflow menu and key binding share the same enabled action.
-class TerminalTool {
-  const TerminalTool(
-    this.command,
-    this.name,
-    this.icon,
-    this.onPressed, {
-    this.label,
-    this.tooltip,
-    this.selected = false,
-    this.accent,
-    this.divider = false,
-  });
-
-  final AppShortcut command;
-  final String name;
-  final AppIcons icon;
-  final VoidCallback? onPressed;
-  final String? label;
-  final String? tooltip;
-  final bool selected;
-  final Color? accent;
-  final bool divider;
-
+class const TerminalTool(
+  final AppShortcut command,
+  final String name,
+  final AppIcons icon,
+  final VoidCallback? onPressed, {
+  final String? label,
+  final String? tooltip,
+  final bool selected = false,
+  final Color? accent,
+  final bool divider = false,
+}) {
   String get description => label ?? command.label.tr;
   String hint(AppShortcutBindings bindings) {
     final keys = bindings.label(command);
@@ -39,16 +27,11 @@ class TerminalTool {
   }
 }
 
-class TerminalToolStrip extends StatelessWidget {
-  const TerminalToolStrip({
-    required this.tools,
-    required this.border,
-    super.key,
-  });
-
-  final List<TerminalTool> tools;
-  final Color border;
-
+class const TerminalToolStrip({
+  required final List<TerminalTool> tools,
+  required final Color border,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ShortcutBindingBuilder(
     builder: (bindings) => LayoutBuilder(

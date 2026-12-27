@@ -4,20 +4,15 @@ import 'package:pagashell/terminal/src/core/input/keytab/keytab_parse.dart';
 import 'package:pagashell/terminal/src/core/input/keytab/keytab_record.dart';
 import 'package:pagashell/terminal/src/core/input/keytab/keytab_token.dart';
 
-class Keytab {
-  Keytab({required this.name, required this.records});
-
-  factory Keytab.parse(String source) {
-    final tokens = tokenize(source).toList();
-    final parser = KeytabParser()..addTokens(tokens);
-    return parser.result;
-  }
+class Keytab({
+  required final String? name,
+  required final List<KeytabRecord> records,
+}) {
+  // 先完成词法检查，保持多行输入中词法错误的优先级。
+  factory Keytab.parse(String source) =>
+      (KeytabParser()..addTokens(tokenize(source).toList())).result;
 
   static final defaultKeytab = Keytab.parse(kDefaultKeytab);
-
-  final String? name;
-
-  final List<KeytabRecord> records;
 
   KeytabRecord? find(
     TerminalKey key, {
@@ -30,81 +25,35 @@ class Keytab {
     bool keyPad = false,
     bool appScreen = false,
     bool macos = false,
-    // bool meta,
   }) {
-    for (var record in records) {
-      if (record.key != key) {
-        continue;
+    bool matches(bool? expected, bool value) =>
+        expected == null || expected == value;
+    // records 可以原地编辑。按文件顺序取第一条匹配的规则，未指定即通配。
+    for (final rule in records) {
+      if (rule.key == key &&
+          matches(rule.anyModifier, ctrl || alt || shift) &&
+          matches(rule.ctrl, ctrl) &&
+          matches(rule.shift, shift) &&
+          matches(rule.alt, alt) &&
+          matches(rule.newLine, newLineMode) &&
+          matches(rule.appCursorKeys, appCursorKeys) &&
+          matches(rule.appKeyPad, appKeyPad) &&
+          matches(rule.keyPad, keyPad) &&
+          matches(rule.appScreen, appScreen) &&
+          matches(rule.macos, macos) &&
+          rule.ansi != false) {
+        return rule;
       }
-
-      if (record.anyModifier == true) {
-        if (ctrl == false && alt == false && shift == false) {
-          continue;
-        }
-      } else if (record.anyModifier == false) {
-        if (ctrl != false || alt != false || shift != false) {
-          continue;
-        }
-      }
-
-      if (record.ctrl != null && record.ctrl != ctrl) {
-        continue;
-      }
-
-      if (record.shift != null && record.shift != shift) {
-        continue;
-      }
-
-      if (record.alt != null && record.alt != alt) {
-        continue;
-      }
-
-      if (record.newLine != null && record.newLine != newLineMode) {
-        continue;
-      }
-
-      if (record.appCursorKeys != null &&
-          record.appCursorKeys != appCursorKeys) {
-        continue;
-      }
-
-      if (record.appKeyPad != null && record.appKeyPad != appKeyPad) {
-        continue;
-      }
-
-      if (record.keyPad != null && record.keyPad != keyPad) {
-        continue;
-      }
-
-      if (record.appScreen != null && record.appScreen != appScreen) {
-        continue;
-      }
-
-      if (record.macos != null && record.macos != macos) {
-        continue;
-      }
-
-      // TODO: support VT52
-      if (record.ansi == false) {
-        continue;
-      }
-
-      return record;
     }
-
     return null;
   }
 
   @override
   String toString() {
-    final buffer = StringBuffer();
-
-    buffer.writeln('keyboard "$name"');
-
-    for (var record in records) {
+    final buffer = StringBuffer()..writeln('keyboard "$name"');
+    for (final record in records) {
       buffer.writeln(record);
     }
-
     return buffer.toString();
   }
 }

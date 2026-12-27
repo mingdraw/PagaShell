@@ -4,28 +4,17 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../theme/app_theme.dart';
 
 /// GetX 管理模态路由，shadcn Card 管理外观；内容滚动而操作按钮保持可见。
-class AppDialog extends StatelessWidget {
-  const AppDialog({
-    required this.title,
-    required this.content,
-    this.header,
-    this.scrollKey,
-    this.feedback,
-    this.actions = const [],
-    this.scrollable = false,
-    this.maxWidth = AppTheme.dialogMaxWidth,
-    super.key,
-  });
-
-  final Widget title;
-  final Widget content;
-  final Widget? header;
-  final Key? scrollKey;
-  final Widget? feedback;
-  final List<Widget> actions;
-  final bool scrollable;
-  final double maxWidth;
-
+class const AppDialog({
+  required final Widget title,
+  required final Widget content,
+  final Widget? header,
+  final Key? scrollKey,
+  final Widget? feedback,
+  final List<Widget> actions = const [],
+  final bool scrollable = false,
+  final double maxWidth = AppTheme.dialogMaxWidth,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.all(24) + MediaQuery.viewInsetsOf(context),

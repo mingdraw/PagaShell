@@ -129,13 +129,12 @@ class _ToolFragment {
   final arguments = StringBuffer();
 }
 
-class _Decoder {
-  _Decoder(this.format, this.onDelta, this.onStreamError, {this.metadata});
-
-  final AiApiFormat format;
-  final void Function(String text, bool reasoning) onDelta;
-  final void Function(Map<String, dynamic> event)? onStreamError;
-  final Map<String, Object?>? metadata;
+class _Decoder(
+  final AiApiFormat format,
+  final void Function(String text, bool reasoning) onDelta,
+  final void Function(Map<String, dynamic> event)? onStreamError, {
+  final Map<String, Object?>? metadata,
+}) {
   final text = StringBuffer();
   final thought = StringBuffer();
   final _chatTools = <int, _ToolFragment>{};

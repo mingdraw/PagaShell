@@ -6,15 +6,9 @@ class TerminalPaneZoomIntent extends Intent {
   const TerminalPaneZoomIntent();
 }
 
-class TerminalPaneCycleIntent extends Intent {
-  const TerminalPaneCycleIntent(this.direction);
+class const TerminalPaneCycleIntent(final int direction) extends Intent;
 
-  final int direction;
-}
-
-class TerminalToolIntent extends Intent {
-  const TerminalToolIntent(this.command, {this.ensureOpen = false});
-
-  final AppShortcut command;
-  final bool ensureOpen;
-}
+class const TerminalToolIntent(
+  final AppShortcut command, {
+  final bool ensureOpen = false,
+}) extends Intent;

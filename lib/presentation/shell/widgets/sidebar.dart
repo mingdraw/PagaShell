@@ -8,6 +8,7 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../../application/folders/folder_controller.dart';
+import '../../../application/folders/tree_folder_controller.dart';
 import '../../../application/folders/tree_snapshot_controller.dart';
 import '../../../application/forward/global_port_forward_controller.dart';
 import '../../../application/forward/x11_forwarding_controller.dart';
@@ -28,6 +29,7 @@ import '../../../domain/entities/host_label_catalog.dart';
 import '../../../domain/entities/host_tree_item.dart';
 import '../../../domain/entities/identity.dart';
 import '../../../domain/entities/identity_tree_item.dart';
+import '../../../domain/entities/named_entry.dart';
 import '../../../domain/entities/settings_tab.dart';
 import '../../../domain/entities/sidebar_state.dart';
 import '../../../domain/entities/tree_item.dart';
@@ -60,6 +62,37 @@ import 'sidebar_search_field.dart';
 part 'sidebar_search.dart';
 part 'sidebar_tree.dart';
 
+const _noFilters = (tags: <String>{}, colors: <int>{});
+
+extension on ({Set<String> tags, Set<int> colors}) {
+  int get count => tags.length + colors.length;
+  bool get active => count != 0;
+
+  bool matches(Host host) {
+    if (colors.isNotEmpty) {
+      final color = host.colorValue == null
+          ? null
+          : normalizeOpaqueArgb(host.colorValue!);
+      if (color == null || !colors.contains(color)) {
+        return false;
+      }
+    }
+    if (tags.isNotEmpty) {
+      if (host.tags.length < tags.length) return false;
+      if (tags.length == 1) {
+        final target = tags.first;
+        return host.tags.any((tag) => normalizeHostTagName(tag) == target);
+      }
+      final hostTags = {
+        for (final raw in host.tags)
+          if (normalizeHostTagName(raw) case final tag when tag.isNotEmpty) tag,
+      };
+      if (!tags.every(hostTags.contains)) return false;
+    }
+    return true;
+  }
+}
+
 class Sidebar extends StatefulWidget {
   const Sidebar({super.key});
 
@@ -91,18 +124,9 @@ class SidebarStateView extends State<Sidebar> {
   late final _dragAnchor = TreeDragAnchor(onPointer: _treeDragMoved);
   late final _identityDragAnchor = TreeDragAnchor(onPointer: _treeDragMoved);
   late final _gatewayDragAnchor = TreeDragAnchor(onPointer: _treeDragMoved);
-  Timer? _dragScrollTimer;
-  Offset? _dragPoint;
-  TreeDragAnchor? _activeDrag;
+  ({Timer timer, TreeDragAnchor anchor, Offset point})? _drag;
   final _filterPopover = shadcn.OverlayController();
-  final _selectedFilterTags = <String>{};
-  final _selectedFilterColors = <int>{};
-
-  bool get _hasActiveFilters =>
-      _selectedFilterTags.isNotEmpty || _selectedFilterColors.isNotEmpty;
-
-  int get _activeFilterCount =>
-      _selectedFilterTags.length + _selectedFilterColors.length;
+  final _filters = _noFilters.obs;
 
   @override
   void dispose() {
@@ -111,7 +135,8 @@ class SidebarStateView extends State<Sidebar> {
     _searchFocus.dispose();
     _searchIndex.dispose();
     _searchScroll.dispose();
-    _dragScrollTimer?.cancel();
+    _drag?.timer.cancel();
+    _filters.close();
     _highlightTimer?.cancel();
     _locatedHost.dispose();
     _treeScroll.dispose();
@@ -134,12 +159,7 @@ class SidebarStateView extends State<Sidebar> {
     final snapshot = tree.snapshot;
     final host = snapshot[HostTreeItem.host(id)]?.host;
     if (host == null) return;
-    if (!gateway && _hasActiveFilters && !_hostMatchesFilters(host)) {
-      setState(() {
-        _selectedFilterTags.clear();
-        _selectedFilterColors.clear();
-      });
-    }
+    if (!gateway && !_filters.value.matches(host)) _clearFilters();
     _searchFocus.unfocus();
     if (_searchController.text.isNotEmpty) {
       _searchController.clear();
@@ -185,45 +205,43 @@ class SidebarStateView extends State<Sidebar> {
 
   void _treeDragMoved(TreeDragAnchor anchor, Offset? point) {
     if (!mounted) return;
-    if (point != null) {
-      _activeDrag = anchor;
-      _dragPoint = point;
-      _dragScrollTimer ??= Timer.periodic(const Duration(milliseconds: 30), (
-        _,
-      ) {
-        final viewport = _treeViewport.currentContext?.findRenderObject();
-        final dragPoint = _dragPoint;
-        if (viewport is! RenderBox ||
-            !viewport.hasSize ||
-            dragPoint == null ||
-            !_treeScroll.hasClients) {
-          return;
-        }
-        final local = viewport.globalToLocal(dragPoint);
-        if (!(Offset.zero & viewport.size).contains(local)) return;
-        const edge = 28.0;
-        final direction = local.dy < edge
-            ? -1
-            : local.dy > viewport.size.height - edge
-            ? 1
-            : 0;
-        if (direction == 0) return;
-        final position = _treeScroll.position;
-        final next = (position.pixels + direction * 10).clamp(
-          position.minScrollExtent,
-          position.maxScrollExtent,
-        );
-        if (position.pixels != next) {
-          _activeDrag?.scrolledSinceMove = true;
-          position.jumpTo(next);
-        }
-      });
-    } else if (identical(_activeDrag, anchor)) {
-      _activeDrag = null;
-      _dragPoint = null;
-      _dragScrollTimer?.cancel();
-      _dragScrollTimer = null;
+    if (point == null) {
+      if (identical(_drag?.anchor, anchor)) {
+        _drag!.timer.cancel();
+        _drag = null;
+      }
+      return;
     }
+    final timer =
+        _drag?.timer ??
+        Timer.periodic(const Duration(milliseconds: 30), (_) {
+          final drag = _drag!;
+          final viewport = _treeViewport.currentContext?.findRenderObject();
+          if (viewport is! RenderBox ||
+              !viewport.hasSize ||
+              !_treeScroll.hasClients) {
+            return;
+          }
+          final local = viewport.globalToLocal(drag.point);
+          if (!(Offset.zero & viewport.size).contains(local)) return;
+          const edge = 28.0;
+          final direction = local.dy < edge
+              ? -1
+              : local.dy > viewport.size.height - edge
+              ? 1
+              : 0;
+          if (direction == 0) return;
+          final position = _treeScroll.position;
+          final next = (position.pixels + direction * 10).clamp(
+            position.minScrollExtent,
+            position.maxScrollExtent,
+          );
+          if (position.pixels != next) {
+            drag.anchor.scrolledSinceMove = true;
+            position.jumpTo(next);
+          }
+        });
+    _drag = (timer: timer, anchor: anchor, point: point);
   }
 
   void _updateSearch(String value) {
@@ -253,64 +271,22 @@ class SidebarStateView extends State<Sidebar> {
     position.jumpTo(offset.clamp(0.0, position.maxScrollExtent));
   }
 
-  void _toggleFilterTag(String tag) {
-    final normalized = normalizeHostTagName(tag);
-    if (normalized.isEmpty) return;
-    setState(() {
-      if (!_selectedFilterTags.remove(normalized)) {
-        _selectedFilterTags.add(normalized);
-      }
-    });
+  Set<T> _toggle<T>(Set<T> selected, T value) {
+    final next = selected.toSet();
+    if (!next.remove(value)) next.add(value);
+    return next;
   }
 
-  void _toggleFilterColor(int argb) {
-    final normalized = normalizeOpaqueArgb(argb);
-    setState(() {
-      if (!_selectedFilterColors.remove(normalized)) {
-        _selectedFilterColors.add(normalized);
-      }
-    });
-  }
-
-  void _clearFilters() {
-    if (!_hasActiveFilters) return;
-    setState(() {
-      _selectedFilterTags.clear();
-      _selectedFilterColors.clear();
-    });
-  }
-
-  bool _hostMatchesFilters(Host host) {
-    if (_selectedFilterColors.isNotEmpty) {
-      final color = host.colorValue == null
-          ? null
-          : normalizeOpaqueArgb(host.colorValue!);
-      if (color == null || !_selectedFilterColors.contains(color)) {
-        return false;
-      }
-    }
-    if (_selectedFilterTags.isNotEmpty) {
-      if (host.tags.length < _selectedFilterTags.length) return false;
-      if (_selectedFilterTags.length == 1) {
-        final target = _selectedFilterTags.first;
-        return host.tags.any((tag) => normalizeHostTagName(tag) == target);
-      }
-      final hostTags = {
-        for (final raw in host.tags)
-          if (normalizeHostTagName(raw) case final tag when tag.isNotEmpty) tag,
-      };
-      if (!_selectedFilterTags.every(hostTags.contains)) return false;
-    }
-    return true;
-  }
+  void _clearFilters() => _filters.value = _noFilters;
 
   Iterable<String> _hashtagMatches(String prefix, HostLabelCatalog catalog) {
     final lower = prefix.toLowerCase();
+    final selected = _filters.value.tags;
     return _hostController
         .knownTags(catalog)
         .where(
           (tag) =>
-              !_selectedFilterTags.contains(tag) &&
+              !selected.contains(tag) &&
               (lower.isEmpty || tag.toLowerCase().contains(lower)),
         );
   }
@@ -319,9 +295,11 @@ class SidebarStateView extends State<Sidebar> {
     final normalized = normalizeHostTagName(tag);
     if (normalized.isEmpty) return;
     final nextText = _stripTrailingHashtagToken(_searchController.text);
-    setState(() {
-      _selectedFilterTags.add(normalized);
-    });
+    final filters = _filters.value;
+    _filters.value = (
+      tags: {...filters.tags, normalized},
+      colors: filters.colors,
+    );
     _searchController.value = TextEditingValue(
       text: nextText,
       selection: TextSelection.collapsed(offset: nextText.length),
@@ -356,138 +334,133 @@ class SidebarStateView extends State<Sidebar> {
             ...(used.toList()..sort()),
           ];
           final colors = shadcn.Theme.of(popoverContext).colorScheme;
-          return StatefulBuilder(
-            builder: (context, setPopoverState) {
-              return AppTheme.popoverCard(
-                context,
-                key: const ValueKey('sidebar-filter-popover'),
-                padding: 12,
-                child: SizedBox(
-                  width: 264,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
+          return Obx(() {
+            final filters = _filters.value;
+            final subtitle = TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+              color: colors.mutedForeground,
+            );
+            return AppTheme.popoverCard(
+              context,
+              key: const ValueKey('sidebar-filter-popover'),
+              padding: 12,
+              child: SizedBox(
+                width: 264,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '筛选服务'.tr,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        shadcn.TextButton(
+                          key: const ValueKey('sidebar-filter-manage'),
+                          density: shadcn.ButtonDensity.compact,
+                          onPressed: () {
+                            _filterPopover.close();
+                            if (Get.isRegistered<SessionController>()) {
+                              Get.find<SessionController>().openSettings(
+                                tab: SettingsTab.general,
+                              );
+                            }
+                          },
+                          child: Text(
+                            '管理'.tr,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (usedColors.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Text('按色标'.tr, style: subtitle),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
                         children: [
-                          Expanded(
-                            child: Text(
-                              '筛选服务'.tr,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
+                          for (final argb in usedColors)
+                            _FilterColorDot(
+                              key: ValueKey(
+                                'sidebar-filter-color-${argb.toRadixString(16)}',
                               ),
-                            ),
-                          ),
-                          shadcn.TextButton(
-                            key: const ValueKey('sidebar-filter-manage'),
-                            density: shadcn.ButtonDensity.compact,
-                            onPressed: () {
-                              _filterPopover.close();
-                              if (Get.isRegistered<SessionController>()) {
-                                Get.find<SessionController>().openSettings(
-                                  tab: SettingsTab.general,
+                              argb: argb,
+                              selected: filters.colors.contains(argb),
+                              tooltip:
+                                  AppTheme.hostColorPresets[argb]?.tr ??
+                                  formatHexColor(argb),
+                              onTap: () {
+                                final current = _filters.value;
+                                _filters.value = (
+                                  tags: current.tags,
+                                  colors: _toggle(current.colors, argb),
                                 );
-                              }
-                            },
-                            child: Text(
-                              '管理'.tr,
-                              style: const TextStyle(fontSize: 12),
+                              },
                             ),
-                          ),
                         ],
                       ),
-                      if (usedColors.isNotEmpty) ...[
-                        const SizedBox(height: 10),
-                        Text(
-                          '按色标'.tr,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w500,
-                            color: colors.mutedForeground,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (final argb in usedColors)
-                              _FilterColorDot(
-                                key: ValueKey(
-                                  'sidebar-filter-color-${argb.toRadixString(16)}',
-                                ),
-                                argb: argb,
-                                selected: _selectedFilterColors.contains(argb),
-                                tooltip:
-                                    AppTheme.hostColorPresets[argb]?.tr ??
-                                    formatHexColor(argb),
-                                onTap: () {
-                                  _toggleFilterColor(argb);
-                                  setPopoverState(() {});
-                                },
-                              ),
-                          ],
-                        ),
-                      ],
-                      if (allTags.isNotEmpty) ...[
-                        const SizedBox(height: 12),
-                        Text(
-                          '按标签'.tr,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w500,
-                            color: colors.mutedForeground,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxHeight: 180),
-                          child: SingleChildScrollView(
-                            child: Wrap(
-                              spacing: 6,
-                              runSpacing: 6,
-                              children: [
-                                for (final tag in allTags)
-                                  HostTagPill(
-                                    key: ValueKey('sidebar-filter-tag-$tag'),
-                                    label: tag,
-                                    colorValue: catalog.tagColorOf(tag),
-                                    count: counts[tag],
-                                    selected: _selectedFilterTags.contains(tag),
-                                    onTap: () {
-                                      _toggleFilterTag(tag);
-                                      setPopoverState(() {});
-                                    },
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                      if (_hasActiveFilters) ...[
-                        const SizedBox(height: 10),
-                        Align(
-                          alignment: Alignment.centerRight,
-                          child: shadcn.GhostButton(
-                            density: shadcn.ButtonDensity.compact,
-                            onPressed: () {
-                              _clearFilters();
-                              setPopoverState(() {});
-                            },
-                            child: Text(
-                              '清空筛选'.tr,
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                          ),
-                        ),
-                      ],
                     ],
-                  ),
+                    if (allTags.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      Text('按标签'.tr, style: subtitle),
+                      const SizedBox(height: 6),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 180),
+                        child: SingleChildScrollView(
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final tag in allTags)
+                                HostTagPill(
+                                  key: ValueKey('sidebar-filter-tag-$tag'),
+                                  label: tag,
+                                  colorValue: catalog.tagColorOf(tag),
+                                  count: counts[tag],
+                                  selected: filters.tags.contains(tag),
+                                  onTap: () {
+                                    final name = normalizeHostTagName(tag);
+                                    if (name.isEmpty) return;
+                                    final current = _filters.value;
+                                    _filters.value = (
+                                      tags: _toggle(current.tags, name),
+                                      colors: current.colors,
+                                    );
+                                  },
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (filters.active) ...[
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: shadcn.GhostButton(
+                          density: shadcn.ButtonDensity.compact,
+                          onPressed: _clearFilters,
+                          child: Text(
+                            '清空筛选'.tr,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
-              );
-            },
-          );
+              ),
+            );
+          });
         }),
       ),
     );
@@ -512,20 +485,22 @@ class SidebarStateView extends State<Sidebar> {
     final hits = _lookupSearch(terms).hits;
     if (hits.isEmpty) return;
     final hit = hits[_searchIndex.value.clamp(0, hits.length - 1)];
-    if (hit.identity case final identity?) {
-      unawaited(showIdentityEditDialog(context, identity: identity));
-    } else if (hit.host case final host?) {
+    final entry = hit.entry;
+    if (entry is Identity) {
+      unawaited(showIdentityEditDialog(context, identity: entry));
+    } else if (entry is Host) {
       if (hit.section == SidebarSection.gateways) {
-        unawaited(showHostEditDialog(context, host: host, gateway: true));
+        unawaited(showHostEditDialog(context, host: entry, gateway: true));
       } else {
-        unawaited(connectToHost(context, host));
+        unawaited(connectToHost(context, entry));
       }
     }
   }
 
   _SidebarMatches _lookupSearch(List<String> terms) {
     final matches = _SidebarMatches();
-    final filtering = _hasActiveFilters;
+    final filters = _filters.value;
+    final filtering = filters.active;
     final gateways = Get.isRegistered<GatewayTreeController>()
         ? Get.find<GatewayTreeController>().snapshot
         : null;
@@ -542,7 +517,7 @@ class SidebarStateView extends State<Sidebar> {
       }
       for (final row in group.rows) {
         if (terms.every(row.text.contains) &&
-            (!filtering || _hostMatchesFilters(row.host!))) {
+            (!filtering || filters.matches(row.entry as Host))) {
           matches.add(row);
         }
       }
@@ -572,6 +547,7 @@ class SidebarStateView extends State<Sidebar> {
     final hits = matches.hits;
     if (hits.isEmpty) return _EmptyHint(text: '没有匹配的结果'.tr);
     final pattern = connectionSearchPattern(terms);
+    final tags = _filters.value.tags;
     return ListView.builder(
       key: const ValueKey('sidebar-search-results'),
       controller: _searchScroll,
@@ -581,18 +557,13 @@ class SidebarStateView extends State<Sidebar> {
       itemBuilder: (_, slot) {
         final heading = matches.headings[slot];
         if (heading != null) {
-          final label = switch (heading) {
-            SidebarSection.services => '服务',
-            SidebarSection.identities => '凭证',
-            SidebarSection.gateways => '网关',
-          };
           return Padding(
             key: ValueKey('sidebar-search-${heading.name}'),
             padding: const EdgeInsets.fromLTRB(14, 0, 4, 5),
             child: Align(
               alignment: Alignment.bottomLeft,
               child: Text(
-                label.tr,
+                heading.label.tr,
                 style: TextStyle(
                   fontSize: AppTheme.sidebarDetailFontSize(context),
                   fontWeight: FontWeight.w600,
@@ -604,10 +575,11 @@ class SidebarStateView extends State<Sidebar> {
         }
         final index = matches.indexAt(slot);
         final hit = hits[index];
-        final detail = hit.host == null
-            ? hit.detail
-            : hostSearchDetail(hit.host!, pattern, fallback: hit.detail);
-        final key = ValueKey((hit.section, hit.identity?.id ?? hit.host!.id));
+        final entry = hit.entry;
+        final detail = entry is Host
+            ? hostSearchDetail(entry, pattern, fallback: hit.detail)
+            : hit.detail;
+        final key = ValueKey((hit.section, entry.id));
         return AppIndexedSelection(
           key: key,
           selection: _searchIndex,
@@ -619,9 +591,9 @@ class SidebarStateView extends State<Sidebar> {
               detail: detail,
               selected: selected,
             );
-            if (hit.identity case final identity?) {
+            if (entry is Identity) {
               return _IdentityTile(
-                identity: identity,
+                identity: entry,
                 depth: 0,
                 dragAnchor: _identityDragAnchor,
                 search: display,
@@ -629,13 +601,12 @@ class SidebarStateView extends State<Sidebar> {
             }
             final gateway = hit.section == SidebarSection.gateways;
             return _HostTile(
-              host: hit.host!,
+              host: entry as Host,
               depth: 0,
               dragAnchor: gateway ? _gatewayDragAnchor : _dragAnchor,
-              reorderable: false,
               gateway: gateway,
               search: display,
-              activeFilterTags: _selectedFilterTags,
+              activeFilterTags: tags,
             );
           },
         );
@@ -659,27 +630,6 @@ class SidebarStateView extends State<Sidebar> {
         if (mounted) AppNotice.error('保存失败，请重试'.tr);
       }),
     );
-  }
-
-  void _onHostsGroupAction(String action) {
-    switch (action) {
-      case 'new-host':
-        showHostEditDialog(context);
-      case 'new-folder':
-        showFolderDialog(context);
-    }
-  }
-
-  void _onIdentitiesGroupAction(String action) {
-    switch (action) {
-      case 'new-identity':
-        showIdentityEditDialog(context);
-      case 'new-folder':
-        showFolderDialog(
-          context,
-          folderController: Get.find<IdentityFolderController>(),
-        );
-    }
   }
 
   @override
@@ -734,8 +684,9 @@ class SidebarStateView extends State<Sidebar> {
                   ),
                   Obx(() {
                     final catalog = _settings.hostLabelCatalog.value;
+                    final filters = _filters.value;
                     final hasLabels =
-                        _hasActiveFilters ||
+                        filters.active ||
                         catalog.tags.isNotEmpty ||
                         _hostController.hasLabels;
                     if (!hasLabels) return const SizedBox.shrink();
@@ -757,13 +708,13 @@ class SidebarStateView extends State<Sidebar> {
                                 icon: AppIcon(
                                   AppIcons.filter,
                                   size: 16,
-                                  color: _hasActiveFilters
+                                  color: filters.active
                                       ? colors.primary
                                       : colors.mutedForeground,
                                 ),
                               ),
                             ),
-                            if (_hasActiveFilters)
+                            if (filters.active)
                               Positioned(
                                 right: -2,
                                 top: -2,
@@ -778,7 +729,7 @@ class SidebarStateView extends State<Sidebar> {
                                       borderRadius: BorderRadius.circular(8),
                                     ),
                                     child: Text(
-                                      '$_activeFilterCount',
+                                      '${filters.count}',
                                       style: TextStyle(
                                         fontSize: 9,
                                         fontWeight: FontWeight.w700,
@@ -868,32 +819,33 @@ class SidebarStateView extends State<Sidebar> {
 }
 
 /// 内置根组的组头：仅支持折叠与「新建」类操作，不提供重命名/删除。
-class _SectionHeader extends StatelessWidget {
-  const _SectionHeader({
-    required this.icon,
-    required this.title,
-    required this.count,
-    required this.expanded,
-    required this.onToggle,
-    required this.menuSemanticLabel,
-    required this.actions,
-    required this.onAction,
-  });
-
-  final AppIcons icon;
-  final String title;
-  final int count;
-  final bool expanded;
-  final VoidCallback onToggle;
-  final String menuSemanticLabel;
-
-  /// (action 值, 菜单文案) 列表，按钮菜单与右键菜单共用。
-  final List<(String, String)> actions;
-  final ValueChanged<String> onAction;
-
+class const _SectionHeader({
+  required final SidebarSection section,
+  required final int count,
+  required final bool expanded,
+  required final VoidCallback onToggle,
+  required final TreeFolderController folders,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
+    final (icon, menu, create) = switch (section) {
+      SidebarSection.services => (AppIcons.server, '服务组操作', '新建服务'),
+      SidebarSection.identities => (AppIcons.bookKey, '凭证组操作', '新建凭证'),
+      SidebarSection.gateways => (AppIcons.network, '网关组操作', '新建网关'),
+    };
+    final actions = [
+      (section.addAction, create.tr),
+      ('new-folder', '新建文件夹'.tr),
+    ];
+    void onAction(String action) {
+      if (action == 'new-folder') {
+        unawaited(showFolderDialog(context, folderController: folders));
+      } else if (action == section.addAction) {
+        unawaited(section.createEntry(context));
+      }
+    }
+
     return shadcn.ContextMenu(
       items: appMenuItems(actions, onAction),
       child: AppSurfaceAction(
@@ -914,7 +866,7 @@ class _SectionHeader extends StatelessWidget {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    title,
+                    section.label.tr,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 13,
@@ -925,7 +877,7 @@ class _SectionHeader extends StatelessWidget {
                 AppTextBadge('$count', style: const TextStyle(fontSize: 10)),
                 AppMenuButton<String>(
                   icon: const AppIcon(AppIcons.plus, size: 16),
-                  semanticLabel: menuSemanticLabel,
+                  semanticLabel: menu.tr,
                   onSelected: onAction,
                   items: actions,
                 ),
@@ -938,110 +890,91 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-class _FolderTile extends StatelessWidget {
-  const _FolderTile({
-    required this.folder,
-    required this.depth,
-    required this.expanded,
-    required this.childCount,
-    required this.dragAnchor,
-    this.containsIdentities = false,
-    this.containsGateways = false,
-  });
-
-  final Folder folder;
-  final int depth;
-  final bool expanded;
-  final int childCount;
-  final TreeDragAnchor dragAnchor;
-  final bool containsIdentities;
-  final bool containsGateways;
+class const _FolderTile({
+  required final Folder folder,
+  required final int depth,
+  required final bool expanded,
+  required final int childCount,
+  required final TreeDragAnchor dragAnchor,
+  required final SidebarSection section,
+}) extends StatelessWidget {
+  TreeFolderController get _folders => switch (section) {
+    SidebarSection.services => Get.find<FolderController>(),
+    SidebarSection.gateways => Get.find<GatewayFolderController>(),
+    SidebarSection.identities => Get.find<IdentityFolderController>(),
+  };
 
   Future<void> _onAction(BuildContext context, String action) async {
-    final controller = containsIdentities
-        ? Get.find<IdentityFolderController>()
-        : containsGateways
-        ? Get.find<GatewayFolderController>()
-        : Get.find<FolderController>();
+    final controller = _folders;
     if (!context.mounted) return;
-    int children() => containsIdentities
-        ? Get.find<IdentityTreeController>().snapshot.childCount(folder.id)
-        : (containsGateways
-                  ? Get.find<GatewayTreeController>()
-                  : Get.find<HostTreeController>())
-              .snapshot
-              .childCount(folder.id);
-    final before = children();
+    final gateway = section == SidebarSection.gateways;
+    final credentials = section == SidebarSection.identities;
+    if (action == section.addAction) {
+      int children() => credentials
+          ? Get.find<IdentityTreeController>().snapshot.childCount(folder.id)
+          : (gateway
+                    ? Get.find<GatewayTreeController>()
+                    : Get.find<HostTreeController>())
+                .snapshot
+                .childCount(folder.id);
+      final before = children();
+      await section.createEntry(context, folder.id);
+      if (context.mounted && children() > before) {
+        controller.expanded.add(folder.id);
+      }
+      return;
+    }
     switch (action) {
-      case 'new-host':
-      case 'new-gateway':
-        await showHostEditDialog(
-          context,
-          initialFolderId: folder.id,
-          gateway: containsGateways,
-        );
-      case 'new-identity':
-        await showIdentityEditDialog(context, initialFolderId: folder.id);
-      case 'new-subfolder':
+      case 'new-subfolder' || 'rename':
         await showFolderDialog(
           context,
-          parentId: folder.id,
-          folderController: controller,
-        );
-      case 'rename':
-        await showFolderDialog(
-          context,
-          folderId: folder.id,
+          parentId: action == 'new-subfolder' ? folder.id : null,
+          folderId: action == 'rename' ? folder.id : null,
           folderController: controller,
         );
       case 'export':
         await showConfigurationExportDialog(
-          scope: containsIdentities
-              ? ConfigurationExportScope.identityFolder(folder.id)
-              : containsGateways
-              ? ConfigurationExportScope.gatewayFolder(folder.id)
-              : ConfigurationExportScope.serviceFolder(folder.id),
+          scope: switch (section) {
+            SidebarSection.identities =>
+              ConfigurationExportScope.identityFolder(folder.id),
+            SidebarSection.gateways => ConfigurationExportScope.gatewayFolder(
+              folder.id,
+            ),
+            SidebarSection.services => ConfigurationExportScope.serviceFolder(
+              folder.id,
+            ),
+          },
           targetName: folder.name,
         );
       case 'delete':
-        if (context.mounted) {
-          await confirmDeleteFolder(
-            context,
-            folder.id,
-            folderController: controller,
-            containsIdentities: containsIdentities,
-            containsGateways: containsGateways,
-          );
-        }
-    }
-    if ((action == 'new-host' ||
-            action == 'new-gateway' ||
-            action == 'new-identity') &&
-        context.mounted &&
-        children() > before) {
-      controller.expanded.add(folder.id);
+        await confirmDeleteFolder(
+          context,
+          folder.id,
+          folderController: controller,
+          containsIdentities: credentials,
+          containsGateways: gateway,
+        );
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final controller = containsIdentities
-        ? Get.find<IdentityFolderController>()
-        : containsGateways
-        ? Get.find<GatewayFolderController>()
-        : Get.find<FolderController>();
-    final actions = containsIdentities
-        ? _identityFolderActions
-        : containsGateways
-        ? [
-            ('new-gateway', '在此新建网关'.tr),
-            ('new-subfolder', '新建文件夹'.tr),
-            ('rename', '重命名'.tr),
-            ('export', '导出配置'.tr),
-            ('delete', '删除'.tr),
-          ]
-        : _folderActions;
+    final controller = _folders;
+    final actions = [
+      (
+        section.addAction,
+        switch (section) {
+          SidebarSection.identities => '在此新建凭证'.tr,
+          SidebarSection.gateways => '在此新建网关'.tr,
+          SidebarSection.services => '在此新建服务'.tr,
+        },
+      ),
+      ('new-subfolder', '新建文件夹'.tr),
+      ('rename', '重命名'.tr),
+      ('export', '导出配置'.tr),
+      ('delete', '删除'.tr),
+    ];
     final row = AppSurfaceAction(
       onTap: () => controller.toggleExpanded(folder.id),
       child: Padding(
@@ -1099,41 +1032,41 @@ class _FolderTile extends StatelessWidget {
             child: tile,
           ),
         );
-    return containsIdentities
+    return section == SidebarSection.identities
         ? folderTarget(
             IdentityTreeItem.folder(folder.id),
             Get.find<IdentityTreeController>(),
           )
         : folderTarget(
             HostTreeItem.folder(folder.id),
-            containsGateways
+            section == SidebarSection.gateways
                 ? Get.find<GatewayTreeController>()
                 : Get.find<HostTreeController>(),
           );
   }
 }
 
-List<(String, String)> get _folderActions => [
-  ('new-host', '在此新建服务'.tr),
-  ('new-subfolder', '新建文件夹'.tr),
-  ('rename', '重命名'.tr),
-  ('export', '导出配置'.tr),
-  ('delete', '删除'.tr),
-];
+Future<void> _deployKey(
+  BuildContext context, {
+  Identity? identity,
+  Host? host,
+}) async {
+  if (Get.isRegistered<PublicKeyDeployController>() &&
+      Get.isRegistered<SessionController>()) {
+    Get.find<PublicKeyDeployController>().openDeployCenter(
+      initialIdentity: identity,
+      initialSourceHost: host,
+    );
+  } else {
+    await showPublicKeyDeployDialog(
+      context,
+      initialIdentity: identity,
+      initialSourceHost: host,
+    );
+  }
+}
 
-List<(String, String)> get _identityFolderActions => [
-  ('new-identity', '在此新建凭证'.tr),
-  ('new-subfolder', '新建文件夹'.tr),
-  ('rename', '重命名'.tr),
-  ('export', '导出配置'.tr),
-  ('delete', '删除'.tr),
-];
-
-class _EmptyHint extends StatelessWidget {
-  const _EmptyHint({required this.text});
-
-  final String text;
-
+class const _EmptyHint({required final String text}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -1146,18 +1079,12 @@ class _EmptyHint extends StatelessWidget {
   }
 }
 
-class _SidebarQuickActionButton extends StatelessWidget {
-  const _SidebarQuickActionButton({
-    required this.icon,
-    required this.label,
-    required this.onPressed,
-    super.key,
-  });
-
-  final AppIcons icon;
-  final String label;
-  final VoidCallback onPressed;
-
+class const _SidebarQuickActionButton({
+  required final AppIcons icon,
+  required final String label,
+  required final VoidCallback onPressed,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => SizedBox.square(
     dimension: 22,
@@ -1209,62 +1136,58 @@ Widget _titleWithLabel(
 }
 
 /// 凭证项：双击编辑；悬停显示类型与编辑按钮；右键菜单：编辑、复制、导出配置、删除。
-class _IdentityTile extends StatefulWidget {
-  const _IdentityTile({
-    required this.identity,
-    required this.depth,
-    required this.dragAnchor,
-    this.search,
-  });
-
-  final Identity identity;
-  final int depth;
-  final TreeDragAnchor dragAnchor;
-  final _SearchDisplay? search;
-
+class const _IdentityTile({
+  required final Identity identity,
+  required final int depth,
+  required final TreeDragAnchor dragAnchor,
+  final _SearchDisplay? search,
+}) extends StatefulWidget {
   @override
   State<_IdentityTile> createState() => _IdentityTileState();
 }
 
-/// 手动判定双击：不用 GestureDetector.onDoubleTap，避免手势仲裁给单击及行内快捷按钮加 ~300ms 延迟。
-class _DoubleTapTracker {
-  Timer? _timer;
-  bool _pending = false;
+// 单击立即生效，避免快捷按钮也等待手势仲裁。第二次点击由各类行自行处理。
+abstract class _SidebarTileState<W extends StatefulWidget> extends State<W> {
+  Timer? _tap;
+  bool _hovered = false;
 
-  bool hit() {
-    if (_pending) {
-      _pending = false;
-      _timer?.cancel();
-      _timer = null;
+  bool _doubleTap() {
+    if (_tap != null) {
+      _tap!.cancel();
+      _tap = null;
       return true;
     }
-    _pending = true;
-    _timer?.cancel();
-    _timer = Timer(const Duration(milliseconds: 300), () {
-      _pending = false;
-    });
+    _tap = Timer(const Duration(milliseconds: 300), () => _tap = null);
     return false;
   }
 
-  void dispose() {
-    _timer?.cancel();
-    _timer = null;
-    _pending = false;
-  }
-}
-
-class _IdentityTileState extends State<_IdentityTile> {
-  final _doubleTap = _DoubleTapTracker();
-  bool _hovered = false;
+  Widget _menu(
+    List<(String, String)> actions,
+    ValueChanged<String> onAction,
+    Widget child,
+  ) => MouseRegion(
+    onEnter: (_) {
+      if (!_hovered) setState(() => _hovered = true);
+    },
+    onExit: (_) {
+      if (_hovered) setState(() => _hovered = false);
+    },
+    child: shadcn.ContextMenu(
+      items: appMenuItems(actions, onAction),
+      child: child,
+    ),
+  );
 
   @override
   void dispose() {
-    _doubleTap.dispose();
+    _tap?.cancel();
     super.dispose();
   }
+}
 
+class _IdentityTileState extends _SidebarTileState<_IdentityTile> {
   void _handleTap() {
-    if (_doubleTap.hit()) {
+    if (_doubleTap()) {
       unawaited(showIdentityEditDialog(context, identity: widget.identity));
     }
   }
@@ -1272,17 +1195,7 @@ class _IdentityTileState extends State<_IdentityTile> {
   Future<void> _onAction(String action) async {
     switch (action) {
       case 'deploy-public-key':
-        if (Get.isRegistered<PublicKeyDeployController>() &&
-            Get.isRegistered<SessionController>()) {
-          Get.find<PublicKeyDeployController>().openDeployCenter(
-            initialIdentity: widget.identity,
-          );
-        } else {
-          await showPublicKeyDeployDialog(
-            context,
-            initialIdentity: widget.identity,
-          );
-        }
+        await _deployKey(context, identity: widget.identity);
       case 'edit':
         await showIdentityEditDialog(context, identity: widget.identity);
       case 'copy':
@@ -1339,9 +1252,7 @@ class _IdentityTileState extends State<_IdentityTile> {
               key: ValueKey('identity-quick-edit-${identity.id}'),
               icon: AppIcons.pencil,
               label: '编辑'.tr,
-              onPressed: () => unawaited(
-                showIdentityEditDialog(context, identity: identity),
-              ),
+              onPressed: () => _onAction('edit'),
             )
           : null,
       onTap: _handleTap,
@@ -1353,18 +1264,7 @@ class _IdentityTileState extends State<_IdentityTile> {
       item: item,
       dragAnchor: widget.dragAnchor,
       preview: (_) => buildRow(showQuickActions: false),
-      child: MouseRegion(
-        onEnter: (_) {
-          if (!_hovered) setState(() => _hovered = true);
-        },
-        onExit: (_) {
-          if (_hovered) setState(() => _hovered = false);
-        },
-        child: shadcn.ContextMenu(
-          items: appMenuItems(actions, _onAction),
-          child: row,
-        ),
-      ),
+      child: _menu(actions, _onAction, row),
     );
     if (search != null) return draggable;
     return _treeDropTarget<IdentityTreeItem>(
@@ -1382,43 +1282,25 @@ class _IdentityTileState extends State<_IdentityTile> {
 /// - 单击：聚焦该服务已有的会话标签（若有），不新建；
 /// - 双击：打开该服务的标签——已有则聚焦，没有则发起连接（默认一机一标签）；
 /// - 右键菜单：新建会话（仅 SSH、Telnet）、文件传输、编辑、标签与色标、复制、导出配置、删除。
-class _HostTile extends StatefulWidget {
-  const _HostTile({
-    required this.host,
-    required this.depth,
-    required this.dragAnchor,
-    this.reorderable = true,
-    this.gateway = false,
-    this.search,
-    this.activeFilterTags = const {},
-  });
-
-  final Host host;
-  final int depth;
-  final TreeDragAnchor dragAnchor;
-  final bool reorderable;
-  final bool gateway;
-  final _SearchDisplay? search;
-  final Set<String> activeFilterTags;
-
+class const _HostTile({
+  required final Host host,
+  required final int depth,
+  required final TreeDragAnchor dragAnchor,
+  final bool gateway = false,
+  final _SearchDisplay? search,
+  final Set<String> activeFilterTags = const {},
+}) extends StatefulWidget {
   @override
   State<_HostTile> createState() => _HostTileState();
 }
 
-class _FilterColorDot extends StatelessWidget {
-  const _FilterColorDot({
-    required this.argb,
-    required this.selected,
-    required this.tooltip,
-    required this.onTap,
-    super.key,
-  });
-
-  final int argb;
-  final bool selected;
-  final String tooltip;
-  final VoidCallback onTap;
-
+class const _FilterColorDot({
+  required final int argb,
+  required final bool selected,
+  required final String tooltip,
+  required final VoidCallback onTap,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final fill = Color(argb);
@@ -1462,23 +1344,13 @@ class _FilterColorDot extends StatelessWidget {
   }
 }
 
-class _HostTileState extends State<_HostTile> {
-  final _doubleTap = _DoubleTapTracker();
-  bool _hovered = false;
+class _HostTileState extends _SidebarTileState<_HostTile> {
   bool _focused = false;
 
-  @override
-  void dispose() {
-    _doubleTap.dispose();
-    super.dispose();
-  }
-
   void _handleTap() {
-    if (_doubleTap.hit()) {
+    if (_doubleTap()) {
       if (widget.gateway) {
-        unawaited(
-          showHostEditDialog(context, host: widget.host, gateway: true),
-        );
+        unawaited(_onMenuAction('edit'));
       } else {
         unawaited(connectToHost(context, widget.host));
       }
@@ -1520,29 +1392,14 @@ class _HostTileState extends State<_HostTile> {
           AppNotice.error('无法保存 X11 服务列表，请重试'.tr);
         }
       case 'deploy-public-key':
-        if (Get.isRegistered<PublicKeyDeployController>() &&
-            Get.isRegistered<SessionController>()) {
-          Get.find<PublicKeyDeployController>().openDeployCenter(
-            initialSourceHost: widget.host,
-          );
-        } else {
-          await showPublicKeyDeployDialog(
-            context,
-            initialSourceHost: widget.host,
-          );
-        }
-      case 'edit':
-        await showHostEditDialog(
-          context,
-          host: widget.host,
-          gateway: widget.gateway,
-        );
+        await _deployKey(context, host: widget.host);
       case 'edit-labels':
         await showHostLabelsQuickDialog(context, widget.host);
-      case 'copy':
+      case 'copy' || 'edit':
         await showHostEditDialog(
           context,
-          copyFrom: widget.host,
+          host: action == 'edit' ? widget.host : null,
+          copyFrom: action == 'copy' ? widget.host : null,
           gateway: widget.gateway,
         );
       case 'export':
@@ -1562,18 +1419,17 @@ class _HostTileState extends State<_HostTile> {
     final colors = shadcn.Theme.of(context).colorScheme;
     final host = widget.host;
     final actions = [
-      if (!widget.gateway && !host.isDesktop) ('new-session', '新建会话'.tr),
-      if (!widget.gateway && host.supportsSshChannels)
-        ('open-transfer', '文件传输'.tr),
-      if (!widget.gateway && host.supportsSshChannels)
-        ('port-forward', '端口转发'.tr),
-      if (!widget.gateway &&
-          host.supportsSshChannels &&
-          Get.isRegistered<X11ForwardingController>())
-        ('x11-forward', 'X11 转发'.tr),
-      if (!widget.gateway && host.supportsSshChannels)
-        ('deploy-public-key', '免密部署'.tr),
-      if (!widget.gateway) ('edit-labels', '标签与色标'.tr),
+      if (!widget.gateway) ...[
+        if (!host.isDesktop) ('new-session', '新建会话'.tr),
+        if (host.supportsSshChannels) ...[
+          ('open-transfer', '文件传输'.tr),
+          ('port-forward', '端口转发'.tr),
+          if (Get.isRegistered<X11ForwardingController>())
+            ('x11-forward', 'X11 转发'.tr),
+          ('deploy-public-key', '免密部署'.tr),
+        ],
+        ('edit-labels', '标签与色标'.tr),
+      ],
       ('edit', '编辑'.tr),
       ('copy', '复制'.tr),
       ('export', '导出配置'.tr),
@@ -1769,25 +1625,13 @@ class _HostTileState extends State<_HostTile> {
                     key: ValueKey('host-quick-sftp-${host.id}'),
                     icon: AppIcons.folderOpen,
                     label: '文件传输'.tr,
-                    onPressed: () => unawaited(
-                      connectToHost(
-                        context,
-                        host,
-                        kind: SessionKind.fileTransfer,
-                      ),
-                    ),
+                    onPressed: () => _onMenuAction('open-transfer'),
                   ),
                 _SidebarQuickActionButton(
                   key: ValueKey('host-quick-edit-${host.id}'),
                   icon: AppIcons.pencil,
                   label: '编辑'.tr,
-                  onPressed: () => unawaited(
-                    showHostEditDialog(
-                      context,
-                      host: host,
-                      gateway: widget.gateway,
-                    ),
-                  ),
+                  onPressed: () => _onMenuAction('edit'),
                 ),
               ],
             )
@@ -1884,26 +1728,19 @@ class _HostTileState extends State<_HostTile> {
             },
           )
         : buildRow(showQuickActions: _hovered, showStatus: true);
-    final tile = MouseRegion(
-      onEnter: (_) {
-        if (!_hovered) setState(() => _hovered = true);
-      },
-      onExit: (_) {
-        if (_hovered) setState(() => _hovered = false);
-      },
-      child: shadcn.ContextMenu(
-        items: appMenuItems(actions, _onMenuAction),
-        child: widget.gateway || search != null
-            ? row
-            : Focus(
-                canRequestFocus: false,
-                includeSemantics: false,
-                onFocusChange: (focused) {
-                  if (_focused != focused) setState(() => _focused = focused);
-                },
-                child: row,
-              ),
-      ),
+    final tile = _menu(
+      actions,
+      _onMenuAction,
+      widget.gateway || search != null
+          ? row
+          : Focus(
+              canRequestFocus: false,
+              includeSemantics: false,
+              onFocusChange: (focused) {
+                if (_focused != focused) setState(() => _focused = focused);
+              },
+              child: row,
+            ),
     );
 
     final item = widget.gateway
@@ -1915,7 +1752,7 @@ class _HostTileState extends State<_HostTile> {
       preview: (_) => buildRow(showQuickActions: false, showStatus: false),
       child: tile,
     );
-    if (!widget.reorderable) return draggable;
+    if (search != null) return draggable;
     return _treeDropTarget<HostTreeItem>(
       item: item,
       parentId: host.folderId,

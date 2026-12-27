@@ -2,33 +2,25 @@ part of 'sidebar.dart';
 
 typedef _SearchDisplay = ({RegExp pattern, String detail, bool selected});
 
-final _searchWhitespace = RegExp(r'\s+');
-final _trailingSearchWhitespace = RegExp(r'\s$');
 final _searchSeparator = RegExp(r'\s');
 
-List<String> _searchTerms(String query) => query
-    .trim()
-    .toLowerCase()
-    .split(_searchWhitespace)
-    .where((s) => s.isNotEmpty)
-    .toSet()
-    .toList();
+List<String> _searchTerms(String query) =>
+    HostSearchIndex.tokens(query).toSet().toList();
 
 String? _trailingHashtagToken(String query) {
-  if (query.isEmpty || _trailingSearchWhitespace.hasMatch(query)) return null;
+  if (query.isEmpty || _searchSeparator.hasMatch(query[query.length - 1])) {
+    return null;
+  }
   final last = query.substring(query.lastIndexOf(_searchSeparator) + 1);
   if (!last.startsWith('#')) return null;
   return last.substring(1);
 }
 
-List<String> _effectiveSearchTerms(String query) {
-  final hashtag = _trailingHashtagToken(query);
-  if (hashtag == null) return _searchTerms(query);
-  final trimmed = query.trimRight();
-  final lastSpace = trimmed.lastIndexOf(_searchSeparator);
-  final withoutTrailing = lastSpace < 0 ? '' : trimmed.substring(0, lastSpace);
-  return _searchTerms(withoutTrailing);
-}
+List<String> _effectiveSearchTerms(String query) => _searchTerms(
+  _trailingHashtagToken(query) == null
+      ? query
+      : _stripTrailingHashtagToken(query),
+);
 
 String _stripTrailingHashtagToken(String query) {
   final trimmed = query.trimRight();
@@ -41,8 +33,7 @@ typedef _SearchDocument = ({
   SidebarSection section,
   String detail,
   String text,
-  Host? host,
-  Identity? identity,
+  NamedEntry entry,
 });
 
 // 只有三个分组标题会占用不可选择的行，不需要为每个搜索结果建立位置映射。
@@ -112,8 +103,7 @@ List<_SearchDocument> _hostDocuments(
       detail: detail,
       text: '${host.searchText} ${host.port} $detail ${host.note} $typeLabel'
           .toLowerCase(),
-      host: host,
-      identity: null,
+      entry: host,
     ));
   }
   return documents;
@@ -143,8 +133,7 @@ List<_SearchDocument> _identityDocuments(IdentityTreeSnapshot tree) {
       section: SidebarSection.identities,
       detail: detail,
       text: '${identity.name} $detail'.toLowerCase(),
-      host: null,
-      identity: identity,
+      entry: identity,
     ));
   }
   return documents;

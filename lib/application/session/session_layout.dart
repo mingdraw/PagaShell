@@ -29,10 +29,7 @@ sealed class SessionLayout {
   SessionLayout? remove(String sessionId);
 }
 
-class SessionPane extends SessionLayout {
-  const SessionPane(this.sessionId);
-  final String sessionId;
-
+class const SessionPane(final String sessionId) extends SessionLayout {
   @override
   Iterable<String> get sessionIds => [sessionId];
 
@@ -62,19 +59,12 @@ class SessionPane extends SessionLayout {
   int get hashCode => sessionId.hashCode;
 }
 
-class SessionSplit extends SessionLayout {
-  const SessionSplit({
-    required this.id,
-    required this.axis,
-    required this.first,
-    required this.second,
-  });
-
-  final String id;
-  final SessionSplitAxis axis;
-  final SessionLayout first;
-  final SessionLayout second;
-
+class const SessionSplit({
+  required final String id,
+  required final SessionSplitAxis axis,
+  required final SessionLayout first,
+  required final SessionLayout second,
+}) extends SessionLayout {
   @override
   Iterable<String> get sessionIds sync* {
     yield* first.sessionIds;

@@ -294,11 +294,8 @@ class NativeAppWindow implements AppWindow {
   }
 }
 
-final class _NativeCloseRequest implements AppWindowCloseRequest {
-  _NativeCloseRequest(this._request);
-
-  final EventRequest _request;
-
+final class _NativeCloseRequest(final EventRequest _request)
+    implements AppWindowCloseRequest {
   @override
   void cancel() {
     _request.cancel();

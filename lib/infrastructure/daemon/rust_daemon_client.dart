@@ -13,20 +13,14 @@ sealed class DaemonIncomingFrame {
   const DaemonIncomingFrame();
 }
 
-final class DaemonHelloFrame extends DaemonIncomingFrame {
-  const DaemonHelloFrame(this.info);
-  final DaemonConnectInfo info;
-}
+final class const DaemonHelloFrame(final DaemonConnectInfo info)
+    extends DaemonIncomingFrame;
 
-final class DaemonEventFrame extends DaemonIncomingFrame {
-  const DaemonEventFrame(this.event);
-  final DaemonEvent event;
-}
+final class const DaemonEventFrame(final DaemonEvent event)
+    extends DaemonIncomingFrame;
 
-final class DaemonCallbackFrame extends DaemonIncomingFrame {
-  const DaemonCallbackFrame(this.callback);
-  final DaemonCallback callback;
-}
+final class const DaemonCallbackFrame(final DaemonCallback callback)
+    extends DaemonIncomingFrame;
 
 /// 通过 FRB 访问主进程内的 Rust 服务。窗口隐藏时连接保持有效。
 class RustDaemonClient implements DaemonClient {
@@ -70,18 +64,24 @@ class RustDaemonClient implements DaemonClient {
   final Future<void> Function() _disconnectFn;
   final Duration cancelTimeout;
 
+  static const _disconnected = DaemonException(
+    'daemon_disconnected',
+    '本地服务连接已断开',
+  );
+  static const _released = DaemonException('daemon_disconnected', '本地服务连接已释放');
+
   final _events = StreamController<DaemonEvent>.broadcast();
   final _callbacks = StreamController<DaemonCallback>.broadcast();
-  // disconnect 先通知 Rust 释放 StreamSink 再限时取消，不直接对字段调用 cancel()。
-  // ignore: cancel_subscriptions
-  StreamSubscription<String>? _subscription;
-  Completer<DaemonConnectInfo>? _pendingHello;
+  // 订阅与握手属于同一连接。先释放 Rust StreamSink，再限时取消订阅。
+  ({StreamSubscription<String> frames, Completer<DaemonConnectInfo> hello})?
+  _connection;
   Future<DaemonConnectInfo>? _connecting;
   Future<void>? _closing;
   Future<void>? _disposeFuture;
   int _disconnectEpoch = 0;
-  bool _disconnected = false;
-  bool _disposed = false;
+  DaemonException? _unavailable;
+
+  bool get _disposed => _unavailable == _released;
 
   @override
   Stream<DaemonEvent> get events => _events.stream;
@@ -152,11 +152,7 @@ class RustDaemonClient implements DaemonClient {
 
   @override
   Future<DaemonConnectInfo> connect() {
-    if (_disposed) {
-      return Future.error(
-        const DaemonException('daemon_disconnected', '本地服务连接已释放'),
-      );
-    }
+    if (_disposed) return Future.error(_released);
     if (_connecting case final pending?) return pending;
     late final Future<DaemonConnectInfo> opening;
     opening = _openConnection(_disconnectEpoch).whenComplete(() {
@@ -166,71 +162,57 @@ class RustDaemonClient implements DaemonClient {
   }
 
   Future<DaemonConnectInfo> _openConnection(int entryEpoch) async {
-    if (_subscription != null || _closing != null) {
-      await _closeConnection();
-    }
-    if (_disposed || _disconnectEpoch != entryEpoch) {
-      throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
-    }
-    _disconnected = false;
+    if (_connection != null || _closing != null) await _closeConnection();
+    if (_disposed || entryEpoch != _disconnectEpoch) throw _disconnected;
+    _unavailable = null;
     final hello = Completer<DaemonConnectInfo>();
-    try {
-      _subscription = _connectStreamFn().listen(
-        (raw) {
-          if (_disposed || _disconnected || entryEpoch != _disconnectEpoch) {
-            return;
-          }
-          try {
-            final frame = parseIncomingFrame(raw);
-            switch (frame) {
-              case DaemonHelloFrame(:final info):
-                if (!hello.isCompleted) hello.complete(info);
-              case DaemonEventFrame(:final event):
-                if (!_events.isClosed) _events.add(event);
-              case DaemonCallbackFrame(:final callback):
-                if (!_callbacks.isClosed) _callbacks.add(callback);
-              case null:
-                break;
-            }
-          } on Object catch (error, stackTrace) {
-            if (!hello.isCompleted) {
-              hello.completeError(error, stackTrace);
-            }
-          }
-        },
-        onError: (Object error, StackTrace stackTrace) {
-          final mapped = error is AnyhowException
-              ? DaemonException.fromErrorMessage(error.message)
-              : error;
-          if (!hello.isCompleted) {
-            hello.completeError(mapped, stackTrace);
-          }
-        },
-        onDone: () {
-          if (entryEpoch == _disconnectEpoch) _disconnected = true;
-          if (!hello.isCompleted) {
-            hello.completeError(
-              const DaemonException('daemon_disconnected', '本地服务连接已断开'),
-            );
-          }
-        },
+    void fail(Object error, [StackTrace? stack]) {
+      if (hello.isCompleted) return;
+      hello.completeError(
+        error is AnyhowException
+            ? DaemonException.fromErrorMessage(error.message)
+            : error,
+        stack,
       );
-      // Only publish a cancellable handshake once listen() succeeded.
-      _pendingHello = hello;
+    }
+
+    try {
+      // listen 同步失败时不能留下一个无人等待的握手。
+      _connection = (
+        hello: hello,
+        frames: _connectStreamFn().listen(
+          (raw) {
+            if (_unavailable != null || entryEpoch != _disconnectEpoch) return;
+            try {
+              switch (parseIncomingFrame(raw)) {
+                case DaemonHelloFrame(:final info):
+                  if (!hello.isCompleted) hello.complete(info);
+                case DaemonEventFrame(:final event):
+                  _events.add(event);
+                case DaemonCallbackFrame(:final callback):
+                  _callbacks.add(callback);
+                case null:
+                  break;
+              }
+            } on Object catch (error, stack) {
+              fail(error, stack);
+            }
+          },
+          onError: fail,
+          onDone: () {
+            if (entryEpoch == _disconnectEpoch) _unavailable = _disconnected;
+            fail(_disconnected);
+          },
+        ),
+      );
       final info = await hello.future.timeout(const Duration(seconds: 5));
-      if (_disposed || _disconnected || _disconnectEpoch != entryEpoch) {
-        throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
+      if (_unavailable != null || entryEpoch != _disconnectEpoch) {
+        throw _disconnected;
       }
       return info;
     } on Object {
-      if (_disconnectEpoch == entryEpoch && !_disposed) {
-        await disconnect();
-      }
+      if (entryEpoch == _disconnectEpoch && !_disposed) await disconnect();
       rethrow;
-    } finally {
-      if (identical(_pendingHello, hello)) {
-        _pendingHello = null;
-      }
     }
   }
 
@@ -246,14 +228,10 @@ class RustDaemonClient implements DaemonClient {
 
   /// 返回 false 表示本次启动只唤醒了已经运行的窗口。
   Future<bool> connectForLaunch() async {
-    if (_disposed) {
-      throw const DaemonException('daemon_disconnected', '本地服务连接已释放');
-    }
+    if (_disposed) throw _released;
     final epoch = _disconnectEpoch;
     final owner = await ensureStarted();
-    if (_disposed || _disconnectEpoch != epoch) {
-      throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
-    }
+    if (_disposed || _disconnectEpoch != epoch) throw _disconnected;
     if (owner != pid) return false;
     await connect();
     return true;
@@ -264,12 +242,7 @@ class RustDaemonClient implements DaemonClient {
     String method, [
     Map<String, dynamic> params = const {},
   ]) async {
-    if (_disposed) {
-      throw const DaemonException('daemon_disconnected', '本地服务连接已释放');
-    }
-    if (_disconnected) {
-      throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
-    }
+    if (_unavailable case final error?) throw error;
     try {
       final raw = await _requestFn(
         method: method,
@@ -289,12 +262,7 @@ class RustDaemonClient implements DaemonClient {
     String? errorCode,
     String? errorMessage,
   }) async {
-    if (_disposed) {
-      throw const DaemonException('daemon_disconnected', '本地服务连接已释放');
-    }
-    if (_disconnected) {
-      throw const DaemonException('daemon_disconnected', '本地服务连接已断开');
-    }
+    if (_unavailable case final error?) throw error;
     try {
       await _replyCallbackFn(
         id: BigInt.from(id),
@@ -311,24 +279,20 @@ class RustDaemonClient implements DaemonClient {
       _closing ??= _performClose().whenComplete(() => _closing = null);
 
   Future<void> _performClose() async {
-    _disconnected = true;
-    final pendingHello = _pendingHello;
-    _pendingHello = null;
-    if (pendingHello != null && !pendingHello.isCompleted) {
-      pendingHello.completeError(
-        const DaemonException('daemon_disconnected', '本地服务连接已断开'),
-      );
+    _unavailable ??= _disconnected;
+    final connection = _connection;
+    _connection = null;
+    if (connection != null && !connection.hello.isCompleted) {
+      connection.hello.completeError(_disconnected);
     }
-    final sub = _subscription;
-    _subscription = null;
     try {
       await _disconnectFn();
     } on Object {
       // 底层连接可能已关闭，继续清理本地订阅。
     }
-    if (sub != null) {
+    if (connection != null) {
       try {
-        await sub.cancel().timeout(cancelTimeout);
+        await connection.frames.cancel().timeout(cancelTimeout);
       } on Object {
         // 未收到关闭帧时也要允许应用退出。
       }
@@ -336,10 +300,12 @@ class RustDaemonClient implements DaemonClient {
   }
 
   @override
-  Future<void> disconnect() async {
+  Future<void> disconnect() => _disconnect();
+
+  Future<void> _disconnect() async {
     _disconnectEpoch++;
     _connecting = null;
-    _disconnected = true;
+    _unavailable ??= _disconnected;
     await _closeConnection();
   }
 
@@ -347,11 +313,8 @@ class RustDaemonClient implements DaemonClient {
   Future<void> dispose() => _disposeFuture ??= _performDispose();
 
   Future<void> _performDispose() async {
-    _disconnectEpoch++;
-    _connecting = null;
-    _disposed = true;
-    _disconnected = true;
-    await _closeConnection();
+    _unavailable = _released;
+    await _disconnect();
     await _events.close();
     await _callbacks.close();
   }

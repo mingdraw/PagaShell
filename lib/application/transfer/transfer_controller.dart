@@ -24,22 +24,14 @@ typedef CopyRecovery = Future<void> Function(
 );
 
 /// 服务切换后，队列仍然持有入队时的两端和方向。
-class RemoteCopy {
-  const RemoteCopy({
-    required this.peerId,
-    required this.peerName,
-    required this.ownerName,
-    required this.peerPath,
-    required this.fromPeer,
-    this.relayOnly = false,
-  });
-
-  final String peerId;
-  final String peerName;
-  final String ownerName;
-  final String peerPath;
-  final bool fromPeer;
-  final bool relayOnly;
+class const RemoteCopy({
+  required final String peerId,
+  required final String peerName,
+  required final String ownerName,
+  required final String peerPath,
+  required final bool fromPeer,
+  final bool relayOnly = false,
+}) {
   String get peerScope => TransferController.serviceScope(peerId);
   String get sourceName => fromPeer ? peerName : ownerName;
   String get destinationName => fromPeer ? ownerName : peerName;
@@ -196,6 +188,45 @@ class _TransferRequest {
   })?
   directory;
   bool needsInitialAccess = false;
+  Future<void>? Function()? stop;
+  Future<void> Function()? releaseSource;
+  _TransferAcquisition? retry;
+
+  Timer? _timer;
+  SftpTransferProgress? _pending;
+
+  void progress(SftpTransferProgress event) {
+    if (_timer != null) {
+      _pending = event;
+      return;
+    }
+    _timer = Timer(TransferController.progressInterval, () {
+      _timer = null;
+      final next = _pending;
+      _pending = null;
+      if (next != null) progress(next);
+    });
+    _apply(event);
+  }
+
+  void endProgress({bool flush = true}) {
+    _timer?.cancel();
+    _timer = null;
+    final next = _pending;
+    _pending = null;
+    if (flush && next != null) _apply(next);
+  }
+
+  void _apply(SftpTransferProgress event) {
+    task.transferred.value = event.transferred;
+    task.total.value = event.total;
+  }
+
+  Future<void> release() async {
+    final callback = releaseSource;
+    releaseSource = null;
+    if (callback != null) await callback();
+  }
 }
 
 class _TransferAcquisition {
@@ -428,8 +459,6 @@ class TransferController extends GetxController {
     Duration(seconds: 8),
   ];
   static int get maxRecoveryAttempts => _recoveryDelays.length;
-  final Map<String, SftpTransferProgress> _pendingProgress = {};
-  final Map<String, Timer> _progressTimers = {};
   final Map<TransferTask, ListQueue<({Duration time, int bytes})>>
   _rateSamples = {};
   Timer? _rateTimer;
@@ -446,11 +475,8 @@ class TransferController extends GetxController {
   // 清空已取消的记录也不能提前放行同一文件的下一次写入。
   final _closingFiles = <_FileTarget, Future<void>>{};
 
-  final Map<String, Future<void>? Function()> _stops = {};
-  final Map<String, Future<void> Function()> _sourceReleases = {};
   final Map<String, _TransferRequest> _requests = {};
   final Map<String, Future<void>> _cleanup = {};
-  final Map<String, Object> _retryAttempts = {};
   final Set<String> _disconnectedSessions = {};
   final _disconnectedPeers = <(String, String)>{};
   final Map<String, TransferLimiter> _limiters = {};
@@ -527,7 +553,8 @@ class TransferController extends GetxController {
     }
   }
 
-  void _onProgress(TransferTask task, SftpTransferProgress progress) {
+  void _onProgress(_TransferRequest request, SftpTransferProgress progress) {
+    final task = request.task;
     // Rust 已对校验事件节流，不能让它们覆盖待提交的传输进度或参与测速。
     if (progress.route case final route?) task.route.value = route;
     if (progress.currentPath case final path?) task.currentPath.value = path;
@@ -541,39 +568,9 @@ class TransferController extends GetxController {
       task.verifyingResume.value = false;
       task._verification?.value = null;
     }
-    if (_progressTimers.containsKey(task.id)) {
-      _pendingProgress[task.id] = progress;
-      return;
-    }
-    _applyProgress(task, progress);
-    if (verified && !task.isDirectory) _startRate(task);
-    _progressTimers[task.id] = Timer(
-      progressInterval,
-      () => _onProgressTick(task),
-    );
-  }
-
-  void _onProgressTick(TransferTask task) {
-    _progressTimers.remove(task.id);
-    final pending = _pendingProgress.remove(task.id);
-    if (pending == null) return;
-    _applyProgress(task, pending);
-    _progressTimers[task.id] = Timer(
-      progressInterval,
-      () => _onProgressTick(task),
-    );
-  }
-
-  /// 流结束、失败或取消前把尚未写入的最后进度落到 Rx。
-  void _flushProgress(TransferTask task) {
-    _progressTimers.remove(task.id)?.cancel();
-    final pending = _pendingProgress.remove(task.id);
-    if (pending != null) _applyProgress(task, pending);
-  }
-
-  static void _applyProgress(TransferTask task, SftpTransferProgress p) {
-    task.transferred.value = p.transferred;
-    task.total.value = p.total;
+    final restartRate = verified && !task.isDirectory && request._timer == null;
+    request.progress(progress);
+    if (restartRate) _startRate(task);
   }
 
   void _finishRate(TransferTask task) {
@@ -712,12 +709,9 @@ class TransferController extends GetxController {
     final target = task._target;
     final previous = _files[target];
     if (previous != null) {
-      _retryAttempts.remove(previous.id);
-      _acquiring[previous.id]?.cancelled = true;
-      previous._retrying?.value = false;
-      _requests.remove(previous.id);
-      if (previous.status.value.active) {
-        unawaited(_cancel(previous));
+      final old = _detach(previous);
+      if (previous.status.value.active && old != null) {
+        unawaited(_cancel(old));
       }
       if (!previous.status.value.finished) {
         // 通知原面板结束失败任务的状态订阅，断线重连也不能再恢复旧请求。
@@ -732,14 +726,12 @@ class TransferController extends GetxController {
     final closing = _closingFiles[target];
     if (closing != null) task.status.value = TransferStatus.queued;
     _requests[task.id] = request;
-    if (releaseSource != null) {
-      _sourceReleases[task.id] = releaseSource;
-    }
+    request.releaseSource = releaseSource;
     // 列表通知可能同步取消或再次替换，先让新任务可被安全撤销。
-    _stops[task.id] = () => closing;
+    request.stop = () => closing;
     _inserting = task;
     _tasks.prepend(task, previous);
-    if (!_stops.containsKey(task.id)) return task;
+    if (request.stop == null) return task;
     if (closing == null) {
       _launch(request, resume: false, grant: passwordGrant);
     } else {
@@ -755,35 +747,43 @@ class TransferController extends GetxController {
     SftpPasswordGrant? grant,
   ) async {
     final task = request.task;
-    Future<void> stop() => closing;
-    _stops[task.id] = stop;
+    final stop = request.stop;
     try {
       await closing;
     } on Object catch (error) {
-      if (_stops[task.id] != stop) return;
-      _stops.remove(task.id);
+      if (!identical(request.stop, stop)) return;
+      request.stop = null;
       task.error.value = _errorMessage(error);
       task.status.value = TransferStatus.failed;
-      await _releaseSource(task.id);
+      await request.release();
       return;
     }
-    if (_stops[task.id] != stop) return;
-    _stops.remove(task.id);
+    if (!identical(request.stop, stop)) return;
+    request.stop = null;
     _launch(request, resume: false, grant: grant);
   }
 
-  /// 源文件的临时访问权限覆盖整个流，包括取消时引擎的收尾过程。
-  Future<void> _releaseSource(String taskId) async {
-    final release = _sourceReleases.remove(taskId);
-    if (release != null) await release();
+  // 先撤销进行中的重试，再让外部监听者看到终态。
+  void _cancelAccess(TransferTask task) {
+    _acquiring[task.id]?.cancelled = true;
+    _requests[task.id]?.retry = null;
+    task._retrying?.value = false;
   }
 
-  // 从未启动且没有持有文件权限的任务可同步结束，不为它们创建或留存 Future。
-  Future<void>? _stopTransfer(String id) {
-    final cancelled = _stops.remove(id)?.call();
-    final release = _sourceReleases.remove(id);
+  _TransferRequest? _detach(TransferTask task) {
+    _cancelAccess(task);
+    return _requests.remove(task.id);
+  }
+
+  // 源文件权限覆盖整个流。未打开且无权限的任务同步结束。
+  Future<void>? _stopTransfer(_TransferRequest request) {
+    final stop = request.stop;
+    request.stop = null;
+    final cancelled = stop?.call();
+    final release = request.releaseSource;
+    request.releaseSource = null;
     if (cancelled == null && release == null) return null;
-    return _cleanup[id] = release == null
+    return _cleanup[request.task.id] = release == null
         ? cancelled!
         : cancelled?.whenComplete(release) ?? Future<void>.sync(release);
   }
@@ -858,45 +858,39 @@ class TransferController extends GetxController {
 
     Stream<SftpTransferProgress> openWithAccess() {
       if (!request.needsInitialAccess) return open();
-      final cancelled = Completer<void>();
+      final acquisition = _TransferAcquisition();
       StreamSubscription<SftpTransferProgress>? source;
-      var finished = false;
       late final StreamController<SftpTransferProgress> output;
 
       Future<void> start() async {
         Future<void> Function()? release;
-        final acquisition = _TransferAcquisition();
         _acquiring[task.id] = acquisition;
         try {
           await _pendingInitialAccess[task.id]?.future;
-          if (cancelled.isCompleted || acquisition.cancelled) return;
+          if (acquisition.cancelled) return;
           release = await request.acquireSource!();
-          if (cancelled.isCompleted || acquisition.cancelled) return;
-          _sourceReleases[task.id] = release;
+          if (acquisition.cancelled) return;
+          request.releaseSource = release;
           release = null;
           request.needsInitialAccess = false;
           source = open().listen(
             output.add,
             onError: output.addError,
             onDone: () {
-              finished = true;
+              source = null;
               unawaited(output.close());
             },
           );
         } on Object catch (error, stack) {
-          if (!cancelled.isCompleted) {
+          if (!acquisition.cancelled) {
             output.addError(error, stack);
-            finished = true;
             unawaited(output.close());
           }
         } finally {
           try {
             await release?.call();
           } finally {
-            if (identical(_acquiring[task.id], acquisition)) {
-              _acquiring.remove(task.id);
-            }
-            acquisition.done.complete();
+            _endAcquisition(task.id, acquisition);
           }
         }
       }
@@ -904,19 +898,17 @@ class TransferController extends GetxController {
       output = StreamController<SftpTransferProgress>(
         sync: true,
         onListen: () => unawaited(start()),
-        onCancel: () async {
-          if (!cancelled.isCompleted) cancelled.complete();
-          final acquisition = _acquiring[task.id];
-          if (acquisition != null) acquisition.cancelled = true;
-          if (!finished) await source?.cancel();
+        onCancel: () {
+          acquisition.cancelled = true;
+          return source?.cancel();
         },
       );
       return output.stream;
     }
 
-    void onData(SftpTransferProgress p) => _onProgress(task, p);
+    void onData(SftpTransferProgress p) => _onProgress(request, p);
     void onError(Object e, StackTrace _) {
-      _flushProgress(task);
+      request.endProgress();
       final cause = task.copy == null ? null : SftpCopyInterruption.from(e);
       if (cause != null &&
           request.recover != null &&
@@ -947,35 +939,33 @@ class TransferController extends GetxController {
         task.status.value = TransferStatus.failed;
       }
       _finishRate(task);
-      _trackClose(task, _stopTransfer(task.id));
+      _trackClose(task, _stopTransfer(request));
     }
 
     void onDone() {
-      _flushProgress(task);
-      _stops.remove(task.id);
+      request.endProgress();
+      request.stop = null;
       if (task.status.value == TransferStatus.running) {
         task._didTransfer = request.directory?.state.hasCopiedEntries ?? true;
         task.status.value = TransferStatus.done;
         _trimFinished(task.sessionId);
       }
       _finishRate(task);
-      if (_sourceReleases.containsKey(task.id)) {
-        _cleanup[task.id] = _releaseSource(task.id);
-      }
+      if (request.releaseSource != null) _cleanup[task.id] = request.release();
       _requests.remove(task.id);
     }
 
     if (task.isDirectory) {
       final progress = open();
       _startRate(task);
-      _stops[task.id] = progress
+      request.stop = progress
           .listen(onData, onError: onError, onDone: onDone)
           .cancel;
       return;
     }
     _limiter(task.sessionId).listen(
       openWithAccess,
-      registerCancel: (cancel) => _stops[task.id] = cancel,
+      registerCancel: (cancel) => request.stop = cancel,
       onData: onData,
       onError: onError,
       onDone: onDone,
@@ -983,14 +973,13 @@ class TransferController extends GetxController {
         if (task.status.value.active) {
           task.status.value = TransferStatus.queued;
         }
-        if (_sourceReleases.containsKey(task.id) &&
-            request.acquireSource != null) {
+        if (request.releaseSource != null && request.acquireSource != null) {
           request.needsInitialAccess = true;
           final pending = Completer<void>();
           _pendingInitialAccess[task.id] = pending;
           unawaited(() async {
             try {
-              await _releaseSource(task.id);
+              await request.release();
             } on Object {
               // 由系统回收权限；后续获取仍单独校验。
             } finally {
@@ -1011,6 +1000,11 @@ class TransferController extends GetxController {
     );
   }
 
+  void _endAcquisition(String id, _TransferAcquisition acquisition) {
+    if (identical(_acquiring[id], acquisition)) _acquiring.remove(id);
+    acquisition.done.complete();
+  }
+
   void _startRate(TransferTask task) {
     _rateSamples[task] = ListQueue()
       ..add((time: _elapsed(), bytes: task.transferred.value));
@@ -1028,7 +1022,7 @@ class TransferController extends GetxController {
     final peer = request.peer!;
     final right = request.engine;
     _finishRate(task);
-    final cleanup = _stopTransfer(task.id) ?? Future<void>.value();
+    final cleanup = _stopTransfer(request) ?? Future<void>.value();
     _trackClose(task, cleanup);
     Timer? timer;
     var stopped = false;
@@ -1039,7 +1033,7 @@ class TransferController extends GetxController {
         !_closingSessions.contains(task.sessionId) &&
         task.status.value.active;
     if (!current()) return;
-    _stops[task.id] = () {
+    request.stop = () {
       stopped = true;
       timer?.cancel();
       task.recovery.value = null;
@@ -1061,7 +1055,7 @@ class TransferController extends GetxController {
         task.recovery.value = null;
         if (!current()) return;
         unawaited(_cleanup.remove(task.id));
-        _stops.remove(task.id);
+        request.stop = null;
         _launch(request, resume: !task._waitingForFirstOpen);
       } on Object catch (error) {
         if (!current()) return;
@@ -1070,7 +1064,7 @@ class TransferController extends GetxController {
           schedule();
           return;
         }
-        _stops.remove(task.id);
+        request.stop = null;
         task.recovery.value = null;
         task.error.value = temporary ? cause.message : _errorMessage(error);
         task.status.value = TransferStatus.failed;
@@ -1116,16 +1110,15 @@ class TransferController extends GetxController {
     final pending = <Future<void>>[];
     for (final task in interrupted) {
       final initialAccess = _pendingInitialAccess[task.id];
-      _retryAttempts.remove(task.id);
-      _acquiring[task.id]?.cancelled = true;
-      task._retrying?.value = false;
+      _cancelAccess(task);
+      final request = _requests[task.id];
       if (task.status.value.active &&
           !(task.copy != null && task.recovery.value != null)) {
-        _flushProgress(task);
+        request?.endProgress();
         task.error.value = SshEngineException.connectionClosedMessage;
         task.status.value = TransferStatus.failed;
         _finishRate(task);
-        _trackClose(task, _stopTransfer(task.id));
+        if (request != null) _trackClose(task, _stopTransfer(request));
       }
       if (_cleanup[task.id] case final cleanup?) pending.add(cleanup);
       if (initialAccess != null) pending.add(initialAccess.future);
@@ -1288,14 +1281,12 @@ class TransferController extends GetxController {
       exceptId: taskId,
     );
     if (busy()) return;
-    final attempt = Object();
-    _retryAttempts[taskId] = attempt;
-    task.retrying.value = true;
     final acquisition = _TransferAcquisition();
-    _acquiring[taskId] = acquisition;
+    request.retry = _acquiring[taskId] = acquisition;
+    task.retrying.value = true;
     bool current() =>
         !_disposed &&
-        identical(_retryAttempts[taskId], attempt) &&
+        identical(request.retry, acquisition) &&
         !acquisition.cancelled &&
         !_offline(task) &&
         _requests.containsKey(taskId);
@@ -1320,7 +1311,7 @@ class TransferController extends GetxController {
       task.bytesPerSecond.value = 0;
       task.error.value = null;
       task.status.value = TransferStatus.running;
-      if (release != null) _sourceReleases[taskId] = release;
+      if (release != null) request.releaseSource = release;
       request.needsInitialAccess = false;
       release = null;
       if (identical(_acquiring[taskId], acquisition)) {
@@ -1336,33 +1327,31 @@ class TransferController extends GetxController {
       try {
         if (release != null) await release();
       } finally {
-        if (identical(_retryAttempts[taskId], attempt)) {
-          _retryAttempts.remove(taskId);
+        if (identical(request.retry, acquisition)) {
+          request.retry = null;
           task.retrying.value = false;
         }
-        if (identical(_acquiring[taskId], acquisition)) {
-          _acquiring.remove(taskId);
-        }
-        acquisition.done.complete();
+        _endAcquisition(taskId, acquisition);
       }
     }
   }
 
   /// 取消进行中的任务；引擎侧停止传输并释放句柄，保留已写入的文件。
   Future<void> cancel(String taskId) {
-    final task = _requests[taskId]?.task;
-    return (task == null ? null : _cancel(task)) ?? Future.value();
+    final request = _requests[taskId];
+    return (request == null ? null : _cancel(request)) ?? Future.value();
   }
 
-  Future<void>? _cancel(TransferTask task) {
+  Future<void>? _cancel(_TransferRequest request) {
+    if (request.stop == null) return null;
+    final task = request.task;
     final taskId = task.id;
-    if (!_stops.containsKey(taskId)) return null;
     // 先标记状态：取消订阅后引擎流不再投递任何事件。
     _requests.remove(taskId);
-    _flushProgress(task);
+    request.endProgress();
     task.status.value = TransferStatus.cancelled;
     _finishRate(task);
-    final cleanup = _stopTransfer(taskId);
+    final cleanup = _stopTransfer(request);
     final access =
         _acquiring[taskId]?.done.future ??
         _pendingInitialAccess[taskId]?.future;
@@ -1387,18 +1376,20 @@ class TransferController extends GetxController {
     _limiters[sessionId]?.pause();
     final sessionTasks = tasksOf(sessionId);
     final pending = <Future<void>>[];
+    final active = <_TransferRequest>[];
     for (final task in sessionTasks) {
       if (_pendingInitialAccess[task.id] case final access?) {
         pending.add(access.future);
       }
-      _retryAttempts.remove(task.id);
-      _acquiring[task.id]?.cancelled = true;
-      task._retrying?.value = false;
-      _requests.remove(task.id);
+      final request = _detach(task);
+      if (task.status.value.active) {
+        if (request != null) active.add(request);
+      } else if (_cleanup[task.id] case final cleanup?) {
+        pending.add(cleanup);
+      }
     }
     await Future.wait([
-      for (final task in sessionTasks)
-        if (task.status.value.active) ?_cancel(task) else ?_cleanup[task.id],
+      for (final request in active) ?_cancel(request),
       ...pending,
     ]);
     _disconnectedSessions.remove(sessionId);
@@ -1412,9 +1403,7 @@ class TransferController extends GetxController {
     Set<String>? evict;
     for (final task in tasks) {
       if (task.sessionId != sessionId) continue;
-      final status = task.status.value;
-      if ((status != TransferStatus.done &&
-              status != TransferStatus.cancelled) ||
+      if (!task.status.value.finished ||
           task.retrying.value ||
           _cleanup.containsKey(task.id)) {
         continue;
@@ -1424,10 +1413,12 @@ class TransferController extends GetxController {
         (evict ??= {}).add(task.id);
       }
     }
-    if (evict == null) return;
-    final ids = evict;
+    if (evict != null) _removeTasks((task) => evict!.contains(task.id));
+  }
+
+  void _removeTasks(bool Function(TransferTask) remove) {
     tasks.removeWhere((task) {
-      if (!ids.contains(task.id)) return false;
+      if (!remove(task)) return false;
       _requests.remove(task.id);
       _cleanup.remove(task.id);
       return true;
@@ -1443,13 +1434,7 @@ class TransferController extends GetxController {
         !task.retrying.value &&
         (task.status.value != TransferStatus.failed ||
             !_requests.containsKey(task.id));
-    if (!tasks.any(finished)) return;
-    tasks.removeWhere((task) {
-      if (!finished(task)) return false;
-      _requests.remove(task.id);
-      _cleanup.remove(task.id);
-      return true;
-    });
+    if (tasks.any(finished)) _removeTasks(finished);
   }
 
   @override
@@ -1461,6 +1446,7 @@ class TransferController extends GetxController {
     _files.clear();
     _directories.clear();
     _closingFiles.clear();
+    final requests = _requests.values.toList();
     _requests.clear();
     _disconnectedSessions.clear();
     for (final limiter in _limiters.values) {
@@ -1470,24 +1456,22 @@ class TransferController extends GetxController {
     _peerLimiters.clear();
     _disconnectedPeers.clear();
     _serviceScopes.clear();
-    _retryAttempts.clear();
     for (final acquisition in _acquiring.values) {
       acquisition.cancelled = true;
     }
     _rateTimer?.cancel();
     _rateTimer = null;
     _rateSamples.clear();
-    for (final timer in _progressTimers.values) {
-      timer.cancel();
+    for (final request in requests) {
+      request.retry = null;
+      request.endProgress(flush: false);
     }
-    _progressTimers.clear();
-    _pendingProgress.clear();
     for (final task in tasks) {
       task._bytesPerSecond?.value = 0;
       task._retrying?.value = false;
     }
-    for (final id in _stops.keys.toList()) {
-      unawaited(_stopTransfer(id));
+    for (final request in requests) {
+      if (request.stop != null) unawaited(_stopTransfer(request));
     }
     super.onClose();
   }

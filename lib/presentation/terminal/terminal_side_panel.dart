@@ -1,10 +1,9 @@
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
-import 'package:pagashell/terminal/paga_terminal.dart';
-import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../theme/app_theme.dart';
+import 'terminal_panel_layout.dart';
 
 enum TerminalSidePanelKind {
   status,
@@ -17,59 +16,44 @@ enum TerminalSidePanelKind {
 }
 
 /// 终端共用一个可调宽的侧面板；收起和切换内容时保留子组件状态。
-class TerminalSidePanel extends StatefulWidget {
-  const TerminalSidePanel({
-    required this.availableWidth,
-    required this.availableHeight,
-    required this.terminal,
-    required this.toolbarBuilder,
-    required this.panelBuilder,
-    this.details,
-    this.onPanelChanged,
-    this.preferredWidth,
-    this.onResizeEnd,
-    super.key,
-  });
-
-  final double availableWidth;
-  final double availableHeight;
-  final Widget terminal;
-  final Widget? details;
-  final VoidCallback? onPanelChanged;
-  final double? preferredWidth;
-  final ValueChanged<double>? onResizeEnd;
-  final Widget Function(
+class const TerminalSidePanel({
+  required final double availableWidth,
+  required final double availableHeight,
+  required final Widget terminal,
+  required final Widget Function(
     BuildContext context,
     TerminalSidePanelKind? visible,
     bool canExpand,
     ValueChanged<TerminalSidePanelKind> toggle,
   )
-  toolbarBuilder;
-  final Widget Function(
+  toolbarBuilder,
+  required final Widget Function(
     BuildContext context,
     TerminalSidePanelKind selected,
     bool visible,
   )
-  panelBuilder;
-
+  panelBuilder,
+  final Widget? details,
+  final VoidCallback? onPanelChanged,
+  final double? preferredWidth,
+  final ValueChanged<double>? onResizeEnd,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<TerminalSidePanel> createState() => TerminalSidePanelState();
 }
 
 class TerminalSidePanelState extends State<TerminalSidePanel>
     with TickerProviderStateMixin {
-  final _terminalPane = shadcn.FlexibleResizablePaneController(1);
-  final _sidePane = shadcn.AbsoluteResizablePaneController(0);
+  late final TerminalPanelLayout _layout;
+  AnimationController get _expansion => _layout.expansion;
   final _detailsKey = GlobalKey();
-  late final AnimationController _expansion;
   late final AnimationController _detailsExpansion;
   late final _transitions = Listenable.merge([_expansion, _detailsExpansion]);
   TerminalSidePanelKind _selected = TerminalSidePanelKind.status;
   bool _expanded = false;
   bool _panelMounted = false;
   Widget? _retainedDetails;
-  double _panelWidth = AppTheme.serverStatusDefaultWidth;
-  double? _preferredWidth;
 
   bool get canExpand =>
       widget.availableWidth >= 520 && widget.availableHeight >= 160;
@@ -97,35 +81,7 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
   double get _detailsFraction =>
       Curves.easeInOutCubic.transform(_detailsExpansion.value);
   double get _reservedWidth => _docked ? _dockedWidth * _detailsFraction : 0;
-  bool get _canDrag =>
-      _visible &&
-      _expansion.isCompleted &&
-      !(_docked && _detailsExpansion.isAnimating);
-  bool get _animating =>
-      _expansion.isAnimating || (_docked && _detailsExpansion.isAnimating);
-  double get _fraction => Curves.easeInOutCubic.transform(_expansion.value);
-  double get _maxWidth => math.min(
-    AppTheme.serverStatusMaxWidth,
-    math.max(
-      0,
-      widget.availableWidth -
-          _reservedWidth -
-          AppTheme.terminalPaneMinWidth -
-          1,
-    ),
-  );
-
-  void _syncWidth() {
-    final maximum = _maxWidth;
-    final minimum = math.min(AppTheme.serverStatusMinWidth, maximum);
-    final preferred = _preferredWidth ?? AppTheme.serverStatusDefaultWidth;
-    _panelWidth = preferred.clamp(minimum, maximum);
-    _sidePane.size = _panelWidth * _fraction;
-  }
-
-  void _animateWidth() {
-    _sidePane.size = _panelWidth * _fraction;
-  }
+  void _syncWidth() => _layout.syncSize(widget.availableWidth - _reservedWidth);
 
   void _animateDetails() {
     if (widget.details == null && _detailsExpansion.value == 0) {
@@ -173,15 +129,11 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
   @override
   void initState() {
     super.initState();
-    _expansion = AnimationController(
-      vsync: this,
-      duration: AppTheme.sidebarTransitionDuration,
-    )..addListener(_animateWidth);
+    _layout = TerminalPanelLayout(Axis.horizontal, this, widget.preferredWidth);
     _detailsExpansion = AnimationController(
       vsync: this,
       duration: AppTheme.sidebarTransitionDuration,
     )..addListener(_animateDetails);
-    _preferredWidth = widget.preferredWidth;
     _syncWidth();
   }
 
@@ -195,7 +147,7 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
   void didUpdateWidget(TerminalSidePanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.preferredWidth != widget.preferredWidth) {
-      _preferredWidth = widget.preferredWidth;
+      _layout.preferred = widget.preferredWidth;
     }
     if (oldWidget.availableWidth != widget.availableWidth ||
         oldWidget.availableHeight != widget.availableHeight ||
@@ -208,9 +160,7 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
   @override
   void dispose() {
     _detailsExpansion.dispose();
-    _expansion.dispose();
-    _terminalPane.dispose();
-    _sidePane.dispose();
+    _layout.dispose();
     super.dispose();
   }
 
@@ -233,7 +183,16 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
           builder: (_, panel) => Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Expanded(child: _resizable(panel!)),
+              Expanded(
+                child: _layout.build(
+                  terminal: widget.terminal,
+                  panel: () => _panelContents(panel!),
+                  visible: _visible,
+                  available: widget.availableWidth,
+                  onResizeEnd: widget.onResizeEnd,
+                  detailsAnimating: _docked && _detailsExpansion.isAnimating,
+                ),
+              ),
               if (_docked && _retainedDetails != null)
                 SizedBox(width: _reservedWidth, child: _detailsViewport()),
             ],
@@ -314,77 +273,4 @@ class TerminalSidePanelState extends State<TerminalSidePanel>
       ],
     );
   }
-
-  Widget _resizable(Widget panel) => shadcn.ResizablePanel.horizontal(
-    key: const ValueKey('terminal-side-panel-resizable'),
-    dividerBuilder: (_) => SizedBox(
-      width: _fraction,
-      child: const ColoredBox(color: AppTheme.terminalBorder),
-    ),
-    draggerThickness: _canDrag ? 8 : 0,
-    draggerBuilder: (_) => _canDrag
-        ? const shadcn.HorizontalResizableDragger(
-            key: ValueKey('terminal-side-panel-dragger'),
-            theme: shadcn.ResizableDraggerTheme(
-              color: AppTheme.terminalSelectedBorder,
-              iconColor: AppTheme.terminalForeground,
-            ),
-          )
-        : const SizedBox.shrink(),
-    children: [
-      shadcn.ResizablePane.controlled(
-        controller: _terminalPane,
-        minSize: math.min(AppTheme.terminalPaneMinWidth, widget.availableWidth),
-        child: TerminalResizeSuspension(
-          suspended: _animating,
-          child: widget.terminal,
-        ),
-      ),
-      shadcn.ResizablePane.controlled(
-        controller: _sidePane,
-        minSize: _expansion.isCompleted ? AppTheme.serverStatusMinWidth : 0,
-        maxSize: _maxWidth,
-        onSizeChangeEnd: (width) {
-          _preferredWidth = width;
-          _panelWidth = width;
-          widget.onResizeEnd?.call(width);
-        },
-        child: Offstage(
-          offstage: _expansion.value == 0,
-          child: TickerMode(
-            enabled: _expansion.value > 0,
-            child: IgnorePointer(
-              key: const ValueKey('terminal-side-panel-viewport'),
-              ignoring: !_visible || _expansion.isAnimating,
-              child: ExcludeFocus(
-                excluding: !_visible,
-                child: ExcludeSemantics(
-                  excluding: !_visible,
-                  child: ClipRect(
-                    child: LayoutBuilder(
-                      builder: (_, constraints) {
-                        // 过渡期间固定内容宽度，裁剪代替把卡片挤压至零。
-                        final width = _expansion.isAnimating || !_visible
-                            ? math.max(
-                                AppTheme.serverStatusMinWidth,
-                                _panelWidth,
-                              )
-                            : constraints.maxWidth;
-                        return OverflowBox(
-                          alignment: Alignment.centerLeft,
-                          minWidth: width,
-                          maxWidth: width,
-                          child: _panelContents(panel),
-                        );
-                      },
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    ],
-  );
 }

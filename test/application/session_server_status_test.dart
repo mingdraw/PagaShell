@@ -245,6 +245,35 @@ class _Engine implements SshEngine {
 }
 
 void main() {
+  test('握手同步失败后可重试，多个采集工具共享正在进行的重连', () async {
+    final pending = Completer<SshEngineSession>();
+    var attempts = 0;
+    final source = ServerStatusConnection(
+      connect: (_) {
+        if (++attempts == 1) throw StateError('read unavailable');
+        return pending.future;
+      },
+    );
+    await expectLater(source.readProcesses(), throwsStateError);
+    final ports = source.readNetworkPorts();
+    final processes = source.readProcesses();
+    final status = source.readServerStatus();
+    expect(attempts, 2);
+    final session = _StatusSession();
+    pending.complete(session);
+    await ports;
+    await processes;
+    await status;
+    expect(
+      (session.portReads, session.processReads, session.samples),
+      (1, 1, 1),
+    );
+    await source.readServerStatus();
+    expect(attempts, 2);
+    await Future.wait([source.close(), source.close()]);
+    expect(session.closes, 1);
+  });
+
   test('端口与进程和服务状态复用后台连接，端口采集不启动 shell', () async {
     final session = _StatusSession();
     var connects = 0;

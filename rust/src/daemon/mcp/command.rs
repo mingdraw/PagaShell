@@ -1,5 +1,4 @@
-//! Native --mcp-stdio entry point. The subprocess can only reach the MCP
-//! dispatcher, never the authenticated UI/control request loop.
+//! Native --mcp-stdio entry point. The subprocess can only reach the MCP dispatcher.
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
@@ -7,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::valid_project_id;
 use crate::daemon::{
-    ipc_client::IpcClient,
+    ipc_client::open_stream,
     paths::DaemonPaths,
     protocol::{read_frame, write_frame, IpcMessage, IPC_PROTOCOL_VERSION},
 };
@@ -38,7 +37,7 @@ async fn run() -> Result<()> {
         let token = paths
             .read_auth_token()
             .context("Open and unlock PagaShell first.")?;
-        let mut stream = IpcClient::open_stream(&paths.endpoint)
+        let mut stream = open_stream(&paths.endpoint)
             .await
             .context("Open and unlock PagaShell first.")?;
         write_frame(

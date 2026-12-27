@@ -28,15 +28,8 @@ abstract interface class LocalDriveProvider {
 }
 
 /// macOS 目录访问被拒绝，可通过系统文件夹选择窗口请求授权。
-class LocalDirectoryAccessDenied implements Exception {
-  const LocalDirectoryAccessDenied(this.path);
-
-  final String path;
-}
+class const LocalDirectoryAccessDenied(final String path) implements Exception;
 
 /// Windows 目录访问被拒绝，没有可弹窗授权的沙盒作用域。
-class LocalDirectoryPermissionDenied implements Exception {
-  const LocalDirectoryPermissionDenied(this.path);
-
-  final String path;
-}
+class const LocalDirectoryPermissionDenied(final String path)
+    implements Exception;

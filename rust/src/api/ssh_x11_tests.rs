@@ -141,8 +141,8 @@ async fn launch(
         id,
         80,
         24,
-        ShellOutput {
-            core: Box::new(TerminalCore::new(80, 24, 100)),
+        Renderer {
+            scrollback: 100,
             emit: Box::new(move |frame| {
                 ssh_terminal_ack(id, frame.frame_id);
                 true

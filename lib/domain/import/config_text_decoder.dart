@@ -6,25 +6,22 @@ const int maxImportedEntries = 2048;
 
 /// Decodes configuration file bytes supporting UTF-8 BOM, UTF-16LE/BE BOM,
 /// BOM-less UTF-16LE heuristic, strict UTF-8, and Latin-1 fallback.
-String decodeConfigText(Uint8List bytes) {
-  if (bytes.isEmpty) return '';
-  if (bytes.length >= 3 &&
-      bytes[0] == 0xEF &&
-      bytes[1] == 0xBB &&
-      bytes[2] == 0xBF) {
-    return _decodeUtf8OrLatin1(bytes.sublist(3));
-  }
-  if (bytes.length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
-    return _decodeUtf16(bytes.sublist(2), littleEndian: true);
-  }
-  if (bytes.length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
-    return _decodeUtf16(bytes.sublist(2), littleEndian: false);
-  }
-  if (_looksLikeBomlessUtf16Le(bytes)) {
-    return _decodeUtf16(bytes, littleEndian: true);
-  }
-  return _decodeUtf8OrLatin1(bytes);
-}
+String decodeConfigText(Uint8List bytes) => switch (bytes) {
+  [] => '',
+  [0xEF, 0xBB, 0xBF, ...] => _decodeUtf8OrLatin1(
+    Uint8List.sublistView(bytes, 3),
+  ),
+  [0xFF, 0xFE, ...] => _decodeUtf16(
+    Uint8List.sublistView(bytes, 2),
+    Endian.little,
+  ),
+  [0xFE, 0xFF, ...] => _decodeUtf16(
+    Uint8List.sublistView(bytes, 2),
+    Endian.big,
+  ),
+  _ when _looksLikeBomlessUtf16Le(bytes) => _decodeUtf16(bytes, Endian.little),
+  _ => _decodeUtf8OrLatin1(bytes),
+};
 
 String _decodeUtf8OrLatin1(Uint8List bytes) {
   try {
@@ -48,13 +45,11 @@ bool _looksLikeBomlessUtf16Le(Uint8List bytes) {
   return oddZeroCount >= (samplePairs * 3) ~/ 4 && evenNonZeroCount > 0;
 }
 
-String _decodeUtf16(Uint8List bytes, {required bool littleEndian}) {
-  final pairCount = bytes.length ~/ 2;
-  final codeUnits = Uint16List(pairCount);
-  for (var i = 0; i < pairCount; i++) {
-    final lo = bytes[i * 2];
-    final hi = bytes[i * 2 + 1];
-    codeUnits[i] = littleEndian ? (lo | (hi << 8)) : ((lo << 8) | hi);
+String _decodeUtf16(Uint8List bytes, Endian endian) {
+  final data = ByteData.sublistView(bytes);
+  final codeUnits = Uint16List(bytes.length ~/ 2);
+  for (var i = 0; i < codeUnits.length; i++) {
+    codeUnits[i] = data.getUint16(i * 2, endian);
   }
   return String.fromCharCodes(codeUnits);
 }
@@ -82,7 +77,7 @@ class IniSection {
 List<IniSection> parseIniSections(String text) {
   final sections = <IniSection>[];
   IniSection? current;
-  for (final rawLine in const LineSplitter().convert(text)) {
+  for (final rawLine in LineSplitter.split(text)) {
     final line = rawLine.replaceFirst(RegExp(r'^\uFEFF'), '').trim();
     if (line.isEmpty || line.startsWith(';') || line.startsWith('#')) continue;
     if (line.startsWith('[') && line.endsWith(']') && line.length >= 2) {
@@ -113,21 +108,19 @@ List<List<String>> parseCsvRows(String text) {
 
   final rows = <List<String>>[];
   var row = <String>[];
-  var field = StringBuffer();
+  final field = StringBuffer();
   var inQuotes = false;
   var atFieldStart = true;
 
   void finishField() {
     row.add(field.toString());
-    field = StringBuffer();
+    field.clear();
     atFieldStart = true;
   }
 
   void finishRow() {
     finishField();
-    if (row.length > 1 || (row.length == 1 && row.first.trim().isNotEmpty)) {
-      rows.add(row);
-    }
+    if (row.length > 1 || row.first.trim().isNotEmpty) rows.add(row);
     row = <String>[];
   }
 
@@ -151,10 +144,8 @@ List<List<String>> parseCsvRows(String text) {
       atFieldStart = false;
     } else if (ch == delimiter) {
       finishField();
-    } else if (ch == '\r') {
-      if (i + 1 < cleaned.length && cleaned[i + 1] == '\n') i++;
-      finishRow();
-    } else if (ch == '\n') {
+    } else if (ch == '\r' || ch == '\n') {
+      if (ch == '\r' && i + 1 < cleaned.length && cleaned[i + 1] == '\n') i++;
       finishRow();
     } else {
       field.write(ch);
@@ -169,19 +160,17 @@ List<List<String>> parseCsvRows(String text) {
 
 String _detectCsvDelimiter(String headerLine) {
   var inQuotes = false;
-  var commaCount = 0;
-  var semicolonCount = 0;
+  var semicolon = false;
   for (var i = 0; i < headerLine.length; i++) {
     final ch = headerLine[i];
     if (ch == '"') {
       inQuotes = !inQuotes;
     } else if (!inQuotes) {
-      if (ch == ',') commaCount++;
-      if (ch == ';') semicolonCount++;
+      if (ch == ',') return ',';
+      if (ch == ';') semicolon = true;
     }
   }
-  if (commaCount == 0 && semicolonCount > 0) return ';';
-  return ',';
+  return semicolon ? ';' : ',';
 }
 
 /// Parses `ssh://user@host:port`, `user@[ipv6]:port`, `user@host:port`,
@@ -211,37 +200,31 @@ String _detectCsvDelimiter(String headerLine) {
   if (value.isEmpty) return null;
 
   String host;
-  int? port;
+  String? portText;
   if (value.startsWith('[')) {
-    final closeIndex = value.indexOf(']');
-    if (closeIndex <= 1) return null;
-    host = value.substring(1, closeIndex).trim();
-    final rest = value.substring(closeIndex + 1).trim();
+    final close = value.indexOf(']');
+    if (close <= 1) return null;
+    host = value.substring(1, close).trim();
+    final rest = value.substring(close + 1).trim();
     if (rest.isNotEmpty) {
       if (!rest.startsWith(':')) return null;
-      final parsedPort = int.tryParse(rest.substring(1));
-      if (parsedPort == null || parsedPort < 1 || parsedPort > 65535) {
-        return null;
-      }
-      port = parsedPort;
+      portText = rest.substring(1);
     }
   } else {
-    final firstColon = value.indexOf(':');
-    final lastColon = value.lastIndexOf(':');
-    if (firstColon >= 0 && firstColon == lastColon) {
-      final hostPart = value.substring(0, lastColon).trim();
-      final portPart = value.substring(lastColon + 1).trim();
-      final parsedPort = int.tryParse(portPart);
-      if (parsedPort == null || parsedPort < 1 || parsedPort > 65535) {
-        return null;
-      }
-      host = hostPart;
-      port = parsedPort;
+    final colon = value.indexOf(':');
+    if (colon >= 0 && colon == value.lastIndexOf(':')) {
+      host = value.substring(0, colon).trim();
+      portText = value.substring(colon + 1).trim();
     } else {
       host = value;
     }
   }
   if (host.isEmpty) return null;
+  int? port;
+  if (portText != null) {
+    port = int.tryParse(portText);
+    if (port == null || port < 1 || port > 65535) return null;
+  }
   return (host: host, user: user, port: port);
 }
 
@@ -309,18 +292,5 @@ String unescapeRegistryString(String raw) {
   if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
     value = value.substring(1, value.length - 1);
   }
-  final out = StringBuffer();
-  for (var i = 0; i < value.length; i++) {
-    final ch = value[i];
-    if (ch == '\\' && i + 1 < value.length) {
-      final next = value[i + 1];
-      if (next == '\\' || next == '"') {
-        out.write(next);
-        i++;
-        continue;
-      }
-    }
-    out.write(ch);
-  }
-  return out.toString();
+  return value.replaceAllMapped(RegExp(r'\\([\\"])'), (match) => match[1]!);
 }

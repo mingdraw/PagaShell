@@ -10,20 +10,13 @@ import '../components/app_menu.dart';
 import '../theme/app_theme.dart';
 
 /// 远程路径使用 POSIX 规则；本地路径同时支持盘符和 UNC 共享根目录。
-class FilePathBreadcrumb extends StatefulWidget {
-  const FilePathBreadcrumb({
-    required this.path,
-    required this.remote,
-    required this.onNavigate,
-    this.onTapEmpty,
-    super.key,
-  });
-
-  final String path;
-  final bool remote;
-  final ValueChanged<String>? onNavigate;
-  final VoidCallback? onTapEmpty;
-
+class const FilePathBreadcrumb({
+  required final String path,
+  required final bool remote,
+  required final ValueChanged<String>? onNavigate,
+  final VoidCallback? onTapEmpty,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<FilePathBreadcrumb> createState() => _FilePathBreadcrumbState();
 }

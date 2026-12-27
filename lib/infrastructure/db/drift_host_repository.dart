@@ -13,12 +13,8 @@ import 'drift_tree_save.dart';
 import 'stored_tree_repository.dart';
 
 /// 主机的 drift(SQLite) 持久化实现。tags 以换行符连接存储。
-class DriftHostRepository implements HostRepository, ServiceBatchWriter {
-  DriftHostRepository(this._db, {this.gateways = false});
-
-  final AppDatabase _db;
-  final bool gateways;
-
+class DriftHostRepository(final AppDatabase _db, {final bool gateways = false})
+    implements HostRepository, ServiceBatchWriter {
   // 普通服务保存的也是完整默认配置。和旧库的空对象一样可直接复用。
   static const _defaultProxy = ProxyConfig();
   static final _defaultProxyJson = jsonEncode(_defaultProxy.toJson());

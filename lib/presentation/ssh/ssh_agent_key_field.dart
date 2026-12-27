@@ -14,16 +14,11 @@ import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 
 /// An empty fingerprint lets the Agent try the keys it makes available.
-class SshAgentKeyField extends StatefulWidget {
-  const SshAgentKeyField({
-    required this.controller,
-    this.enabled = true,
-    super.key,
-  });
-
-  final TextEditingController controller;
-  final bool enabled;
-
+class const SshAgentKeyField({
+  required final TextEditingController controller,
+  final bool enabled = true,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<SshAgentKeyField> createState() => _SshAgentKeyFieldState();
 }

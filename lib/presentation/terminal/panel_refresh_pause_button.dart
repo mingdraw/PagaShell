@@ -5,16 +5,11 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../theme/app_theme.dart';
 
-class PanelRefreshPauseButton extends StatelessWidget {
-  const PanelRefreshPauseButton({
-    required this.paused,
-    required this.onChanged,
-    super.key,
-  });
-
-  final RxBool paused;
-  final ValueChanged<bool> onChanged;
-
+class const PanelRefreshPauseButton({
+  required final RxBool paused,
+  required final ValueChanged<bool> onChanged,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Obx(() {
     final active = paused.value;

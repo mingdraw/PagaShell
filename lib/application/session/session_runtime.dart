@@ -1,18 +1,15 @@
 part of 'session_controller.dart';
 
-class _PendingSessionClose {
-  _PendingSessionClose(this.step);
-
-  SessionCloseStep step;
-  final result = Completer<void>();
-}
+typedef _PendingSessionClose = ({
+  SessionCloseStep step,
+  Completer<void> result,
+});
 
 /// 仅在当前进程保存的会话资源；UI 继续使用不可变的 Session 快照。
-class _SessionRuntime {
-  _SessionRuntime({this.temporary = false, this.requireTrustedHostKey = false});
-
-  final bool temporary;
-  final bool requireTrustedHostKey;
+class _SessionRuntime({
+  final bool temporary = false,
+  final bool requireTrustedHostKey = false,
+}) {
   SshCredentials? credentials;
   SshGateway? gateway;
   Completer<void>? connectionCancel;
@@ -22,45 +19,51 @@ class _SessionRuntime {
   StreamSubscription<bool>? moshReachability;
   Future<void>? x11Stop;
   Future<void>? shellCleanup;
-  Future<void>? localOpening;
+  // 一个会话只会启动本地终端、容器日志和代理中的一种。
+  Future<void>? opening;
   LocalTerminalProcess? localTerminal;
   Future<SshEngineSession>? fileTransferReconnect;
   late final filePeers = <String, FileTransferPeer>{};
-  Future<void>? dockerLogsOpening;
   _DockerLogsConnection? dockerLogs;
   Future<void>? proxyCleanup;
-  Completer<void>? proxyStarting;
   DynamicProxySession? proxyHandle;
   SystemProxyLease? systemProxyLease;
   ProxyTunLease? tunLease;
-  UpstreamProxyConfig? chainedUpstream;
   bool proxyRestoreFailed = false;
   Future<void>? tabCloseRequest;
 
   bool get hasNetworkProxy => systemProxyLease != null || tunLease != null;
 
-  void cancelPending() {
-    for (final peer in filePeers.values) {
-      peer.cancelConnecting();
+  Future<void> trackOpening(Future<void> task) async {
+    opening = task;
+    try {
+      await task;
+    } finally {
+      if (identical(opening, task)) opening = null;
     }
+  }
+
+  void cancelConnection() {
     final cancellation = connectionCancel;
     connectionCancel = null;
     if (cancellation != null && !cancellation.isCompleted) {
       cancellation.complete();
     }
-    final hostKey = takeHostKeyDecision();
-    if (hostKey != null && !hostKey.isCompleted) hostKey.complete(false);
+    final decision = hostKeyDecision;
+    hostKeyDecision = null;
+    if (decision != null && !decision.isCompleted) decision.complete(false);
+  }
+
+  void cancelPending() {
+    for (final peer in filePeers.values) {
+      peer.cancelConnecting();
+    }
+    cancelConnection();
     final password = passwordDecision;
     passwordDecision = null;
     if (password != null && !password.isCompleted) password.complete(null);
     credentials = null;
     gateway = null;
-  }
-
-  Completer<bool>? takeHostKeyDecision() {
-    final decision = hostKeyDecision;
-    hostKeyDecision = null;
-    return decision;
   }
 
   Future<void>? cancelOutputSubscription() {

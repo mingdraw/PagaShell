@@ -3,24 +3,15 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../navigation/app_notice.dart';
 
-class SettingsSwitch extends StatelessWidget {
-  const SettingsSwitch({
-    super.key,
-    required this.id,
-    required this.label,
-    required this.description,
-    required this.value,
-    required this.onChanged,
-    this.error = '保存失败，请重试',
-  });
-
-  final String id;
-  final String label;
-  final String description;
-  final bool value;
-  final Future<void> Function(bool)? onChanged;
-  final String error;
-
+class const SettingsSwitch({
+  super.key,
+  required final String id,
+  required final String label,
+  required final String description,
+  required final bool value,
+  required final Future<void> Function(bool)? onChanged,
+  final String error = '保存失败，请重试',
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final save = onChanged;

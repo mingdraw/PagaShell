@@ -7,29 +7,21 @@ import '../../domain/entities/host.dart';
 import '../../domain/projects/code_project.dart';
 import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/host_key.dart';
+import '../daemon/daemon_host_key.dart';
 import '../session/session_controller.dart';
 import 'project_client.dart';
 import 'project_connector.dart';
 import 'project_tools.dart';
 
-class CodeProjectsController extends GetxController {
-  CodeProjectsController({
-    required this.enabled,
-    required this._sessions,
-    required this._connector,
-    required this._repository,
-    this._daemon,
-    this._knownHosts,
-    this._syncHostSecrets,
-  });
-
-  final RxBool enabled;
-  final SessionController _sessions;
-  final ProjectConnector _connector;
-  final CodeProjectRepository _repository;
-  final DaemonClient? _daemon;
-  final KnownHostRepository? _knownHosts;
-  final Future<void> Function(String hostId)? _syncHostSecrets;
+class CodeProjectsController({
+  required final RxBool enabled,
+  required final SessionController _sessions,
+  required final ProjectConnector _connector,
+  required final CodeProjectRepository _repository,
+  final DaemonClient? _daemon,
+  final KnownHostRepository? _knownHosts,
+  final Future<void> Function(String hostId)? _syncHostSecrets,
+}) extends GetxController {
   final projects = <CodeProject>[].obs;
   final clients = <String, ProjectClient>{}.obs;
   final _workers = <Worker>[];
@@ -60,19 +52,14 @@ class CodeProjectsController extends GetxController {
       ever(enabled, (on) {
         if (_daemon != null) {
           unawaited(_syncProjectsToDaemon().catchError((Object _) => null));
-          if (!on) {
-            _generation++;
-            _closeLocalDaemonWrappers();
-          }
-          if (!on &&
-              _sessions.sessionById(SessionController.remoteCodeSessionId) !=
-                  null) {
-            unawaited(_sessions.close(SessionController.remoteCodeSessionId));
-          }
-          return;
         }
         if (on) return;
-        unawaited(_revokeAll());
+        if (_daemon != null) {
+          _generation++;
+          _closeLocalDaemonWrappers();
+        } else {
+          unawaited(_revokeAll());
+        }
         if (_sessions.sessionById(SessionController.remoteCodeSessionId) !=
             null) {
           unawaited(_sessions.close(SessionController.remoteCodeSessionId));
@@ -143,25 +130,23 @@ class CodeProjectsController extends GetxController {
     } else {
       all.add(project);
     }
-    await _repository.save(all);
-    projects.assignAll(all);
-    if (_daemon != null) {
-      final snap = await _syncProjectsToDaemon();
-      if (!isClosed && snap != null) _applyDaemonState(snap);
-    }
+    await _saveProjects(all);
   });
 
   Future<void> remove(CodeProject project) => _exclusive(() async {
     _checkSaved(project);
     await disconnect(project.id);
-    final list = projects.toList()..remove(project);
+    await _saveProjects(projects.toList()..remove(project));
+  });
+
+  Future<void> _saveProjects(List<CodeProject> list) async {
     await _repository.save(list);
     projects.assignAll(list);
     if (_daemon != null) {
       final snap = await _syncProjectsToDaemon();
       if (!isClosed && snap != null) _applyDaemonState(snap);
     }
-  });
+  }
 
   Future<bool> _review(ProjectReview request) async {
     final presenter = onReview;
@@ -176,37 +161,11 @@ class CodeProjectsController extends GetxController {
     }
   }
 
-  ProjectClient _buildDaemonClient(
+  ProjectClient _buildClient(
     CodeProject project, [
     ProjectCapabilities? initialCapabilities,
   ]) {
-    final generation = _generation;
-    late final ProjectClient client;
-    bool valid() =>
-        generation == _generation &&
-        !_stopping &&
-        !isClosed &&
-        enabled.value &&
-        identical(clients[project.id], client);
-    client = ProjectClient.daemon(
-      target: project,
-      daemon: _daemon!,
-      bound: valid,
-      initialCapabilities: initialCapabilities,
-    );
-    return client;
-  }
-
-  ProjectClient _client(CodeProject project) {
-    _checkSaved(project);
     final id = project.id;
-    final existing = clients[id];
-    if (existing != null && existing.active) return existing;
-    if (_daemon != null) {
-      final client = _buildDaemonClient(project);
-      clients[id] = client;
-      return client;
-    }
     final generation = _generation;
     late final ProjectClient client;
     bool valid() =>
@@ -215,16 +174,32 @@ class CodeProjectsController extends GetxController {
         !isClosed &&
         enabled.value &&
         identical(clients[id], client);
-    client = ProjectClient(
-      target: project,
-      connector: _connector,
-      bound: valid,
-      review: _review,
-      lost: () {
-        if (valid()) unawaited(disconnect(id));
-      },
-    );
-    clients[id] = client;
+    final daemon = _daemon;
+    client = daemon != null
+        ? ProjectClient.daemon(
+            target: project,
+            daemon: daemon,
+            bound: valid,
+            initialCapabilities: initialCapabilities,
+          )
+        : ProjectClient(
+            target: project,
+            connector: _connector,
+            bound: valid,
+            review: _review,
+            lost: () {
+              if (valid()) unawaited(disconnect(id));
+            },
+          );
+    return client;
+  }
+
+  ProjectClient _client(CodeProject project) {
+    _checkSaved(project);
+    final existing = clients[project.id];
+    if (existing != null && existing.active) return existing;
+    final client = _buildClient(project);
+    clients[project.id] = client;
     return client;
   }
 
@@ -369,7 +344,7 @@ class CodeProjectsController extends GetxController {
         if (existing != null && existing.active) {
           existing.updateDaemonCapabilities(caps);
         } else {
-          clients[pid] = _buildDaemonClient(target, caps);
+          clients[pid] = _buildClient(target, caps);
         }
       }
       for (final id in clients.keys.toList()) {
@@ -444,66 +419,33 @@ class CodeProjectsController extends GetxController {
         _activeDaemonReviews[reviewId] = review;
         try {
           final approved = await _review(review);
-          await daemon.replyCallback(
-            callback.id,
-            result: {'approved': approved && !review.expired},
-          );
+          await callback.replyApproval(daemon, approved && !review.expired);
         } finally {
           _activeDaemonReviews.remove(reviewId);
         }
       case 'ssh.host_key_review':
         final projectId = callback.params['projectId'];
-        final hostname = callback.params['hostname'];
-        final port = callback.params['port'];
-        final keyType = callback.params['keyType'];
-        final fingerprint = callback.params['fingerprint'];
-        if (hostname is! String ||
-            port is! num ||
-            keyType is! String ||
-            fingerprint is! String) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
-        }
         final trust = projectId is String ? _pendingTrust[projectId] : null;
         final repository = _knownHosts;
         if (trust == null || repository == null) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
+          return callback.replyApproval(daemon, false);
         }
-        final presented = SshHostKey(
-          hostname: hostname,
-          port: port.toInt(),
-          keyType: keyType,
-          fingerprint: fingerprint,
-        );
+        final presented = decodeDaemonHostKey(callback.params);
+        if (presented == null) return callback.replyApproval(daemon, false);
         final stored = await repository.find(
           presented.hostname,
           presented.port,
         );
         if (stored != null && stored.matches(presented)) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': true},
-          );
-          return;
+          return callback.replyApproval(daemon, true);
         }
         final review = HostKeyReview(presented: presented, trusted: stored);
         final accepted = await trust(review);
         if (!accepted || review.hasChanged || isClosed || _stopping) {
-          await daemon.replyCallback(
-            callback.id,
-            result: const {'approved': false},
-          );
-          return;
+          return callback.replyApproval(daemon, false);
         }
         final recorded = await repository.trustIfAbsent(presented);
-        await daemon.replyCallback(callback.id, result: {'approved': recorded});
+        await callback.replyApproval(daemon, recorded);
     }
   }
 }

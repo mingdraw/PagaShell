@@ -6,10 +6,7 @@ import '../../domain/proxy/system_proxy.dart';
 
 /// One connection owns the in-memory proxy snapshot. The adapter has its
 /// own connection, so either feature can be stopped or restarted independently.
-class MacNetworkSession {
-  MacNetworkSession(this._connect);
-
-  final Future<Socket> Function() _connect;
+class MacNetworkSession(final Future<Socket> Function() _connect) {
   Socket? _socket;
   StreamIterator<String>? _lines;
   bool _sent = false;

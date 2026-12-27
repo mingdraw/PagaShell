@@ -42,11 +42,8 @@ abstract class TerminalMouseHandler {
   String? call(TerminalMouseEvent event);
 }
 
-class CascadeMouseHandler implements TerminalMouseHandler {
-  final List<TerminalMouseHandler> _handlers;
-
-  const CascadeMouseHandler(this._handlers);
-
+class const CascadeMouseHandler(final List<TerminalMouseHandler> _handlers)
+    implements TerminalMouseHandler {
   @override
   String? call(TerminalMouseEvent event) {
     for (var handler in _handlers) {

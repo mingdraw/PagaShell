@@ -4,15 +4,13 @@ import 'package:xml/xml.dart';
 
 import '../config_text_decoder.dart';
 import '../ssh_tool_import.dart';
-import 'parser_helpers.dart';
+import 'import_batch.dart';
 
 SshToolImportPreview parseFileZillaImport(
   List<ImportedConfigFile> files, {
   required String localUsername,
 }) {
-  final entries = <ImportedServiceEntry>[];
-  var skippedNonSsh = 0;
-  var hasEncryptedCreds = false;
+  final batch = ImportBatch(SshImportSource.fileZilla, localUsername);
 
   for (final file in files) {
     final doc = XmlDocument.parse(decodeConfigText(file.bytes));
@@ -34,31 +32,9 @@ SshToolImportPreview parseFileZillaImport(
               : [...folderPath, sanitizeDisplayName(folderNameText, 'Folder')];
           walk(child, nextPath);
         } else if (tag == 'Server') {
-          final protocol = (_childText(child, 'Protocol') ?? '')
-              .trim()
-              .toLowerCase();
-          if (protocol != '1' && protocol != 'sftp') {
-            skippedNonSsh++;
-            continue;
-          }
-          enforceEntryCap(entries.length);
-          final rawHost = (_childText(child, 'Host') ?? '').trim();
-          final spec = parseHostSpec(rawHost);
-          final host = spec?.host ?? rawHost;
-          final name = sanitizeDisplayName(
-            _childText(child, 'Name') ?? host,
-            host.isEmpty ? 'FileZilla' : host,
-          );
-          final portText = (_childText(child, 'Port') ?? '').trim();
-          final port = portText.isNotEmpty
-              ? (int.tryParse(portText) ?? -1)
-              : (spec?.port ?? 22);
-          final rawUser = (_childText(child, 'User') ?? '').trim();
-          final user = rawUser.isNotEmpty
-              ? rawUser
-              : (spec?.user ?? localUsername);
-          final keyFile = (_childText(child, 'Keyfile') ?? '').trim();
-          final comments = (_childText(child, 'Comments') ?? '').trim();
+          final protocol = _childText(child, 'Protocol')?.trim();
+          if (batch.skipProtocol(protocol, const {'1', 'sftp'})) continue;
+          batch.checkCapacity();
 
           String? plaintextPassword;
           var encrypted = false;
@@ -80,30 +56,21 @@ SshToolImportPreview parseFileZillaImport(
               plaintextPassword = passText;
             }
           }
-          if (encrypted) hasEncryptedCreds = true;
 
-          final endpoint = ImportedEndpoint.tryCreate(
-            alias: name,
-            hostname: host,
-            username: user,
-            port: port,
-            identityFiles: keyFile.isNotEmpty && looksLikeFilePath(keyFile)
-                ? [normalizeKeyFilePath(keyFile)]
-                : const [],
-          );
-          entries.add(
-            ImportedServiceEntry(
-              name: name,
-              source: SshImportSource.fileZilla,
-              endpoint: endpoint,
-              folderPath: List.unmodifiable(folderPath),
-              note: comments,
-              plaintextPassword: plaintextPassword,
-              hasEncryptedCredential: encrypted,
-              issue: endpoint == null
-                  ? ImportedServiceIssue.invalidEndpoint
-                  : null,
+          batch.add(
+            batch.target(
+              _childText(child, 'Host')?.trim() ?? '',
+              name: _childText(child, 'Name'),
+              username: _childText(child, 'User')?.trim(),
+              port: importPort(_childText(child, 'Port')),
+              identityFiles: importKeyFiles(
+                _childText(child, 'Keyfile')?.trim(),
+              ),
             ),
+            folderPath: List.unmodifiable(folderPath),
+            note: _childText(child, 'Comments')?.trim() ?? '',
+            plaintextPassword: plaintextPassword,
+            encrypted: encrypted,
           );
         }
       }
@@ -114,21 +81,14 @@ SshToolImportPreview parseFileZillaImport(
     }
   }
 
-  return SshToolImportPreview(
-    detectedSource: SshImportSource.fileZilla,
-    entries: List.unmodifiable(entries),
-    skippedNonSshCount: skippedNonSsh,
-    hasEncryptedCredentials: hasEncryptedCreds,
-  );
+  return batch.preview();
 }
 
 SshToolImportPreview parseMRemoteNgImport(
   List<ImportedConfigFile> files, {
   required String localUsername,
 }) {
-  final entries = <ImportedServiceEntry>[];
-  var skippedNonSsh = 0;
-  var hasEncryptedCreds = false;
+  final batch = ImportBatch(SshImportSource.mRemoteNg, localUsername);
 
   for (final file in files) {
     final doc = XmlDocument.parse(decodeConfigText(file.bytes));
@@ -147,51 +107,20 @@ SshToolImportPreview parseMRemoteNgImport(
           walk(node, nextPath);
           continue;
         }
-        final protocol = (node.getAttribute('Protocol') ?? '')
-            .trim()
-            .toLowerCase();
-        if (!const {'ssh', 'ssh1', 'ssh2'}.contains(protocol)) {
-          skippedNonSsh++;
+        final protocol = node.getAttribute('Protocol')?.trim();
+        if (batch.skipProtocol(protocol, const {'ssh', 'ssh1', 'ssh2'})) {
           continue;
         }
-        enforceEntryCap(entries.length);
-        final rawHost = (node.getAttribute('Hostname') ?? '').trim();
-        final spec = parseHostSpec(rawHost);
-        final host = spec?.host ?? rawHost;
-        final name = sanitizeDisplayName(
-          nodeName.isEmpty ? host : nodeName,
-          host.isEmpty ? 'mRemoteNG' : host,
-        );
-        final portText = (node.getAttribute('Port') ?? '').trim();
-        final port = portText.isNotEmpty
-            ? (int.tryParse(portText) ?? -1)
-            : (spec?.port ?? 22);
-        final rawUser = (node.getAttribute('Username') ?? '').trim();
-        final user = rawUser.isNotEmpty
-            ? rawUser
-            : (spec?.user ?? localUsername);
-        final descr = (node.getAttribute('Descr') ?? '').trim();
-        final password = (node.getAttribute('Password') ?? '').trim();
-        if (password.isNotEmpty) hasEncryptedCreds = true;
-
-        final endpoint = ImportedEndpoint.tryCreate(
-          alias: name,
-          hostname: host,
-          username: user,
-          port: port,
-        );
-        entries.add(
-          ImportedServiceEntry(
-            name: name,
-            source: SshImportSource.mRemoteNg,
-            endpoint: endpoint,
-            folderPath: List.unmodifiable(folderPath),
-            note: descr,
-            hasEncryptedCredential: password.isNotEmpty,
-            issue: endpoint == null
-                ? ImportedServiceIssue.invalidEndpoint
-                : null,
+        batch.add(
+          batch.target(
+            node.getAttribute('Hostname')?.trim() ?? '',
+            name: nodeName,
+            username: node.getAttribute('Username')?.trim(),
+            port: importPort(node.getAttribute('Port')),
           ),
+          folderPath: List.unmodifiable(folderPath),
+          note: node.getAttribute('Descr')?.trim() ?? '',
+          encrypted: (node.getAttribute('Password') ?? '').trim().isNotEmpty,
         );
       }
     }
@@ -199,41 +128,24 @@ SshToolImportPreview parseMRemoteNgImport(
     walk(root, const []);
   }
 
-  return SshToolImportPreview(
-    detectedSource: SshImportSource.mRemoteNg,
-    entries: List.unmodifiable(entries),
-    skippedNonSshCount: skippedNonSsh,
-    hasEncryptedCredentials: hasEncryptedCreds,
-  );
+  return batch.preview();
 }
 
 SshToolImportPreview parseSuperPuttyImport(
   List<ImportedConfigFile> files, {
   required String localUsername,
 }) {
-  final entries = <ImportedServiceEntry>[];
-  var skippedNonSsh = 0;
+  final batch = ImportBatch(SshImportSource.superPutty, localUsername);
 
   for (final file in files) {
     final doc = XmlDocument.parse(decodeConfigText(file.bytes));
     for (final session in doc.rootElement.findAllElements('SessionData')) {
-      final proto = (session.getAttribute('Proto') ?? '').trim().toLowerCase();
-      if (proto.isNotEmpty && !const {'ssh', 'ssh1', 'ssh2'}.contains(proto)) {
-        skippedNonSsh++;
+      final proto = session.getAttribute('Proto')?.trim();
+      if (batch.skipProtocol(proto, const {'', 'ssh', 'ssh1', 'ssh2'})) {
         continue;
       }
-      enforceEntryCap(entries.length);
       final sessionId = (session.getAttribute('SessionId') ?? '').trim();
       final sessionName = (session.getAttribute('SessionName') ?? '').trim();
-      final rawHost = (session.getAttribute('Host') ?? '').trim();
-      final spec = parseHostSpec(rawHost);
-      final host = spec?.host ?? rawHost;
-      final portText = (session.getAttribute('Port') ?? '').trim();
-      final port = portText.isNotEmpty
-          ? (int.tryParse(portText) ?? -1)
-          : (spec?.port ?? 22);
-      final rawUser = (session.getAttribute('Username') ?? '').trim();
-      final user = rawUser.isNotEmpty ? rawUser : (spec?.user ?? localUsername);
 
       var folderPath = const <String>[];
       var fallbackName = sessionName;
@@ -249,33 +161,18 @@ SshToolImportPreview parseSuperPuttyImport(
         fallbackName = sessionId;
       }
 
-      final name = sanitizeDisplayName(
-        fallbackName.isEmpty ? host : fallbackName,
-        host.isEmpty ? 'SuperPuTTY' : host,
-      );
-      final endpoint = ImportedEndpoint.tryCreate(
-        alias: name,
-        hostname: host,
-        username: user,
-        port: port,
-      );
-      entries.add(
-        ImportedServiceEntry(
-          name: name,
-          source: SshImportSource.superPutty,
-          endpoint: endpoint,
-          folderPath: folderPath,
-          issue: endpoint == null ? ImportedServiceIssue.invalidEndpoint : null,
+      batch.add(
+        batch.target(
+          session.getAttribute('Host')?.trim() ?? '',
+          name: fallbackName,
+          username: session.getAttribute('Username')?.trim(),
+          port: importPort(session.getAttribute('Port')),
         ),
+        folderPath: folderPath,
       );
     }
   }
-
-  return SshToolImportPreview(
-    detectedSource: SshImportSource.superPutty,
-    entries: List.unmodifiable(entries),
-    skippedNonSshCount: skippedNonSsh,
-  );
+  return batch.preview();
 }
 
 String? _childText(XmlElement parent, String tag) =>

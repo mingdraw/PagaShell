@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io' show Platform;
-import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
@@ -19,19 +17,17 @@ import '../../domain/repositories/settings_repository.dart';
 import '../../domain/terminal/quick_command.dart';
 import '../../domain/terminal/system_font_provider.dart';
 import '../../domain/vault/secret_store.dart';
+import '../../src/serial_queue.dart';
 import 'app_shortcuts.dart';
 import 'settings_load_error.dart';
+import 'src/stored_settings.dart';
 
-class ProxySettingsException implements Exception {
-  const ProxySettingsException(this.message);
-  final String message;
+class const ProxySettingsException(final String message) implements Exception {
   @override
   String toString() => message;
 }
 
-class QuickCommandsException implements Exception {
-  const QuickCommandsException(this.message);
-  final String message;
+class const QuickCommandsException(final String message) implements Exception {
   @override
   String toString() => message;
 }
@@ -127,19 +123,20 @@ class SettingsController extends GetxController {
   final savingQuickCommands = false.obs;
   final hostLabelCatalog = const HostLabelCatalog.empty().obs;
   late final Future<void> ready = _load();
-  Future<void> _pendingSave = Future<void>.value();
-  Future<void> _pendingSidebarSave = Future<void>.value();
-  Future<void> _pendingTerminalAppearanceSave = Future<void>.value();
-  Future<void> _pendingProxySave = Future<void>.value();
-  Future<void> _pendingQuickCommandsSave = Future<void>.value();
-  Future<void> _pendingLocalDirectoryHistorySave = Future<void>.value();
-  Future<void> _pendingHostLabelCatalogSave = Future<void>.value();
-  final _sidebarFolders = <SidebarSection, RxSet<String>>{};
+  // 主题、玻璃和工作区共享写入顺序。其余目标按各自的顺序落盘。
+  final _appearance = SerialQueue();
+  final _sidebar = SerialQueue();
+  final _terminal = SerialQueue();
+  final _proxy = SerialQueue();
+  final _commands = SerialQueue();
+  final _directories = SerialQueue();
+  final _labels = SerialQueue();
+  final _pendingFolders = <SidebarSection, RxSet<String>>{};
   final _sidebarWorkers = <Worker>[];
 
   /// 当前已排队的显示偏好写入，用于退出或测试时等待落盘。
-  Future<void> get sidebarSaved => _pendingSidebarSave;
-  Future<void> get workspacePreferencesSaved => _pendingSave;
+  Future<void> get sidebarSaved => _sidebar.done;
+  Future<void> get workspacePreferencesSaved => _appearance.done;
 
   Future<List<String>> listSystemMonospaceFonts() =>
       _systemFontProvider?.listMonospaceFonts() ?? Future.value(const []);
@@ -167,9 +164,10 @@ class SettingsController extends GetxController {
       await _loadPreferences(repository);
     }
     if (isClosed) return;
-    for (final entry in _sidebarFolders.entries) {
+    for (final entry in _pendingFolders.entries) {
       entry.value.assignAll(sidebarState.value.expandedFolders(entry.key));
     }
+    _pendingFolders.clear();
     isLoaded.value = true;
     if (!proxyLoadFailed.value &&
         proxySettings.value.pendingSecretDeletes.isNotEmpty) {
@@ -178,131 +176,114 @@ class SettingsController extends GetxController {
   }
 
   Future<void> _loadPreferences(SettingsRepository repository) async {
-    // 各项偏好相互独立，并行读取；各自失败只回退该项，不影响其他项与启动。
+    // 只捕获各自的读取错误。应用已有值时出现的异常仍交给调用方。
+    Future<void> load<T>(
+      Future<T> source,
+      void Function(T) apply, {
+      void Function(Object)? onError,
+    }) => source.then<void>(
+      (saved) {
+        if (!isClosed) apply(saved);
+      },
+      onError: (Object error) {
+        if (!isClosed) onError?.call(error);
+      },
+    );
+
+    Future<void> flag(
+      Future<bool?> source,
+      RxBool target, {
+      bool disableOnError = false,
+    }) => load(
+      source,
+      (saved) {
+        if (saved != null) target.value = saved;
+      },
+      onError: (_) {
+        if (disableOnError) target.value = false;
+      },
+    );
+
     await Future.wait<void>([
-      repository.readWorkspacePreferences().then<void>((saved) {
-        if (!isClosed) workspacePreferences.value = saved;
-      }, onError: (Object _) {}),
-      repository.readThemeMode().then<void>(
-        (saved) {
-          if (!isClosed) themeMode.value = saved;
-        },
-        // 偏好读取失败时使用自动模式，仍允许打开应用和重新选择。
-        onError: (Object _) {},
+      load(
+        repository.readWorkspacePreferences(),
+        (v) => workspacePreferences.value = v,
       ),
-      repository.readLanguageCode().then<void>((saved) {
-        if (!isClosed) languageCode.value = saved;
-      }, onError: (Object _) {}),
-      repository.readGlassStyle().then<void>((saved) {
-        if (isClosed) return;
+      load(repository.readThemeMode(), (v) => themeMode.value = v),
+      load(repository.readLanguageCode(), (v) => languageCode.value = v),
+      load(repository.readGlassStyle(), (saved) {
         _savedGlassStyle = saved;
         glassStyle.value = saved;
-      }, onError: (Object _) {}),
-      repository.readShortcutOverrides().then<void>((saved) {
-        if (!isClosed) {
-          _shortcutOverrides.value = AppShortcutBindings(
-            _platform,
-            saved,
-          ).validOverrides();
+      }),
+      load(repository.readShortcutOverrides(), (saved) {
+        _shortcutOverrides.value = AppShortcutBindings(
+          _platform,
+          saved,
+        ).validOverrides();
+      }),
+      load(repository.readRecentLocalDirectories(), (saved) {
+        _recentLocalDirectories.value = List.unmodifiable(
+          saved
+              .where((path) => path.isNotEmpty)
+              .toSet()
+              .take(_localDirectoryHistoryLimit),
+        );
+      }),
+      load(repository.readSidebarState(), (saved) {
+        _applySidebar(saved, initial: true);
+        for (final section in SidebarSection.values) {
+          _sidebarSections[section]!.value = saved.isSectionExpanded(section);
         }
-      }, onError: (Object _) {}),
-      repository.readRecentLocalDirectories().then<void>((saved) {
-        if (!isClosed) {
-          _recentLocalDirectories.value = List.unmodifiable(
-            saved
-                .where((path) => path.isNotEmpty)
-                .toSet()
-                .take(_localDirectoryHistoryLimit),
-          );
-        }
-      }, onError: (Object _) {}),
-      repository.readSidebarState().then<void>(
-        (saved) {
-          if (!isClosed) {
-            sidebarState.value = saved;
-            sidebarVisible.value = saved.visible;
-            sidebarWidth.value = saved.width;
-            terminalSidePanelWidth.value = saved.terminalSidePanelWidth;
-            terminalBottomPanelHeight.value = saved.terminalBottomPanelHeight;
-            terminalFontSize.value =
-                saved.savedTerminalFontSize ?? defaultTerminalFontSize;
-            for (final section in SidebarSection.values) {
-              _sidebarSections[section]!.value = saved.isSectionExpanded(
-                section,
-              );
-            }
-            _sidebarRecent.value = saved.recentHostIds;
-          }
-        },
-        // 显示偏好不可读时保留默认布局，不影响主题和启动。
-        onError: (Object _) {},
+        _sidebarRecent.value = saved.recentHostIds;
+      }),
+      load(repository.readTerminalAppearance(), (saved) {
+        if (saved == null) return;
+        _savedTerminalAppearance = saved;
+        terminalAppearance.value = saved;
+      }),
+      flag(
+        repository.readCloseTerminalOnDisconnect(),
+        closeTerminalOnDisconnect,
       ),
-      repository.readTerminalAppearance().then<void>((saved) {
-        if (!isClosed && saved != null) {
-          _savedTerminalAppearance = saved;
-          terminalAppearance.value = saved;
-        }
-      }, onError: (Object _) {}),
-      repository.readCloseTerminalOnDisconnect().then<void>((saved) {
-        if (!isClosed) closeTerminalOnDisconnect.value = saved;
-      }, onError: (Object _) {}),
-      repository.readMinimizeToTrayOnClose().then<void>((saved) {
-        if (!isClosed) minimizeToTrayOnClose.value = saved;
-      }, onError: (Object _) {}),
-      repository.readExperimentalFeature(ExperimentalFeature.mosh).then<void>((
-        saved,
-      ) {
-        if (!isClosed) experimentalMosh.value = saved;
-      }, onError: (Object _) {}),
-      repository
-          .readExperimentalFeature(ExperimentalFeature.remoteCode)
-          .then<void>((saved) {
-            if (!isClosed) experimentalRemoteCode.value = saved;
-          }, onError: (Object _) {}),
-      repository.readRdpPerformanceMode().then<void>((saved) {
-        if (!isClosed && saved != null) rdpPerformanceMode.value = saved;
-      }, onError: (Object _) {}),
-      repository.readRdpHardwareAcceleration().then<void>((saved) {
-        if (!isClosed && saved != null) rdpHardwareAcceleration.value = saved;
-      }, onError: (Object _) {}),
-      repository.readRdpAudioPlayback().then<void>(
-        (saved) {
-          if (!isClosed && saved != null) rdpAudioPlayback.value = saved;
-        },
-        onError: (Object _) {
-          if (!isClosed) rdpAudioPlayback.value = false;
-        },
+      flag(repository.readMinimizeToTrayOnClose(), minimizeToTrayOnClose),
+      flag(
+        repository.readExperimentalFeature(ExperimentalFeature.mosh),
+        experimentalMosh,
       ),
-      repository.readRdpStartFullscreen().then<void>((saved) {
-        if (!isClosed) rdpStartFullscreen.value = saved;
-      }, onError: (Object _) {}),
-      repository.readAutomaticUpdates().then<void>(
-        (saved) {
-          if (!isClosed) automaticUpdates.value = saved;
-        },
-        // 无法确认已保存的选择时，不主动发起启动检查。
-        onError: (Object _) {
-          if (!isClosed) automaticUpdates.value = false;
-        },
+      flag(
+        repository.readExperimentalFeature(ExperimentalFeature.remoteCode),
+        experimentalRemoteCode,
       ),
-      repository.readProxySettings().then<void>(
+      flag(repository.readRdpPerformanceMode(), rdpPerformanceMode),
+      flag(repository.readRdpHardwareAcceleration(), rdpHardwareAcceleration),
+      flag(
+        repository.readRdpAudioPlayback(),
+        rdpAudioPlayback,
+        disableOnError: true,
+      ),
+      flag(repository.readRdpStartFullscreen(), rdpStartFullscreen),
+      // 无法确认已保存的选择时，不主动发起启动检查。
+      flag(
+        repository.readAutomaticUpdates(),
+        automaticUpdates,
+        disableOnError: true,
+      ),
+      load(
+        repository.readProxySettings(),
         (saved) {
-          if (!isClosed) {
-            proxySettings.value = saved;
-            proxyLoadError.value = null;
-          }
+          proxySettings.value = saved;
+          proxyLoadError.value = null;
         },
-        onError: (Object error) {
-          if (!isClosed) {
-            proxyLoadFailed.value = true;
-            proxyLoadError.value = SettingsLoadError.from(error);
-          }
+        onError: (error) {
+          proxyLoadFailed.value = true;
+          proxyLoadError.value = SettingsLoadError.from(error);
         },
       ),
       _loadQuickCommands(repository),
-      repository.readHostLabelCatalog().then<void>((saved) {
-        if (!isClosed) hostLabelCatalog.value = saved;
-      }, onError: (Object _) {}),
+      load(
+        repository.readHostLabelCatalog(),
+        (v) => hostLabelCatalog.value = v,
+      ),
     ]);
   }
 
@@ -348,9 +329,10 @@ class SettingsController extends GetxController {
   /// 追踪共享目录控制器的展开集合，覆盖点击、新建与拖入后的自动展开。
   /// 启动恢复完成前的赋值不会触发写入，避免默认值覆盖已保存的布局。
   void trackSidebarFolders(SidebarSection section, RxSet<String> expanded) {
-    _sidebarFolders[section] = expanded;
     if (isLoaded.value) {
       expanded.assignAll(sidebarState.value.expandedFolders(section));
+    } else {
+      _pendingFolders[section] = expanded;
     }
     _sidebarWorkers.add(
       ever(expanded, (_) {
@@ -358,7 +340,7 @@ class SettingsController extends GetxController {
         final next = sidebarState.value.withFolders(section, expanded.toSet());
         unawaited(
           _saveSidebarState(next).catchError((Object _) {
-            // 保留当前显示；后续展开/折叠会重新保存完整快照。
+            // 保留当前显示，后续展开或折叠时重试。
           }),
         );
       }),
@@ -366,13 +348,13 @@ class SettingsController extends GetxController {
   }
 
   Future<void> setSidebarVisible(bool visible) {
-    if (sidebarState.value.visible == visible) return _pendingSidebarSave;
+    if (sidebarState.value.visible == visible) return _sidebar.done;
     return _saveSidebarState(sidebarState.value.withVisibility(visible));
   }
 
   Future<void> setSidebarWidth(double width) {
     final next = sidebarState.value.withWidth(width);
-    if (sidebarState.value.width == next.width) return _pendingSidebarSave;
+    if (sidebarState.value.width == next.width) return _sidebar.done;
     return _saveSidebarState(next);
   }
 
@@ -380,7 +362,7 @@ class SettingsController extends GetxController {
     final next = sidebarState.value.withTerminalFontSize(fontSize);
     if (sidebarState.value.savedTerminalFontSize ==
         next.savedTerminalFontSize) {
-      return _pendingSidebarSave;
+      return _sidebar.done;
     }
     return _saveSidebarState(next);
   }
@@ -413,16 +395,11 @@ class SettingsController extends GetxController {
     final next = update(terminalAppearance.value);
     if (next == terminalAppearance.value) return;
     terminalAppearance.value = next;
-    final save = _pendingTerminalAppearanceSave.then((_) async {
-      await _repository.saveTerminalAppearance(next);
-      _savedTerminalAppearance = next;
-    });
-    _pendingTerminalAppearanceSave = save.then<void>(
-      (_) {},
-      onError: (Object _) {},
-    );
     try {
-      await save;
+      await _terminal.run(() async {
+        await _repository.saveTerminalAppearance(next);
+        _savedTerminalAppearance = next;
+      });
     } on Object {
       if (!isClosed && identical(terminalAppearance.value, next)) {
         terminalAppearance.value = _savedTerminalAppearance;
@@ -436,7 +413,7 @@ class SettingsController extends GetxController {
     bool expanded,
   ) {
     if (sidebarState.value.isSectionExpanded(section) == expanded) {
-      return _pendingSidebarSave;
+      return _sidebar.done;
     }
     _sidebarSections[section]!.value = expanded;
     return _saveSidebarState(sidebarState.value.withSection(section, expanded));
@@ -445,7 +422,7 @@ class SettingsController extends GetxController {
   Future<void> recordRecentHost(String hostId) {
     final current = sidebarState.value.recentHostIds;
     if (current.isNotEmpty && current.first == hostId) {
-      return _pendingSidebarSave;
+      return _sidebar.done;
     }
     final next = sidebarState.value.withRecentHost(hostId);
     _sidebarRecent.value = next.recentHostIds;
@@ -466,7 +443,7 @@ class SettingsController extends GetxController {
     await ready;
     if (isClosed || path.isEmpty) return;
     final current = recentLocalDirectories;
-    if (current.firstOrNull == path) return _pendingLocalDirectoryHistorySave;
+    if (current.firstOrNull == path) return _directories.done;
     final pathKey = _localDirectoryKey(path);
     final next = List<String>.unmodifiable([
       path,
@@ -476,41 +453,43 @@ class SettingsController extends GetxController {
     ]);
     _recentLocalDirectories.value = next;
     // 按顺序写入，避免不同服务的下载同时结束时覆盖较新的记录。
-    _pendingLocalDirectoryHistorySave = _pendingLocalDirectoryHistorySave
-        .then((_) => _repository.saveRecentLocalDirectories(next))
-        .catchError((Object _) {});
-    await _pendingLocalDirectoryHistorySave;
+    unawaited(
+      _directories.run(() => _repository.saveRecentLocalDirectories(next)),
+    );
+    await _directories.done;
   }
 
-  Future<void> _saveSidebarState(SidebarState state) {
+  void _applySidebar(SidebarState state, {bool initial = false}) {
     final previous = sidebarState.value;
     sidebarState.value = state;
-    if (previous.visible != state.visible) {
+    if (initial || previous.visible != state.visible) {
       sidebarVisible.value = state.visible;
     }
-    if (previous.width != state.width) {
+    if (initial || previous.width != state.width) {
       sidebarWidth.value = state.width;
     }
-    if (previous.terminalSidePanelWidth != state.terminalSidePanelWidth) {
+    if (initial ||
+        previous.terminalSidePanelWidth != state.terminalSidePanelWidth) {
       terminalSidePanelWidth.value = state.terminalSidePanelWidth;
     }
-    if (previous.terminalBottomPanelHeight != state.terminalBottomPanelHeight) {
+    if (initial ||
+        previous.terminalBottomPanelHeight != state.terminalBottomPanelHeight) {
       terminalBottomPanelHeight.value = state.terminalBottomPanelHeight;
     }
-    if (previous.savedTerminalFontSize != state.savedTerminalFontSize) {
+    if (initial ||
+        previous.savedTerminalFontSize != state.savedTerminalFontSize) {
       terminalFontSize.value =
           state.savedTerminalFontSize ?? defaultTerminalFontSize;
     }
+  }
+
+  Future<void> _saveSidebarState(SidebarState state) {
+    _applySidebar(state);
     // 点击立即更新界面，快照按顺序写入，避免快速操作后旧状态覆盖新状态。
-    final save = _pendingSidebarSave.then((_) async {
+    return _sidebar.run(() async {
       await ready;
       await _repository.saveSidebarState(state);
     });
-    _pendingSidebarSave = save.then<void>(
-      (_) {},
-      onError: (Object error, StackTrace stackTrace) {},
-    );
-    return save;
   }
 
   @override
@@ -521,31 +500,19 @@ class SettingsController extends GetxController {
     super.onClose();
   }
 
-  Future<void> setCloseTerminalOnDisconnect(bool enabled) async {
-    if (isClosed || savingCloseTerminalOnDisconnect.value) return;
-    savingCloseTerminalOnDisconnect.value = true;
-    try {
-      await ready;
-      if (isClosed || closeTerminalOnDisconnect.value == enabled) return;
-      await _repository.saveCloseTerminalOnDisconnect(enabled);
-      if (!isClosed) closeTerminalOnDisconnect.value = enabled;
-    } finally {
-      if (!isClosed) savingCloseTerminalOnDisconnect.value = false;
-    }
-  }
+  Future<void> setCloseTerminalOnDisconnect(bool enabled) => _setFlag(
+    enabled,
+    closeTerminalOnDisconnect,
+    savingCloseTerminalOnDisconnect,
+    _repository.saveCloseTerminalOnDisconnect,
+  );
 
-  Future<void> setMinimizeToTrayOnClose(bool enabled) async {
-    if (isClosed || savingMinimizeToTrayOnClose.value) return;
-    savingMinimizeToTrayOnClose.value = true;
-    try {
-      await ready;
-      if (isClosed || minimizeToTrayOnClose.value == enabled) return;
-      await _repository.saveMinimizeToTrayOnClose(enabled);
-      if (!isClosed) minimizeToTrayOnClose.value = enabled;
-    } finally {
-      if (!isClosed) savingMinimizeToTrayOnClose.value = false;
-    }
-  }
+  Future<void> setMinimizeToTrayOnClose(bool enabled) => _setFlag(
+    enabled,
+    minimizeToTrayOnClose,
+    savingMinimizeToTrayOnClose,
+    _repository.saveMinimizeToTrayOnClose,
+  );
 
   Future<RdpPreferences> readRdpPreferences() async {
     await ready;
@@ -634,19 +601,12 @@ class SettingsController extends GetxController {
   }
 
   /// 顺序保存快速连续的选择；保存成功后再应用，失败时保留原模式。
-  Future<void> setThemeMode(AppThemeMode mode) {
-    final save = _pendingSave.then((_) async {
-      await ready;
-      if (isClosed || themeMode.value == mode) return;
-      await _repository.saveThemeMode(mode);
-      if (!isClosed) themeMode.value = mode;
-    });
-    _pendingSave = save.then<void>(
-      (_) {},
-      onError: (Object error, StackTrace stackTrace) {},
-    );
-    return save;
-  }
+  Future<void> setThemeMode(AppThemeMode mode) => _appearance.run(() async {
+    await ready;
+    if (isClosed || themeMode.value == mode) return;
+    await _repository.saveThemeMode(mode);
+    if (!isClosed) themeMode.value = mode;
+  });
 
   /// 在队列里读取上一次成功保存的值，避免拖动分栏和切换模式相互覆盖。
   Future<void> setWorkspacePreferences({
@@ -655,31 +615,27 @@ class SettingsController extends GetxController {
     double? aiSidebarWidth,
     double? aiWorkspaceWidth,
     String? lastConversationId,
-  }) {
-    final save = _pendingSave.then((_) async {
-      await ready;
-      if (isClosed) return;
-      final current = workspacePreferences.value;
-      final next = current.copyWith(
-        mode: mode,
-        aiSidebarVisible: aiSidebarVisible,
-        aiSidebarWidth: aiSidebarWidth,
-        aiWorkspaceWidth: aiWorkspaceWidth,
-        lastConversationId: lastConversationId,
-      );
-      if (current.mode == next.mode &&
-          current.aiSidebarVisible == next.aiSidebarVisible &&
-          current.aiSidebarWidth == next.aiSidebarWidth &&
-          current.aiWorkspaceWidth == next.aiWorkspaceWidth &&
-          current.lastConversationId == next.lastConversationId) {
-        return;
-      }
-      await _repository.saveWorkspacePreferences(next);
-      if (!isClosed) workspacePreferences.value = next;
-    });
-    _pendingSave = save.catchError((Object _) {});
-    return save;
-  }
+  }) => _appearance.run(() async {
+    await ready;
+    if (isClosed) return;
+    final current = workspacePreferences.value;
+    final next = current.copyWith(
+      mode: mode,
+      aiSidebarVisible: aiSidebarVisible,
+      aiSidebarWidth: aiSidebarWidth,
+      aiWorkspaceWidth: aiWorkspaceWidth,
+      lastConversationId: lastConversationId,
+    );
+    if (current.mode == next.mode &&
+        current.aiSidebarVisible == next.aiSidebarVisible &&
+        current.aiSidebarWidth == next.aiSidebarWidth &&
+        current.aiWorkspaceWidth == next.aiWorkspaceWidth &&
+        current.lastConversationId == next.lastConversationId) {
+      return;
+    }
+    await _repository.saveWorkspacePreferences(next);
+    if (!isClosed) workspacePreferences.value = next;
+  });
 
   /// 拖动停顿时只预览。松手或恢复默认时保存参数，失败时恢复上次成功值。
   void previewGlassStyle(GlassStyle style) {
@@ -693,7 +649,7 @@ class SettingsController extends GetxController {
     if (isClosed) return;
     previewGlassStyle(style);
     final revision = _glassRevision;
-    final save = _pendingSave.then((_) async {
+    return _appearance.run(() async {
       if (isClosed || style == _savedGlassStyle) return;
       try {
         await _repository.saveGlassStyle(style);
@@ -705,8 +661,6 @@ class SettingsController extends GetxController {
         rethrow;
       }
     });
-    _pendingSave = save.catchError((Object _) {});
-    return save;
   }
 
   Future<void> setLanguageCode(
@@ -758,137 +712,96 @@ class SettingsController extends GetxController {
   }) => _queueProxy(() async {
     final current = proxySettings.value;
     if (mode != AppProxyMode.manual) {
-      final next = current.copyWith(mode: mode);
-      await _repository.saveProxySettings(next);
-      if (!isClosed) proxySettings.value = next;
+      await _commitProxy(current.copyWith(mode: mode));
       return;
     }
 
     final nextProtocol = protocol ?? current.protocol;
     final trimmedAddress = (address ?? current.address).trim();
-    final addressError = AppProxySettings.validateAddress(trimmedAddress);
-    if (addressError != null) {
-      throw ProxySettingsException(addressError);
-    }
     final nextUsername = (username ?? current.username).trim();
-    final usernameError = AppProxySettings.validateCredential(nextUsername);
-    if (usernameError != null) {
-      throw ProxySettingsException(usernameError);
-    }
     final rawPassword = password ?? '';
-    if (rawPassword.isNotEmpty) {
-      final passwordError = AppProxySettings.validateCredential(rawPassword);
-      if (passwordError != null) {
-        throw ProxySettingsException(passwordError);
-      }
-    }
+    final validation =
+        AppProxySettings.validateAddress(trimmedAddress) ??
+        AppProxySettings.validateCredential(nextUsername) ??
+        (rawPassword.isEmpty
+            ? null
+            : AppProxySettings.validateCredential(rawPassword));
+    if (validation != null) throw ProxySettingsException(validation);
 
     final replacingPassword = rawPassword.isNotEmpty;
-    final removingPassword = clearPassword && !replacingPassword;
-    var nextSecretRef = current.passwordSecretRef;
-    final pendingDeletes = [...current.pendingSecretDeletes];
+    final old = current.passwordSecretRef;
+    final nextRef = replacingPassword
+        ? 'proxy-auth-${newSettingsId()}'
+        : clearPassword
+        ? ''
+        : old;
+    final pending = [...current.pendingSecretDeletes];
     if (replacingPassword) {
-      final store = _secretStore;
-      if (store == null) {
+      if (_secretStore == null) {
         throw const ProxySettingsException('代理设置保存失败，请重试');
       }
-      final ref = 'proxy-auth-${_randomId()}';
       await _commitProxy(
-        current.copyWith(pendingSecretDeletes: [...pendingDeletes, ref]),
+        current.copyWith(pendingSecretDeletes: [...pending, nextRef]),
       );
-      try {
-        await store.put(ref, rawPassword);
-      } on Object {
-        await _cleanProxySecrets();
-        rethrow;
-      }
-      if (current.passwordSecretRef.isNotEmpty) {
-        pendingDeletes.add(current.passwordSecretRef);
-      }
-      nextSecretRef = ref;
-    } else if (removingPassword && current.passwordSecretRef.isNotEmpty) {
-      pendingDeletes.add(current.passwordSecretRef);
-      nextSecretRef = '';
     }
-
-    final next = AppProxySettings(
-      mode: AppProxyMode.manual,
-      protocol: nextProtocol,
-      address: trimmedAddress,
-      username: nextUsername,
-      passwordSecretRef: nextSecretRef,
-      pendingSecretDeletes: pendingDeletes
-          .where((ref) => ref != nextSecretRef)
-          .toList(),
-    );
     try {
-      await _repository.saveProxySettings(next);
+      if (replacingPassword) await _secretStore!.put(nextRef, rawPassword);
+      await _commitProxy(
+        AppProxySettings(
+          mode: mode,
+          protocol: nextProtocol,
+          address: trimmedAddress,
+          username: nextUsername,
+          passwordSecretRef: nextRef,
+          pendingSecretDeletes: [
+            ...pending.where((ref) => ref != nextRef),
+            if (old.isNotEmpty && old != nextRef) old,
+          ],
+        ),
+      );
     } on Object {
       if (replacingPassword) await _cleanProxySecrets();
       rethrow;
     }
-    if (!isClosed) proxySettings.value = next;
     await _cleanProxySecrets();
   });
 
   Future<void> _queueProxy(
     Future<void> Function() action, {
     bool allowFailedLoad = false,
-  }) {
-    final result = _pendingProxySave.then((_) async {
-      await ready;
-      if (isClosed) return;
-      savingProxySettings.value = true;
-      try {
-        if (proxyLoadFailed.value && !allowFailedLoad) {
-          throw const ProxySettingsException('代理设置读取失败，请重试');
-        }
-        try {
-          await action();
-        } on ProxySettingsException {
-          rethrow;
-        } on Object {
-          throw const ProxySettingsException('代理设置保存失败，请重试');
-        }
-      } finally {
-        if (!isClosed) savingProxySettings.value = false;
+  }) => _proxy.run(() async {
+    await ready;
+    if (isClosed) return;
+    savingProxySettings.value = true;
+    try {
+      if (proxyLoadFailed.value && !allowFailedLoad) {
+        throw const ProxySettingsException('代理设置读取失败，请重试');
       }
-    });
-    _pendingProxySave = result.then<void>(
-      (_) {},
-      onError: (Object _, StackTrace _) {},
-    );
-    return result;
-  }
+      await action();
+    } on ProxySettingsException {
+      rethrow;
+    } on Object {
+      throw const ProxySettingsException('代理设置保存失败，请重试');
+    } finally {
+      if (!isClosed) savingProxySettings.value = false;
+    }
+  });
 
   Future<void> _commitProxy(AppProxySettings next) async {
     await _repository.saveProxySettings(next);
     if (!isClosed) proxySettings.value = next;
   }
 
-  Future<void> _cleanProxySecrets() async {
-    final store = _secretStore;
-    if (store == null) return;
+  Future<void> _cleanProxySecrets() {
     final current = proxySettings.value;
-    if (current.pendingSecretDeletes.isEmpty) return;
-    final remaining = <String>[];
-    for (final ref in current.pendingSecretDeletes.toSet()) {
-      if (ref == current.passwordSecretRef) continue;
-      try {
-        await store.delete(ref);
-      } on Object {
-        remaining.add(ref);
-      }
-    }
-    if (remaining.length != current.pendingSecretDeletes.length) {
-      try {
-        await _commitProxy(
-          proxySettings.value.copyWith(pendingSecretDeletes: remaining),
-        );
-      } on Object {
-        /* 已保存待删引用，重启后重试。 */
-      }
-    }
+    return cleanPendingSecrets(
+      _secretStore,
+      current.pendingSecretDeletes,
+      inUse: (ref) => ref == current.passwordSecretRef,
+      save: (refs) => _commitProxy(
+        proxySettings.value.copyWith(pendingSecretDeletes: refs),
+      ),
+    );
   }
 
   Future<void> _loadQuickCommands(
@@ -943,7 +856,7 @@ class SettingsController extends GetxController {
   Future<QuickCommandCategory> addQuickCommandGroup(String title) =>
       _queueQuickCommands<QuickCommandCategory>(() async {
         final created = QuickCommandCategory(
-          id: 'qcg-${_randomId()}',
+          id: 'qcg-${newSettingsId()}',
           title: _groupTitle(title),
           commands: const [],
         );
@@ -986,7 +899,7 @@ class SettingsController extends GetxController {
         QuickCommand.validateSummary(summary);
     if (error != null) throw QuickCommandsException(error);
     return QuickCommand(
-      id: previous?.id ?? 'qc-${_randomId()}',
+      id: previous?.id ?? 'qc-${newSettingsId()}',
       command: QuickCommand.normalizeCommand(command),
       summary: summary.trim(),
       keywords: previous?.keywords ?? const [],
@@ -1099,34 +1012,25 @@ class SettingsController extends GetxController {
   Future<T> _queueQuickCommands<T>(
     Future<T> Function() action, {
     bool allowFailedLoad = false,
-  }) {
-    final result = _pendingQuickCommandsSave.then<T>((_) async {
-      await ready;
-      if (isClosed) {
-        throw const QuickCommandsException('常用指令保存失败，请重试');
+  }) => _commands.run(() async {
+    await ready;
+    if (isClosed) {
+      throw const QuickCommandsException('常用指令保存失败，请重试');
+    }
+    savingQuickCommands.value = true;
+    try {
+      if (quickCommandsLoadFailed.value && !allowFailedLoad) {
+        throw const QuickCommandsException('常用指令读取失败，请重试');
       }
-      savingQuickCommands.value = true;
-      try {
-        if (quickCommandsLoadFailed.value && !allowFailedLoad) {
-          throw const QuickCommandsException('常用指令读取失败，请重试');
-        }
-        try {
-          return await action();
-        } on QuickCommandsException {
-          rethrow;
-        } on Object {
-          throw const QuickCommandsException('常用指令保存失败，请重试');
-        }
-      } finally {
-        if (!isClosed) savingQuickCommands.value = false;
-      }
-    });
-    _pendingQuickCommandsSave = result.then<void>(
-      (_) {},
-      onError: (Object _, StackTrace _) {},
-    );
-    return result;
-  }
+      return await action();
+    } on QuickCommandsException {
+      rethrow;
+    } on Object {
+      throw const QuickCommandsException('常用指令保存失败，请重试');
+    } finally {
+      if (!isClosed) savingQuickCommands.value = false;
+    }
+  });
 
   Future<void> addCustomHostColor(int colorValue) => _saveHostLabelCatalog(
     (current) => current.withCustomColorAdded(colorValue),
@@ -1159,31 +1063,20 @@ class SettingsController extends GetxController {
 
   Future<void> _saveHostLabelCatalog(
     HostLabelCatalog Function(HostLabelCatalog current) transform,
-  ) {
-    final run = _pendingHostLabelCatalogSave.then<void>((_) async {
-      await ready;
-      if (isClosed) return;
-      final previous = hostLabelCatalog.value;
-      final next = transform(previous);
-      if (next == previous) return;
-      hostLabelCatalog.value = next;
-      try {
-        await _repository.saveHostLabelCatalog(next);
-      } on Object {
-        if (!isClosed && hostLabelCatalog.value == next) {
-          hostLabelCatalog.value = previous;
-        }
-        rethrow;
+  ) => _labels.run(() async {
+    await ready;
+    if (isClosed) return;
+    final previous = hostLabelCatalog.value;
+    final next = transform(previous);
+    if (next == previous) return;
+    hostLabelCatalog.value = next;
+    try {
+      await _repository.saveHostLabelCatalog(next);
+    } on Object {
+      if (!isClosed && hostLabelCatalog.value == next) {
+        hostLabelCatalog.value = previous;
       }
-    });
-    _pendingHostLabelCatalogSave = run.then<void>(
-      (_) {},
-      onError: (Object _, StackTrace _) {},
-    );
-    return run;
-  }
-
-  static String _randomId() => base64UrlEncode(
-    List<int>.generate(18, (_) => Random.secure().nextInt(256)),
-  );
+      rethrow;
+    }
+  });
 }

@@ -19,21 +19,21 @@ import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/ssh/ssh_endpoint.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/vault/secret_store.dart';
-import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_radio_card_field.dart';
 import '../components/app_select_field.dart';
 import '../components/app_text_form_field.dart';
 import '../components/copy_name.dart';
+import '../components/src/confirmation_dialog.dart';
 import '../gateways/gateway_select_field.dart';
 import '../identities/identity_select_field.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/connect_flow.dart';
 import '../ssh/private_key_fields.dart';
+import '../ssh/src/login_form.dart';
 import '../ssh/ssh_agent_key_field.dart';
-import '../theme/app_theme.dart';
 import 'host_color_swatch_picker.dart';
 import 'host_tag_combobox.dart';
 
@@ -99,12 +99,10 @@ Future<void> confirmDeleteHost(
   bool gateway = false,
 }) async {
   final ok = await AppNavigation.dialog<bool>(
-    AppDialog(
-      title: Text(
-        (gateway ? '删除网关「@name」？' : '删除服务「@name」？').trParams({
-          'name': host.name,
-        }),
-      ),
+    confirmationDialog(
+      title: (gateway ? '删除网关「@name」？' : '删除服务「@name」？').trParams({
+        'name': host.name,
+      }),
       content: Text(
         gateway
             ? '将删除此网关及其端口转发、动态代理配置与保存的凭据，此操作无法撤销。'.tr
@@ -112,17 +110,9 @@ Future<void> confirmDeleteHost(
                 'address': host.address,
               }),
       ),
-      actions: [
-        shadcn.OutlineButton(
-          onPressed: () => AppNavigation.closeDialog(result: false),
-          child: Text('取消'.tr),
-        ),
-        shadcn.DestructiveButton(
-          key: const ValueKey('host-confirm-delete'),
-          onPressed: () => AppNavigation.closeDialog(result: true),
-          child: Text('删除'.tr),
-        ),
-      ],
+      action: '删除'.tr,
+      actionKey: const ValueKey('host-confirm-delete'),
+      destructive: true,
     ),
   );
   if (ok != true) return;
@@ -173,20 +163,25 @@ class HostEditDialog extends StatefulWidget {
   State<HostEditDialog> createState() => _HostEditDialogState();
 }
 
-class _HostEditDialogState extends State<HostEditDialog> {
+class _HostEditDialogState extends State<HostEditDialog> with LoginForm {
+  @override
+  bool get forIdentity => false;
+
+  @override
+  Future<SshCredentials?> readCopy() async {
+    final source = widget.copyFrom!;
+    final credentials = await _controller.credentialsOf(source);
+    // 读取期间仍可以切换协议，不把旧协议的密文重新填回已清空的输入框。
+    return mounted && _sameProtocol(source) ? credentials : null;
+  }
+
   static final _clientIdPattern = RegExp(r'^[a-zA-Z0-9_-]{1,64}$');
   static final _fingerprintPattern = RegExp(r'^[a-fA-F0-9]{64}$');
 
-  final _formKey = GlobalKey<FormState>();
   late final TextEditingController _name;
   late final TextEditingController _hostname;
   late final TextEditingController _port;
   late final TextEditingController _moshUdpPorts;
-  late final TextEditingController _username;
-  late final TextEditingController _password;
-  final _privateKey = TextEditingController();
-  final _passphrase = TextEditingController();
-  final _agentFingerprint = TextEditingController();
   late final TextEditingController _note;
   late final shadcn.ChipEditingController<String> _tags;
   int? _colorValue;
@@ -197,21 +192,20 @@ class _HostEditDialogState extends State<HostEditDialog> {
   late final TextEditingController _pageFingerprint;
   late GatewayType _gatewayType;
   bool get _isPage => widget.gateway && _gatewayType == GatewayType.page;
-  bool get _canKeepSecret =>
-      _hasSavedPassword && widget.host?.gatewayType == _gatewayType;
-  late ServiceType _serviceType;
-  bool get _isRdp => !widget.gateway && _serviceType == ServiceType.rdp;
-  bool get _isVnc => !widget.gateway && _serviceType == ServiceType.vnc;
+  bool _sameProtocol(Host? host) => widget.gateway
+      ? host?.gatewayType == _gatewayType
+      : host?.serviceType == serviceType;
+  bool get _canKeepSecret => _hasSavedPassword && _sameProtocol(widget.host);
+  bool get _isRdp => !widget.gateway && serviceType == ServiceType.rdp;
+  bool get _isVnc => !widget.gateway && serviceType == ServiceType.vnc;
   bool _moshEnabled = false;
   Worker? _moshWorker;
   bool get _offersMosh => _offersSshKeyAuth && _controller.moshAllowed;
   bool get _isMosh => _offersMosh && _moshEnabled;
-  bool get _terminalLogin => _serviceType.usesTerminalLogin;
+  bool get _terminalLogin => serviceType.usesTerminalLogin;
   bool get _offersSshKeyAuth =>
-      !widget.gateway && _serviceType == ServiceType.ssh;
+      !widget.gateway && serviceType == ServiceType.ssh;
   bool get _supportsGateway => !_terminalLogin && !_isMosh && !_isPage;
-  bool get _canKeepServiceSecret =>
-      _hasSavedPassword && widget.host?.serviceType == _serviceType;
   late _AuthMode _mode;
   String? _identityId;
   late final String? _folderId;
@@ -220,11 +214,6 @@ class _HostEditDialogState extends State<HostEditDialog> {
   HostController get _controller => widget.gateway
       ? Get.find<GatewayController>()
       : Get.find<HostController>();
-  bool _obscure = true;
-  bool _saving = false;
-  bool _loadingCopy = false;
-  bool _copyReady = true;
-  String? _error;
   bool _passwordOperationFailed = false;
   late final String _hostId =
       widget.host?.id ??
@@ -245,35 +234,32 @@ class _HostEditDialogState extends State<HostEditDialog> {
     }
     final h = widget.host ?? widget.copyFrom;
     _gatewayType = h?.gatewayType ?? GatewayType.ssh;
-    _pageClientId = TextEditingController(text: h?.pageClientId ?? '');
-    _pageFingerprint = TextEditingController(
-      text: h?.pageServerFingerprint ?? '',
-    );
-    _serviceType = widget.gateway
+    serviceType = widget.gateway
         ? ServiceType.ssh
         : h?.serviceType ?? ServiceType.ssh;
-    _rdpDomain = TextEditingController(text: h?.rdpDomain ?? '');
     if (widget.host case final host? when _isRdp) {
       _rdpDriveMappings.addAll(host.rdpDriveMappings);
     }
     _name = TextEditingController(
       text: widget.copyFrom == null
-          ? h?.name ?? ''
+          ? h?.name
           : copyName(
               h!.name,
               isTaken: (name) =>
                   _controller.isNameTaken(name, folderId: h.folderId),
             ),
     );
-    _hostname = TextEditingController(text: h?.hostname ?? '');
+    _hostname = TextEditingController(text: h?.hostname);
     _port = TextEditingController(text: '${h?.port ?? 22}');
     _moshEnabled = h?.moshEnabled ?? false;
     _moshUdpPorts = TextEditingController(text: h?.moshUdpPorts);
-    _username = TextEditingController(
-      text: h?.username ?? _serviceType.defaultUsername,
+    usernameInput = TextEditingController(
+      text: h?.username ?? serviceType.defaultUsername,
     );
-    _password = TextEditingController();
-    _note = TextEditingController(text: h?.note ?? '');
+    _pageClientId = TextEditingController(text: h?.pageClientId);
+    _pageFingerprint = TextEditingController(text: h?.pageServerFingerprint);
+    _rdpDomain = TextEditingController(text: h?.rdpDomain);
+    _note = TextEditingController(text: h?.note);
     _tags = shadcn.ChipEditingController<String>()
       ..chips = (h?.tags ?? const <String>[])
           .map((tag) => tag.trim())
@@ -293,9 +279,9 @@ class _HostEditDialogState extends State<HostEditDialog> {
           };
     if (_terminalLogin) return;
     if (_mode == _AuthMode.agent) {
-      _agentFingerprint.text = h?.sshAgentFingerprint ?? '';
+      fingerprintInput.text = h?.sshAgentFingerprint ?? '';
     } else if (widget.copyFrom != null && _mode != _AuthMode.identity) {
-      unawaited(_loadCopySecrets());
+      unawaited(copyLogin());
     } else if (_isEdit && (_isPage || _mode == _AuthMode.password)) {
       _controller
           .passwordOf(h!.id)
@@ -303,32 +289,8 @@ class _HostEditDialogState extends State<HostEditDialog> {
             if (mounted && p != null) setState(() => _hasSavedPassword = true);
           })
           .catchError((Object _) {
-            if (mounted) setState(() => _error = '无法读取系统钥匙串，请解锁后重试');
+            if (mounted) setState(() => formError = '无法读取系统钥匙串，请解锁后重试');
           });
-    }
-  }
-
-  Future<void> _loadCopySecrets() async {
-    setState(() {
-      _loadingCopy = true;
-      _copyReady = false;
-      _error = null;
-    });
-    try {
-      final credentials = await _controller.credentialsOf(widget.copyFrom!);
-      if (!mounted) return;
-      setState(() {
-        _password.text = credentials?.password ?? '';
-        _privateKey.text = credentials?.privateKey ?? '';
-        _passphrase.text = credentials?.passphrase ?? '';
-        _copyReady = true;
-      });
-    } on Object {
-      if (mounted) {
-        setState(() => _error = '无法读取系统钥匙串，请解锁后重试');
-      }
-    } finally {
-      if (mounted) setState(() => _loadingCopy = false);
     }
   }
 
@@ -339,11 +301,6 @@ class _HostEditDialogState extends State<HostEditDialog> {
     _hostname.dispose();
     _port.dispose();
     _moshUdpPorts.dispose();
-    _username.dispose();
-    _password.dispose();
-    _privateKey.dispose();
-    _passphrase.dispose();
-    _agentFingerprint.dispose();
     _note.dispose();
     _tags.dispose();
     _rdpDomain.dispose();
@@ -353,15 +310,11 @@ class _HostEditDialogState extends State<HostEditDialog> {
   }
 
   Future<void> _save({bool connect = false}) async {
-    if (_saving || !_copyReady || _pickingRdpDrive) return;
-    setState(() {
-      _saving = true;
-      _error = null;
+    if (_pickingRdpDrive) return;
+    await saveLogin(() async {
       _passwordOperationFailed = false;
-    });
-    final controller = _controller;
-    final id = _hostId;
-    try {
+      final controller = _controller;
+      final id = _hostId;
       final latest = _isEdit ? await controller.findSaved(id) : widget.copyFrom;
       if (!mounted) return;
       if (_isEdit && latest == null) {
@@ -386,18 +339,18 @@ class _HostEditDialogState extends State<HostEditDialog> {
           throw StateError(message);
         }
       }
-      if (!_formKey.currentState!.validate()) return;
+      if (!formKey.currentState!.validate()) return;
       final name = _name.text.trim();
-      final username = _serviceType == ServiceType.telnet
+      final username = serviceType == ServiceType.telnet
           ? ''
-          : _username.text.trim();
-      final password = _terminalLogin ? '' : _password.text;
+          : usernameInput.text.trim();
+      final password = _terminalLogin ? '' : passwordInput.text;
       if (_terminalLogin &&
-          !_serviceType.validTerminalLogin(_hostname.text.trim(), username)) {
+          !serviceType.validTerminalLogin(_hostname.text.trim(), username)) {
         throw StateError('终端连接参数无效');
       }
       final mode = _mode;
-      final fingerprint = _agentFingerprint.text.trim();
+      final fingerprint = fingerprintInput.text.trim();
       final host = Host(
         id: id,
         name: name.isEmpty ? _hostname.text.trim() : name,
@@ -410,7 +363,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
         username: _isVnc
             ? username
             : username.isEmpty
-            ? _serviceType.defaultUsername
+            ? serviceType.defaultUsername
             : username,
         note: _note.text.trim(),
         tags: widget.gateway ? latest?.tags ?? const [] : _confirmedTags,
@@ -427,7 +380,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
             : null,
         gatewayId: _supportsGateway ? _gatewayId : null,
         gatewayType: _gatewayType,
-        serviceType: _serviceType,
+        serviceType: serviceType,
         rdpDomain: _isRdp ? _rdpDomain.text.trim() : '',
         rdpDriveMappings: _isRdp
             ? List.unmodifiable(_rdpDriveMappings)
@@ -443,8 +396,8 @@ class _HostEditDialogState extends State<HostEditDialog> {
         await controller.saveWithServiceAuth(
           host,
           previous: previous,
-          privateKey: _privateKey.text,
-          passphrase: _passphrase.text,
+          privateKey: privateKeyInput.text,
+          passphrase: passphraseInput.text,
           password: password,
         );
       } else {
@@ -454,10 +407,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
           // 留空：编辑时保持已存密码不变；新建时不保存（连接时询问）。
           if (password.isNotEmpty) {
             await controller.savePassword(id, password);
-          } else if (widget.host != null &&
-              (widget.gateway
-                  ? widget.host!.gatewayType != _gatewayType
-                  : widget.host!.serviceType != _serviceType)) {
+          } else if (widget.host != null && !_sameProtocol(widget.host)) {
             await controller.clearPassword(id);
           }
         } else {
@@ -474,17 +424,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
       if (mounted) {
         AppNavigation.closeDialog<Host>(result: connect ? host : null);
       }
-    } on SecretStoreException catch (e) {
-      if (mounted) setState(() => _error = e.message);
-    } on SshEngineException catch (e) {
-      if (mounted) setState(() => _error = e.message);
-    } on StateError catch (e) {
-      if (mounted) setState(() => _error = e.message.toString());
-    } on Object {
-      if (mounted) setState(() => _error = '保存失败，请重试');
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
+    });
   }
 
   // 按界面顺序读取 Chip，跳过仍在编辑的文字。
@@ -495,9 +435,6 @@ class _HostEditDialogState extends State<HostEditDialog> {
       .whereType<shadcn.ChipSpan<String>>()
       .map((span) => span.value)
       .toList(growable: false);
-
-  String? _required(String? v) =>
-      (v == null || v.trim().isEmpty) ? '必填'.tr : null;
 
   /// 同级（同文件夹）下服务名唯一；名称留空时以服务地址为实际名称参与校验。
   String? _validName(String? v) {
@@ -526,11 +463,11 @@ class _HostEditDialogState extends State<HostEditDialog> {
   }
 
   SshEndpoint? _splitAddress(String text) {
-    if (_isPage || _serviceType != ServiceType.ssh) return null;
+    if (_isPage || serviceType != ServiceType.ssh) return null;
     final endpoint = parseSshEndpoint(text);
     if (endpoint == null) return null;
     if (endpoint.port case final port?) _port.text = '$port';
-    if (endpoint.username case final username?) _username.text = username;
+    if (endpoint.username case final username?) usernameInput.text = username;
     return endpoint;
   }
 
@@ -548,11 +485,11 @@ class _HostEditDialogState extends State<HostEditDialog> {
   }
 
   String? _validAddress(String? value) {
-    final requiredError = _required(value);
+    final requiredError = requiredText(value);
     if (requiredError != null) return requiredError;
     final address = value!.trim();
     if (!_isPage &&
-        _serviceType == ServiceType.ssh &&
+        serviceType == ServiceType.ssh &&
         RegExp(r'[\s@:\[\]]').hasMatch(address) &&
         !isSshIpv6Literal(address) &&
         parseSshEndpoint(address) == null) {
@@ -581,417 +518,297 @@ class _HostEditDialogState extends State<HostEditDialog> {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    return PopScope<Host>(
-      canPop: !_saving,
-      child: AppDialog(
-        scrollable: true,
-        title: Text(
-          (widget.gateway
-                  ? (_isEdit ? '编辑网关' : '新建网关')
-                  : (_isEdit ? '编辑服务' : '新建服务'))
-              .tr,
-        ),
-        content: SizedBox(
-          width: 420,
-          child: Form(
-            key: _formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                AppTextFormField(
-                  controller: _name,
-                  autofocus: true,
-                  decoration: AppInputDecoration(
-                    labelText: '名称'.tr,
-                    hintText: (widget.gateway ? '留空则使用网关地址' : '留空则使用服务地址').tr,
-                  ),
-                  validator: _validName,
-                ),
-                const SizedBox(height: 12),
-                if (widget.gateway)
-                  AppRadioCardField<GatewayType>(
-                    key: const ValueKey('gateway-type'),
-                    initialValue: _gatewayType,
-                    label: '网关类型'.tr,
-                    items: const [
-                      AppRadioCardOption(
-                        value: GatewayType.ssh,
-                        icon: AppIcons.terminal,
-                        child: Text('SSH'),
-                      ),
-                      AppRadioCardOption(
-                        value: GatewayType.page,
-                        icon: AppIcons.network,
-                        child: Text('Page'),
-                      ),
-                    ],
-                    onChanged: _saving
-                        ? null
-                        : (type) {
-                            if (type == _gatewayType) return;
-                            setState(() {
-                              if (_port.text == (_isPage ? '7443' : '22')) {
-                                _port.text = type == GatewayType.page
-                                    ? '7443'
-                                    : '22';
-                              }
-                              _gatewayType = type;
-                              if (type == GatewayType.page) {
-                                _gatewayId = null;
-                              }
-                              _password.clear();
-                              _mode = _AuthMode.password;
-                            });
-                          },
-                  )
-                else
-                  AppRadioCardField<ServiceType>(
-                    key: const ValueKey('service-type'),
-                    initialValue: _serviceType,
-                    label: '服务类型'.tr,
-                    compact: true,
-                    items: [
-                      for (final type in ServiceType.values)
-                        AppRadioCardOption(
-                          value: type,
-                          icon: AppIcons.forServiceType(type),
-                          child: Text(type.label),
-                        ),
-                    ],
-                    onChanged: _saving
-                        ? null
-                        : (type) {
-                            if (type == _serviceType) return;
-                            setState(() {
-                              final oldDefault = '${_serviceType.defaultPort}';
-                              if (_port.text == oldDefault) {
-                                _port.text = '${type.defaultPort}';
-                              }
-                              if (_username.text.trim().isEmpty ||
-                                  _username.text ==
-                                      _serviceType.defaultUsername) {
-                                _username.text = type.defaultUsername;
-                              }
-                              _serviceType = type;
-                              _moshEnabled = false;
-                              _identityId = null;
-                              if (_terminalLogin) {
-                                _gatewayId = null;
-                                _mode = _AuthMode.password;
-                              }
-                              if (type != ServiceType.ssh &&
-                                  _mode.sshAuth != null) {
-                                _mode = _AuthMode.password;
-                              }
-                              _password.clear();
-                              _privateKey.clear();
-                              _passphrase.clear();
-                              _agentFingerprint.clear();
-                            });
-                          },
-                  ),
-                const SizedBox(height: 12),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      flex: 3,
-                      child: AppTextFormField(
-                        key: const ValueKey('host-address'),
-                        controller: _hostname,
-                        smartPunctuation: false,
-                        inputFormatters: [
-                          TextInputFormatter.withFunction(_formatAddressPaste),
-                        ],
-                        onFieldSubmitted: (_) => _applyTypedAddress(),
-                        decoration: AppInputDecoration(
-                          labelText:
-                              (_isPage
-                                      ? '中转 Server 地址'
-                                      : (widget.gateway ? '网关地址' : '服务地址'))
-                                  .tr,
-                        ),
-                        validator: _validAddress,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: AppTextFormField(
-                        controller: _port,
-                        decoration: AppInputDecoration(
-                          labelText: (_isMosh ? 'SSH 端口' : '端口').tr,
-                        ),
-                        validator: _validPort,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                if (_terminalLogin) ...[
-                  Text(
-                    'Telnet 不加密传输内容，包括登录密码。请仅在可信网络中使用。'.tr,
-                    style: TextStyle(fontSize: 12, color: colors.destructive),
-                  ),
-                ] else ...[
-                  if (_isPage) ...[
-                    AppTextFormField(
-                      key: const ValueKey('page-client-id'),
-                      controller: _pageClientId,
-                      smartPunctuation: false,
-                      decoration: AppInputDecoration(labelText: 'Client ID'.tr),
-                      validator: (v) =>
-                          _clientIdPattern.hasMatch(v?.trim() ?? '')
-                          ? null
-                          : 'Client ID 使用 1-64 位字母、数字、下划线或短横线'.tr,
-                    ),
-                    const SizedBox(height: 12),
-                    AppTextFormField(
-                      key: const ValueKey('page-fingerprint'),
-                      controller: _pageFingerprint,
-                      smartPunctuation: false,
-                      decoration: AppInputDecoration(
-                        labelText: 'Server 证书 SHA-256 指纹（可选）'.tr,
-                        helperText: '留空使用无证书 TCP；填写指纹使用 TLS'.tr,
-                      ),
-                      validator: (v) {
-                        final value = v?.trim() ?? '';
-                        if (value.isEmpty) return null;
-                        return _fingerprintPattern.hasMatch(
-                              value
-                                  .replaceFirst('SHA256:', '')
-                                  .replaceAll(':', ''),
-                            )
-                            ? null
-                            : '请输入 Server 提供的 SHA-256 证书指纹'.tr;
-                      },
-                    ),
-                    const SizedBox(height: 12),
-                  ] else
-                    AppSelectField<_AuthMode>(
-                      key: ValueKey('host-auth-$_serviceType-$_mode'),
-                      initialValue: _mode,
-                      label: '认证方式'.tr,
-                      items: [
-                        AppSelectOption(
-                          value: _AuthMode.password,
-                          child: Text('账号密码'.tr),
-                        ),
-                        if (_offersSshKeyAuth) ...[
-                          AppSelectOption(
-                            value: _AuthMode.privateKey,
-                            child: Text('私钥'.tr),
-                          ),
-                          const AppSelectOption(
-                            value: _AuthMode.agent,
-                            child: Text('SSH Agent'),
-                          ),
-                        ],
-                        AppSelectOption(
-                          value: _AuthMode.identity,
-                          child: Text('已有凭证'.tr),
-                        ),
-                      ],
-                      onChanged: _saving || _loadingCopy
-                          ? null
-                          : (mode) {
-                              if (mode != null) setState(() => _mode = mode);
-                            },
-                    ),
-                  const SizedBox(height: 12),
-                  if (_isPage || _mode != _AuthMode.identity) ...[
-                    if (!_isPage) ...[
-                      AppTextFormField(
-                        key: const ValueKey('host-username'),
-                        controller: _username,
-                        decoration: AppInputDecoration(
-                          labelText: (_isVnc ? '用户名（可选）' : '用户名').tr,
-                          hintText: _isVnc
-                              ? 'macOS 屏幕共享填写系统用户名；标准 VNC 留空'.tr
-                              : null,
-                        ),
-                        validator: _isVnc ? null : _required,
-                      ),
-                      const SizedBox(height: 12),
-                    ],
-                    if (_mode == _AuthMode.privateKey)
-                      PrivateKeyFields(
-                        privateKey: _privateKey,
-                        passphrase: _passphrase,
-                        enabled: !_saving && !_loadingCopy,
-                        preserveExisting:
-                            widget.host?.sshAuth == SshServiceAuth.privateKey,
-                        allowExport: false,
-                      )
-                    else if (_mode == _AuthMode.agent)
-                      SshAgentKeyField(
-                        controller: _agentFingerprint,
-                        enabled: !_saving && !_loadingCopy,
-                      )
-                    else
-                      AppTextFormField(
-                        key: const ValueKey('host-password'),
-                        controller: _password,
-                        enabled: !_loadingCopy,
-                        obscureText: _obscure,
-                        decoration: AppInputDecoration(
-                          labelText: (_isPage ? '访问令牌' : '密码').tr,
-                          hintText:
-                              (widget.gateway
-                                  ? _canKeepSecret
-                                  : _canKeepServiceSecret)
-                              ? '已保存；留空保持不变'.tr
-                              : (_isPage
-                                    ? '与 Server 的 access_token 对应'.tr
-                                    : '留空则连接时询问'.tr),
-                          suffixIcon: AppIconButton(
-                            density: shadcn.ButtonDensity.compact,
-                            icon: AppIcon(
-                              _obscure ? AppIcons.eyeOff : AppIcons.eye,
-                              size: AppTheme.inputIconSize,
-                            ),
-                            onPressed: () =>
-                                setState(() => _obscure = !_obscure),
-                          ),
-                        ),
-                        validator: !_isPage
-                            ? null
-                            : (v) {
-                                if ((v ?? '').isEmpty && _canKeepSecret) {
-                                  return null;
-                                }
-                                return (v ?? '').isEmpty ? '必填'.tr : null;
-                              },
-                      ),
-                  ] else
-                    IdentitySelectField(
-                      value: _identityId,
-                      serviceType: widget.gateway
-                          ? ServiceType.ssh
-                          : _serviceType,
-                      onChanged: _saving
-                          ? null
-                          : (v) => setState(() => _identityId = v),
-                    ),
-                ],
-                const SizedBox(height: 12),
-                if (widget.gateway) ...[
-                  _noteField(),
-                  const SizedBox(height: 12),
-                  if (_isPage)
-                    Align(
-                      key: const ValueKey('page-gateway-first-hop-hint'),
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        'Page 网关仅可作为首跳使用，不支持配置上级网关'.tr,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: colors.mutedForeground,
-                        ),
-                      ),
-                    )
-                  else
-                    _parentGatewayField(),
-                ] else ...[
-                  shadcn.GhostButton(
-                    key: const ValueKey('host-advanced-toggle'),
-                    onPressed: () =>
-                        setState(() => _advancedExpanded = !_advancedExpanded),
-                    leading: AppIcon(
-                      _advancedExpanded
-                          ? AppIcons.chevronDown
-                          : AppIcons.chevronRight,
-                      size: 16,
-                    ),
-                    child: Text('高级选项'.tr),
-                  ),
-                  if (_advancedExpanded) ...[
-                    if (_offersMosh) ...[
-                      _moshOptions(),
-                      const SizedBox(height: 12),
-                    ],
-                    if (_isRdp) ...[
-                      AppTextFormField(
-                        key: const ValueKey('rdp-domain'),
-                        controller: _rdpDomain,
-                        smartPunctuation: false,
-                        decoration: AppInputDecoration(
-                          labelText: 'Windows 域（可选）'.tr,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      _rdpDriveField(),
-                      const SizedBox(height: 12),
-                    ],
-                    _tagsField(),
-                    const SizedBox(height: 12),
-                    _colorField(),
-                    const SizedBox(height: 12),
-                    _noteField(),
-                    if (_supportsGateway) ...[
-                      const SizedBox(height: 12),
-                      _gatewayField(),
-                    ],
-                  ],
-                ],
-                const SizedBox(height: 8),
-                if (_error != null)
-                  Text(
-                    _passwordOperationFailed
-                        ? (widget.gateway
-                                  ? '@error。网关信息已保存，密码操作未完成'
-                                  : '@error。服务信息已保存，密码操作未完成')
-                              .trParams({'error': _error!.tr})
-                        : _error!.tr,
-                    style: TextStyle(color: colors.destructive),
-                  ),
-                if (!_copyReady && !_loadingCopy)
-                  shadcn.OutlineButton(
-                    onPressed: _loadCopySecrets,
-                    child: Text('重试'.tr),
-                  ),
-                if (widget.gateway)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      _isPage
-                          ? 'Page 通过 PagaGateway Server 中转至内网 Client；令牌加密保存在本机'
-                                .tr
-                          : _mode == _AuthMode.password
-                          ? '密码加密保存在本机，仅用于本网关'.tr
-                          : '使用所选凭证的用户名与密码或私钥登录，凭证可在多个服务复用'.tr,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: colors.mutedForeground,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
+    return loginDialog<Host>(
+      title: widget.gateway
+          ? (_isEdit ? '编辑网关' : '新建网关')
+          : (_isEdit ? '编辑服务' : '新建服务'),
+      onSave: _pickingRdpDrive ? null : _save,
+      onConnect: !widget.gateway && (!_isEdit || widget.allowConnectOnEdit)
+          ? () => _save(connect: true)
+          : null,
+      fields: [
+        AppTextFormField(
+          controller: _name,
+          autofocus: true,
+          decoration: AppInputDecoration(
+            labelText: '名称'.tr,
+            hintText: (widget.gateway ? '留空则使用网关地址' : '留空则使用服务地址').tr,
           ),
+          validator: _validName,
         ),
-        actions: [
-          shadcn.OutlineButton(
-            onPressed: _saving ? null : () => AppNavigation.closeDialog<void>(),
-            child: Text('取消'.tr),
-          ),
-          if (!widget.gateway && (!_isEdit || widget.allowConnectOnEdit))
-            shadcn.OutlineButton(
-              key: const ValueKey('host-save-connect'),
-              onPressed: _saving || !_copyReady || _pickingRdpDrive
-                  ? null
-                  : () => _save(connect: true),
-              child: Text('保存并连接'.tr),
-            ),
-          shadcn.PrimaryButton(
-            onPressed: _saving || !_copyReady || _pickingRdpDrive
+        const SizedBox(height: 12),
+        if (widget.gateway)
+          AppRadioCardField<GatewayType>(
+            key: const ValueKey('gateway-type'),
+            initialValue: _gatewayType,
+            label: '网关类型'.tr,
+            items: const [
+              AppRadioCardOption(
+                value: GatewayType.ssh,
+                icon: AppIcons.terminal,
+                child: Text('SSH'),
+              ),
+              AppRadioCardOption(
+                value: GatewayType.page,
+                icon: AppIcons.network,
+                child: Text('Page'),
+              ),
+            ],
+            onChanged: saving
                 ? null
-                : _save,
+                : (type) {
+                    if (type == _gatewayType) return;
+                    setState(() {
+                      if (_port.text == (_isPage ? '7443' : '22')) {
+                        _port.text = type == GatewayType.page ? '7443' : '22';
+                      }
+                      _gatewayType = type;
+                      if (type == GatewayType.page) {
+                        _gatewayId = null;
+                      }
+                      passwordInput.clear();
+                      _mode = _AuthMode.password;
+                    });
+                  },
+          )
+        else
+          serviceTypeField(
+            saving
+                ? null
+                : (previous) {
+                    if (_port.text == '${previous.defaultPort}') {
+                      _port.text = '${serviceType.defaultPort}';
+                    }
+                    _moshEnabled = false;
+                    _identityId = null;
+                    if (_terminalLogin) _gatewayId = null;
+                    if (_terminalLogin ||
+                        (serviceType != ServiceType.ssh &&
+                            _mode.sshAuth != null)) {
+                      _mode = _AuthMode.password;
+                    }
+                    passwordInput.clear();
+                    privateKeyInput.clear();
+                    passphraseInput.clear();
+                    fingerprintInput.clear();
+                  },
+          ),
+        const SizedBox(height: 12),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              flex: 3,
+              child: AppTextFormField(
+                key: const ValueKey('host-address'),
+                controller: _hostname,
+                smartPunctuation: false,
+                inputFormatters: [
+                  TextInputFormatter.withFunction(_formatAddressPaste),
+                ],
+                onFieldSubmitted: (_) => _applyTypedAddress(),
+                decoration: AppInputDecoration(
+                  labelText:
+                      (_isPage
+                              ? '中转 Server 地址'
+                              : (widget.gateway ? '网关地址' : '服务地址'))
+                          .tr,
+                ),
+                validator: _validAddress,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: AppTextFormField(
+                controller: _port,
+                decoration: AppInputDecoration(
+                  labelText: (_isMosh ? 'SSH 端口' : '端口').tr,
+                ),
+                validator: _validPort,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (_terminalLogin) ...[
+          Text(
+            'Telnet 不加密传输内容，包括登录密码。请仅在可信网络中使用。'.tr,
+            style: TextStyle(fontSize: 12, color: colors.destructive),
+          ),
+        ] else ...[
+          if (_isPage) ...[
+            AppTextFormField(
+              key: const ValueKey('page-client-id'),
+              controller: _pageClientId,
+              smartPunctuation: false,
+              decoration: AppInputDecoration(labelText: 'Client ID'.tr),
+              validator: (v) => _clientIdPattern.hasMatch(v?.trim() ?? '')
+                  ? null
+                  : 'Client ID 使用 1-64 位字母、数字、下划线或短横线'.tr,
+            ),
+            const SizedBox(height: 12),
+            AppTextFormField(
+              key: const ValueKey('page-fingerprint'),
+              controller: _pageFingerprint,
+              smartPunctuation: false,
+              decoration: AppInputDecoration(
+                labelText: 'Server 证书 SHA-256 指纹（可选）'.tr,
+                helperText: '留空使用无证书 TCP；填写指纹使用 TLS'.tr,
+              ),
+              validator: (v) {
+                final value = v?.trim() ?? '';
+                if (value.isEmpty) return null;
+                return _fingerprintPattern.hasMatch(
+                      value.replaceFirst('SHA256:', '').replaceAll(':', ''),
+                    )
+                    ? null
+                    : '请输入 Server 提供的 SHA-256 证书指纹'.tr;
+              },
+            ),
+            const SizedBox(height: 12),
+          ] else
+            AppSelectField<_AuthMode>(
+              key: ValueKey('host-auth-$serviceType-$_mode'),
+              initialValue: _mode,
+              label: '认证方式'.tr,
+              items: [
+                AppSelectOption(
+                  value: _AuthMode.password,
+                  child: Text('账号密码'.tr),
+                ),
+                if (_offersSshKeyAuth) ...[
+                  AppSelectOption(
+                    value: _AuthMode.privateKey,
+                    child: Text('私钥'.tr),
+                  ),
+                  const AppSelectOption(
+                    value: _AuthMode.agent,
+                    child: Text('SSH Agent'),
+                  ),
+                ],
+                AppSelectOption(
+                  value: _AuthMode.identity,
+                  child: Text('已有凭证'.tr),
+                ),
+              ],
+              onChanged: !canEditLogin
+                  ? null
+                  : (mode) {
+                      if (mode != null) setState(() => _mode = mode);
+                    },
+            ),
+          const SizedBox(height: 12),
+          if (_isPage || _mode != _AuthMode.identity) ...[
+            if (!_isPage) ...[usernameField(), const SizedBox(height: 12)],
+            if (_mode == _AuthMode.privateKey)
+              PrivateKeyFields(
+                privateKey: privateKeyInput,
+                passphrase: passphraseInput,
+                enabled: canEditLogin,
+                preserveExisting:
+                    widget.host?.sshAuth == SshServiceAuth.privateKey,
+                allowExport: false,
+              )
+            else if (_mode == _AuthMode.agent)
+              SshAgentKeyField(
+                controller: fingerprintInput,
+                enabled: canEditLogin,
+              )
+            else
+              passwordField(
+                label: _isPage ? '访问令牌' : '密码',
+                hint: _canKeepSecret
+                    ? '已保存；留空保持不变'
+                    : _isPage
+                    ? '与 Server 的 access_token 对应'
+                    : '留空则连接时询问',
+                validator: !_isPage
+                    ? null
+                    : (v) =>
+                          (v ?? '').isEmpty && !_canKeepSecret ? '必填'.tr : null,
+              ),
+          ] else
+            IdentitySelectField(
+              value: _identityId,
+              serviceType: serviceType,
+              onChanged: saving ? null : (v) => setState(() => _identityId = v),
+            ),
+        ],
+        const SizedBox(height: 12),
+        if (widget.gateway) ...[
+          _noteField(),
+          const SizedBox(height: 12),
+          if (_isPage)
+            Align(
+              key: const ValueKey('page-gateway-first-hop-hint'),
+              alignment: Alignment.centerLeft,
+              child: Text(
+                'Page 网关仅可作为首跳使用，不支持配置上级网关'.tr,
+                style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+              ),
+            )
+          else
+            _parentGatewayField(),
+        ] else ...[
+          shadcn.GhostButton(
+            key: const ValueKey('host-advanced-toggle'),
+            onPressed: () =>
+                setState(() => _advancedExpanded = !_advancedExpanded),
+            leading: AppIcon(
+              _advancedExpanded ? AppIcons.chevronDown : AppIcons.chevronRight,
+              size: 16,
+            ),
+            child: Text('高级选项'.tr),
+          ),
+          if (_advancedExpanded) ...[
+            if (_offersMosh) ...[_moshOptions(), const SizedBox(height: 12)],
+            if (_isRdp) ...[
+              AppTextFormField(
+                key: const ValueKey('rdp-domain'),
+                controller: _rdpDomain,
+                smartPunctuation: false,
+                decoration: AppInputDecoration(labelText: 'Windows 域（可选）'.tr),
+              ),
+              const SizedBox(height: 12),
+              _rdpDriveField(),
+              const SizedBox(height: 12),
+            ],
+            _tagsField(),
+            const SizedBox(height: 12),
+            _colorField(),
+            const SizedBox(height: 12),
+            _noteField(),
+            if (_supportsGateway) ...[
+              const SizedBox(height: 12),
+              _gatewayField(),
+            ],
+          ],
+        ],
+        const SizedBox(height: 8),
+        if (formError != null)
+          Text(
+            _passwordOperationFailed
+                ? (widget.gateway
+                          ? '@error。网关信息已保存，密码操作未完成'
+                          : '@error。服务信息已保存，密码操作未完成')
+                      .trParams({'error': formError!.tr})
+                : formError!.tr,
+            style: TextStyle(color: colors.destructive),
+          ),
+        ?retryCopy,
+        if (widget.gateway)
+          Align(
+            alignment: Alignment.centerLeft,
             child: Text(
-              _loadingCopy ? '读取中…'.tr : (_saving ? '保存中…'.tr : '保存'.tr),
+              _isPage
+                  ? 'Page 通过 PagaGateway Server 中转至内网 Client；令牌加密保存在本机'.tr
+                  : _mode == _AuthMode.password
+                  ? '密码加密保存在本机，仅用于本网关'.tr
+                  : '使用所选凭证的用户名与密码或私钥登录，凭证可在多个服务复用'.tr,
+              style: TextStyle(fontSize: 12, color: colors.mutedForeground),
             ),
           ),
-        ],
-      ),
+      ],
     );
   }
 
@@ -1029,11 +846,11 @@ class _HostEditDialogState extends State<HostEditDialog> {
               child: shadcn.Switch(
                 key: const ValueKey('host-mosh-enabled'),
                 value: _isMosh,
-                onChanged: _saving || _gatewayId != null
+                onChanged: saving || _gatewayId != null
                     ? null
                     : (enabled) => setState(() {
                         _moshEnabled = enabled;
-                        _error = null;
+                        formError = null;
                       }),
               ),
             ),
@@ -1082,7 +899,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
         inputKey: const ValueKey('host-tags'),
         label: label,
         controller: _tags,
-        enabled: !_saving,
+        enabled: !saving,
         availableTags: availableTags,
         tagCounts: counts,
         colorOfTag: catalog.tagColorOf,
@@ -1127,7 +944,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
   }
 
   Widget _rdpDriveField() {
-    final disabled = _saving || _pickingRdpDrive;
+    final disabled = saving || _pickingRdpDrive;
     final atLimit = _rdpDriveMappings.length >= RdpDriveMapping.maxCount;
     final colors = shadcn.Theme.of(context).colorScheme;
     return Column(
@@ -1212,7 +1029,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
       label: '色标'.tr,
       selectedColor: _colorValue,
       paletteColors: catalog.allColors,
-      enabled: !_saving,
+      enabled: !saving,
       allowCustomPicker: true,
       onSaveCustomColor: hasSettings
           ? (color) => Get.find<SettingsController>().addCustomHostColor(color)
@@ -1251,7 +1068,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
             label: '上级网关'.tr,
             value: parentId,
             excludedGatewayIds: excluded,
-            onChanged: _saving ? null : (id) => setState(() => _gatewayId = id),
+            onChanged: saving ? null : (id) => setState(() => _gatewayId = id),
           ),
           if (parentChain?.error case final message?)
             Padding(
@@ -1297,7 +1114,7 @@ class _HostEditDialogState extends State<HostEditDialog> {
       children: [
         GatewaySelectField(
           value: _gatewayId,
-          onChanged: _saving ? null : (id) => setState(() => _gatewayId = id),
+          onChanged: saving ? null : (id) => setState(() => _gatewayId = id),
         ),
         if (_gatewayId case final gatewayId?
             when Get.isRegistered<GatewayController>())

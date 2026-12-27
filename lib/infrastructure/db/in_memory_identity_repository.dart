@@ -3,13 +3,10 @@ import '../../domain/repositories/host_repository.dart';
 import '../../domain/repositories/identity_repository.dart';
 import 'in_memory_repository.dart';
 
-class InMemoryIdentityRepository extends InMemoryRepository<Identity>
-    implements IdentityRepository {
-  InMemoryIdentityRepository({this._services, this._gateways});
-
-  final HostRepository? _services;
-  final HostRepository? _gateways;
-
+class InMemoryIdentityRepository({
+  final HostRepository? _services,
+  final HostRepository? _gateways,
+}) extends InMemoryRepository<Identity> implements IdentityRepository {
   @override
   Future<void> upsert(Identity identity) async => storeAll([identity]);
 

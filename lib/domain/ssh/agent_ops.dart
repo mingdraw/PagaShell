@@ -1,22 +1,13 @@
 enum SshExecEventKind { stdout, stderr, exit }
 
-class SshExecEvent {
-  const SshExecEvent(
-    this.kind, {
-    this.data = '',
-    this.exitCode,
-    this.timedOut = false,
-    this.cancelled = false,
-    this.truncated = false,
-  });
-
-  final SshExecEventKind kind;
-  final String data;
-  final int? exitCode;
-  final bool timedOut;
-  final bool cancelled;
-  final bool truncated;
-}
+class const SshExecEvent(
+  final SshExecEventKind kind, {
+  final String data = '',
+  final int? exitCode,
+  final bool timedOut = false,
+  final bool cancelled = false,
+  final bool truncated = false,
+});
 
 abstract interface class SshExecHandle {
   Stream<SshExecEvent> get events;
@@ -102,12 +93,11 @@ class ServerProfile {
   };
 }
 
-class ServerDiskProfile {
-  const ServerDiskProfile(this.name, this.bytes, this.rotational);
-  final String name;
-  final int? bytes;
-  final bool? rotational;
-
+class const ServerDiskProfile(
+  final String name,
+  final int? bytes,
+  final bool? rotational,
+) {
   Map<String, Object?> toJson() => {
     'name': name,
     'sizeBytes': bytes,
@@ -172,9 +162,8 @@ enum RemoteFileError {
   failed,
 }
 
-class RemoteFileOpsException implements Exception {
-  const RemoteFileOpsException(this.error);
-  final RemoteFileError error;
+class const RemoteFileOpsException(final RemoteFileError error)
+    implements Exception {
   bool get isConflict => error == RemoteFileError.conflict;
   bool get isSudoPasswordRequired =>
       error == RemoteFileError.sudoPasswordRequired;

@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/domain/entities/folder.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_tree_repository.dart';
@@ -9,6 +10,25 @@ import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 const _web = Host(id: 'h1', name: 'web-01', hostname: '10.0.0.5');
 const _db = Host(id: 'h2', name: 'db-01', hostname: '10.0.0.6', tags: ['prod']);
+
+class _RecordingStore extends InMemorySecretStore {
+  final writes = <String>[];
+  String? failRef;
+
+  @override
+  Future<void> delete(String ref) async {
+    writes.add('delete $ref');
+    await super.delete(ref);
+    if (ref == failRef) throw StateError('platform delete failed');
+  }
+
+  @override
+  Future<void> put(String ref, String secret) async {
+    writes.add('put $ref');
+    if (ref == failRef) throw StateError('platform put failed');
+    await super.put(ref, secret);
+  }
+}
 
 void main() {
   group('HostController', () {
@@ -39,6 +59,45 @@ void main() {
     });
 
     Future<void> pump() => Future<void>.delayed(Duration.zero);
+
+    test('跳过相同密码，第二项先删后报错时逆序恢复，单项恢复失败不影响其他项', () async {
+      final store = _RecordingStore();
+      final hosts = HostController(
+        repository: repo,
+        treeRepository: InMemoryHostTreeRepository(
+          folders: folders,
+          hosts: repo,
+        ),
+        secretStore: store,
+      );
+      final password = hostPasswordSecretRef(_web.id);
+      final key = servicePrivateKeySecretRef(_web.id);
+      await store.put(password, 'test');
+      await store.put(key, 'test-key');
+      store.writes.clear();
+      await hosts.saveWithServiceAuth(_web, previous: _web, password: 'test');
+      expect(store.writes, isEmpty);
+      await repo.upsert(_web.copyWith(sshAuth: SshServiceAuth.privateKey));
+      store.failRef = key;
+      await expectLater(
+        hosts.remove(_web.id),
+        throwsA(
+          isA<SecretStoreException>().having(
+            (e) => e.message,
+            '提示',
+            '无法恢复服务登录信息，请解锁钥匙串后重试',
+          ),
+        ),
+      );
+      expect(store.writes, [
+        'delete $password',
+        'delete $key',
+        'put $key',
+        'put $password',
+      ]);
+      expect(await hosts.passwordOf(_web.id), 'test');
+      expect(await hosts.findSaved(_web.id), isNotNull);
+    });
 
     test('save 后列表更新且按名称排序', () async {
       await controller.save(_web);

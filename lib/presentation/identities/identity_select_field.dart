@@ -11,20 +11,13 @@ import '../components/connection_tree_select_popup.dart';
 import '../theme/app_theme.dart';
 
 /// 表单只保存凭证 ID；弹层的展开状态与侧栏独立。
-class IdentitySelectField extends StatelessWidget {
-  const IdentitySelectField({
-    required this.value,
-    required this.onChanged,
-    this.passwordOnly = false,
-    this.serviceType = ServiceType.ssh,
-    super.key,
-  });
-
-  final String? value;
-  final ValueChanged<String?>? onChanged;
-  final bool passwordOnly;
-  final ServiceType serviceType;
-
+class const IdentitySelectField({
+  required final String? value,
+  required final ValueChanged<String?>? onChanged,
+  final bool passwordOnly = false,
+  final ServiceType serviceType = ServiceType.ssh,
+  super.key,
+}) extends StatelessWidget {
   bool _supported(Identity identity) =>
       identity.supports(serviceType) &&
       (!passwordOnly || identity.authType == AuthType.password);
@@ -78,10 +71,8 @@ class IdentitySelectField extends StatelessWidget {
   });
 }
 
-class _IdentityLabel extends StatelessWidget {
-  const _IdentityLabel({required this.identity});
-  final Identity identity;
-
+class const _IdentityLabel({required final Identity identity})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Row(
     children: [

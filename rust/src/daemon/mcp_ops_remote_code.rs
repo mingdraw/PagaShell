@@ -42,6 +42,17 @@ struct CachedDoc {
     cost: usize,
 }
 
+// Reject offsets inside a surrogate pair, even when the next byte is in range.
+fn utf16_byte_offset(text: &str, mut units: usize) -> Option<usize> {
+    for (idx, ch) in text.char_indices() {
+        if units == 0 {
+            return Some(idx);
+        }
+        units = units.checked_sub(ch.len_utf16())?;
+    }
+    (units == 0).then_some(text.len())
+}
+
 impl CachedDoc {
     fn from_raw(raw_text: &str, sha256: String, size_bytes: u32) -> Self {
         let trimmed = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
@@ -84,31 +95,6 @@ impl CachedDoc {
         start
     }
 
-    fn utf16_to_byte_offset(
-        &self,
-        byte_base: usize,
-        utf16_col_offset: usize,
-        line_limit_byte: usize,
-    ) -> Option<usize> {
-        let slice = &self.text[byte_base..line_limit_byte];
-        let mut units = 0usize;
-        for (rel_byte, ch) in slice.char_indices() {
-            if units == utf16_col_offset {
-                return Some(byte_base + rel_byte);
-            }
-            units += ch.len_utf16();
-            if units > utf16_col_offset {
-                // Mid-surrogate offset
-                return None;
-            }
-        }
-        if units == utf16_col_offset {
-            Some(line_limit_byte)
-        } else {
-            None
-        }
-    }
-
     fn page(
         &self,
         range: &Map<String, Value>,
@@ -139,9 +125,9 @@ impl CachedDoc {
             if start > self.lines {
                 return Err("invalid_start_column");
             }
-            let Some(off) = self.utf16_to_byte_offset(base, column - 1, next_line_bound) else {
-                return Err("invalid_start_column");
-            };
+            let off = base
+                + utf16_byte_offset(&self.text[base..next_line_bound], column - 1)
+                    .ok_or("invalid_start_column")?;
             if off >= next_line_bound && next_line_bound > base {
                 return Err("invalid_start_column");
             }
@@ -153,17 +139,17 @@ impl CachedDoc {
             return Err("invalid_start_column");
         }
 
-        let mut content = prefix_safe_utf16(&self.text[offset..bound], budget).to_owned();
-        while serde_json::to_string(&content).map_or(usize::MAX, |s| s.len()) > budget + 2 {
-            let next_len = (utf16_len(&content) * 3) / 4;
-            content = prefix_safe_utf16(&content, next_len).to_owned();
+        let mut content = prefix_safe_utf16(&self.text[offset..bound], budget);
+        while serde_json::to_string(content).map_or(usize::MAX, |s| s.len()) > budget + 2 {
+            let next_len = (utf16_len(content) * 3) / 4;
+            content = prefix_safe_utf16(content, next_len);
             if content.is_empty() {
                 break;
             }
         }
         if offset + content.len() < bound {
             if let Some(nl) = content.rfind('\n') {
-                content.truncate(nl + 1);
+                content = &content[..nl + 1];
             }
         }
         let breaks = content.bytes().filter(|&b| b == b'\n').count();
@@ -179,12 +165,12 @@ impl CachedDoc {
             out.insert("start_column".into(), json!(column));
         }
         out.insert("total_lines".into(), json!(self.lines));
-        out.insert("content".into(), Value::String(content.clone()));
+        out.insert("content".into(), Value::String(content.to_owned()));
         if offset + content.len() < self.text.len() {
             out.insert("next_start_line".into(), json!(next));
         }
         if partial {
-            out.insert("next_column".into(), json!(column + utf16_len(&content)));
+            out.insert("next_column".into(), json!(column + utf16_len(content)));
         }
         Ok(out)
     }
@@ -264,24 +250,11 @@ impl BuildLog {
         start_units: usize,
         size_units: usize,
     ) -> Result<&str, &'static str> {
-        let total = utf16_len(text);
-        if start_units >= total || size_units == 0 {
+        if size_units == 0 || start_units >= utf16_len(text) {
             return Ok("");
         }
-        let mut units = 0usize;
-        let mut start_byte = None;
-        for (idx, ch) in text.char_indices() {
-            if units == start_units {
-                start_byte = Some(idx);
-                break;
-            }
-            units += ch.len_utf16();
-            if units > start_units {
-                return Err("invalid_offset");
-            }
-        }
-        let sb = start_byte.ok_or("invalid_offset")?;
-        Ok(prefix_safe_utf16(&text[sb..], size_units))
+        let start = utf16_byte_offset(text, start_units).ok_or("invalid_offset")?;
+        Ok(prefix_safe_utf16(&text[start..], size_units))
     }
 
     fn page(
@@ -292,7 +265,7 @@ impl BuildLog {
         cached: bool,
     ) -> Result<Value, &'static str> {
         let out_units = utf16_len(&self.stdout);
-        let total = self.total_len();
+        let total = out_units + utf16_len(&self.stderr);
         if offset > total {
             return Err("invalid_offset");
         }
@@ -316,51 +289,37 @@ impl BuildLog {
             budget = (budget * 3) / 4;
         }
         let next = offset + utf16_len(stdout_part) + utf16_len(stderr_part);
-        let mut map = Map::new();
-        map.insert(
-            "exitCode".into(),
-            self.exit_code.map_or(Value::Null, |c| json!(c)),
-        );
-        map.insert("stdout".into(), Value::String(stdout_part.to_owned()));
-        map.insert("stderr".into(), Value::String(stderr_part.to_owned()));
-        map.insert("durationMs".into(), json!(self.duration_ms));
-        map.insert("timedOut".into(), json!(self.timed_out));
-        map.insert("cancelled".into(), json!(self.cancelled));
-        map.insert(
-            "truncated".into(),
-            json!(self.truncated_capture || next < total),
-        );
-        map.insert(
-            "sudoPasswordRequired".into(),
-            json!(self.sudo_password_required),
-        );
-        map.insert(
-            "completionKnown".into(),
-            json!(self.exit_code.is_some() && !self.timed_out && !self.cancelled),
-        );
-        map.insert("cwd".into(), Value::String(self.cwd.clone()));
+        let mut output = json!({
+            "exitCode": self.exit_code,
+            "stdout": stdout_part,
+            "stderr": stderr_part,
+            "durationMs": self.duration_ms,
+            "timedOut": self.timed_out,
+            "cancelled": self.cancelled,
+            "truncated": self.truncated_capture || next < total,
+            "sudoPasswordRequired": self.sudo_password_required,
+            "completionKnown": self.exit_code.is_some() && !self.timed_out && !self.cancelled,
+            "cwd": self.cwd,
+        });
         if cached {
-            map.insert("cached".into(), Value::Bool(true));
+            output["cached"] = json!(true);
         }
         if cached || next < total {
-            map.insert("output_id".into(), Value::String(id.to_owned()));
+            output["output_id"] = json!(id);
         }
         if next < total {
-            map.insert("next_offset".into(), json!(next));
+            output["next_offset"] = json!(next);
         }
         if next < out_units && !self.stderr.is_empty() {
-            map.insert("stderr_offset".into(), json!(out_units));
+            output["stderr_offset"] = json!(out_units);
         }
         if self.truncated_capture {
-            map.insert("capture_limit_reached".into(), Value::Bool(true));
+            output["capture_limit_reached"] = json!(true);
         }
         if self.timed_out || self.cancelled {
-            map.insert(
-                "note".into(),
-                Value::String("Execution interrupted. Verify remote state before retrying.".into()),
-            );
+            output["note"] = json!("Execution interrupted. Verify remote state before retrying.");
         }
-        Ok(Value::Object(map))
+        Ok(output)
     }
 }
 
@@ -1719,6 +1678,26 @@ fn validate_remote_code_arguments(tool: &str, args: &Map<String, Value>) -> bool
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn document_and_log_offsets_respect_utf16_boundaries() {
+        let doc = CachedDoc::from_raw("x\r\nA😀中\n", String::new(), 12);
+        let page = |column: usize| {
+            let args = json!({"start_line": 2, "start_column": column});
+            doc.page(args.as_object().unwrap(), 64)
+        };
+        assert_eq!(page(3), Err("invalid_start_column"));
+        assert_eq!(page(4).unwrap()["content"], "中\n");
+        assert_eq!(page(6), Err("invalid_start_column"));
+
+        let slice = |start, size| BuildLog::slice_utf16("A😀中", start, size);
+        assert_eq!(slice(1, 1), Ok(""));
+        assert_eq!(slice(1, 2), Ok("😀"));
+        assert_eq!(slice(2, 1), Err("invalid_offset"));
+        assert_eq!(slice(2, 0), Ok(""));
+        assert_eq!(slice(4, 1), Ok(""));
+        assert_eq!(slice(5, 1), Ok(""));
+    }
 
     #[test]
     fn apply_remote_code_edits_handles_multibyte_utf8_boundaries() {

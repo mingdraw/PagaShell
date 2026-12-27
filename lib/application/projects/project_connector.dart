@@ -26,21 +26,13 @@ abstract interface class ProjectConnector {
 
 /// Opens a fresh SSH transport and owns its gateway chain for one project.
 /// Terminal sessions, including any prompted passwords, are never consulted.
-class SavedProjectConnector implements ProjectConnector {
-  SavedProjectConnector({
-    required this.engine,
-    required this.hosts,
-    required this.identities,
-    required this.gateways,
-    required this.knownHosts,
-  });
-
-  final SshEngine engine;
-  final HostController hosts;
-  final IdentityController identities;
-  final GatewayController gateways;
-  final KnownHostRepository? knownHosts;
-
+class SavedProjectConnector({
+  required final SshEngine engine,
+  required final HostController hosts,
+  required final IdentityController identities,
+  required final GatewayController gateways,
+  required final KnownHostRepository? knownHosts,
+}) implements ProjectConnector {
   @override
   List<Host> get services => [
     for (final host in hosts.sorted)
@@ -217,11 +209,10 @@ class SavedProjectConnector implements ProjectConnector {
   }
 }
 
-class _OwnedChannel implements PagaCodeChannel {
-  _OwnedChannel(this.session, this.channel);
-  final SshEngineSession session;
-  final PagaCodeChannel channel;
-
+class _OwnedChannel(
+  final SshEngineSession session,
+  final PagaCodeChannel channel,
+) implements PagaCodeChannel {
   @override
   Future<String> exchange(String frame) => channel.exchange(frame);
 

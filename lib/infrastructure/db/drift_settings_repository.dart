@@ -17,6 +17,42 @@ import '../../domain/terminal/terminal_recording.dart';
 import '../../domain/window/window_placement.dart';
 import 'app_database.dart';
 
+// The startup query is exactly this set. Recordings and chat bodies
+// share app_settings, but are deliberately read on demand.
+enum _Preference {
+  experimentalCodeProjects('experimental_code_projects'),
+  themeMode('theme_mode'),
+  workspacePreferences('workspace_preferences'),
+  glassStyle('glass_style'),
+  languageCode('language_code'),
+  shortcutOverrides('shortcut_overrides'),
+  recentLocalDirectories('recent_local_directories'),
+  sidebarState('sidebar_state'),
+  terminalAppearance('terminal_appearance'),
+  closeTerminalOnDisconnect('close_terminal_on_disconnect'),
+  minimizeToTrayOnClose('minimize_to_tray_on_close'),
+  rdpPerformanceMode('rdp_performance_mode'),
+  rdpHardwareAcceleration('rdp_hardware_acceleration'),
+  rdpAudioPlayback('rdp_audio_playback'),
+  rdpStartFullscreen('rdp_start_fullscreen'),
+  sshAgentEndpoint('ssh_agent_endpoint'),
+  legacyRdpGpuAcceleration('rdp_gpu_acceleration'),
+  legacyRdpH264HardwareDecoding('rdp_h264_hardware_decoding'),
+  automaticUpdates('automatic_updates'),
+  proxySettings('proxy_settings'),
+  customQuickCommands('custom_quick_commands'),
+  globalDynamicProxy('global_dynamic_proxy_config'),
+  globalPortForward('global_port_forward_config'),
+  x11ServiceIds('x11_service_ids'),
+  hostLabelCatalog('host_label_catalog'),
+  windowPlacement('window_placement'),
+  experimentalMosh('experimental_mosh'),
+  experimentalRemoteCode('experimental_remote_code');
+
+  const _Preference(this.key);
+  final String key;
+}
+
 class DriftSettingsRepository
     implements
         SettingsRepository,
@@ -36,46 +72,18 @@ class DriftSettingsRepository
   final AppDatabase _db;
   final bool _isMacOS;
   final Map<String, String>? _snapshot;
-  Map<String, String>? _readCache;
-  DateTime? _readCacheAt;
+  ({Map<String, String> values, DateTime loadedAt})? _readCache;
   static const _readCacheTtl = Duration(seconds: 2);
-  static const _experimentalCodeProjectsKey = 'experimental_code_projects';
   static const _terminalFontSizeUnitPt = 'pt';
-  static const _themeModeKey = 'theme_mode';
-  static const _workspacePreferencesKey = 'workspace_preferences';
-  static const _glassStyleKey = 'glass_style';
-  static const _languageCodeKey = 'language_code';
-  static const _shortcutOverridesKey = 'shortcut_overrides';
-  static const _recentLocalDirectoriesKey = 'recent_local_directories';
-  static const _sidebarStateKey = 'sidebar_state';
-  static const _terminalAppearanceKey = 'terminal_appearance';
-  static const _closeTerminalOnDisconnectKey = 'close_terminal_on_disconnect';
-  static const _minimizeToTrayOnCloseKey = 'minimize_to_tray_on_close';
   static const _experimentalKeys = {
-    ExperimentalFeature.mosh: 'experimental_mosh',
-    ExperimentalFeature.remoteCode: 'experimental_remote_code',
+    ExperimentalFeature.mosh: _Preference.experimentalMosh,
+    ExperimentalFeature.remoteCode: _Preference.experimentalRemoteCode,
   };
-  static const _rdpPerformanceModeKey = 'rdp_performance_mode';
-  static const _rdpHardwareAccelerationKey = 'rdp_hardware_acceleration';
-  static const _rdpAudioPlaybackKey = 'rdp_audio_playback';
-  static const _rdpStartFullscreenKey = 'rdp_start_fullscreen';
-  static const _sshAgentEndpointKey = 'ssh_agent_endpoint';
-  static const _legacyRdpGpuAccelerationKey = 'rdp_gpu_acceleration';
-  static const _legacyRdpH264HardwareDecodingKey = 'rdp_h264_hardware_decoding';
-  static const _automaticUpdatesKey = 'automatic_updates';
-  static const _proxySettingsKey = 'proxy_settings';
-  static const _customQuickCommandsKey = 'custom_quick_commands';
-  static const _globalDynamicProxyKey = 'global_dynamic_proxy_config';
-  static const _globalPortForwardKey = 'global_port_forward_config';
-  static const _x11ServiceIdsKey = 'x11_service_ids';
-  static const _hostLabelCatalogKey = 'host_label_catalog';
-  static const _windowPlacementKey = 'window_placement';
   static const _recordingDirectoryKey = 'recording_directory';
   static const _recordingsKey = 'recordings_v1';
 
   @override
-  Future<String?> readRecordingDirectory() =>
-      _readSetting(_recordingDirectoryKey);
+  Future<String?> readRecordingDirectory() => _readRaw(_recordingDirectoryKey);
 
   @override
   Future<void> saveRecordingDirectory(String? directory) async {
@@ -85,19 +93,12 @@ class DriftSettingsRepository
       )..where((row) => row.key.equals(_recordingDirectoryKey))).go();
       return;
     }
-    await _db
-        .into(_db.appSettings)
-        .insertOnConflictUpdate(
-          AppSettingsCompanion.insert(
-            key: _recordingDirectoryKey,
-            value: directory,
-          ),
-        );
+    await _writeSetting(_recordingDirectoryKey, directory);
   }
 
   @override
   Future<List<RecordingEntry>> readRecordings() async {
-    final saved = await _readSetting(_recordingsKey);
+    final saved = await _readRaw(_recordingsKey);
     if (saved == null) return const [];
     return [
       for (final row in jsonDecode(saved) as List<dynamic>)
@@ -115,53 +116,17 @@ class DriftSettingsRepository
   }
 
   @override
-  Future<void> saveRecordings(List<RecordingEntry> entries) => _db
-      .into(_db.appSettings)
-      .insertOnConflictUpdate(
-        AppSettingsCompanion.insert(
-          key: _recordingsKey,
-          value: jsonEncode([
-            for (final entry in entries)
-              {
-                'path': entry.path,
-                'added': entry.added.millisecondsSinceEpoch,
-                'external': entry.external,
-              },
-          ]),
-        ),
-      );
-
-  // app_settings is shared with other repositories, including potentially
-  // large conversation bodies. Fetch only the preferences this repository reads.
-  static final _snapshotKeys = {
-    ..._experimentalKeys.values,
-    _experimentalCodeProjectsKey,
-    _themeModeKey,
-    _workspacePreferencesKey,
-    _glassStyleKey,
-    _languageCodeKey,
-    _shortcutOverridesKey,
-    _recentLocalDirectoriesKey,
-    _sidebarStateKey,
-    _terminalAppearanceKey,
-    _closeTerminalOnDisconnectKey,
-    _minimizeToTrayOnCloseKey,
-    _rdpPerformanceModeKey,
-    _rdpHardwareAccelerationKey,
-    _rdpAudioPlaybackKey,
-    _rdpStartFullscreenKey,
-    _sshAgentEndpointKey,
-    _legacyRdpGpuAccelerationKey,
-    _legacyRdpH264HardwareDecodingKey,
-    _automaticUpdatesKey,
-    _proxySettingsKey,
-    _customQuickCommandsKey,
-    _globalDynamicProxyKey,
-    _globalPortForwardKey,
-    _x11ServiceIdsKey,
-    _hostLabelCatalogKey,
-    _windowPlacementKey,
-  };
+  Future<void> saveRecordings(List<RecordingEntry> entries) => _writeSetting(
+    _recordingsKey,
+    jsonEncode([
+      for (final entry in entries)
+        {
+          'path': entry.path,
+          'added': entry.added.millisecondsSinceEpoch,
+          'external': entry.external,
+        },
+    ]),
+  );
 
   @override
   Future<void> runWithSnapshot(
@@ -169,64 +134,75 @@ class DriftSettingsRepository
   ) async {
     final List<AppSetting> rows;
     try {
-      rows = await (_db.select(
-        _db.appSettings,
-      )..where((setting) => setting.key.isIn(_snapshotKeys))).get();
+      rows =
+          await (_db.select(_db.appSettings)..where(
+                (setting) => setting.key.isIn(
+                  _Preference.values.map((setting) => setting.key),
+                ),
+              ))
+              .get();
     } on Exception {
       // Individual readers retain their existing error and fallback behavior.
       return read(this);
     }
     final map = {for (final row in rows) row.key: row.value};
-    _readCache = Map.of(map);
-    _readCacheAt = DateTime.now();
+    _readCache = (values: map, loadedAt: DateTime.now());
     return read(DriftSettingsRepository._withSnapshot(_db, _isMacOS, map));
   }
 
-  void _invalidateReadCache() {
+  Future<void> _putSetting(_Preference key, String value) async {
     _readCache = null;
-    _readCacheAt = null;
+    await _writeSetting(key.key, value);
   }
 
-  Future<void> _putSetting(String key, String value) async {
-    _invalidateReadCache();
-    await _db
-        .into(_db.appSettings)
-        .insertOnConflictUpdate(
-          AppSettingsCompanion.insert(key: key, value: value),
-        );
-  }
+  // Recording writes never invalidate the startup preferences snapshot.
+  Future<void> _writeSetting(String key, String value) => _db
+      .into(_db.appSettings)
+      .insertOnConflictUpdate(
+        AppSettingsCompanion.insert(key: key, value: value),
+      );
 
-  Future<String?> _readSetting(String key) async {
-    final snapshot = _snapshot;
-    if (snapshot != null && _snapshotKeys.contains(key)) return snapshot[key];
+  Future<String?> _readSetting(_Preference preference) async {
+    final key = preference.key;
+    if (_snapshot case final values?) return values[key];
     final cache = _readCache;
-    final cacheAt = _readCacheAt;
-    if (cache != null && cacheAt != null && _snapshotKeys.contains(key)) {
-      if (DateTime.now().difference(cacheAt) < _readCacheTtl) {
-        return cache[key];
+    if (cache != null) {
+      if (DateTime.now().difference(cache.loadedAt) < _readCacheTtl) {
+        return cache.values[key];
       }
-      _invalidateReadCache();
+      _readCache = null;
     }
+    return _readRaw(key);
+  }
+
+  Future<String?> _readRaw(String key) async {
     final row = await (_db.select(
       _db.appSettings,
     )..where((setting) => setting.key.equals(key))).getSingleOrNull();
     return row?.value;
   }
 
-  @override
-  Future<WindowPlacement?> readWindowPlacement() async {
-    final saved = await _readSetting(_windowPlacementKey);
-    if (saved == null) return null;
+  Future<T> _readJson<T>(
+    _Preference key,
+    T fallback,
+    T Function(Object?) parse,
+  ) async {
+    final saved = await _readSetting(key);
+    if (saved == null) return fallback;
     try {
-      return WindowPlacement.fromJson(jsonDecode(saved));
+      return parse(jsonDecode(saved));
     } on FormatException {
-      return null;
+      return fallback;
     }
   }
 
   @override
+  Future<WindowPlacement?> readWindowPlacement() =>
+      _readJson(.windowPlacement, null, WindowPlacement.fromJson);
+
+  @override
   Future<void> saveWindowPlacement(WindowPlacement placement) =>
-      _putSetting(_windowPlacementKey, jsonEncode(placement.toJson()));
+      _putSetting(.windowPlacement, jsonEncode(placement.toJson()));
 
   @override
   Future<bool> readExperimentalFeature(ExperimentalFeature feature) async {
@@ -234,7 +210,7 @@ class DriftSettingsRepository
     // An explicit SSH tool opt-out must survive consolidation of the two flags.
     if (saved != null) return saved;
     if (feature == ExperimentalFeature.remoteCode) {
-      return await _readFlag('experimental_code_projects') ??
+      return await _readFlag(.experimentalCodeProjects) ??
           feature.enabledByDefault;
     }
     return feature.enabledByDefault;
@@ -248,84 +224,82 @@ class DriftSettingsRepository
 
   @override
   Future<bool> readCloseTerminalOnDisconnect() async =>
-      await _readSetting(_closeTerminalOnDisconnectKey) == 'true';
+      await _readFlag(.closeTerminalOnDisconnect) ?? false;
 
   @override
   Future<void> saveCloseTerminalOnDisconnect(bool enabled) =>
-      _putSetting(_closeTerminalOnDisconnectKey, enabled.toString());
+      _saveFlag(.closeTerminalOnDisconnect, enabled);
 
   @override
   Future<bool> readMinimizeToTrayOnClose() async =>
-      await _readSetting(_minimizeToTrayOnCloseKey) == 'true';
+      await _readFlag(.minimizeToTrayOnClose) ?? false;
 
   @override
   Future<void> saveMinimizeToTrayOnClose(bool enabled) =>
-      _putSetting(_minimizeToTrayOnCloseKey, enabled.toString());
+      _saveFlag(.minimizeToTrayOnClose, enabled);
 
   @override
-  Future<bool> readAutomaticUpdates() async {
-    final saved = await _readSetting(_automaticUpdatesKey);
-    return saved == null || saved == 'true';
-  }
+  Future<bool> readAutomaticUpdates() async =>
+      await _readFlag(.automaticUpdates) ?? true;
 
   @override
-  Future<bool?> readRdpPerformanceMode() => _readFlag(_rdpPerformanceModeKey);
+  Future<bool?> readRdpPerformanceMode() => _readFlag(.rdpPerformanceMode);
 
   @override
   Future<void> saveRdpPerformanceMode(bool enabled) =>
-      _saveFlag(_rdpPerformanceModeKey, enabled);
+      _saveFlag(.rdpPerformanceMode, enabled);
 
   @override
   Future<bool?> readRdpHardwareAcceleration() async {
-    final saved = await _readFlag(_rdpHardwareAccelerationKey);
+    final saved = await _readFlag(.rdpHardwareAcceleration);
     if (saved != null) return saved;
-    final legacyGpu = await _readFlag(_legacyRdpGpuAccelerationKey);
-    final legacyH264 = await _readFlag(_legacyRdpH264HardwareDecodingKey);
+    final legacyGpu = await _readFlag(.legacyRdpGpuAcceleration);
+    final legacyH264 = await _readFlag(.legacyRdpH264HardwareDecoding);
     if (legacyGpu == null && legacyH264 == null) return null;
     return legacyGpu == true || legacyH264 == true;
   }
 
   @override
   Future<void> saveRdpHardwareAcceleration(bool enabled) =>
-      _saveFlag(_rdpHardwareAccelerationKey, enabled);
+      _saveFlag(.rdpHardwareAcceleration, enabled);
 
   @override
-  Future<bool?> readRdpAudioPlayback() => _readFlag(_rdpAudioPlaybackKey);
+  Future<bool?> readRdpAudioPlayback() => _readFlag(.rdpAudioPlayback);
 
   @override
   Future<void> saveRdpAudioPlayback(bool enabled) =>
-      _saveFlag(_rdpAudioPlaybackKey, enabled);
+      _saveFlag(.rdpAudioPlayback, enabled);
 
   @override
   Future<bool> readRdpStartFullscreen() async =>
-      await _readFlag(_rdpStartFullscreenKey) ?? false;
+      await _readFlag(.rdpStartFullscreen) ?? false;
 
   @override
   Future<void> saveRdpStartFullscreen(bool enabled) =>
-      _saveFlag(_rdpStartFullscreenKey, enabled);
+      _saveFlag(.rdpStartFullscreen, enabled);
 
   @override
-  Future<String?> readSshAgentEndpoint() => _readSetting(_sshAgentEndpointKey);
+  Future<String?> readSshAgentEndpoint() => _readSetting(.sshAgentEndpoint);
 
   @override
   Future<void> saveSshAgentEndpoint(String endpoint) =>
-      _putSetting(_sshAgentEndpointKey, endpoint);
+      _putSetting(.sshAgentEndpoint, endpoint);
 
-  Future<bool?> _readFlag(String key) async {
+  Future<bool?> _readFlag(_Preference key) async {
     final saved = await _readSetting(key);
     return saved == null ? null : saved == 'true';
   }
 
-  Future<void> _saveFlag(String key, bool enabled) =>
+  Future<void> _saveFlag(_Preference key, bool enabled) =>
       _putSetting(key, enabled.toString());
 
   @override
   Future<void> saveAutomaticUpdates(bool enabled) =>
-      _putSetting(_automaticUpdatesKey, enabled.toString());
+      _saveFlag(.automaticUpdates, enabled);
 
   @override
   Future<AppThemeMode> readThemeMode() async {
-    final saved = await _readSetting(_themeModeKey);
+    final saved = await _readSetting(.themeMode);
     return AppThemeMode.values.firstWhere(
       (mode) => mode.name == saved,
       orElse: () => AppThemeMode.system,
@@ -334,103 +308,91 @@ class DriftSettingsRepository
 
   @override
   Future<void> saveThemeMode(AppThemeMode mode) =>
-      _putSetting(_themeModeKey, mode.name);
+      _putSetting(.themeMode, mode.name);
 
   @override
-  Future<WorkspacePreferences> readWorkspacePreferences() async {
-    final saved = await _readSetting(_workspacePreferencesKey);
-    if (saved == null) return const WorkspacePreferences();
-    try {
-      return WorkspacePreferences.fromJson(jsonDecode(saved));
-    } on FormatException {
-      return const WorkspacePreferences();
-    }
-  }
+  Future<WorkspacePreferences> readWorkspacePreferences() => _readJson(
+    .workspacePreferences,
+    const WorkspacePreferences(),
+    WorkspacePreferences.fromJson,
+  );
 
   @override
   Future<void> saveWorkspacePreferences(WorkspacePreferences preferences) =>
-      _putSetting(_workspacePreferencesKey, jsonEncode(preferences));
+      _putSetting(.workspacePreferences, jsonEncode(preferences));
 
   @override
-  Future<GlassStyle> readGlassStyle() async {
-    final saved = await _readSetting(_glassStyleKey);
-    if (saved == null) return const GlassStyle();
-    try {
-      return GlassStyle.fromJson(jsonDecode(saved));
-    } on FormatException {
-      return const GlassStyle();
-    }
-  }
+  Future<GlassStyle> readGlassStyle() =>
+      _readJson(.glassStyle, const GlassStyle(), GlassStyle.fromJson);
 
   @override
   Future<void> saveGlassStyle(GlassStyle style) =>
-      _putSetting(_glassStyleKey, jsonEncode(style));
+      _putSetting(.glassStyle, jsonEncode(style));
 
   @override
-  Future<String?> readLanguageCode() => _readSetting(_languageCodeKey);
+  Future<String?> readLanguageCode() => _readSetting(.languageCode);
 
   @override
   Future<void> saveLanguageCode(String code) =>
-      _putSetting(_languageCodeKey, code);
+      _putSetting(.languageCode, code);
 
   @override
   Future<SidebarState> readSidebarState() async {
-    final saved = await _readSetting(_sidebarStateKey);
-    if (saved == null) return SidebarState();
-    try {
-      final Object? decoded = jsonDecode(saved);
-      if (decoded is! Map<String, dynamic>) return SidebarState();
-      final sections = decoded['sections'];
-      final folders = decoded['folders'];
-      final recentHosts = decoded['recentHosts'];
-      final width = decoded['width'];
-      final terminalFontSize = decoded['terminalFontSize'];
-      final terminalFontSizeUnit = decoded['terminalFontSizeUnit'];
-      final resolvedTerminalFontSize =
-          terminalFontSize is num && terminalFontSize.isFinite
-          ? (terminalFontSizeUnit == _terminalFontSizeUnitPt || _isMacOS
-                ? terminalFontSize.toDouble()
-                : (terminalFontSize.toDouble() * 72.0 / 96.0).roundToDouble())
-          : null;
-      return SidebarState(
-        visible: decoded['visible'] is bool ? decoded['visible'] as bool : true,
-        width: width is num ? width.toDouble() : SidebarState.defaultWidth,
-        terminalFontSize: resolvedTerminalFontSize,
-        terminalSidePanelWidth: switch (decoded['terminalSidePanelWidth']) {
-          final num size => size.toDouble(),
-          _ => null,
-        },
-        terminalBottomPanelHeight:
-            switch (decoded['terminalBottomPanelHeight']) {
+    return await _readJson<SidebarState?>(.sidebarState, null, (decoded) {
+          if (decoded is! Map<String, dynamic>) return SidebarState();
+          final sections = decoded['sections'];
+          final folders = decoded['folders'];
+          final recentHosts = decoded['recentHosts'];
+          final width = decoded['width'];
+          final terminalFontSize = decoded['terminalFontSize'];
+          final terminalFontSizeUnit = decoded['terminalFontSizeUnit'];
+          final resolvedTerminalFontSize =
+              terminalFontSize is num && terminalFontSize.isFinite
+              ? (terminalFontSizeUnit == _terminalFontSizeUnitPt || _isMacOS
+                    ? terminalFontSize.toDouble()
+                    : (terminalFontSize.toDouble() * 72.0 / 96.0)
+                          .roundToDouble())
+              : null;
+          return SidebarState(
+            visible: decoded['visible'] is bool
+                ? decoded['visible'] as bool
+                : true,
+            width: width is num ? width.toDouble() : SidebarState.defaultWidth,
+            terminalFontSize: resolvedTerminalFontSize,
+            terminalSidePanelWidth: switch (decoded['terminalSidePanelWidth']) {
               final num size => size.toDouble(),
               _ => null,
             },
-        sections: {
-          for (final section in SidebarSection.values)
-            if (sections is Map<String, dynamic> &&
-                sections[section.name] is bool)
-              section: sections[section.name] as bool,
-        },
-        folders: {
-          for (final section in SidebarSection.values)
-            if (folders is Map<String, dynamic> &&
-                folders[section.name] is List)
-              section: (folders[section.name] as List<dynamic>)
-                  .whereType<String>()
-                  .toSet(),
-        },
-        recentHostIds: recentHosts is List
-            ? recentHosts.whereType<String>().toList()
-            : const [],
-      );
-    } on FormatException {
-      return SidebarState();
-    }
+            terminalBottomPanelHeight:
+                switch (decoded['terminalBottomPanelHeight']) {
+                  final num size => size.toDouble(),
+                  _ => null,
+                },
+            sections: {
+              for (final section in SidebarSection.values)
+                if (sections is Map<String, dynamic> &&
+                    sections[section.name] is bool)
+                  section: sections[section.name] as bool,
+            },
+            folders: {
+              for (final section in SidebarSection.values)
+                if (folders is Map<String, dynamic> &&
+                    folders[section.name] is List)
+                  section: (folders[section.name] as List<dynamic>)
+                      .whereType<String>()
+                      .toSet(),
+            },
+            recentHostIds: recentHosts is List
+                ? recentHosts.whereType<String>().toList()
+                : const [],
+          );
+        }) ??
+        SidebarState();
   }
 
   @override
   Future<void> saveSidebarState(SidebarState state) => _putSetting(
-    _sidebarStateKey,
+    .sidebarState,
     jsonEncode({
       'visible': state.visible,
       'width': state.width,
@@ -452,66 +414,57 @@ class DriftSettingsRepository
   );
 
   @override
-  Future<List<String>> readRecentLocalDirectories() async {
-    final saved = await _readSetting(_recentLocalDirectoriesKey);
-    if (saved == null) return const [];
-    try {
-      final Object? decoded = jsonDecode(saved);
-      return decoded is List ? decoded.whereType<String>().toList() : const [];
-    } on FormatException {
-      return const [];
-    }
-  }
+  Future<List<String>> readRecentLocalDirectories() => _readJson(
+    .recentLocalDirectories,
+    const <String>[],
+    (decoded) => decoded is List
+        ? decoded.whereType<String>().toList()
+        : const <String>[],
+  );
 
   @override
   Future<void> saveRecentLocalDirectories(List<String> directories) =>
-      _putSetting(_recentLocalDirectoriesKey, jsonEncode(directories));
+      _putSetting(.recentLocalDirectories, jsonEncode(directories));
 
   @override
-  Future<TerminalAppearance?> readTerminalAppearance() async {
-    final saved = await _readSetting(_terminalAppearanceKey);
-    if (saved == null) return null;
-    try {
-      final Object? decoded = jsonDecode(saved);
-      if (decoded is! Map<String, Object?>) return null;
-      final family = decoded['fontFamily'];
-      final lineHeight = decoded['lineHeight'];
-      return TerminalAppearance(
-        fontFamily: family is String && family.trim().isNotEmpty
-            ? family.trim()
-            : (_isMacOS
-                  ? TerminalAppearance.jetBrainsMono
-                  : TerminalAppearance.cascadiaMono),
-        fontWeight:
-            TerminalFontWeight.values
-                .where((weight) => weight.value == decoded['fontWeight'])
-                .firstOrNull ??
-            TerminalFontWeight.regular,
-        lineHeight:
-            lineHeight is num &&
-                TerminalAppearance.lineHeights.contains(lineHeight)
-            ? lineHeight.toDouble()
-            : TerminalAppearance.defaultLineHeight,
-        colorSchemeId:
-            TerminalColorSchemeId.values
-                .where((scheme) => scheme.name == decoded['colorSchemeId'])
-                .firstOrNull ??
-            TerminalColorSchemeId.pagaDark,
-        cursorStyle:
-            TerminalCursorStyle.values
-                .where((style) => style.name == decoded['cursorStyle'])
-                .firstOrNull ??
-            TerminalCursorStyle.block,
-      );
-    } on FormatException {
-      return null;
-    }
-  }
+  Future<TerminalAppearance?> readTerminalAppearance() =>
+      _readJson(.terminalAppearance, null, (decoded) {
+        if (decoded is! Map<String, Object?>) return null;
+        final family = decoded['fontFamily'];
+        final lineHeight = decoded['lineHeight'];
+        return TerminalAppearance(
+          fontFamily: family is String && family.trim().isNotEmpty
+              ? family.trim()
+              : (_isMacOS
+                    ? TerminalAppearance.jetBrainsMono
+                    : TerminalAppearance.cascadiaMono),
+          fontWeight:
+              TerminalFontWeight.values
+                  .where((weight) => weight.value == decoded['fontWeight'])
+                  .firstOrNull ??
+              TerminalFontWeight.regular,
+          lineHeight:
+              lineHeight is num &&
+                  TerminalAppearance.lineHeights.contains(lineHeight)
+              ? lineHeight.toDouble()
+              : TerminalAppearance.defaultLineHeight,
+          colorSchemeId:
+              TerminalColorSchemeId.values
+                  .where((scheme) => scheme.name == decoded['colorSchemeId'])
+                  .firstOrNull ??
+              TerminalColorSchemeId.pagaDark,
+          cursorStyle:
+              TerminalCursorStyle.values
+                  .where((style) => style.name == decoded['cursorStyle'])
+                  .firstOrNull ??
+              TerminalCursorStyle.block,
+        );
+      });
 
   @override
   Future<void> saveTerminalAppearance(TerminalAppearance appearance) =>
       _putSetting(
-        _terminalAppearanceKey,
+        .terminalAppearance,
         jsonEncode({
           'fontFamily': appearance.fontFamily,
           'fontWeight': appearance.fontWeight.value,
@@ -523,44 +476,39 @@ class DriftSettingsRepository
 
   @override
   Future<AppProxySettings> readProxySettings() async {
-    final saved = await _readSetting(_proxySettingsKey);
+    final saved = await _readSetting(.proxySettings);
     if (saved == null) return const AppProxySettings();
     final Object? decoded = jsonDecode(saved);
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('Invalid proxy settings');
     }
-    final modeName = decoded['mode'];
-    final protocolName = decoded['protocol'];
-    final mode = AppProxyMode.values
-        .where((value) => value.name == modeName)
-        .firstOrNull;
-    final protocol = AppProxyProtocol.values
-        .where((value) => value.name == protocolName)
-        .firstOrNull;
+    T? byName<T extends Enum>(List<T> values, String key) =>
+        values.where((value) => value.name == decoded[key]).firstOrNull;
+    String text(String key) => switch (decoded[key]) {
+      final String value => value,
+      _ => '',
+    };
+    final mode = byName(AppProxyMode.values, 'mode');
+    final protocol = byName(AppProxyProtocol.values, 'protocol');
     if (mode == null || protocol == null) {
       throw const FormatException('Invalid proxy settings');
     }
     return AppProxySettings(
       mode: mode,
       protocol: protocol,
-      address: decoded['address'] is String ? decoded['address'] as String : '',
-      username: decoded['username'] is String
-          ? decoded['username'] as String
-          : '',
-      passwordSecretRef: decoded['passwordSecretRef'] is String
-          ? decoded['passwordSecretRef'] as String
-          : '',
-      pendingSecretDeletes: decoded['pendingSecretDeletes'] is List
-          ? (decoded['pendingSecretDeletes'] as List<dynamic>)
-                .whereType<String>()
-                .toList()
-          : const [],
+      address: text('address'),
+      username: text('username'),
+      passwordSecretRef: text('passwordSecretRef'),
+      pendingSecretDeletes: switch (decoded['pendingSecretDeletes']) {
+        final List<Object?> list => list.whereType<String>().toList(),
+        _ => const [],
+      },
     );
   }
 
   @override
   Future<void> saveProxySettings(AppProxySettings settings) => _putSetting(
-    _proxySettingsKey,
+    .proxySettings,
     jsonEncode({
       'mode': settings.mode.name,
       'protocol': settings.protocol.name,
@@ -573,136 +521,104 @@ class DriftSettingsRepository
 
   @override
   Future<List<QuickCommandCategory>> readCustomQuickCommandGroups() async {
-    final saved = await _readSetting(_customQuickCommandsKey);
+    final saved = await _readSetting(.customQuickCommands);
     if (saved == null) return const [];
     final Object? decoded = jsonDecode(saved);
     if (decoded is! List) {
       throw const FormatException('Invalid quick command groups');
     }
-    final groups = <QuickCommandCategory>[];
-    for (final item in decoded) {
-      if (item is! Map<String, dynamic>) {
-        throw const FormatException('Invalid quick command group');
-      }
-      groups.add(QuickCommandCategory.fromJson(item));
-    }
-    return List.unmodifiable(groups);
+    return List<QuickCommandCategory>.unmodifiable([
+      for (final item in decoded)
+        if (item is Map<String, dynamic>)
+          QuickCommandCategory.fromJson(item)
+        else
+          throw const FormatException('Invalid quick command group'),
+    ]);
   }
 
   @override
   Future<void> saveCustomQuickCommandGroups(
     List<QuickCommandCategory> groups,
   ) => _putSetting(
-    _customQuickCommandsKey,
+    .customQuickCommands,
     jsonEncode([for (final group in groups) group.toJson()]),
   );
 
   @override
-  Future<Map<String, ShortcutChord>> readShortcutOverrides() async {
-    final saved = await _readSetting(_shortcutOverridesKey);
-    if (saved == null) return const {};
-    try {
-      final Object? decoded = jsonDecode(saved);
-      if (decoded is Map<String, dynamic>) {
+  Future<Map<String, ShortcutChord>> readShortcutOverrides() =>
+      _readJson(.shortcutOverrides, const <String, ShortcutChord>{}, (decoded) {
+        if (decoded is! Map<String, dynamic>) {
+          return const <String, ShortcutChord>{};
+        }
         return Map.unmodifiable({
           for (final entry in decoded.entries)
             entry.key: ?ShortcutChord.fromJson(entry.value),
         });
-      }
-    } on FormatException {
-      // Missing or invalid shortcut preferences leave the defaults available.
-    }
-    return const {};
-  }
+      });
 
   @override
   Future<void> saveShortcutOverrides(Map<String, ShortcutChord> overrides) =>
-      _putSetting(
-        _shortcutOverridesKey,
-        jsonEncode({
-          for (final entry in overrides.entries)
-            entry.key: entry.value.toJson(),
-        }),
-      );
+      _putSetting(.shortcutOverrides, jsonEncode(overrides));
 
-  @override
-  Future<GlobalDynamicProxyConfig?> readGlobalDynamicProxyConfig() async {
-    final saved = await _readSetting(_globalDynamicProxyKey);
-    if (saved == null) return null;
+  // A damaged global configuration must still allow defaults or migration.
+  Future<T> _readConfig<T>(
+    _Preference key,
+    T fallback,
+    T Function(Map<String, dynamic>) parse,
+  ) async {
+    final saved = await _readSetting(key);
+    if (saved == null) return fallback;
     try {
       final Object? decoded = jsonDecode(saved);
-      if (decoded is Map<String, dynamic>) {
-        return GlobalDynamicProxyConfig.fromJson(decoded);
-      }
+      return decoded is Map<String, dynamic> ? parse(decoded) : fallback;
     } on Object {
-      // Fall back to defaults / migration if stored JSON was corrupted.
+      return fallback;
     }
-    return null;
   }
+
+  @override
+  Future<GlobalDynamicProxyConfig?> readGlobalDynamicProxyConfig() =>
+      _readConfig(.globalDynamicProxy, null, GlobalDynamicProxyConfig.fromJson);
 
   @override
   Future<void> saveGlobalDynamicProxyConfig(GlobalDynamicProxyConfig config) {
     config.validate();
-    return _putSetting(_globalDynamicProxyKey, jsonEncode(config.toJson()));
+    return _putSetting(.globalDynamicProxy, jsonEncode(config.toJson()));
   }
 
   @override
-  Future<GlobalPortForwardConfig?> readGlobalPortForwardConfig() async {
-    final saved = await _readSetting(_globalPortForwardKey);
-    if (saved == null) return null;
-    try {
-      final Object? decoded = jsonDecode(saved);
-      if (decoded is Map<String, dynamic>) {
-        return GlobalPortForwardConfig.fromJson(decoded);
-      }
-    } on Object {
-      // Fall back to defaults / migration if stored JSON was corrupted.
-    }
-    return null;
-  }
+  Future<GlobalPortForwardConfig?> readGlobalPortForwardConfig() =>
+      _readConfig(.globalPortForward, null, GlobalPortForwardConfig.fromJson);
 
   @override
   Future<void> saveGlobalPortForwardConfig(GlobalPortForwardConfig config) {
     config.validate();
-    return _putSetting(_globalPortForwardKey, jsonEncode(config.toJson()));
+    return _putSetting(.globalPortForward, jsonEncode(config.toJson()));
   }
 
   @override
-  Future<List<String>> readX11ServiceIds() async {
-    final saved = await _readSetting(_x11ServiceIdsKey);
-    if (saved == null) return const [];
-    try {
-      final Object? decoded = jsonDecode(saved);
-      if (decoded is List<Object?>) {
+  Future<List<String>> readX11ServiceIds() =>
+      _readJson(.x11ServiceIds, const <String>[], (decoded) {
+        if (decoded is! List<Object?>) return const <String>[];
         return decoded
             .whereType<String>()
             .where((id) => id.trim().isNotEmpty)
             .toSet()
             .toList();
-      }
-    } on FormatException {
-      // Ignore a damaged preference without affecting SSH connections.
-    }
-    return const [];
-  }
+      });
 
   @override
   Future<void> saveX11ServiceIds(List<String> ids) =>
-      _putSetting(_x11ServiceIdsKey, jsonEncode(ids));
+      _putSetting(.x11ServiceIds, jsonEncode(ids));
 
   @override
-  Future<HostLabelCatalog> readHostLabelCatalog() async {
-    final saved = await _readSetting(_hostLabelCatalogKey);
-    if (saved == null) return const HostLabelCatalog.empty();
-    try {
-      final Object? decoded = jsonDecode(saved);
-      return HostLabelCatalog.fromJson(decoded);
-    } on Object {
-      return const HostLabelCatalog.empty();
-    }
-  }
+  Future<HostLabelCatalog> readHostLabelCatalog() => _readConfig(
+    .hostLabelCatalog,
+    const HostLabelCatalog.empty(),
+    HostLabelCatalog.fromJson,
+  );
 
   @override
   Future<void> saveHostLabelCatalog(HostLabelCatalog catalog) =>
-      _putSetting(_hostLabelCatalogKey, jsonEncode(catalog.toJson()));
+      _putSetting(.hostLabelCatalog, jsonEncode(catalog.toJson()));
 }

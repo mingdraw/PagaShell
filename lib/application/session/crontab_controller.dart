@@ -7,15 +7,14 @@ import '../../domain/ssh/ssh_engine.dart';
 import 'operations_controller.dart';
 
 /// Read only on opening the tool or on request. No polling of user crontabs.
-class CrontabController extends OperationsController
-    with OperationsListController {
-  CrontabController(this.source, {required this.endpoint});
-
+class CrontabController(
+  final CrontabSource source, {
+  required final String endpoint,
+}) extends OperationsController with OperationsListController {
   // Separate tabs can point to the same account. Do not let two local
   // writers both pass the remote snapshot check before either installs.
   static final _writers = <(String, String)>{};
-  final String endpoint;
-  final CrontabSource source;
+
   final snapshot = Rxn<CrontabSnapshot>();
   final _filter = PanelFilter<CronJob>();
   final error = RxnString();

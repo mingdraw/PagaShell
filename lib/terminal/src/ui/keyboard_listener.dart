@@ -1,28 +1,14 @@
 import 'package:flutter/widgets.dart';
 
-class CustomKeyboardListener extends StatelessWidget {
-  final Widget child;
-
-  final FocusNode focusNode;
-
-  final bool autofocus;
-
-  final void Function(String) onInsert;
-
-  final void Function(String?) onComposing;
-
-  final KeyEventResult Function(FocusNode, KeyEvent) onKeyEvent;
-
-  const CustomKeyboardListener({
-    super.key,
-    required this.child,
-    required this.focusNode,
-    this.autofocus = false,
-    required this.onInsert,
-    required this.onComposing,
-    required this.onKeyEvent,
-  });
-
+class const CustomKeyboardListener({
+  super.key,
+  required final Widget child,
+  required final FocusNode focusNode,
+  final bool autofocus = false,
+  required final void Function(String) onInsert,
+  required final void Function(String?) onComposing,
+  required final KeyEventResult Function(FocusNode, KeyEvent) onKeyEvent,
+}) extends StatelessWidget {
   KeyEventResult _onKeyEvent(FocusNode focusNode, KeyEvent keyEvent) {
     // First try to handle the key event directly.
     final handled = onKeyEvent(focusNode, keyEvent);

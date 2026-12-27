@@ -1,16 +1,11 @@
 import 'package:flutter/widgets.dart';
 
 /// 布局过渡动画期间暂缓向终端底层发送中间尺寸；允许嵌套且任一外层暂停即生效。
-class TerminalResizeSuspension extends StatelessWidget {
-  const TerminalResizeSuspension({
-    required this.suspended,
-    required this.child,
-    super.key,
-  });
-
-  final bool suspended;
-  final Widget child;
-
+class const TerminalResizeSuspension({
+  required final bool suspended,
+  required final Widget child,
+  super.key,
+}) extends StatelessWidget {
   static bool of(BuildContext context) =>
       context
           .dependOnInheritedWidgetOfExactType<_TerminalResizeSuspensionScope>()
@@ -24,14 +19,10 @@ class TerminalResizeSuspension extends StatelessWidget {
   }
 }
 
-class _TerminalResizeSuspensionScope extends InheritedWidget {
-  const _TerminalResizeSuspensionScope({
-    required this.suspended,
-    required super.child,
-  });
-
-  final bool suspended;
-
+class const _TerminalResizeSuspensionScope({
+  required final bool suspended,
+  required super.child,
+}) extends InheritedWidget {
   @override
   bool updateShouldNotify(_TerminalResizeSuspensionScope oldWidget) =>
       suspended != oldWidget.suspended;

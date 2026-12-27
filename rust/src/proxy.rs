@@ -1,11 +1,11 @@
 //! Explicit HTTP / HTTPS CONNECT / SOCKS5 TCP proxies. Never decrypt website TLS.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -20,12 +20,14 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{
-    copy_bidirectional_with_sizes, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,
+    copy_bidirectional_with_sizes, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite,
+    AsyncWriteExt, BufReader,
 };
 use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, timeout_at, Instant};
+use tokio_util::io::{InspectReader, InspectWriter};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -255,6 +257,13 @@ impl Default for Config {
             tun_control_addresses: HashMap::new(),
             tun_local_addresses: HashSet::new(),
         }
+    }
+}
+
+impl Config {
+    fn parse(json: &str) -> Result<Self> {
+        ensure!(json.len() <= 1024 * 1024, "代理配置过大");
+        serde_json::from_str(json).context("代理配置无效")
     }
 }
 
@@ -650,6 +659,10 @@ impl FromIterator<Rule> for RuleIndex {
 }
 
 impl RuleIndex {
+    fn parse(rules: Vec<RuleSpec>) -> Result<Self> {
+        rules.into_iter().map(Rule::parse).collect()
+    }
+
     fn domain_matches(&self, host: &str) -> bool {
         self.exact.contains(host)
             || self.suffix.contains(host)
@@ -688,108 +701,55 @@ struct Traffic {
     received: AtomicU64,
 }
 
-// Meter the target stream after dialing or tunnelling through the gateway.
-// This includes HTTP framing, but excludes proxy negotiation and gateway overhead.
-struct MeteredStream {
-    io: Stream,
-    traffic: Arc<Traffic>,
-    gateway_traffic: Option<Arc<Traffic>>,
-}
-
-impl AsyncRead for MeteredStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let result = Pin::new(&mut self.io).poll_read(cx, buf);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            let delta = (buf.filled().len() - before) as u64;
-            self.traffic.received.fetch_add(delta, Ordering::Relaxed);
-            if let Some(gateway) = &self.gateway_traffic {
-                gateway.received.fetch_add(delta, Ordering::Relaxed);
+impl DialedStream {
+    // Only inspect payload I/O, excluding negotiation and gateway overhead.
+    fn new(
+        io: impl ProxyIo + 'static,
+        total: &Arc<Traffic>,
+        gateway: Option<&GatewayRuntime>,
+    ) -> Self {
+        let count = |counter: fn(&Traffic) -> &AtomicU64| {
+            let total = total.clone();
+            let gateway = gateway.map(|rt| rt.traffic.clone());
+            move |bytes: &[u8]| {
+                let n = bytes.len() as u64;
+                counter(&total).fetch_add(n, Ordering::Relaxed);
+                if let Some(gateway) = &gateway {
+                    counter(gateway).fetch_add(n, Ordering::Relaxed);
+                }
             }
+        };
+        let reader = InspectReader::new(io, count(|t| &t.received));
+        let stream = InspectWriter::new(reader, count(|t| &t.sent));
+        Self {
+            io: Box::new(stream),
+            cancel: gateway.map(|rt| rt.cancel.clone()),
         }
-        result
+    }
+
+    async fn relay(mut self, mut client: impl ProxyIo) -> std::io::Result<()> {
+        until_gateway_closes(
+            self.cancel,
+            copy_bidirectional_with_sizes(&mut client, &mut self.io, TUNNEL_BUFFER, TUNNEL_BUFFER),
+        )
+        .await
     }
 }
 
-impl AsyncWrite for MeteredStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let result = Pin::new(&mut self.io).poll_write(cx, buf);
-        if let Poll::Ready(Ok(written)) = result {
-            let delta = written as u64;
-            self.traffic.sent.fetch_add(delta, Ordering::Relaxed);
-            if let Some(gateway) = &self.gateway_traffic {
-                gateway.sent.fetch_add(delta, Ordering::Relaxed);
-            }
+async fn until_gateway_closes<T, E>(
+    cancel: Option<CancellationToken>,
+    task: impl Future<Output = Result<T, E>>,
+) -> Result<(), E> {
+    if let Some(cancel) = cancel {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            result = task => result?,
         }
-        result
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
-    }
-}
-
-struct PrefixedStream {
-    prefix: Vec<u8>,
-    pos: usize,
-    io: TcpStream,
-}
-
-impl AsyncRead for PrefixedStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if self.pos < self.prefix.len() {
-            let remaining = &self.prefix[self.pos..];
-            let count = remaining.len().min(buf.remaining());
-            buf.put_slice(&remaining[..count]);
-            self.pos += count;
-            if self.pos == self.prefix.len() {
-                self.prefix = Vec::new();
-                self.pos = 0;
-            }
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.io).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for PrefixedStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
-    }
+    } else {
+        task.await?
+    };
+    Ok(())
 }
 
 fn format_authority(host: &str, port: u16) -> String {
@@ -825,21 +785,26 @@ async fn connect_http_tunnel(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).await?;
+    // Preserve any early target bytes read in the same chunk as the CONNECT response.
+    let mut reader = BufReader::with_capacity(1024, stream);
     let mut buf = Vec::with_capacity(512);
-    let mut chunk = [0u8; 1024];
-    let header_end = loop {
-        let n = stream.read(&mut chunk).await?;
-        ensure!(n > 0, "上游代理连接意外关闭");
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        ensure!(!chunk.is_empty(), "上游代理连接意外关闭");
+        let before = buf.len();
+        buf.extend_from_slice(chunk);
+        let start = before.saturating_sub(3);
+        if let Some(pos) = buf[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            reader.consume(start + pos + 4 - before);
+            break;
         }
         ensure!(
             buf.len() <= UPSTREAM_CONNECT_MAX_HEADER,
             "上游代理响应头过大"
         );
-    };
-    let status_line_end = buf[..header_end]
+        reader.consume(buf.len() - before);
+    }
+    let status_line_end = buf
         .windows(2)
         .position(|w| w == b"\r\n")
         .context("上游代理响应无效")?;
@@ -855,14 +820,10 @@ async fn connect_http_tunnel(
         version.starts_with("HTTP/1.") && (200..300).contains(&status),
         "上游代理拒绝建立隧道 ({status})"
     );
-    if header_end < buf.len() {
-        Ok(Box::new(PrefixedStream {
-            prefix: buf.split_off(header_end),
-            pos: 0,
-            io: stream,
-        }))
+    if reader.buffer().is_empty() {
+        Ok(Box::new(reader.into_inner()))
     } else {
-        Ok(Box::new(stream))
+        Ok(Box::new(reader))
     }
 }
 
@@ -908,41 +869,15 @@ async fn connect_socks5_tunnel(
         header[0] == 5 && header[1] == 0,
         "上游 SOCKS5 代理连接目标失败"
     );
-    match header[3] {
-        1 => {
-            let mut addr = [0u8; 4];
-            stream.read_exact(&mut addr).await?;
-        }
-        4 => {
-            let mut addr = [0u8; 16];
-            stream.read_exact(&mut addr).await?;
-        }
-        3 => {
-            let len = stream.read_u8().await? as usize;
-            let mut domain = vec![0u8; len];
-            stream.read_exact(&mut domain).await?;
-        }
+    let address_len = match header[3] {
+        1 => 4,
+        4 => 16,
+        3 => usize::from(stream.read_u8().await?),
         _ => bail!("上游 SOCKS5 代理返回了不支持的地址类型"),
-    }
-    let mut bound_port = [0u8; 2];
-    stream.read_exact(&mut bound_port).await?;
+    };
+    // Bound address and port are not part of the target stream.
+    stream.read_exact(&mut [0; 257][..address_len + 2]).await?;
     Ok(Box::new(stream))
-}
-
-async fn connect_via_upstream(
-    endpoint: &UpstreamEndpoint,
-    target_host: &str,
-    target_port: u16,
-    dns: &DnsCache,
-) -> Result<Stream> {
-    match endpoint.protocol {
-        UpstreamProtocol::Http => {
-            connect_http_tunnel(endpoint, target_host, target_port, dns).await
-        }
-        UpstreamProtocol::Socks5 => {
-            connect_socks5_tunnel(endpoint, target_host, target_port, dns).await
-        }
-    }
 }
 
 const DEFAULT_GATEWAY_ID: &str = "default";
@@ -968,21 +903,16 @@ enum Gateway {
 }
 
 struct GatewayRuntime {
-    gateway: Arc<Gateway>,
+    gateway: Gateway,
     cancel: CancellationToken,
     traffic: Arc<Traffic>,
     identity: GatewayIdentity,
 }
 
-enum GatewayBindingState {
-    Connected(Arc<GatewayRuntime>),
-    Unavailable,
-}
-
 struct GatewayEntry {
     id: String,
     rules: RuleIndex,
-    state: GatewayBindingState,
+    runtime: Option<Arc<GatewayRuntime>>,
 }
 
 enum Route {
@@ -992,9 +922,13 @@ enum Route {
     Upstream(UpstreamEndpoint),
 }
 
-enum HttpPlan {
-    HttpUpstream(UpstreamEndpoint),
-    Origin(Route),
+impl Route {
+    fn http_upstream(&self) -> Option<&UpstreamEndpoint> {
+        match self {
+            Self::Upstream(ep) if ep.protocol == UpstreamProtocol::Http => Some(ep),
+            _ => None,
+        }
+    }
 }
 
 struct RoutingTable {
@@ -1004,13 +938,20 @@ struct RoutingTable {
     upstream: Option<UpstreamRouter>,
     tun_active: bool,
     tun_local_addresses: HashSet<IpAddr>,
-    version: u64,
 }
 
 impl RoutingTable {
     fn matching_gateway(&self, normalized: &str, ip: Option<IpAddr>) -> Option<String> {
         if self.mode == Mode::Global {
-            return Some(self.global_target_id().unwrap_or_default());
+            return Some(
+                self.global_gateway_id
+                    .clone()
+                    .or_else(|| match self.gateways.as_slice() {
+                        [only] => Some(only.id.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+            );
         }
         self.gateways
             .iter()
@@ -1030,18 +971,12 @@ impl RoutingTable {
         self.gateways.iter().any(|g| g.rules.domain_matches(host))
     }
 
-    fn find_gateway(&self, id: &str) -> Option<&GatewayEntry> {
-        self.gateways.iter().find(|g| g.id == id)
-    }
-
-    fn global_target_id(&self) -> Option<String> {
-        if let Some(id) = &self.global_gateway_id {
-            return Some(id.clone());
-        }
-        if self.gateways.len() == 1 {
-            return Some(self.gateways[0].id.clone());
-        }
-        None
+    fn gateway(&self, id: &str) -> Result<&GatewayRuntime> {
+        self.gateways
+            .iter()
+            .find(|g| g.id == id)
+            .and_then(|g| g.runtime.as_deref())
+            .context("所选网关不可用")
     }
 }
 
@@ -1210,7 +1145,8 @@ impl DnsCache {
     }
 }
 
-type HttpPoolKey = (String, u16, u64, bool, Option<String>);
+type HttpPoolKey = (String, u16, bool, Option<String>);
+type HttpSender = hyper::client::conn::http1::SendRequest<Incoming>;
 
 struct DialedStream {
     io: Stream,
@@ -1218,110 +1154,92 @@ struct DialedStream {
 }
 
 struct PooledHttp {
-    sender: hyper::client::conn::http1::SendRequest<Incoming>,
+    key: HttpPoolKey,
+    sender: HttpSender,
     last_used: Instant,
 }
 
-#[derive(Default)]
-struct HttpPool {
-    idle: StdMutex<HashMap<HttpPoolKey, Vec<PooledHttp>>>,
+impl PooledHttp {
+    fn live(&self, now: Instant) -> bool {
+        !self.sender.is_closed()
+            && now.saturating_duration_since(self.last_used) < HTTP_POOL_IDLE_TTL
+    }
 }
 
-impl HttpPool {
-    fn prune_locked(map: &mut HashMap<HttpPoolKey, Vec<PooledHttp>>, now: Instant) {
-        map.retain(|_, entries| {
-            entries.retain(|entry| {
-                !entry.sender.is_closed()
-                    && now.saturating_duration_since(entry.last_used) < HTTP_POOL_IDLE_TTL
-            });
-            !entries.is_empty()
-        });
-    }
+// At most 64 idle connections. Oldest first for eviction, newest first for reuse.
+#[derive(Default)]
+struct HttpPool(StdMutex<VecDeque<PooledHttp>>);
 
-    fn take(&self, key: &HttpPoolKey) -> Option<hyper::client::conn::http1::SendRequest<Incoming>> {
-        let mut map = self.idle.lock().unwrap();
+impl HttpPool {
+    fn take(&self, key: &HttpPoolKey) -> Option<HttpSender> {
+        let mut idle = self.0.lock().unwrap();
         let now = Instant::now();
-        let entries = map.get_mut(key)?;
-        while let Some(entry) = entries.pop() {
-            if !entry.sender.is_closed()
-                && now.saturating_duration_since(entry.last_used) < HTTP_POOL_IDLE_TTL
-            {
-                if entries.is_empty() {
-                    map.remove(key);
-                }
+        while let Some(i) = idle.iter().rposition(|entry| &entry.key == key) {
+            let entry = idle.remove(i)?;
+            if entry.live(now) {
                 return Some(entry.sender);
             }
         }
-        map.remove(key);
         None
     }
 
-    fn put(&self, key: HttpPoolKey, sender: hyper::client::conn::http1::SendRequest<Incoming>) {
+    fn put(&self, key: HttpPoolKey, sender: HttpSender) {
         if sender.is_closed() {
             return;
         }
-        let mut map = self.idle.lock().unwrap();
+        let mut idle = self.0.lock().unwrap();
         let now = Instant::now();
-        Self::prune_locked(&mut map, now);
-        let total: usize = map.values().map(Vec::len).sum();
-        if total >= HTTP_POOL_MAX_TOTAL {
-            if let Some(oldest_key) = map
-                .iter()
-                .filter_map(|(k, entries)| {
-                    entries.first().map(|entry| (k.clone(), entry.last_used))
-                })
-                .min_by_key(|(_, used)| *used)
-                .map(|(k, _)| k)
-            {
-                if let Some(entries) = map.get_mut(&oldest_key) {
-                    entries.remove(0);
-                    if entries.is_empty() {
-                        map.remove(&oldest_key);
-                    }
-                }
-            }
+        idle.retain(|entry| entry.live(now));
+        if idle.len() >= HTTP_POOL_MAX_TOTAL {
+            idle.pop_front();
         }
-        let entries = map.entry(key).or_default();
-        if entries.len() >= HTTP_POOL_MAX_PER_HOST {
-            entries.remove(0);
+        if let Some((oldest, _)) = idle
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, entry)| entry.key == key)
+            .nth(HTTP_POOL_MAX_PER_HOST - 1)
+        {
+            idle.remove(oldest);
         }
-        entries.push(PooledHttp {
+        idle.push_back(PooledHttp {
+            key,
             sender,
             last_used: now,
         });
     }
 
     fn clear(&self) {
-        self.idle.lock().unwrap().clear();
+        self.0.lock().unwrap().clear();
     }
 }
 
 pub(crate) struct Router {
-    routing: StdRwLock<Arc<RoutingTable>>,
+    // Swap the route table and its pool together. Requests hold only a weak
+    // reference to the pool, so old responses cannot recycle across a reload.
+    routing: StdRwLock<(Arc<RoutingTable>, Arc<HttpPool>)>,
     local_ports: HashSet<u16>,
     traffic: Arc<Traffic>,
     gateway_traffics: StdMutex<HashMap<String, Arc<Traffic>>>,
     dns: DnsCache,
-    http_pool: HttpPool,
 }
 
 impl Router {
     #[cfg(test)]
     fn new(mode: Mode, rules: impl IntoIterator<Item = Rule>, gateway: Option<Gateway>) -> Self {
         let traffic = Arc::new(Traffic::default());
-        let state = match gateway {
-            Some(gw) => GatewayBindingState::Connected(Arc::new(GatewayRuntime {
-                gateway: Arc::new(gw),
+        let runtime = gateway.map(|gateway| {
+            Arc::new(GatewayRuntime {
+                gateway,
                 cancel: CancellationToken::new(),
                 traffic: traffic.clone(),
                 identity: GatewayIdentity::TestStatic,
-            })),
-            None => GatewayBindingState::Unavailable,
-        };
+            })
+        });
         let entry = GatewayEntry {
             id: DEFAULT_GATEWAY_ID.to_owned(),
             rules: rules.into_iter().collect(),
-            state,
+            runtime,
         };
         let mut gateway_traffics = HashMap::new();
         gateway_traffics.insert(DEFAULT_GATEWAY_ID.to_owned(), traffic);
@@ -1333,7 +1251,6 @@ impl Router {
                 upstream: None,
                 tun_active: false,
                 tun_local_addresses: HashSet::new(),
-                version: 1,
             },
             HashSet::new(),
             gateway_traffics,
@@ -1346,12 +1263,11 @@ impl Router {
         gateway_traffics: HashMap<String, Arc<Traffic>>,
     ) -> Self {
         Self {
-            routing: StdRwLock::new(Arc::new(table)),
+            routing: StdRwLock::new((Arc::new(table), Arc::default())),
             local_ports,
             traffic: Arc::default(),
             gateway_traffics: StdMutex::new(gateway_traffics),
             dns: DnsCache::default(),
-            http_pool: HttpPool::default(),
         }
     }
 
@@ -1377,11 +1293,12 @@ impl Router {
     }
 
     fn current_routing(&self) -> Arc<RoutingTable> {
-        self.routing.read().unwrap().clone()
+        self.routing.read().unwrap().0.clone()
     }
 
-    fn routing_version(&self) -> u64 {
-        self.routing.read().unwrap().version
+    fn http_routing(&self) -> (Arc<RoutingTable>, Weak<HttpPool>) {
+        let (table, pool) = &*self.routing.read().unwrap();
+        (Arc::clone(table), Arc::downgrade(pool))
     }
 
     fn is_tun_active(&self, routing: &RoutingTable) -> bool {
@@ -1391,39 +1308,33 @@ impl Router {
     fn update_single_routing(
         &self,
         mode: Mode,
-        rules: impl IntoIterator<Item = Rule>,
+        rules: RuleIndex,
         upstream: Option<UpstreamRouter>,
     ) {
-        let index: RuleIndex = rules.into_iter().collect();
         {
             let mut guard = self.routing.write().unwrap();
-            let next_version = guard.version.wrapping_add(1).max(1);
-            let state = match guard.gateways.first() {
-                Some(GatewayEntry {
-                    state: GatewayBindingState::Connected(rt),
-                    ..
-                }) => GatewayBindingState::Connected(rt.clone()),
-                _ => GatewayBindingState::Unavailable,
-            };
-            let gateway_id = guard
+            let (gateway_id, runtime) = guard
+                .0
                 .gateways
                 .first()
-                .map_or_else(|| DEFAULT_GATEWAY_ID.to_owned(), |g| g.id.clone());
-            *guard = Arc::new(RoutingTable {
-                mode,
-                global_gateway_id: Some(gateway_id.clone()),
-                gateways: vec![GatewayEntry {
-                    id: gateway_id,
-                    rules: index,
-                    state,
-                }],
-                upstream,
-                tun_active: guard.tun_active,
-                tun_local_addresses: guard.tun_local_addresses.clone(),
-                version: next_version,
-            });
+                .map(|e| (e.id.clone(), e.runtime.clone()))
+                .unwrap_or_else(|| (DEFAULT_GATEWAY_ID.to_owned(), None));
+            *guard = (
+                Arc::new(RoutingTable {
+                    mode,
+                    global_gateway_id: Some(gateway_id.clone()),
+                    gateways: vec![GatewayEntry {
+                        id: gateway_id,
+                        rules,
+                        runtime,
+                    }],
+                    upstream,
+                    tun_active: guard.0.tun_active,
+                    tun_local_addresses: guard.0.tun_local_addresses.clone(),
+                }),
+                Arc::default(),
+            );
         }
-        self.http_pool.clear();
     }
 
     fn replace_multi_routing(
@@ -1434,42 +1345,30 @@ impl Router {
         let mut to_cancel = Vec::new();
         {
             let mut guard = self.routing.write().unwrap();
-            let mut previous: HashMap<&str, &Arc<GatewayRuntime>> = HashMap::new();
-            for old in &guard.gateways {
-                if let GatewayBindingState::Connected(rt) = &old.state {
-                    previous.insert(old.id.as_str(), rt);
-                }
-            }
-            let mut reused_ids: HashSet<String> = HashSet::new();
-            for entry in &mut next_table.gateways {
-                if let GatewayBindingState::Connected(new_rt) = &entry.state {
-                    if let Some(old_rt) = previous.get(entry.id.as_str()) {
-                        if old_rt.identity == new_rt.identity {
-                            entry.state = GatewayBindingState::Connected((*old_rt).clone());
-                            reused_ids.insert(entry.id.clone());
-                        }
+            // Index the replacement instead of cloning reused IDs. Cancel in the old routing order.
+            let mut incoming: HashMap<_, _> = next_table
+                .gateways
+                .iter_mut()
+                .map(|entry| (entry.id.as_str(), &mut entry.runtime))
+                .collect();
+            for entry in &guard.0.gateways {
+                let Some(old) = &entry.runtime else {
+                    continue;
+                };
+                if let Some(Some(next)) = incoming.get_mut(entry.id.as_str()) {
+                    if old.identity == next.identity {
+                        *next = old.clone();
+                        continue;
                     }
                 }
+                to_cancel.push(old.cancel.clone());
             }
-            for old in &guard.gateways {
-                if let GatewayBindingState::Connected(rt) = &old.state {
-                    if !reused_ids.contains(&old.id) {
-                        to_cancel.push(rt.cancel.clone());
-                    }
-                }
-            }
-            next_table.version = guard.version.wrapping_add(1).max(1);
-            *guard = Arc::new(next_table);
+            *guard = (Arc::new(next_table), Arc::default());
         }
         self.dns.set_pinned(tun_control_addresses);
-        self.http_pool.clear();
         for token in to_cancel {
             token.cancel();
         }
-    }
-
-    async fn resolve(&self, host: &str, port: u16) -> Result<Arc<[SocketAddr]>> {
-        self.dns.resolve(host, port).await
     }
 
     #[cfg(test)]
@@ -1477,26 +1376,6 @@ impl Router {
         let routing = self.current_routing();
         self.route_with(&routing, host, port, TrafficKind::Https)
             .await
-    }
-
-    fn fallback_route(
-        routing: &RoutingTable,
-        normalized: &str,
-        port: u16,
-        kind: TrafficKind,
-        resolved: Option<Arc<[SocketAddr]>>,
-    ) -> Route {
-        if let Some(upstream) = &routing.upstream {
-            if !upstream.is_bypassed(normalized, port) {
-                if let Some(endpoint) = upstream.endpoint_for(kind) {
-                    return Route::Upstream(endpoint.clone());
-                }
-            }
-        }
-        match resolved {
-            Some(addresses) => Route::Resolved(addresses),
-            None => Route::Direct,
-        }
     }
 
     async fn route_with(
@@ -1511,51 +1390,37 @@ impl Router {
         if let Some(id) = routing.matching_gateway(&normalized, ip) {
             return Ok(Route::Gateway(id));
         }
-        if ip.is_some() {
-            return Ok(Self::fallback_route(routing, &normalized, port, kind, None));
-        }
-        // Only IP rules need DNS before routing. A domain match retains DNS on
-        // the gateway; direct access reuses the very addresses we evaluated.
-        if !routing.has_ip_rules() {
-            return Ok(Self::fallback_route(routing, &normalized, port, kind, None));
-        }
-        if let Some(upstream) = &routing.upstream {
-            if !upstream.is_bypassed(&normalized, port) {
-                if let Some(endpoint) = upstream.endpoint_for(kind) {
-                    // When chaining to an upstream proxy, local DNS may not be able
-                    // to resolve external domains. Probe briefly for gateway IP
-                    // matches, and pass the original hostname upstream otherwise.
-                    if let Ok(Ok(addresses)) =
-                        timeout(UPSTREAM_DNS_PROBE_TIMEOUT, self.resolve(host, port)).await
-                    {
-                        if let Some(gateway) = routing.gateways.iter().find(|g| {
-                            addresses
-                                .iter()
-                                .any(|address| g.rules.ip_matches(address.ip()))
-                        }) {
-                            return Ok(Route::Gateway(gateway.id.clone()));
-                        }
-                    }
-                    return Ok(Route::Upstream(endpoint.clone()));
-                }
+        let upstream = routing
+            .upstream
+            .as_ref()
+            .filter(|upstream| !upstream.is_bypassed(&normalized, port))
+            .and_then(|upstream| upstream.endpoint_for(kind));
+        // Only IP rules need DNS before routing. When chaining through an
+        // upstream, a slow or failed local probe must not discard the route.
+        let addresses = if ip.is_some() || !routing.has_ip_rules() {
+            None
+        } else if upstream.is_some() {
+            timeout(UPSTREAM_DNS_PROBE_TIMEOUT, self.dns.resolve(host, port))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            Some(self.dns.resolve(host, port).await?)
+        };
+        if let Some(addresses) = &addresses {
+            if let Some(gateway) = routing.gateways.iter().find(|g| {
+                addresses
+                    .iter()
+                    .any(|address| g.rules.ip_matches(address.ip()))
+            }) {
+                return Ok(Route::Gateway(gateway.id.clone()));
             }
         }
-        let addresses = self.resolve(host, port).await?;
-        if let Some(gateway) = routing.gateways.iter().find(|g| {
-            addresses
-                .iter()
-                .any(|address| g.rules.ip_matches(address.ip()))
-        }) {
-            Ok(Route::Gateway(gateway.id.clone()))
-        } else {
-            Ok(Self::fallback_route(
-                routing,
-                &normalized,
-                port,
-                kind,
-                Some(addresses),
-            ))
-        }
+        Ok(match (upstream, addresses) {
+            (Some(endpoint), _) => Route::Upstream(endpoint.clone()),
+            (_, Some(addresses)) => Route::Resolved(addresses),
+            _ => Route::Direct,
+        })
     }
 
     async fn connect(&self, host: &str, port: u16, kind: TrafficKind) -> Result<DialedStream> {
@@ -1585,7 +1450,7 @@ impl Router {
     ) -> Result<Option<DialedStream>> {
         let routing = self.current_routing();
         let deadline = Instant::now() + OPEN_TIMEOUT;
-        let dialed = timeout_at(deadline, async {
+        timeout_at(deadline, async {
             if let ConnectPolicy::GatewayOnly(protocol) = policy {
                 // Never resolve a stale synthetic name locally or let an old
                 // adapter rule escape via a system proxy during a hot update.
@@ -1614,8 +1479,7 @@ impl Router {
                 .map(Some)
         })
         .await
-        .context("代理目标连接超时")??;
-        Ok(dialed)
+        .context("代理目标连接超时")?
     }
 
     async fn dial_route(
@@ -1631,17 +1495,11 @@ impl Router {
             protocol == TargetProtocol::Tcp || matches!(route, Route::Gateway(_)),
             "所选网关不可用"
         );
-        let (io, gateway_traffic, cancel) = match route {
+        let io: Stream = match route {
             Route::Gateway(gateway_id) => {
                 // A selected gateway failure is never retried using direct access.
-                let runtime = match routing.find_gateway(&gateway_id) {
-                    Some(GatewayEntry {
-                        state: GatewayBindingState::Connected(rt),
-                        ..
-                    }) => rt,
-                    _ => bail!("所选网关不可用"),
-                };
-                let stream: Stream = match runtime.gateway.as_ref() {
+                let runtime = routing.gateway(&gateway_id)?;
+                let stream: Stream = match &runtime.gateway {
                     Gateway::Ssh(gateway) => {
                         ensure!(protocol == TargetProtocol::Tcp, "SSH 网关不支持 UDP 转发");
                         Box::new(gateway.open_direct_tcpip(host.to_owned(), port).await?)
@@ -1652,96 +1510,33 @@ impl Router {
                             .await?,
                     ),
                 };
-                (
-                    stream,
-                    Some(runtime.traffic.clone()),
-                    Some(runtime.cancel.clone()),
-                )
+                return Ok(DialedStream::new(stream, &self.traffic, Some(runtime)));
             }
-            Route::Upstream(endpoint) => (
-                connect_via_upstream(&endpoint, host, port, &self.dns).await?,
-                None,
-                None,
-            ),
+            Route::Upstream(endpoint) => match endpoint.protocol {
+                UpstreamProtocol::Http => {
+                    connect_http_tunnel(&endpoint, host, port, &self.dns).await?
+                }
+                UpstreamProtocol::Socks5 => {
+                    connect_socks5_tunnel(&endpoint, host, port, &self.dns).await?
+                }
+            },
             Route::Direct => {
                 let direct = if let Ok(ip) = normalize_host(host).parse::<IpAddr>() {
                     TcpStream::connect(SocketAddr::new(ip, port)).await?
                 } else {
-                    let addresses = self.resolve(host, port).await?;
+                    let addresses = self.dns.resolve(host, port).await?;
                     connect_happy_eyeballs(&addresses).await?
                 };
                 direct.set_nodelay(true)?;
-                (Box::new(direct) as Stream, None, None)
+                Box::new(direct)
             }
             Route::Resolved(addresses) => {
                 let direct = connect_happy_eyeballs(&addresses).await?;
                 direct.set_nodelay(true)?;
-                (Box::new(direct) as Stream, None, None)
+                Box::new(direct)
             }
         };
-        Ok(DialedStream {
-            io: Box::new(MeteredStream {
-                io,
-                traffic: self.traffic.clone(),
-                gateway_traffic,
-            }),
-            cancel,
-        })
-    }
-
-    async fn resolve_http_plan(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Result<(Arc<RoutingTable>, HttpPlan, u64)> {
-        let routing = self.current_routing();
-        let version = routing.version;
-        let route = timeout(
-            OPEN_TIMEOUT,
-            self.route_with(&routing, host, port, TrafficKind::Http),
-        )
-        .await
-        .context("代理目标连接超时")??;
-        let plan = match route {
-            Route::Upstream(endpoint) if endpoint.protocol == UpstreamProtocol::Http => {
-                HttpPlan::HttpUpstream(endpoint)
-            }
-            other => HttpPlan::Origin(other),
-        };
-        Ok((routing, plan, version))
-    }
-
-    async fn dial_http_plan(
-        &self,
-        routing: &RoutingTable,
-        plan: HttpPlan,
-        host: &str,
-        port: u16,
-    ) -> Result<DialedStream> {
-        let deadline = Instant::now() + OPEN_TIMEOUT;
-        timeout_at(deadline, async {
-            match plan {
-                HttpPlan::HttpUpstream(endpoint) => {
-                    let stream = connect_upstream_tcp(&endpoint, &self.dns)
-                        .await
-                        .context("无法连接上游系统代理")?;
-                    Ok::<_, anyhow::Error>(DialedStream {
-                        io: Box::new(MeteredStream {
-                            io: Box::new(stream),
-                            traffic: self.traffic.clone(),
-                            gateway_traffic: None,
-                        }),
-                        cancel: None,
-                    })
-                }
-                HttpPlan::Origin(route) => {
-                    self.dial_route(routing, route, host, port, deadline, TargetProtocol::Tcp)
-                        .await
-                }
-            }
-        })
-        .await
-        .context("代理目标连接超时")?
+        Ok(DialedStream::new(io, &self.traffic, None))
     }
 }
 
@@ -1749,25 +1544,20 @@ pub(crate) struct RunningProxy {
     cancel: CancellationToken,
     pub(crate) status: watch::Receiver<Option<String>>,
     task: JoinHandle<()>,
-    traffic: Arc<Traffic>,
     pub(crate) router: Arc<Router>,
 }
 
 impl RunningProxy {
-    #[cfg(test)]
-    pub(crate) fn traffic(&self) -> (u64, u64) {
+    fn traffic(&self) -> (u64, u64) {
         (
-            self.traffic.sent.load(Ordering::Relaxed),
-            self.traffic.received.load(Ordering::Relaxed),
+            self.router.traffic.sent.load(Ordering::Relaxed),
+            self.router.traffic.received.load(Ordering::Relaxed),
         )
     }
 
-    pub(crate) fn traffic_detail(&self) -> (u64, u64, Vec<(String, u64, u64)>) {
-        (
-            self.traffic.sent.load(Ordering::Relaxed),
-            self.traffic.received.load(Ordering::Relaxed),
-            self.router.gateway_traffic_snapshot(),
-        )
+    pub(crate) fn traffic_detail(&self) -> TrafficDetail {
+        let (sent, received) = self.traffic();
+        (sent, received, self.router.gateway_traffic_snapshot())
     }
 
     #[cfg(test)]
@@ -1790,6 +1580,8 @@ impl RunningProxy {
     }
 }
 
+pub(crate) type TrafficDetail = (u64, u64, Vec<(String, u64, u64)>);
+
 fn validate_tun_addresses(config: &Config) -> Result<()> {
     ensure!(
         config.tun_control_addresses.len() <= 256
@@ -1810,14 +1602,11 @@ fn validate_tun_addresses(config: &Config) -> Result<()> {
 }
 
 fn page_identity(page: &PageGateway, pinned: Option<&Vec<IpAddr>>) -> GatewayIdentity {
-    let mut hasher = Sha256::new();
-    hasher.update(page.token.as_bytes());
-    let digest: [u8; 32] = hasher.finalize().into();
     GatewayIdentity::Page {
         server_host: normalize_host(&page.server_host),
         server_port: page.server_port,
         client_id: page.client_id.clone(),
-        token_sha256: digest,
+        token_sha256: Sha256::digest(page.token.as_bytes()).into(),
         server_fingerprint: page.server_fingerprint.clone(),
         pinned: pinned.cloned(),
     }
@@ -1828,41 +1617,39 @@ async fn resolve_gateway_binding(
     tun_control_addresses: &HashMap<String, Vec<IpAddr>>,
     traffic: Arc<Traffic>,
 ) -> Result<Option<Arc<GatewayRuntime>>> {
-    ensure!(
-        binding.ssh_gateway_id.is_none() || binding.page_gateway.is_none(),
-        "网关配置无效"
-    );
-    if let Some(ssh_id) = binding.ssh_gateway_id {
-        let handle = ssh_gateway_handle(ssh_id).await?;
-        return Ok(Some(Arc::new(GatewayRuntime {
-            gateway: Arc::new(Gateway::Ssh(handle)),
-            cancel: CancellationToken::new(),
-            traffic,
-            identity: GatewayIdentity::Ssh(ssh_id),
-        })));
-    }
-    if let Some(page) = binding.page_gateway {
-        let normalized_host = normalize_host(&page.server_host);
-        let pinned = tun_control_addresses.get(&normalized_host);
-        let identity = page_identity(&page, pinned);
-        let addresses = pinned.map(|ips| with_port(ips, page.server_port));
-        let connector = PageConnector::with_addresses(page, addresses)?;
-        return Ok(Some(Arc::new(GatewayRuntime {
-            gateway: Arc::new(Gateway::Page(connector)),
-            cancel: CancellationToken::new(),
-            traffic,
-            identity,
-        })));
-    }
-    Ok(None)
+    let (gateway, identity) = match (binding.ssh_gateway_id, binding.page_gateway) {
+        (Some(_), Some(_)) => bail!("网关配置无效"),
+        (None, None) => return Ok(None),
+        (Some(id), None) => (
+            Gateway::Ssh(ssh_gateway_handle(id).await?),
+            GatewayIdentity::Ssh(id),
+        ),
+        (None, Some(page)) => {
+            let pinned = tun_control_addresses.get(&normalize_host(&page.server_host));
+            let identity = page_identity(&page, pinned);
+            let addresses = pinned.map(|ips| with_port(ips, page.server_port));
+            (
+                Gateway::Page(PageConnector::with_addresses(page, addresses)?),
+                identity,
+            )
+        }
+    };
+    Ok(Some(Arc::new(GatewayRuntime {
+        gateway,
+        cancel: CancellationToken::new(),
+        traffic,
+        identity,
+    })))
 }
 
-async fn build_multi_entries(
-    specs: Vec<GatewayRouteSpec>,
+async fn build_routing(
+    config: Config,
+    local_ports: &HashSet<u16>,
     bindings: Vec<ProxyGatewayBinding>,
-    tun_control_addresses: &HashMap<String, Vec<IpAddr>>,
     mut traffic_for: impl FnMut(&str) -> Arc<Traffic>,
-) -> Result<Vec<GatewayEntry>> {
+) -> Result<(RoutingTable, HashMap<String, Vec<IpAddr>>)> {
+    let upstream = UpstreamRouter::parse(config.upstream, local_ports)?;
+    let specs = config.gateways;
     ensure!(specs.len() <= 256, "代理网关数量过多");
     let mut binding_map = HashMap::with_capacity(bindings.len());
     for binding in bindings {
@@ -1882,42 +1669,41 @@ async fn build_multi_entries(
         ensure!(seen_ids.insert(spec.id.clone()), "存在重复的网关配置");
         total_rules += spec.rules.len();
         ensure!(total_rules <= 10000, "代理规则过多");
-        let rules: RuleIndex = spec
-            .rules
-            .into_iter()
-            .map(Rule::parse)
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .collect();
+        let rules = RuleIndex::parse(spec.rules)?;
         let traffic = traffic_for(&spec.id);
-        let state = match binding_map.remove(&spec.id) {
+        let runtime = match binding_map.remove(&spec.id) {
             Some(binding) => {
-                match resolve_gateway_binding(binding, tun_control_addresses, traffic).await? {
-                    Some(rt) => GatewayBindingState::Connected(rt),
-                    None => GatewayBindingState::Unavailable,
-                }
+                resolve_gateway_binding(binding, &config.tun_control_addresses, traffic).await?
             }
-            None => GatewayBindingState::Unavailable,
+            None => None,
         };
         entries.push(GatewayEntry {
             id: spec.id,
             rules,
-            state,
+            runtime,
         });
     }
     ensure!(binding_map.is_empty(), "网关绑定与路由配置不匹配");
-    Ok(entries)
+    let tun_active = config.tun_active
+        || !config.tun_control_addresses.is_empty()
+        || !config.tun_local_addresses.is_empty();
+    Ok((
+        RoutingTable {
+            mode: config.mode,
+            global_gateway_id: config.global_gateway_id,
+            gateways: entries,
+            upstream,
+            tun_active,
+            tun_local_addresses: config.tun_local_addresses,
+        },
+        config.tun_control_addresses,
+    ))
 }
 
 pub(crate) fn update_routing(router: &Router, json: &str) -> Result<()> {
-    ensure!(json.len() <= 1024 * 1024, "代理配置过大");
-    let config: Config = serde_json::from_str(json).context("代理配置无效")?;
+    let config = Config::parse(json)?;
     ensure!(config.rules.len() <= 10000, "代理规则过多");
-    let rules = config
-        .rules
-        .into_iter()
-        .map(Rule::parse)
-        .collect::<Result<Vec<_>>>()?;
+    let rules = RuleIndex::parse(config.rules)?;
     let upstream = UpstreamRouter::parse(config.upstream, &router.local_ports)?;
     router.update_single_routing(config.mode, rules, upstream);
     Ok(())
@@ -1928,32 +1714,13 @@ pub(crate) async fn update_routes(
     json: &str,
     gateways: Vec<ProxyGatewayBinding>,
 ) -> Result<()> {
-    ensure!(json.len() <= 1024 * 1024, "代理配置过大");
-    let config: Config = serde_json::from_str(json).context("代理配置无效")?;
+    let config = Config::parse(json)?;
     validate_tun_addresses(&config)?;
-    let upstream = UpstreamRouter::parse(config.upstream, &router.local_ports)?;
-    let entries = build_multi_entries(
-        config.gateways,
-        gateways,
-        &config.tun_control_addresses,
-        |id| router.traffic_for_gateway(id),
-    )
+    let (table, pinned) = build_routing(config, &router.local_ports, gateways, |id| {
+        router.traffic_for_gateway(id)
+    })
     .await?;
-    let tun_active = config.tun_active
-        || !config.tun_control_addresses.is_empty()
-        || !config.tun_local_addresses.is_empty();
-    router.replace_multi_routing(
-        RoutingTable {
-            mode: config.mode,
-            global_gateway_id: config.global_gateway_id,
-            gateways: entries,
-            upstream,
-            tun_active,
-            tun_local_addresses: config.tun_local_addresses,
-            version: 0,
-        },
-        config.tun_control_addresses,
-    );
+    router.replace_multi_routing(table, pinned);
     Ok(())
 }
 
@@ -1981,7 +1748,6 @@ async fn spawn_proxy_listeners(
     router: Arc<Router>,
     ssh_monitor: Option<SshGatewayHandle>,
 ) -> Result<RunningProxy> {
-    let traffic = router.traffic.clone();
     let mut listeners = Vec::new();
     for (port, protocols) in ports {
         // Dropping this vector rolls back every successful bind on any failure.
@@ -2054,11 +1820,11 @@ async fn spawn_proxy_listeners(
         shutdown.cancel();
         let routing = router.current_routing();
         for entry in &routing.gateways {
-            if let GatewayBindingState::Connected(rt) = &entry.state {
+            if let Some(rt) = &entry.runtime {
                 rt.cancel.cancel();
             }
         }
-        router.http_pool.clear();
+        router.routing.read().unwrap().1.clear();
         acceptors.abort_all();
         while acceptors.join_next().await.is_some() {}
         tracker.close();
@@ -2069,7 +1835,6 @@ async fn spawn_proxy_listeners(
         cancel,
         status,
         task,
-        traffic,
         router: running_router,
     })
 }
@@ -2079,117 +1844,59 @@ pub(crate) async fn start(
     ssh_id: Option<u32>,
     page: Option<PageGateway>,
 ) -> Result<RunningProxy> {
-    ensure!(json.len() <= 1024 * 1024, "代理配置过大");
-    let config: Config = serde_json::from_str(json).context("代理配置无效")?;
+    let mut config = Config::parse(json)?;
     ensure!(config.rules.len() <= 10000, "代理规则过多");
     ensure!(ssh_id.is_none() || page.is_none(), "网关配置无效");
-    validate_tun_addresses(&config)?;
-    let ports = collect_ports(&config)?;
-    let local_ports: HashSet<u16> = ports.keys().copied().collect();
-    let upstream = UpstreamRouter::parse(config.upstream, &local_ports)?;
-    let rules: RuleIndex = config
-        .rules
-        .into_iter()
-        .map(Rule::parse)
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .collect();
-    let ssh_monitor = if let Some(id) = ssh_id {
-        Some(ssh_gateway_handle(id).await?)
-    } else {
-        None
+    // The legacy API always routes through the supplied default gateway, even if
+    // the JSON also contains multi-gateway fields.
+    let id = DEFAULT_GATEWAY_ID.to_owned();
+    config.global_gateway_id = Some(id.clone());
+    config.gateways = vec![GatewayRouteSpec {
+        id: id.clone(),
+        rules: std::mem::take(&mut config.rules),
+    }];
+    let binding = ProxyGatewayBinding {
+        gateway_id: id,
+        ssh_gateway_id: ssh_id,
+        page_gateway: page,
     };
-    let traffic = Arc::new(Traffic::default());
-    let runtime = if let Some(handle) = ssh_monitor.clone() {
-        Some(Arc::new(GatewayRuntime {
-            gateway: Arc::new(Gateway::Ssh(handle)),
-            cancel: CancellationToken::new(),
-            traffic: traffic.clone(),
-            identity: GatewayIdentity::Ssh(ssh_id.unwrap()),
-        }))
-    } else if let Some(gateway) = page {
-        let normalized_host = normalize_host(&gateway.server_host);
-        let pinned = config.tun_control_addresses.get(&normalized_host);
-        let identity = page_identity(&gateway, pinned);
-        let addresses = pinned.map(|ips| with_port(ips, gateway.server_port));
-        let connector = PageConnector::with_addresses(gateway, addresses)?;
-        Some(Arc::new(GatewayRuntime {
-            gateway: Arc::new(Gateway::Page(connector)),
-            cancel: CancellationToken::new(),
-            traffic: traffic.clone(),
-            identity,
-        }))
-    } else {
-        None
-    };
-    let runtime = runtime.context("所选网关不可用")?;
-    let mut gateway_traffics = HashMap::new();
-    gateway_traffics.insert(DEFAULT_GATEWAY_ID.to_owned(), traffic);
-    let tun_active = config.tun_active
-        || !config.tun_control_addresses.is_empty()
-        || !config.tun_local_addresses.is_empty();
-    let router = Router::from_table(
-        RoutingTable {
-            mode: config.mode,
-            global_gateway_id: Some(DEFAULT_GATEWAY_ID.to_owned()),
-            gateways: vec![GatewayEntry {
-                id: DEFAULT_GATEWAY_ID.to_owned(),
-                rules,
-                state: GatewayBindingState::Connected(runtime),
-            }],
-            upstream,
-            tun_active,
-            tun_local_addresses: config.tun_local_addresses,
-            version: 1,
-        },
-        local_ports,
-        gateway_traffics,
-    );
-    router.dns.set_pinned(config.tun_control_addresses);
-    spawn_proxy_listeners(ports, Arc::new(router), ssh_monitor).await
+    start_config(config, vec![binding], true).await
 }
 
 pub(crate) async fn start_multi(
     json: &str,
     gateways: Vec<ProxyGatewayBinding>,
 ) -> Result<RunningProxy> {
-    ensure!(json.len() <= 1024 * 1024, "代理配置过大");
-    let config: Config = serde_json::from_str(json).context("代理配置无效")?;
+    start_config(Config::parse(json)?, gateways, false).await
+}
+
+async fn start_config(
+    config: Config,
+    gateways: Vec<ProxyGatewayBinding>,
+    single: bool,
+) -> Result<RunningProxy> {
     validate_tun_addresses(&config)?;
     let ports = collect_ports(&config)?;
     let local_ports: HashSet<u16> = ports.keys().copied().collect();
-    let upstream = UpstreamRouter::parse(config.upstream, &local_ports)?;
-    let mut gateway_traffics = HashMap::new();
-    let entries = build_multi_entries(
-        config.gateways,
-        gateways,
-        &config.tun_control_addresses,
-        |id| {
-            gateway_traffics
-                .entry(id.to_owned())
-                .or_insert_with(|| Arc::new(Traffic::default()))
-                .clone()
-        },
-    )
+    let mut gateway_traffics: HashMap<String, Arc<Traffic>> = HashMap::new();
+    let (table, pinned) = build_routing(config, &local_ports, gateways, |id| {
+        gateway_traffics.entry(id.to_owned()).or_default().clone()
+    })
     .await?;
-    let tun_active = config.tun_active
-        || !config.tun_control_addresses.is_empty()
-        || !config.tun_local_addresses.is_empty();
-    let router = Router::from_table(
-        RoutingTable {
-            mode: config.mode,
-            global_gateway_id: config.global_gateway_id,
-            gateways: entries,
-            upstream,
-            tun_active,
-            tun_local_addresses: config.tun_local_addresses,
-            version: 1,
-        },
-        local_ports,
-        gateway_traffics,
-    );
-    router.dns.set_pinned(config.tun_control_addresses);
-    spawn_proxy_listeners(ports, Arc::new(router), None).await
+    // A single proxy fails startup without a gateway and stops with its SSH session.
+    // A multi-gateway listener survives individual gateways going offline.
+    let ssh_monitor = if single {
+        let runtime = table.gateway(DEFAULT_GATEWAY_ID)?;
+        match &runtime.gateway {
+            Gateway::Ssh(handle) => Some(handle.clone()),
+            Gateway::Page(_) => None,
+        }
+    } else {
+        None
+    };
+    let router = Router::from_table(table, local_ports, gateway_traffics);
+    router.dns.set_pinned(pinned);
+    spawn_proxy_listeners(ports, Arc::new(router), ssh_monitor).await
 }
 
 #[cfg(test)]
@@ -2343,15 +2050,15 @@ fn strip_hop_headers(headers: &mut hyper::HeaderMap) {
 }
 
 struct PoolReturn {
-    router: Arc<Router>,
+    pool: Weak<HttpPool>,
     key: HttpPoolKey,
-    sender: hyper::client::conn::http1::SendRequest<Incoming>,
+    sender: HttpSender,
 }
 
 impl PoolReturn {
     fn recycle(self) {
-        if self.router.routing_version() == self.key.2 {
-            self.router.http_pool.put(self.key, self.sender);
+        if let Some(pool) = self.pool.upgrade() {
+            pool.put(self.key, self.sender);
         }
     }
 }
@@ -2371,18 +2078,11 @@ impl HttpBody for PoolReturnBody {
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
         let result = Pin::new(&mut self.inner).poll_frame(cx);
         match &result {
-            Poll::Ready(None) => {
+            Poll::Ready(Some(Err(_))) => self.slot = None,
+            Poll::Ready(frame) if frame.is_none() || self.inner.is_end_stream() => {
                 if let Some(entry) = self.slot.take() {
                     entry.recycle();
                 }
-            }
-            Poll::Ready(Some(Ok(_))) if self.inner.is_end_stream() => {
-                if let Some(entry) = self.slot.take() {
-                    entry.recycle();
-                }
-            }
-            Poll::Ready(Some(Err(_))) => {
-                self.slot = None;
             }
             _ => {}
         }
@@ -2453,10 +2153,7 @@ async fn http(
             Some(b"udp") => ConnectPolicy::GatewayOnly(TargetProtocol::Udp),
             _ => ConnectPolicy::Normal,
         };
-        let DialedStream {
-            io: mut target,
-            cancel: gw_cancel,
-        } = match router
+        let target = match router
             .connect_or_use_original_network(&host, port, TrafficKind::Https, policy)
             .await
         {
@@ -2479,22 +2176,7 @@ async fn http(
         spawn(&tracker, &token, async move {
             let _lease = lease;
             if let Ok(upgraded) = upgrade.await {
-                let mut client = TokioIo::new(upgraded);
-                let pump = copy_bidirectional_with_sizes(
-                    &mut client,
-                    &mut target,
-                    TUNNEL_BUFFER,
-                    TUNNEL_BUFFER,
-                );
-                if let Some(gw_cancel) = gw_cancel {
-                    tokio::select! {
-                        biased;
-                        _ = gw_cancel.cancelled() => {},
-                        _ = pump => {},
-                    }
-                } else {
-                    let _ = pump.await;
-                }
+                let _ = target.relay(TokioIo::new(upgraded)).await;
             }
         });
         let mut connected = Response::new(
@@ -2541,25 +2223,28 @@ async fn http(
     let req_is_http11 = req.version() == Version::HTTP_11;
     let normalized_host = normalize_host(&host);
     let result = async {
-        let (routing, plan, used_version) = router.resolve_http_plan(&host, port).await?;
-        let pool_key = match &plan {
-            HttpPlan::HttpUpstream(ep) => {
-                let absolute = format!("http://{raw_authority}{path}");
-                *req.uri_mut() = absolute.parse().context("Invalid proxy URI")?;
-                (ep.host.clone(), ep.port, used_version, true, None)
-            }
-            HttpPlan::Origin(route) => {
-                *req.uri_mut() = path.parse().unwrap_or_else(|_| Uri::from_static("/"));
-                let gateway_id = match route {
-                    Route::Gateway(id) => Some(id.clone()),
-                    _ => None,
-                };
-                (normalized_host, port, used_version, false, gateway_id)
-            }
+        let (routing, pool) = router.http_routing();
+        let route = timeout(
+            OPEN_TIMEOUT,
+            router.route_with(&routing, &host, port, TrafficKind::Http),
+        )
+        .await
+        .context("代理目标连接超时")??;
+        let pool_key = if let Some(ep) = route.http_upstream() {
+            let absolute = format!("http://{raw_authority}{path}");
+            *req.uri_mut() = absolute.parse().context("Invalid proxy URI")?;
+            (ep.host.clone(), ep.port, true, None)
+        } else {
+            *req.uri_mut() = path.parse().unwrap_or_else(|_| Uri::from_static("/"));
+            let gateway_id = match &route {
+                Route::Gateway(id) => Some(id.clone()),
+                _ => None,
+            };
+            (normalized_host, port, false, gateway_id)
         };
         let mut reused = None;
         if req_is_http11 {
-            while let Some(mut candidate) = router.http_pool.take(&pool_key) {
+            while let Some(mut candidate) = pool.upgrade().and_then(|pool| pool.take(&pool_key)) {
                 if candidate.ready().await.is_ok() {
                     reused = Some(candidate);
                     break;
@@ -2569,40 +2254,46 @@ async fn http(
         let mut sender = if let Some(sender) = reused {
             sender
         } else {
-            let DialedStream {
-                io: target,
-                cancel: gw_cancel,
-            } = router.dial_http_plan(&routing, plan, &host, port).await?;
+            let deadline = Instant::now() + OPEN_TIMEOUT;
+            let DialedStream { io: target, cancel } = timeout_at(deadline, async {
+                if let Some(ep) = route.http_upstream() {
+                    let stream = connect_upstream_tcp(ep, &router.dns)
+                        .await
+                        .context("无法连接上游系统代理")?;
+                    Ok(DialedStream::new(stream, &router.traffic, None))
+                } else {
+                    router
+                        .dial_route(&routing, route, &host, port, deadline, TargetProtocol::Tcp)
+                        .await
+                }
+            })
+            .await
+            .context("代理目标连接超时")??;
             let (mut sender, connection) =
                 hyper::client::conn::http1::handshake(TokioIo::new(target)).await?;
             spawn(&tracker, &token, async move {
-                if let Some(gw_cancel) = gw_cancel {
-                    tokio::select! {
-                        biased;
-                        _ = gw_cancel.cancelled() => {},
-                        _ = connection => {},
-                    }
-                } else {
-                    let _ = connection.await;
-                }
+                let _ = until_gateway_closes(cancel, connection).await;
             });
             sender.ready().await?;
             sender
         };
+        drop(routing);
         let response = timeout(RESPONSE_TIMEOUT, sender.send_request(req)).await??;
-        Ok::<_, anyhow::Error>((response, sender, pool_key))
+        Ok::<_, anyhow::Error>((
+            response,
+            PoolReturn {
+                pool,
+                key: pool_key,
+                sender,
+            },
+        ))
     }
     .await;
     Ok(match result {
-        Ok((mut res, sender, pool_key)) => {
+        Ok((mut res, slot)) => {
             let keep_alive = req_is_http11 && response_allows_keep_alive(&res);
             strip_hop_headers(res.headers_mut());
             if keep_alive {
-                let slot = PoolReturn {
-                    router: router.clone(),
-                    key: pool_key,
-                    sender,
-                };
                 if res.body().is_end_stream() {
                     slot.recycle();
                     res.map(|body| body.boxed())
@@ -2679,28 +2370,9 @@ async fn socks(mut socket: TcpStream, router: Arc<Router>) -> Result<()> {
         .connect(&target.0, target.1, TrafficKind::Socks5)
         .await
     {
-        Ok(DialedStream {
-            io: mut target,
-            cancel: gw_cancel,
-        }) => {
+        Ok(target) => {
             socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            let pump = copy_bidirectional_with_sizes(
-                &mut socket,
-                &mut target,
-                TUNNEL_BUFFER,
-                TUNNEL_BUFFER,
-            );
-            if let Some(gw_cancel) = gw_cancel {
-                tokio::select! {
-                    biased;
-                    _ = gw_cancel.cancelled() => {},
-                    res = pump => {
-                        res?;
-                    }
-                }
-            } else {
-                pump.await?;
-            }
+            target.relay(socket).await?;
         }
         Err(_) => {
             socket.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;

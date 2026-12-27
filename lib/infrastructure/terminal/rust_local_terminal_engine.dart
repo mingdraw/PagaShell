@@ -52,13 +52,11 @@ class _RustLocalTerminal extends _RustTerminalProcess
       readLocalTerminalHistory();
 }
 
-class _RustTerminalProcess
+class _RustTerminalProcess(final int _id)
     with RustTerminalRecorder
     implements LocalTerminalProcess {
-  _RustTerminalProcess(this._id);
-
   static const _chunkSize = 65536;
-  final int _id;
+
   @override
   int get recordingId => _id;
   @override

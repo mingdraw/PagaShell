@@ -27,24 +27,14 @@ const MAX_TUN_RULES: usize = 256;
 const MAX_CONTROL_IPS: usize = 256;
 const MAX_CONTROL_HOSTS: usize = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum TunInstallation {
+    #[default]
     Unavailable,
     NotInstalled,
     UpdateRequired,
     Installed,
-}
-
-impl TunInstallation {
-    pub(crate) fn as_wire(self) -> &'static str {
-        match self {
-            Self::Unavailable => "unavailable",
-            Self::NotInstalled => "notInstalled",
-            Self::UpdateRequired => "updateRequired",
-            Self::Installed => "installed",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,16 +43,6 @@ pub(crate) enum TunInstallationAction {
     Install,
     Update,
     Uninstall,
-}
-
-impl TunInstallationAction {
-    pub(crate) fn as_wire(self) -> &'static str {
-        match self {
-            Self::Install => "install",
-            Self::Update => "update",
-            Self::Uninstall => "uninstall",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,17 +56,65 @@ pub(crate) enum TunRuleType {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TunRule {
+pub(crate) struct SyncedProxyRule {
     #[serde(rename = "type")]
     pub kind: TunRuleType,
     pub value: String,
+}
+
+impl SyncedProxyRule {
+    pub(super) fn trimmed(&self) -> Self {
+        Self {
+            kind: self.kind,
+            value: self.value.trim().to_owned(),
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<(), &'static str> {
+        let text = self.value.trim();
+        if self.kind == TunRuleType::Ip {
+            let valid = match text.split_once('/') {
+                None => text.parse::<IpAddr>().is_ok(),
+                Some((address, prefix)) => {
+                    prefix.len() <= 3
+                        && prefix.bytes().all(|b| b.is_ascii_digit())
+                        && address
+                            .parse::<IpAddr>()
+                            .ok()
+                            .zip(prefix.parse::<u8>().ok())
+                            .is_some_and(|(ip, bits)| IpNet::new(ip, bits).is_ok())
+                }
+            };
+            return if valid {
+                Ok(())
+            } else {
+                Err("请填写有效的 IP 或 CIDR")
+            };
+        }
+
+        let domain = text.trim_end_matches('.');
+        if domain.is_empty()
+            || domain.parse::<IpAddr>().is_ok()
+            || domain
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '*' | '?'))
+            || (self.kind != TunRuleType::DomainPrefix
+                && (domain.len() > 253
+                    || domain
+                        .split('.')
+                        .any(|label| label.is_empty() || label.len() > 63)))
+        {
+            return Err("请填写有效的域名");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TunGatewayRules {
     pub gateway_id: String,
     pub gateway_name: String,
-    pub rules: Vec<TunRule>,
+    pub rules: Vec<SyncedProxyRule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,38 +154,42 @@ impl TunPlan {
         let mut suffix = Vec::<String>::new();
         let mut suffix_set = HashSet::<String>::new();
         let mut networks = Vec::<IpNet>::new();
-        let mut cidr_set = HashSet::<String>::new();
-
-        let wrap_err = |gateway_name: &str, msg: String| -> SystemProxyError {
-            let full = if gateway_name.is_empty() {
-                msg
-            } else {
-                format!("网关「{gateway_name}」：{msg}")
-            };
-            SystemProxyError::new("tun_invalid_config", full)
-        };
+        let mut cidr_set = HashSet::new();
 
         for gateway in &spec.gateways {
+            let invalid = |msg: &str| {
+                let name = &gateway.gateway_name;
+                let full = if name.is_empty() {
+                    msg.to_owned()
+                } else {
+                    format!("网关「{name}」：{msg}")
+                };
+                SystemProxyError::new("tun_invalid_config", full)
+            };
             for rule in &gateway.rules {
-                validate_proxy_rule(rule).map_err(|msg| wrap_err(&gateway.gateway_name, msg))?;
+                rule.validate().map_err(invalid)?;
                 let value = normalize_control_hostname(&rule.value);
                 if matches!(
                     rule.kind,
                     TunRuleType::DomainExact | TunRuleType::DomainSuffix
-                ) && !valid_dns_namespace(&value)
-                {
-                    return Err(wrap_err(
-                        &gateway.gateway_name,
-                        "虚拟网卡需要完整域名，不支持本地或反向解析域".into(),
-                    ));
+                ) {
+                    // Only TUN requires DNS-safe ASCII labels in addition to the shared limits.
+                    if !rule
+                        .value
+                        .trim()
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                    {
+                        return Err(invalid("请填写有效的域名"));
+                    }
+                    if !valid_dns_namespace(&value) {
+                        return Err(invalid("虚拟网卡需要完整域名，不支持本地或反向解析域"));
+                    }
                 }
                 match rule.kind {
                     TunRuleType::DomainExact => {
                         if !exact_dns {
-                            return Err(wrap_err(
-                                &gateway.gateway_name,
-                                "当前平台的虚拟网卡暂仅支持域名后缀规则".into(),
-                            ));
+                            return Err(invalid("当前平台的虚拟网卡暂仅支持域名后缀规则"));
                         }
                         if exact_set.insert(value.clone()) {
                             exact.push(value);
@@ -169,29 +201,22 @@ impl TunPlan {
                         }
                     }
                     TunRuleType::DomainPrefix => {
-                        return Err(wrap_err(
-                            &gateway.gateway_name,
-                            "虚拟网卡暂不支持域名前缀规则".into(),
-                        ));
+                        return Err(invalid("虚拟网卡暂不支持域名前缀规则"));
                     }
                     TunRuleType::Ip => {
                         if spec.global {
                             continue;
                         }
-                        let net = parse_normalized_ip_net(&value).ok_or_else(|| {
-                            wrap_err(&gateway.gateway_name, "请填写有效的 IP 或 CIDR".into())
-                        })?;
+                        let net = parse_normalized_ip_net(&value)
+                            .ok_or_else(|| invalid("请填写有效的 IP 或 CIDR"))?;
                         if net.prefix_len() == 0
                             || reserved.iter().any(|r| networks_overlap(&net, r))
                         {
-                            return Err(wrap_err(
-                                &gateway.gateway_name,
-                                "虚拟网卡的 IP 规则不能使用全地址段、回环、链路本地或组播地址"
-                                    .into(),
+                            return Err(invalid(
+                                "虚拟网卡的 IP 规则不能使用全地址段、回环、链路本地或组播地址",
                             ));
                         }
-                        let cidr = net.to_string();
-                        if cidr_set.insert(cidr) {
+                        if cidr_set.insert(net) {
                             networks.push(net);
                         }
                     }
@@ -243,76 +268,9 @@ pub(crate) fn normalize_control_hostname(raw: &str) -> String {
     }
 }
 
-fn validate_proxy_rule(rule: &TunRule) -> Result<(), String> {
-    let text = rule.value.trim();
-    match rule.kind {
-        TunRuleType::Ip => {
-            if let Some((addr_part, prefix_part)) = text.split_once('/') {
-                let ip: IpAddr = addr_part
-                    .parse()
-                    .map_err(|_| "请填写有效的 IP 或 CIDR".to_owned())?;
-                if prefix_part.is_empty()
-                    || prefix_part.len() > 3
-                    || !prefix_part.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return Err("请填写有效的 IP 或 CIDR".into());
-                }
-                let bits: u8 = prefix_part
-                    .parse()
-                    .map_err(|_| "请填写有效的 IP 或 CIDR".to_owned())?;
-                let max_bits = if ip.is_ipv4() { 32 } else { 128 };
-                if bits > max_bits {
-                    return Err("请填写有效的 IP 或 CIDR".into());
-                }
-            } else {
-                let _: IpAddr = text
-                    .parse()
-                    .map_err(|_| "请填写有效的 IP 或 CIDR".to_owned())?;
-            }
-        }
-        TunRuleType::DomainExact | TunRuleType::DomainPrefix | TunRuleType::DomainSuffix => {
-            let domain = text.trim_end_matches('.');
-            if domain.is_empty() || domain.parse::<IpAddr>().is_ok() {
-                return Err("请填写有效的域名".into());
-            }
-            if domain
-                .chars()
-                .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '*' | '?'))
-            {
-                return Err("请填写有效的域名".into());
-            }
-            if rule.kind != TunRuleType::DomainPrefix {
-                if domain.len() > 253 {
-                    return Err("请填写有效的域名".into());
-                }
-                let labels: Vec<&str> = domain.split('.').collect();
-                if labels.iter().any(|l| {
-                    l.is_empty()
-                        || l.len() > 63
-                        || !l.bytes().all(
-                            |b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'),
-                        )
-                }) {
-                    return Err("请填写有效的域名".into());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
+// Called after label validation and removal of trailing dots.
 fn valid_dns_namespace(name: &str) -> bool {
-    let labels: Vec<&str> = name.split('.').collect();
-    if name.len() > 253
-        || labels.len() < 2
-        || labels.iter().any(|l| {
-            l.is_empty()
-                || l.len() > 63
-                || !l
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
-        })
-    {
+    if !name.contains('.') {
         return false;
     }
     !["invalid", "localhost", "local", "in-addr.arpa", "ip6.arpa"]
@@ -1874,11 +1832,57 @@ pub(crate) fn tun_message(code: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    fn rule(kind: TunRuleType, value: &str) -> TunRule {
-        TunRule {
+    fn rule(kind: TunRuleType, value: &str) -> SyncedProxyRule {
+        SyncedProxyRule {
             kind,
             value: value.into(),
         }
+    }
+
+    #[test]
+    fn shared_rules_preserve_network_bounds_and_tun_dns_restrictions() {
+        for raw in ["10.0.0.1", "10.0.0.1/032", "::1/0", "2001:db8::/128"] {
+            assert!(rule(TunRuleType::Ip, raw).validate().is_ok(), "{raw}");
+        }
+        for raw in [
+            "10.0.0.1/",
+            "10.0.0.1/+2",
+            "::1/0000",
+            "10.0.0.1/33",
+            "::1/129",
+        ] {
+            assert_eq!(
+                rule(TunRuleType::Ip, raw).validate(),
+                Err("请填写有效的 IP 或 CIDR")
+            );
+        }
+        let mut spec = TunRoutingSpec {
+            port: 8080,
+            global: false,
+            keep_control_addresses: false,
+            system_proxy_enabled: false,
+            gateways: vec![TunGatewayRules {
+                gateway_id: "gw".into(),
+                gateway_name: "HK".into(),
+                rules: vec![],
+            }],
+        };
+        for (raw, error) in [
+            ("域名.example", "请填写有效的域名"),
+            ("internal", "虚拟网卡需要完整域名，不支持本地或反向解析域"),
+            ("api.LOCAL.", "虚拟网卡需要完整域名，不支持本地或反向解析域"),
+        ] {
+            let entry = rule(TunRuleType::DomainSuffix, raw);
+            assert!(entry.validate().is_ok());
+            spec.gateways[0].rules = vec![entry];
+            let err = TunPlan::from_spec(&spec, true).unwrap_err();
+            assert_eq!(err.message, format!("网关「HK」：{error}"));
+        }
+        spec.gateways[0].rules = vec![
+            rule(TunRuleType::DomainExact, "  _Db.Corp... "),
+            rule(TunRuleType::DomainExact, "_db.corp"),
+        ];
+        assert_eq!(TunPlan::from_spec(&spec, true).unwrap().exact, ["_db.corp"]);
     }
 
     #[test]

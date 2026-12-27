@@ -1,5 +1,8 @@
 //! Multi-hop SSH and Page connector shared by daemon background services.
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use anyhow::Result;
 use futures_util::future::BoxFuture;
@@ -507,16 +510,9 @@ fn first_line(err: &anyhow::Error) -> String {
         .to_owned()
 }
 
-#[derive(Clone)]
 pub(crate) enum GatewayConnectTarget {
-    Ssh {
-        request: Box<ConnectChainRequest>,
-        control_hostname: String,
-    },
-    Page {
-        gateway: PageGateway,
-        control_hostname: String,
-    },
+    Ssh(Box<ConnectChainRequest>),
+    Page(PageGateway),
 }
 
 pub(crate) fn build_connect_chain_from_state(
@@ -535,8 +531,8 @@ pub(crate) fn build_connect_chain_from_state(
         ));
     }
 
-    let (target, effective_username) = resolve_endpoint_from_state(state, host, false)?;
-    let effective_address = host.display_address_with_user(&effective_username);
+    let target = resolve_endpoint_from_state(state, host, false)?;
+    let effective_address = host.display_address_with_user(&target.username);
     let gateway_chain = resolve_gateway_hops(state, &host.id, host.gateway_id.as_deref())?;
 
     Ok((
@@ -546,10 +542,10 @@ pub(crate) fn build_connect_chain_from_state(
 }
 
 pub(crate) fn resolve_gateway_control_hostname(
-    state: &DaemonState,
+    gateways: &HashMap<String, SyncedHost>,
     gateway_id: &str,
 ) -> Option<String> {
-    let root = state.gateways.get(gateway_id)?;
+    let root = gateways.get(gateway_id)?;
     let mut current = root;
     let mut visited = HashSet::new();
     visited.insert(root.id.as_str());
@@ -560,7 +556,7 @@ pub(crate) fn resolve_gateway_control_hostname(
         if !visited.insert(next_id) || visited.len() > MAX_GATEWAY_HOPS + 1 {
             return Some(root.hostname.clone());
         }
-        let Some(next) = state.gateways.get(next_id) else {
+        let Some(next) = gateways.get(next_id) else {
             return Some(root.hostname.clone());
         };
         current = next;
@@ -568,10 +564,37 @@ pub(crate) fn resolve_gateway_control_hostname(
     Some(current.hostname.clone())
 }
 
-pub(crate) fn build_gateway_connect_target_from_state(
+impl SyncedHost {
+    pub(super) fn page_gateway(&self, token: String) -> PageGateway {
+        PageGateway {
+            server_host: self.hostname.clone(),
+            server_port: self.port,
+            client_id: self.page_client_id.clone(),
+            token,
+            server_fingerprint: self.page_server_fingerprint.clone(),
+        }
+    }
+}
+
+pub(crate) fn build_gateway_connect_target(
     state: &DaemonState,
     gateway_id: &str,
-) -> std::result::Result<GatewayConnectTarget, ConnectError> {
+    chain: Option<OverrideConnectChain>,
+) -> Result<GatewayConnectTarget, ConnectError> {
+    let missing = || ConnectError::other("ssh_credentials_unavailable", "未完成网关认证或凭据缺失");
+    if let Some(chain) = chain {
+        if chain.target.gateway_type == "page" {
+            let pg = chain
+                .target
+                .page_gateway
+                .filter(|p| !p.token.is_empty())
+                .ok_or_else(missing)?;
+            return Ok(GatewayConnectTarget::Page(pg.into()));
+        }
+        return Ok(GatewayConnectTarget::Ssh(Box::new(
+            build_connect_chain_from_override(state, chain)?,
+        )));
+    }
     let gw = state
         .gateways
         .get(gateway_id)
@@ -582,32 +605,17 @@ pub(crate) fn build_gateway_connect_target_from_state(
             .secrets
             .get(&secret_ref)
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                ConnectError::other("ssh_credentials_unavailable", "未完成网关认证或凭据缺失")
-            })?;
-        return Ok(GatewayConnectTarget::Page {
-            gateway: PageGateway {
-                server_host: gw.hostname.clone(),
-                server_port: gw.port,
-                client_id: gw.page_client_id.clone(),
-                token: token.to_owned(),
-                server_fingerprint: gw.page_server_fingerprint.clone(),
-            },
-            control_hostname: gw.hostname.clone(),
-        });
+            .ok_or_else(missing)?;
+        return Ok(GatewayConnectTarget::Page(
+            gw.page_gateway(token.to_owned()),
+        ));
     }
 
-    let (target, _) = resolve_endpoint_from_state(state, gw, true)?;
+    let target = resolve_endpoint_from_state(state, gw, true)?;
     let gateway_chain = resolve_gateway_hops(state, &gw.id, gw.gateway_id.as_deref())?;
-    let control_hostname = gateway_chain.first().unwrap_or(&target).hostname.clone();
-    Ok(GatewayConnectTarget::Ssh {
-        request: Box::new(ConnectChainRequest::from_endpoints(
-            state,
-            target,
-            gateway_chain,
-        )),
-        control_hostname,
-    })
+    Ok(GatewayConnectTarget::Ssh(Box::new(
+        ConnectChainRequest::from_endpoints(state, target, gateway_chain),
+    )))
 }
 
 fn resolve_gateway_hops(
@@ -668,41 +676,34 @@ fn resolve_gateway_hops(
                 username: hop.username.clone(),
                 gateway_type: "page".into(),
                 auth: None,
-                page_gateway: Some(PageGateway {
-                    server_host: hop.hostname.clone(),
-                    server_port: hop.port,
-                    client_id: hop.page_client_id.clone(),
-                    token: token.to_owned(),
-                    server_fingerprint: hop.page_server_fingerprint.clone(),
-                }),
+                page_gateway: Some(hop.page_gateway(token.to_owned())),
             });
         } else {
-            let (spec, _) = resolve_endpoint_from_state(state, hop, true)?;
-            gateway_chain.push(spec);
+            gateway_chain.push(resolve_endpoint_from_state(state, hop, true)?);
         }
     }
     Ok(gateway_chain)
+}
+
+fn missing_credentials(is_gateway: bool) -> ConnectError {
+    if is_gateway {
+        ConnectError::other("ssh_gateway_unavailable", "网关缺少认证凭据")
+    } else {
+        ConnectError::other("ssh_credentials_unavailable", "服务缺少可用认证凭据")
+    }
 }
 
 fn resolve_endpoint_from_state(
     state: &DaemonState,
     host: &SyncedHost,
     is_gateway: bool,
-) -> std::result::Result<(ConnectEndpointSpec, String), ConnectError> {
-    let missing_err = || {
-        if is_gateway {
-            ConnectError::other("ssh_gateway_unavailable", "网关缺少认证凭据")
-        } else {
-            ConnectError::other("ssh_credentials_unavailable", "服务缺少可用认证凭据")
-        }
-    };
-
-    if let Some(identity_id) = &host.identity_id {
+) -> Result<ConnectEndpointSpec, ConnectError> {
+    let missing_err = || missing_credentials(is_gateway);
+    let (username, auth) = if let Some(identity_id) = &host.identity_id {
         let identity = state.identities.get(identity_id).ok_or_else(missing_err)?;
         if identity.service_type != "ssh" {
             return Err(missing_err());
         }
-        let username = identity.username.clone();
         let auth = match identity.auth_type {
             // AuthType.password = 0
             0 => {
@@ -725,52 +726,38 @@ fn resolve_endpoint_from_state(
             },
             _ => return Err(missing_err()),
         };
-        return Ok((
-            ConnectEndpointSpec {
-                host_id: host.id.clone(),
-                hostname: host.hostname.clone(),
-                port: host.port,
-                username: username.clone(),
-                gateway_type: host.gateway_type.as_ref().to_owned(),
-                auth: Some(auth),
-                page_gateway: None,
-            },
-            username,
-        ));
-    }
-
-    let auth = match host.ssh_auth.as_deref() {
-        Some("privateKey") => {
-            let key_ref = format!("sec-service-key-{}", host.id);
-            let raw = state.secrets.get(&key_ref).ok_or_else(missing_err)?;
-            decode_private_key_auth(raw).ok_or_else(missing_err)?
-        }
-        Some("agent") => ConnectAuth::Agent {
-            endpoint: state.settings.ssh_agent_endpoint.clone(),
-            key_fingerprint: host.ssh_agent_fingerprint.clone(),
-        },
-        None => {
-            let pw_ref = format!("sec-host-{}", host.id);
-            let pw = state.secrets.get(&pw_ref).ok_or_else(missing_err)?;
-            ConnectAuth::Password {
-                password: Zeroizing::new(pw.to_owned()),
+        (identity.username.clone(), auth)
+    } else {
+        let auth = match host.ssh_auth.as_deref() {
+            Some("privateKey") => {
+                let key_ref = format!("sec-service-key-{}", host.id);
+                let raw = state.secrets.get(&key_ref).ok_or_else(missing_err)?;
+                decode_private_key_auth(raw).ok_or_else(missing_err)?
             }
-        }
-        Some(_) => return Err(missing_err()),
+            Some("agent") => ConnectAuth::Agent {
+                endpoint: state.settings.ssh_agent_endpoint.clone(),
+                key_fingerprint: host.ssh_agent_fingerprint.clone(),
+            },
+            None => {
+                let pw_ref = format!("sec-host-{}", host.id);
+                let pw = state.secrets.get(&pw_ref).ok_or_else(missing_err)?;
+                ConnectAuth::Password {
+                    password: Zeroizing::new(pw.to_owned()),
+                }
+            }
+            Some(_) => return Err(missing_err()),
+        };
+        (host.username.clone(), auth)
     };
-
-    Ok((
-        ConnectEndpointSpec {
-            host_id: host.id.clone(),
-            hostname: host.hostname.clone(),
-            port: host.port,
-            username: host.username.clone(),
-            gateway_type: host.gateway_type.as_ref().to_owned(),
-            auth: Some(auth),
-            page_gateway: None,
-        },
-        host.username.clone(),
-    ))
+    Ok(ConnectEndpointSpec {
+        host_id: host.id.clone(),
+        hostname: host.hostname.clone(),
+        port: host.port,
+        username,
+        gateway_type: host.gateway_type.as_ref().to_owned(),
+        auth: Some(auth),
+        page_gateway: None,
+    })
 }
 
 fn decode_private_key_auth(raw: &str) -> Option<ConnectAuth> {
@@ -827,6 +814,18 @@ pub(crate) struct OverridePageGateway {
     pub server_fingerprint: String,
 }
 
+impl From<OverridePageGateway> for PageGateway {
+    fn from(pg: OverridePageGateway) -> Self {
+        Self {
+            server_host: pg.server_host,
+            server_port: pg.server_port,
+            client_id: pg.client_id,
+            token: pg.token,
+            server_fingerprint: pg.server_fingerprint,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OverrideEndpoint {
@@ -853,13 +852,7 @@ fn convert_override_endpoint(
     agent_endpoint: Option<&str>,
     is_gateway: bool,
 ) -> std::result::Result<ConnectEndpointSpec, ConnectError> {
-    let missing_err = || {
-        if is_gateway {
-            ConnectError::other("ssh_gateway_unavailable", "网关缺少认证凭据")
-        } else {
-            ConnectError::other("ssh_credentials_unavailable", "服务缺少可用认证凭据")
-        }
-    };
+    let missing_err = || missing_credentials(is_gateway);
     if ep.gateway_type == "page" {
         let pg = ep.page_gateway.ok_or_else(missing_err)?;
         if pg.token.is_empty() {
@@ -872,13 +865,7 @@ fn convert_override_endpoint(
             username: ep.username,
             gateway_type: "page".into(),
             auth: None,
-            page_gateway: Some(PageGateway {
-                server_host: pg.server_host,
-                server_port: pg.server_port,
-                client_id: pg.client_id,
-                token: pg.token,
-                server_fingerprint: pg.server_fingerprint,
-            }),
+            page_gateway: Some(pg.into()),
         });
     }
 
@@ -922,43 +909,6 @@ pub(crate) fn build_connect_chain_from_override(
     let request = ConnectChainRequest::from_endpoints(state, target, gateway_chain);
     validate_chain(&request)?;
     Ok(request)
-}
-
-pub(crate) fn build_gateway_connect_target_from_override(
-    state: &DaemonState,
-    chain: OverrideConnectChain,
-) -> std::result::Result<GatewayConnectTarget, ConnectError> {
-    if chain.target.gateway_type == "page" {
-        let pg = chain
-            .target
-            .page_gateway
-            .filter(|p| !p.token.is_empty())
-            .ok_or_else(|| {
-                ConnectError::other("ssh_credentials_unavailable", "未完成网关认证或凭据缺失")
-            })?;
-        let control_hostname = pg.server_host.clone();
-        return Ok(GatewayConnectTarget::Page {
-            gateway: PageGateway {
-                server_host: pg.server_host,
-                server_port: pg.server_port,
-                client_id: pg.client_id,
-                token: pg.token,
-                server_fingerprint: pg.server_fingerprint,
-            },
-            control_hostname,
-        });
-    }
-    let request = build_connect_chain_from_override(state, chain)?;
-    let control_hostname = request
-        .gateway_chain
-        .first()
-        .unwrap_or(&request.target)
-        .hostname
-        .clone();
-    Ok(GatewayConnectTarget::Ssh {
-        request: Box::new(request),
-        control_hostname,
-    })
 }
 
 #[cfg(test)]

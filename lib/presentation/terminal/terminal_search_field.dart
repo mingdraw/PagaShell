@@ -9,22 +9,14 @@ import '../components/app_text_form_field.dart';
 import 'terminal_tool_header.dart';
 
 /// 终端右侧运维面板共用的搜索框，支持 Esc 清空与右侧一键清除按钮。
-class TerminalSearchField extends StatefulWidget {
-  const TerminalSearchField({
-    required this.fieldKey,
-    required this.clearKey,
-    required this.controller,
-    required this.semanticLabel,
-    required this.hintText,
-    super.key,
-  });
-
-  final Key fieldKey;
-  final Key clearKey;
-  final TextEditingController controller;
-  final String semanticLabel;
-  final String hintText;
-
+class const TerminalSearchField({
+  required final Key fieldKey,
+  required final Key clearKey,
+  required final TextEditingController controller,
+  required final String semanticLabel,
+  required final String hintText,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<TerminalSearchField> createState() => _TerminalSearchFieldState();
 }

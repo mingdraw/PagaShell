@@ -21,22 +21,14 @@ import '../../workbench/workbench_icon_well.dart';
 import '../connect_flow.dart';
 
 /// 最近连接和标签列表共用同一套行、悬停操作和右键菜单。
-class WelcomeConnections extends StatelessWidget {
-  const WelcomeConnections({
-    required this.hosts,
-    required this.rowHeight,
-    required this.listKey,
-    this.connected = const {},
-    this.recent = false,
-    super.key,
-  });
-
-  final List<Host> hosts;
-  final double rowHeight;
-  final Key listKey;
-  final Set<String> connected;
-  final bool recent;
-
+class const WelcomeConnections({
+  required final List<Host> hosts,
+  required final double rowHeight,
+  required final Key listKey,
+  final Set<String> connected = const {},
+  final bool recent = false,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final settings = Get.isRegistered<SettingsController>()
@@ -69,20 +61,13 @@ class WelcomeConnections extends StatelessWidget {
   }
 }
 
-class WelcomeProtocolFilter extends StatelessWidget {
-  const WelcomeProtocolFilter({
-    required this.compact,
-    required this.types,
-    required this.protocol,
-    required this.onProtocol,
-    super.key,
-  });
-
-  final bool compact;
-  final Set<ServiceType> types;
-  final ServiceType? protocol;
-  final ValueChanged<ServiceType?> onProtocol;
-
+class const WelcomeProtocolFilter({
+  required final bool compact,
+  required final Set<ServiceType> types,
+  required final ServiceType? protocol,
+  required final ValueChanged<ServiceType?> onProtocol,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);
@@ -169,22 +154,14 @@ class WelcomeProtocolFilter extends StatelessWidget {
   }
 }
 
-class _HostRow extends StatefulWidget {
-  const _HostRow({
-    required this.host,
-    required this.catalog,
-    required this.divider,
-    required this.connected,
-    required this.recent,
-    super.key,
-  });
-
-  final Host host;
-  final HostLabelCatalog catalog;
-  final bool divider;
-  final bool connected;
-  final bool recent;
-
+class const _HostRow({
+  required final Host host,
+  required final HostLabelCatalog catalog,
+  required final bool divider,
+  required final bool connected,
+  required final bool recent,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<_HostRow> createState() => _HostRowState();
 }
@@ -372,11 +349,10 @@ class _HostRowState extends State<_HostRow> {
   }
 }
 
-class _HostDetails extends StatelessWidget {
-  const _HostDetails({required this.host, required this.connected});
-  final Host host;
-  final bool connected;
-
+class const _HostDetails({
+  required final Host host,
+  required final bool connected,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);
@@ -456,17 +432,11 @@ class _HostDetails extends StatelessWidget {
   }
 }
 
-class _HostTags extends StatelessWidget {
-  const _HostTags({
-    required this.host,
-    required this.catalog,
-    required this.wide,
-  });
-
-  final Host host;
-  final HostLabelCatalog catalog;
-  final bool wide;
-
+class const _HostTags({
+  required final Host host,
+  required final HostLabelCatalog catalog,
+  required final bool wide,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tags = host.tags;

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/proxy_config.dart';
@@ -12,6 +13,7 @@ import 'package:pagashell/src/rust/api/agent_ops.dart' as agent_ops;
 import 'package:pagashell/src/rust/api/desktop.dart';
 import 'package:pagashell/src/rust/api/page.dart';
 import 'package:pagashell/src/rust/api/ssh.dart';
+import 'package:pagashell/src/rust/api/vnc.dart' show VncInputEvent;
 import 'package:pagashell/src/rust/frb_generated.dart';
 
 class _MultiHopRustApi extends RustLibApi {
@@ -23,6 +25,8 @@ class _MultiHopRustApi extends RustLibApi {
   final vncAudio = <bool>[];
   final vncAudioChanges = <(int, bool)>[];
   final stoppedProxies = <int>[];
+  final inputs = <(int, bool, int, int, int, int)>[];
+  Completer<int>? proxyStart;
   Completer<void>? stallNextViaGateway;
   Stream<agent_ops.SshExecEvent>? nextExecStream;
 
@@ -132,6 +136,7 @@ class _MultiHopRustApi extends RustLibApi {
     PageGateway? pageGateway,
   }) async {
     events.add('proxyStart(ssh=$sshGatewayId,page=${pageGateway?.clientId})');
+    if (proxyStart case final delay?) return delay.future;
     return 700;
   }
 
@@ -209,6 +214,26 @@ class _MultiHopRustApi extends RustLibApi {
   }) async {
     disconnectedDesktop.add(sessionId);
     events.add('rdpDisconnect($sessionId)');
+  }
+
+  @override
+  Future<void> crateApiDesktopDesktopInputBatch({
+    required int sessionId,
+    required List<DesktopInputEvent> events,
+  }) async {
+    for (final e in events) {
+      inputs.add((sessionId, e.pointer, e.code, e.flags, e.x, e.y));
+    }
+  }
+
+  @override
+  Future<void> crateApiVncVncInputBatch({
+    required int sessionId,
+    required List<VncInputEvent> events,
+  }) async {
+    for (final e in events) {
+      inputs.add((sessionId, e.pointer, e.code, e.flags, e.x, e.y));
+    }
   }
 
   @override
@@ -526,6 +551,36 @@ void main() {
       },
     );
 
+    test('代理启动被取消时先关闭已建隧道，再回收晚到的监听器', () async {
+      final cancel = Completer<void>();
+      final start = api.proxyStart = Completer<int>();
+      final opening = const RustSshEngine().startProxy(
+        const ProxyConfig(socks5Enabled: true),
+        gateway: const SshGateway(host: _hop1Host, credentials: _creds),
+        verifyHostKey: (_) async => true,
+        cancelled: cancel.future,
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(api.events.last, 'proxyStart(ssh=101,page=null)');
+      cancel.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(api.disconnectedSsh, [101]);
+      expect(api.stoppedProxies, isEmpty);
+      start.complete(701);
+      await expectLater(
+        opening,
+        throwsA(
+          isA<SshEngineException>().having(
+            (e) => e.message,
+            'message',
+            '连接已取消',
+          ),
+        ),
+      );
+      expect(api.disconnectedSsh, [101]);
+      expect(api.stoppedProxies, [701]);
+    });
+
     test('缺少上级跳板或超过 5 级时在拨号前直接拒绝', () async {
       await expectLater(
         const RustSshEngine().connect(
@@ -578,6 +633,78 @@ void main() {
   });
 
   group('RustRdpEngine 与 RustVncEngine multi-hop', () {
+    for (final vnc in [false, true]) {
+      test('${vnc ? "VNC" : "RDP"} 批量输入保留协议标志，启动完成后的取消不再关闭会话', () async {
+        final RdpEngine engine = vnc
+            ? const RustVncEngine()
+            : const RustRdpEngine();
+        final cancel = Completer<void>();
+        final session = await engine.connectDesktop(
+          _hop1Host.copyWith(
+            serviceType: vnc ? ServiceType.vnc : ServiceType.rdp,
+          ),
+          _creds,
+          verifyHostKey: (_) async => true,
+          cancelled: cancel.future,
+        );
+        cancel.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(api.disconnectedVnc, isEmpty);
+        expect(api.disconnectedDesktop, isEmpty);
+        final id = vnc ? 900 : 800;
+        final batch = session as RdpBatchInputSession;
+        const events = [
+          RdpKeyInput(83, down: true, extended: true),
+          RdpPointerInput(30, 20, 0x200, wheel: 84),
+          RdpKeyInput(83, down: false, extended: true),
+        ];
+        await batch.inputBatch(events);
+        await session.close();
+        await batch.inputBatch(events);
+        expect(api.inputs, [
+          (id, false, 83, vnc ? 0 : 2, 0, 0),
+          (id, true, 84, 0x200, 30, 20),
+          (id, false, 83, vnc ? 1 : 3, 0, 0),
+        ]);
+        expect(vnc ? api.disconnectedVnc : api.disconnectedDesktop, [id]);
+      });
+    }
+
+    test('纹理挂载在关闭后才完成时立即卸载，重复暂停不会多次卸载', () async {
+      const channel = MethodChannel('pagashell/rdpTexture');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <String>[];
+      final attached = Completer<bool>();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        if (call.method == 'detach') return null;
+        return calls.length == 1 ? true : await attached.future;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final session = await const RustRdpEngine().connectDesktop(
+        _hop1Host.copyWith(serviceType: ServiceType.rdp),
+        _creds,
+        verifyHostKey: (_) async => true,
+      );
+      if (calls.isEmpty) {
+        await session.close();
+        markTestSkipped('原生纹理已禁用');
+        return;
+      }
+      final presentation = session as RdpPresentationSession;
+      await presentation.suspendPresentation();
+      await presentation.suspendPresentation();
+      final pending = presentation.resumePresentation();
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, ['attach', 'detach', 'attach']);
+      await session.close();
+      attached.complete(true);
+      await pending;
+      await presentation.resumePresentation();
+      expect(calls, ['attach', 'detach', 'attach', 'detach']);
+    });
+
     test('RDP 支持 Page -> SSH Jump -> RDP 并随关闭释放隧道', () async {
       final page = SshGateway.page(host: _pageHost, token: 'tok');
       final jump = SshGateway(

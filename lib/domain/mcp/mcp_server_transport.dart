@@ -1,25 +1,14 @@
-class McpServerException implements Exception {
-  const McpServerException(this.message);
-
-  final String message;
-
+class const McpServerException(final String message) implements Exception {
   @override
   String toString() => message;
 }
 
-class McpToolAnnotations {
-  const McpToolAnnotations({
-    required this.readOnlyHint,
-    required this.destructiveHint,
-    required this.idempotentHint,
-    required this.openWorldHint,
-  });
-
-  final bool readOnlyHint;
-  final bool destructiveHint;
-  final bool idempotentHint;
-  final bool openWorldHint;
-
+class const McpToolAnnotations({
+  required final bool readOnlyHint,
+  required final bool destructiveHint,
+  required final bool idempotentHint,
+  required final bool openWorldHint,
+}) {
   Map<String, Object> toJson() => {
     'readOnlyHint': readOnlyHint,
     'destructiveHint': destructiveHint,
@@ -28,19 +17,12 @@ class McpToolAnnotations {
   };
 }
 
-class McpToolDefinition {
-  const McpToolDefinition({
-    required this.name,
-    required this.description,
-    required this.inputSchema,
-    required this.annotations,
-  });
-
-  final String name;
-  final String description;
-  final Map<String, Object?> inputSchema;
-  final McpToolAnnotations annotations;
-
+class const McpToolDefinition({
+  required final String name,
+  required final String description,
+  required final Map<String, Object?> inputSchema,
+  required final McpToolAnnotations annotations,
+}) {
   Map<String, Object?> toJson() => {
     'name': name,
     'description': description,
@@ -49,31 +31,18 @@ class McpToolDefinition {
   };
 }
 
-class McpToolResult {
-  const McpToolResult({
-    required this.text,
-    this.isError = false,
-    this.structuredContent,
-  });
+class const McpToolResult({
+  required final String text,
+  final bool isError = false,
+  final Map<String, Object?>? structuredContent,
+});
 
-  final String text;
-  final bool isError;
-  final Map<String, Object?>? structuredContent;
-}
-
-class McpResourceDefinition {
-  const McpResourceDefinition({
-    required this.uri,
-    required this.name,
-    required this.description,
-    required this.mimeType,
-  });
-
-  final String uri;
-  final String name;
-  final String description;
-  final String mimeType;
-
+class const McpResourceDefinition({
+  required final String uri,
+  required final String name,
+  required final String description,
+  required final String mimeType,
+}) {
   Map<String, Object> toJson() => {
     'uri': uri,
     'name': name,
@@ -82,17 +51,11 @@ class McpResourceDefinition {
   };
 }
 
-class McpResourceContent {
-  const McpResourceContent({
-    required this.uri,
-    required this.mimeType,
-    required this.text,
-  });
-
-  final String uri;
-  final String mimeType;
-  final String text;
-
+class const McpResourceContent({
+  required final String uri,
+  required final String mimeType,
+  required final String text,
+}) {
   Map<String, Object> toJson() => {
     'uri': uri,
     'mimeType': mimeType,
@@ -100,17 +63,11 @@ class McpResourceContent {
   };
 }
 
-class McpPromptArgument {
-  const McpPromptArgument({
-    required this.name,
-    required this.description,
-    this.required = false,
-  });
-
-  final String name;
-  final String description;
-  final bool required;
-
+class const McpPromptArgument({
+  required final String name,
+  required final String description,
+  final bool required = false,
+}) {
   Map<String, Object> toJson() => {
     'name': name,
     'description': description,
@@ -118,17 +75,11 @@ class McpPromptArgument {
   };
 }
 
-class McpPromptDefinition {
-  const McpPromptDefinition({
-    required this.name,
-    required this.description,
-    this.arguments = const [],
-  });
-
-  final String name;
-  final String description;
-  final List<McpPromptArgument> arguments;
-
+class const McpPromptDefinition({
+  required final String name,
+  required final String description,
+  final List<McpPromptArgument> arguments = const [],
+}) {
   Map<String, Object> toJson() => {
     'name': name,
     'description': description,
@@ -137,24 +88,20 @@ class McpPromptDefinition {
   };
 }
 
-class McpPromptMessage {
-  const McpPromptMessage({required this.role, required this.text});
-
-  final String role;
-  final String text;
-
+class const McpPromptMessage({
+  required final String role,
+  required final String text,
+}) {
   Map<String, Object> toJson() => {
     'role': role,
     'content': {'type': 'text', 'text': text},
   };
 }
 
-class McpPromptResult {
-  const McpPromptResult({required this.description, required this.messages});
-
-  final String description;
-  final List<McpPromptMessage> messages;
-
+class const McpPromptResult({
+  required final String description,
+  required final List<McpPromptMessage> messages,
+}) {
   Map<String, Object> toJson() => {
     'description': description,
     'messages': messages.map((message) => message.toJson()).toList(),

@@ -21,6 +21,18 @@ pub(crate) struct NativeFallback {
     recovery: Vec<u8>,
 }
 
+fn recovery_sample<'a>(
+    data: &[u8],
+    parameters: &[Vec<u8>; 2],
+    recovery: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    recovery.clear();
+    recovery.extend_from_slice(&parameters[0]);
+    recovery.extend_from_slice(&parameters[1]);
+    recovery.extend_from_slice(data);
+    recovery
+}
+
 impl NativeFallback {
     pub fn new(
         software: OpenH264Decoder,
@@ -39,17 +51,13 @@ impl NativeFallback {
         }
     }
 
-    fn decode_with<T>(
-        &mut self,
-        data: &[u8],
-        mut decode: impl FnMut(&mut dyn H264Decoder, &[u8]) -> DecoderResult<T>,
-    ) -> DecoderResult<T> {
-        if self.open_native.is_none() && self.native.is_none() && !self.waiting_for_idr {
-            return decode(&mut self.software, data);
-        }
-        let data = if is_avc_format(data) {
+    // Keep parameter sets even when this access unit contains no picture.
+    // Both paths open the native decoder only at a keyframe.
+    fn prepare(&mut self, data: &[u8]) -> DecoderResult<(bool, bool)> {
+        let avc = is_avc_format(data);
+        let data = if avc {
             avc_to_annex_b_into(data, &mut self.annex_b);
-            &self.annex_b
+            self.annex_b.as_slice()
         } else {
             data
         };
@@ -66,51 +74,52 @@ impl NativeFallback {
                 bytes.extend_from_slice(nal);
             }
         }
-
-        if picture {
-            if let Some(open) = self.open_native.take() {
-                if idr {
-                    self.native = Self::try_native(open);
-                    self.waiting_for_idr = self.native.is_none();
-                } else {
-                    self.open_native = Some(open);
-                }
-            }
-            if let Some(native) = self.native.as_mut() {
-                let sample = if self.native_needs_parameters {
-                    self.recovery.clear();
-                    self.recovery.extend_from_slice(&self.parameters[0]);
-                    self.recovery.extend_from_slice(&self.parameters[1]);
-                    self.recovery.extend_from_slice(data);
-                    self.native_needs_parameters = false;
-                    &self.recovery
-                } else {
-                    data
-                };
-                match decode(native.as_mut(), sample) {
-                    Ok(frame) => return Ok(frame),
-                    Err(error) => {
-                        tracing::debug!(%error, "Native RDP H.264 failed; using OpenH264");
-                        self.native = None;
-                        self.software.reset();
-                        self.waiting_for_idr = true;
-                        self.refresh_requested |= !idr;
-                    }
-                }
-            }
-        } else if self.native.is_some() || self.open_native.is_some() {
+        if !picture && (self.native.is_some() || self.open_native.is_some()) {
             return Err(DecoderError::msg("H.264 access unit contains no picture"));
+        }
+        if idr {
+            if let Some(open) = self.open_native.take() {
+                self.native = Self::try_native(open);
+                self.waiting_for_idr = self.native.is_none();
+            }
+        }
+        Ok((avc, idr))
+    }
+
+    fn decode_with<T>(
+        &mut self,
+        data: &[u8],
+        mut decode: impl FnMut(&mut dyn H264Decoder, &[u8]) -> DecoderResult<T>,
+    ) -> DecoderResult<T> {
+        if self.open_native.is_none() && self.native.is_none() && !self.waiting_for_idr {
+            return decode(&mut self.software, data);
+        }
+        let (avc, idr) = self.prepare(data)?;
+        let data = if avc { &self.annex_b } else { data };
+        if let Some(native) = self.native.as_mut() {
+            let sample = if std::mem::take(&mut self.native_needs_parameters) {
+                recovery_sample(data, &self.parameters, &mut self.recovery)
+            } else {
+                data
+            };
+            match decode(native.as_mut(), sample) {
+                Ok(frame) => return Ok(frame),
+                Err(error) => {
+                    tracing::debug!(%error, "Native RDP H.264 failed; using OpenH264");
+                    self.native = None;
+                    self.software.reset();
+                    self.waiting_for_idr = true;
+                    self.refresh_requested |= !idr;
+                }
+            }
         }
 
         if self.waiting_for_idr {
             if !idr {
                 return Err(DecoderError::msg("waiting for an H.264 keyframe"));
             }
-            self.recovery.clear();
-            self.recovery.extend_from_slice(&self.parameters[0]);
-            self.recovery.extend_from_slice(&self.parameters[1]);
-            self.recovery.extend_from_slice(data);
-            let result = decode(&mut self.software, &self.recovery);
+            let sample = recovery_sample(data, &self.parameters, &mut self.recovery);
+            let result = decode(&mut self.software, sample);
             if result.is_ok() {
                 self.waiting_for_idr = false;
                 self.recovery = Vec::new();
@@ -160,56 +169,21 @@ impl H264Decoder for NativeFallback {
         if self.open_native.is_none() && self.native.is_none() {
             return Ok(None);
         }
-        let data = if is_avc_format(data) {
-            avc_to_annex_b_into(data, &mut self.annex_b);
-            &self.annex_b
-        } else {
-            data
-        };
-        let mut idr = false;
-        let mut picture = false;
-        for nal in NalUnits::new(data) {
-            let kind = nal[0] & 31;
-            picture |= (1..=5).contains(&kind);
-            idr |= kind == 5;
-            if matches!(kind, 7 | 8) && nal.len() <= 16 * 1024 {
-                let bytes = &mut self.parameters[usize::from(kind - 7)];
-                bytes.clear();
-                bytes.extend_from_slice(&[0, 0, 0, 1]);
-                bytes.extend_from_slice(nal);
-            }
-        }
-        if !picture {
-            return Err(DecoderError::msg("H.264 access unit contains no picture"));
-        }
-        if let Some(open) = self.open_native.take() {
-            if idr {
-                self.native = Self::try_native(open);
-                self.waiting_for_idr = self.native.is_none();
-            } else {
-                self.open_native = Some(open);
-                return Ok(None);
-            }
-        }
+        let (avc, idr) = self.prepare(data)?;
+        let data = if avc { &self.annex_b } else { data };
         let Some(native) = self.native.as_mut() else {
             return Ok(None);
         };
         if !native.supports_hw_frame() {
             return Ok(None);
         }
-        let sample = if self.native_needs_parameters {
-            self.recovery.clear();
-            self.recovery.extend_from_slice(&self.parameters[0]);
-            self.recovery.extend_from_slice(&self.parameters[1]);
-            self.recovery.extend_from_slice(data);
-            self.native_needs_parameters = false;
-            &self.recovery
+        let sample = if std::mem::take(&mut self.native_needs_parameters) {
+            recovery_sample(data, &self.parameters, &mut self.recovery)
         } else {
             data
         };
         match native.decode_hw(sample) {
-            Ok(Some(frame)) => Ok(Some(frame)),
-            Ok(None) => Ok(None),
+            Ok(frame) => Ok(frame),
             Err(error) => {
                 self.fail_native(idr, &error);
                 // Returning Ok(None) lets the caller immediately try software decoding
@@ -362,6 +336,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hardware_probe_waits_for_an_idr_then_allows_software_retry() {
+        let mut decoder = NativeFallback::new(OpenH264Decoder::new().unwrap(), || {
+            Err(DecoderError::msg("test hardware unavailable"))
+        });
+        assert!(decoder.decode_hw(&[0, 0, 0, 1, 0x09, 0xf0]).is_err());
+        assert!(decoder
+            .decode_hw(&[0, 0, 0, 1, 0x41, 0x80])
+            .unwrap()
+            .is_none());
+        assert!(decoder.supports_hw_frame());
+        let idr = synthetic_picture();
+        assert!(decoder.decode_hw(&idr).unwrap().is_none());
+        assert!(!decoder.supports_hw_frame());
+        assert!(decoder.waiting_for_idr);
+        assert!(decoder.decode_hw(&[]).unwrap().is_none());
+        assert_eq!(decoder.decode_yuv420(&idr).unwrap().width(), 128);
+        assert!(!decoder.waiting_for_idr);
     }
 
     #[test]

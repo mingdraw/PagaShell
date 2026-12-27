@@ -69,6 +69,33 @@ class _Source
 }
 
 void main() {
+  testWidgets('暂停期间隐藏面板，操作完成后重新显示只补一次手动刷新', (tester) async {
+    final source = _Source();
+    final controller = DockerManagerController(source: source);
+    addTearDown(controller.onClose);
+    final old = dockerResource();
+    controller.setEnabled(true);
+    source.reads.single.$2.complete([old]);
+    await tester.pump();
+    controller.setAutoRefreshPaused(true);
+    final action = controller.runContainerAction(
+      old,
+      DockerContainerAction.delete,
+    );
+    controller.setEnabled(false);
+    source.actionGate.complete(const DockerActionResult());
+    await action;
+    expect(source.reads, hasLength(1));
+    controller.setEnabled(true);
+    expect(source.reads, hasLength(2));
+    source.reads.last.$2.complete([]);
+    await tester.pump();
+    expect(controller.current.resources, isEmpty);
+    expect(controller.autoRefreshPaused.value, isTrue);
+    await tester.pump(controller.interval * 2);
+    expect(source.reads, hasLength(2));
+  });
+
   testWidgets('编排操作独占变更并暂停轮询，成功后刷新当前项目，失败等待手动刷新', (tester) async {
     for (final action in DockerComposeAction.values) {
       final source = _Source();

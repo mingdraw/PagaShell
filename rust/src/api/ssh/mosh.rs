@@ -9,7 +9,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::net::{lookup_host, TcpStream};
 use zeroize::Zeroizing;
 
-use super::{bounded_exec, ReadOnlyExecPolicy, SESSIONS};
+use super::{bounded_exec, session_data, ReadOnlyExecPolicy};
 use crate::mosh::Bootstrap;
 
 const INVALID_PORT: &str = "Mosh UDP 端口或范围无效";
@@ -126,11 +126,9 @@ pub(super) async fn open(
     rows: u32,
 ) -> Result<u32> {
     let (command, range) = launch(ports)?;
-    let (peer, cancel) = SESSIONS
-        .lock()
+    let (peer, cancel) = session_data(session_id, |entry| entry.mosh.clone())
         .await
-        .get(&session_id)
-        .and_then(|entry| entry.mosh.clone())
+        .flatten()
         .context("Mosh 仅支持直连，请检查服务配置")?;
     let bootstrap = {
         let (output, code) = tokio::select! {

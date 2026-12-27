@@ -312,11 +312,8 @@ class _PagaShellAppState extends State<PagaShellApp> {
   }
 }
 
-class _DesktopScrollBehavior extends shadcn.ShadcnScrollBehavior {
-  const _DesktopScrollBehavior(this.platform);
-
-  final TargetPlatform platform;
-
+class const _DesktopScrollBehavior(final TargetPlatform platform)
+    extends shadcn.ShadcnScrollBehavior {
   @override
   ScrollPhysics getScrollPhysics(BuildContext context) => switch (platform) {
     TargetPlatform.windows ||

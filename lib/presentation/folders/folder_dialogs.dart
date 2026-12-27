@@ -10,10 +10,9 @@ import '../../application/identities/identity_controller.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/vault/secret_store.dart';
 import '../components/app_dialog.dart';
-import '../components/app_text_form_field.dart';
+import '../components/src/name_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
-import '../theme/app_theme.dart';
 
 /// 新建 / 重命名文件夹对话框。
 ///
@@ -32,20 +31,18 @@ Future<void> showFolderDialog(
       ? controller.byId(folderId)?.parentId
       : parentId;
 
-  final name = await AppNavigation.dialog<String>(
-    _FolderNameDialog(
-      title: isRename ? '重命名文件夹' : '新建文件夹',
-      initial: initial,
-      validator: (name) {
-        if (name.isEmpty) return '必填'.tr;
-        final taken = controller.isNameTaken(
+  final name = await promptPathName(
+    title: isRename ? '重命名文件夹' : '新建文件夹',
+    initial: initial,
+    smartPunctuation: true,
+    validator: (name) =>
+        controller.isNameTaken(
           name,
           parentId: scopeParentId,
           excludeId: folderId,
-        );
-        return taken ? '同级下已存在同名文件夹'.tr : null;
-      },
-    ),
+        )
+        ? '同级下已存在同名文件夹'.tr
+        : null,
   );
 
   if (name == null || name.isEmpty) return;
@@ -53,76 +50,6 @@ Future<void> showFolderDialog(
     await controller.rename(folderId, name);
   } else {
     await controller.create(name: name, parentId: parentId);
-  }
-}
-
-/// 文件夹命名对话框。作为 StatefulWidget 自持有 [TextEditingController]，
-/// 在自身 dispose 时释放——生命周期与退出动画一致，避免动画期间访问已释放的
-/// controller（触发 `_dependents.isEmpty` / `attached` 断言崩溃）。
-class _FolderNameDialog extends StatefulWidget {
-  const _FolderNameDialog({
-    required this.title,
-    required this.initial,
-    required this.validator,
-  });
-
-  final String title;
-  final String initial;
-
-  /// 返回错误文案；null 表示通过。入参已去首尾空白。
-  final String? Function(String name) validator;
-
-  @override
-  State<_FolderNameDialog> createState() => _FolderNameDialogState();
-}
-
-class _FolderNameDialogState extends State<_FolderNameDialog> {
-  final _formKey = GlobalKey<FormState>();
-  late final TextEditingController _textController = TextEditingController(
-    text: widget.initial,
-  );
-
-  @override
-  void dispose() {
-    _textController.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    if (!_formKey.currentState!.validate()) return;
-    AppNavigation.closeDialog(result: _textController.text.trim());
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AppDialog(
-      title: Text(widget.title.tr),
-      maxWidth: AppTheme.folderDialogMaxWidth,
-      content: Form(
-        key: _formKey,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            AppTextFormField(
-              controller: _textController,
-              autofocus: true,
-              autovalidateMode: AutovalidateMode.onUserInteraction,
-              decoration: AppInputDecoration(labelText: '名称'.tr),
-              validator: (v) => widget.validator((v ?? '').trim()),
-              onFieldSubmitted: (_) => _submit(),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        shadcn.OutlineButton(
-          onPressed: () => AppNavigation.closeDialog<void>(),
-          child: Text('取消'.tr),
-        ),
-        shadcn.PrimaryButton(onPressed: _submit, child: Text('确定'.tr)),
-      ],
-    );
   }
 }
 
@@ -176,17 +103,11 @@ Future<void> confirmDeleteFolder(
   }
 }
 
-class _DeleteFolderDialog extends StatefulWidget {
-  const _DeleteFolderDialog({
-    required this.name,
-    required this.keepMessage,
-    required this.deleteMessage,
-  });
-
-  final String name;
-  final String keepMessage;
-  final String deleteMessage;
-
+class const _DeleteFolderDialog({
+  required final String name,
+  required final String keepMessage,
+  required final String deleteMessage,
+}) extends StatefulWidget {
   @override
   State<_DeleteFolderDialog> createState() => _DeleteFolderDialogState();
 }

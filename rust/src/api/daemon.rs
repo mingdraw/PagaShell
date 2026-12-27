@@ -1,34 +1,42 @@
 //! FRB bridge to the desktop application's in-process Rust services.
-use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, LazyLock,
-    },
-    time::Duration,
-};
-
 use anyhow::{Context, Result};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 use crate::{
     daemon::{
-        ipc_server::LocalUiSession,
-        protocol::{IpcError, IpcMessage},
+        ipc_server::{DaemonHub, LocalUiSession},
+        protocol::IpcError,
         runtime,
     },
     frb_generated::StreamSink,
 };
 
-struct ActiveClientEntry {
-    seq: u64,
-    session: Arc<LocalUiSession>,
-    forward_abort: tokio::task::AbortHandle,
+struct Client {
+    generation: u64,
+    session: Option<Arc<LocalUiSession>>,
 }
 
-type ActiveClientSlot = LazyLock<Mutex<Option<ActiveClientEntry>>>;
+static CLIENT: Mutex<Client> = Mutex::const_new(Client {
+    generation: 0,
+    session: None,
+});
 
-static ACTIVE_CLIENT: ActiveClientSlot = LazyLock::new(|| Mutex::new(None));
-static CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
+impl Client {
+    fn reserve(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+}
+
+async fn active_session() -> Result<Arc<LocalUiSession>> {
+    CLIENT
+        .lock()
+        .await
+        .session
+        .clone()
+        .context("daemon_disconnected:尚未连接本地服务")
+}
 
 pub async fn daemon_ensure_started() -> Result<u32> {
     runtime::ensure_started().await
@@ -37,7 +45,7 @@ pub async fn daemon_ensure_started() -> Result<u32> {
 pub async fn daemon_connect(events: StreamSink<String>) -> Result<()> {
     // Reserve the generation before dialing. A slow setup must never
     // replace a connection established after disconnect or a newer attempt.
-    let seq = CLIENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let seq = CLIENT.lock().await.reserve();
     // FRB returns the stream to Dart and does not await the setup future.
     // Report a failed cold-start probe to the listener that handles reconnects.
     let hub = match runtime::hub().await {
@@ -47,67 +55,55 @@ pub async fn daemon_connect(events: StreamSink<String>) -> Result<()> {
             return Ok(());
         }
     };
-    let (session, mut incoming, hello_ok) = hub.open_local_ui_session().await;
-    let hello_json = serde_json::to_string(&IpcMessage::HelloOk {
-        pid: hello_ok.pid,
-        version: hello_ok.version,
-        ui_already_attached: hello_ok.ui_already_attached,
-    })?;
+    bind_ui(hub, seq, move |json| events.add(json).is_ok()).await
+}
+
+async fn bind_ui(
+    hub: Arc<DaemonHub>,
+    seq: u64,
+    mut emit: impl FnMut(String) -> bool + Send + 'static,
+) -> Result<()> {
+    let (session, mut incoming, hello) = hub.open_local_ui_session().await;
+    let hello = serde_json::to_string(&hello)?;
     let previous = {
-        let mut guard = ACTIVE_CLIENT.lock().await;
-        if CLIENT_SEQ.load(Ordering::Acquire) != seq || events.add(hello_json).is_err() {
-            drop(guard);
+        let mut client = CLIENT.lock().await;
+        if client.generation != seq || !emit(hello) {
+            drop(client);
             session.close().await;
             return Ok(());
         }
-        let previous = guard.take();
-        let forward_handle = tokio::spawn(async move {
-            while let Some(msg) = incoming.recv().await {
-                if let Ok(json) = serde_json::to_string(&msg) {
-                    if events.add(json).is_err() {
-                        break;
-                    }
-                }
-            }
-            clear_client_if_seq(seq).await;
-        });
-
-        *guard = Some(ActiveClientEntry {
-            seq,
-            session,
-            forward_abort: forward_handle.abort_handle(),
-        });
-        previous
+        client.session.replace(session.clone())
     };
+    tokio::spawn(async move {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = session.closed() => return,
+                msg = incoming.recv() => msg,
+            };
+            let Some(msg) = msg else { break };
+            if serde_json::to_string(&msg).is_ok_and(|json| !emit(json)) {
+                break;
+            }
+        }
+        // A failed listener may belong to a window that has since reconnected.
+        let old = CLIENT
+            .lock()
+            .await
+            .session
+            .take_if(|s| Arc::ptr_eq(s, &session));
+        if let Some(old) = old {
+            old.close().await;
+        }
+    });
     if let Some(old) = previous {
-        old.forward_abort.abort();
-        old.session.close().await;
+        old.close().await;
     }
-
     Ok(())
 }
 
-async fn clear_client_if_seq(seq: u64) {
-    let entry = {
-        let mut guard = ACTIVE_CLIENT.lock().await;
-        if guard.as_ref().is_some_and(|entry| entry.seq == seq) {
-            guard.take()
-        } else {
-            None
-        }
-    };
-    if let Some(entry) = entry {
-        entry.session.close().await;
-    }
-}
-
 pub async fn daemon_request(method: String, params_json: String) -> Result<String> {
-    let session = ACTIVE_CLIENT
-        .lock()
-        .await
-        .as_ref()
-        .map(|entry| entry.session.clone())
-        .context("daemon_disconnected:尚未连接本地服务")?;
+    let session = active_session().await?;
     let raw = if params_json.trim().is_empty() {
         "{}"
     } else {
@@ -144,12 +140,7 @@ pub async fn daemon_reply_callback(
     error_code: Option<String>,
     error_message: Option<String>,
 ) -> Result<()> {
-    let session = ACTIVE_CLIENT
-        .lock()
-        .await
-        .as_ref()
-        .map(|entry| entry.session.clone())
-        .context("daemon_disconnected:尚未连接本地服务")?;
+    let session = active_session().await?;
     let result = match result_json {
         Some(raw) if !raw.trim().is_empty() => {
             Some(serde_json::from_str(&raw).context("无效的回调响应 JSON")?)
@@ -162,14 +153,69 @@ pub async fn daemon_reply_callback(
 }
 
 pub async fn daemon_disconnect() -> Result<()> {
-    let entry = {
-        let mut guard = ACTIVE_CLIENT.lock().await;
-        CLIENT_SEQ.fetch_add(1, Ordering::AcqRel);
-        guard.take()
+    let session = {
+        let mut client = CLIENT.lock().await;
+        client.reserve();
+        client.session.take()
     };
-    if let Some(entry) = entry {
-        entry.forward_abort.abort();
-        entry.session.close().await;
+    if let Some(session) = session {
+        session.close().await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn late_setup_and_failed_delivery_cannot_leave_a_dead_ui_attached() {
+        let (shutdown, _) = tokio::sync::oneshot::channel();
+        let hub = DaemonHub::new(shutdown);
+        let late = CLIENT.lock().await.reserve();
+        let current = CLIENT.lock().await.reserve();
+        bind_ui(hub.clone(), current, |_| true).await.unwrap();
+        let first = active_session().await.unwrap();
+        bind_ui(hub.clone(), late, |_| panic!("late hello"))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &active_session().await.unwrap()));
+
+        let next = CLIENT.lock().await.reserve();
+        bind_ui(hub.clone(), next, |raw| {
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()["type"] == "hello_ok"
+        })
+        .await
+        .unwrap();
+        assert!(first
+            .request("daemon.ping", serde_json::Value::Null)
+            .await
+            .is_err());
+        let active = active_session().await.unwrap();
+        daemon_request("ui.attach".into(), String::new())
+            .await
+            .unwrap();
+        assert!(hub.state.read().await.ui.is_some());
+        hub.send_event_to_ui("ui.focus", serde_json::Value::Null)
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            active.closed().await;
+            while hub.state.read().await.ui.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed event delivery did not detach the UI");
+        assert!(active_session().await.is_err());
+        assert!(active
+            .request("daemon.ping", serde_json::Value::Null)
+            .await
+            .is_err());
+        let abandoned = CLIENT.lock().await.reserve();
+        daemon_disconnect().await.unwrap();
+        bind_ui(hub, abandoned, |_| panic!("hello after disconnect"))
+            .await
+            .unwrap();
+        assert!(active_session().await.is_err());
+    }
 }

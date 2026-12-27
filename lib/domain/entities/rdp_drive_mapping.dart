@@ -1,9 +1,10 @@
 import 'package:path/path.dart' as p;
 
 /// A local folder and its stable name in the remote Windows session.
-class RdpDriveMapping {
-  const RdpDriveMapping({required this.name, required this.localPath});
-
+class const RdpDriveMapping({
+  required final String name,
+  required final String localPath,
+}) {
   factory RdpDriveMapping.forFolder(
     String localPath,
     Iterable<RdpDriveMapping> existing,
@@ -32,9 +33,6 @@ class RdpDriveMapping {
       );
 
   static const maxCount = 16;
-
-  final String name;
-  final String localPath;
 
   Map<String, String> toJson() => {'name': name, 'localPath': localPath};
 }

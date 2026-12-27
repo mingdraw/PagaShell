@@ -1,16 +1,16 @@
 //! Service requests and callbacks within the app, plus the local MCP endpoint.
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex as StdMutex, Weak,
+        Arc, Weak,
     },
     time::Duration,
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
-use serde_json::{json, value::RawValue, Value};
+use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -19,51 +19,29 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    forward::{
-        HostKeyRecordPayload, PortForwardManager, SyncedForwardPort, SyncedGlobalPortForwardConfig,
-    },
-    ipc_client::HelloMetadata,
+    forward::{PortForwardManager, SyncedGlobalPortForwardConfig},
     mcp_ops::OpsMcpManager,
     paths::DaemonPaths,
     projects::ProjectsManager,
     protocol::{
-        read_frame, read_packet, write_frame, ClientRole, IpcError, IpcMessage,
-        IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES,
+        read_frame, write_frame, ClientRole, IpcError, IpcMessage, IPC_PROTOCOL_VERSION,
+        MAX_IPC_FRAME_BYTES,
     },
-    proxy::{
-        map_proxy_ipc_error, DynamicProxyManager, SyncedGlobalDynamicProxyConfig, SyncedProxyRule,
+    proxy::DynamicProxyManager,
+    ssh_connect::{
+        build_connect_chain_from_state, ConnectChainRequest, ConnectError, HostKeyConfirmFn,
+        HostKeyPolicy,
     },
-    ssh_connect::OverrideConnectChain,
-    state::{DaemonSnapshot, DaemonState, SyncedCodeProject, SyncedUiSession, TrayPreferences},
-    tray_menu::{self, TrayMenuState},
+    state::{
+        ActiveUiConnection, DaemonSnapshot, DaemonState, SyncedCodeProject, SyncedKnownHost,
+        SyncedUiSession, TrayPreferences, UiCallbacks, UiReply,
+    },
+    tray_menu,
     x11::X11Manager,
 };
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const UI_WAKE_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// After the handshake clients only send requests and callback replies.
-/// Keep request parameters raw until the method selects the target type.
-#[derive(Deserialize)]
-struct ClientPacket {
-    #[serde(rename = "type")]
-    kind: String,
-    id: u64,
-    method: Option<String>,
-    params: Option<Box<RawValue>>,
-    result: Option<Value>,
-    error: Option<IpcError>,
-}
-
-struct ActiveUiConnection {
-    conn_id: u64,
-    tx: mpsc::Sender<IpcMessage>,
-    callbacks: Arc<UiCallbacks>,
-    tray_updates: bool,
-}
-
-type UiReply = oneshot::Sender<Result<Value, IpcError>>;
-type UiCallbacks = StdMutex<HashMap<u64, UiReply>>;
 
 // Only the attached UI owns the reply senders. Replacing or detaching it
 // wakes every waiter, while cancelling an individual call removes just its ID.
@@ -101,24 +79,39 @@ struct UiDeltaParams {
     preferences: Option<TrayPreferences>,
 }
 
-/// Direct in-process UI session bypassing duplex framing and duplicate JSON passes.
+/// Only an in-process session can submit requests. Its event channel also
+/// identifies it across reattaches, replacements and delayed replies.
 pub(crate) struct LocalUiSession {
     hub: Arc<DaemonHub>,
-    conn_id: u64,
     tx: mpsc::Sender<IpcMessage>,
     conn_cancel: CancellationToken,
     ui_lifecycle_lock: Mutex<()>,
-    closed: AtomicBool,
 }
 
 impl LocalUiSession {
+    fn owns(&self, ui: &ActiveUiConnection) -> bool {
+        self.tx.same_channel(&ui.tx)
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.conn_cancel.cancelled().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let raw = self
+            .request_json(method, &params.to_string(), Duration::from_secs(30))
+            .await?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
     pub(crate) async fn request_json(
         &self,
         method: &str,
         raw_params: &str,
         timeout: Duration,
     ) -> Result<String> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.conn_cancel.is_cancelled() {
             bail!("daemon_disconnected:本地服务连接已关闭");
         }
         if raw_params.len() > MAX_IPC_FRAME_BYTES || method.len() > MAX_IPC_FRAME_BYTES {
@@ -131,20 +124,11 @@ impl LocalUiSession {
             } else {
                 None
             };
-            if self.closed.load(Ordering::Acquire) || self.conn_cancel.is_cancelled() {
-                bail!("daemon_disconnected:本地服务连接已断开");
-            }
             tokio::select! {
                 biased;
-                _ = self.conn_cancel.cancelled() => bail!("daemon_disconnected:本地服务连接已断开"),
-                res = self.hub.handle_request(
-                    self.conn_id,
-                    ClientRole::Ui,
-                    &self.tx,
-                    &self.conn_cancel,
-                    method,
-                    raw_params,
-                ) => res.map_err(|err| anyhow!("{}:{}", err.code, err.message)),
+                _ = self.closed() => bail!("daemon_disconnected:本地服务连接已断开"),
+                res = self.hub.handle_request(self, method, raw_params) =>
+                    res.map_err(|err| anyhow!("{}:{}", err.code, err.message)),
             }
         })
         .await
@@ -158,28 +142,49 @@ impl LocalUiSession {
         result: Option<Value>,
         error: Option<IpcError>,
     ) -> Result<()> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.conn_cancel.is_cancelled() {
             bail!("daemon_disconnected:本地服务连接已关闭");
         }
-        self.hub
-            .handle_callback_reply(self.conn_id, id, result, error)
-            .await;
+        let waiter = self
+            .hub
+            .state
+            .read()
+            .await
+            .ui
+            .as_ref()
+            .filter(|ui| self.owns(ui))
+            .and_then(|ui| {
+                ui.callbacks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id)
+            });
+        if let Some(tx) = waiter {
+            let payload = match error {
+                Some(err) => Err(err),
+                None => Ok(result.unwrap_or(Value::Null)),
+            };
+            let _ = tx.send(payload);
+        }
         Ok(())
     }
 
     pub(crate) async fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
         self.conn_cancel.cancel();
         let _ui_lifecycle = self.ui_lifecycle_lock.lock().await;
-        self.hub.detach_ui(self.conn_id).await;
+        self.hub.detach_ui(self).await;
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SshTarget<'a> {
+    Ports(&'a str, Option<u64>),
+    X11(&'a str),
+    Project(&'a SyncedCodeProject),
 }
 
 pub(crate) struct DaemonHub {
     pub state: RwLock<DaemonState>,
-    last_tray: Mutex<Option<(u64, TrayMenuState)>>,
     pub ops_mcp: Arc<OpsMcpManager>,
     // An unlocked UI supplies the first settings snapshot. Starting a
     // command alone must never initialize or unlock a workspace.
@@ -189,10 +194,7 @@ pub(crate) struct DaemonHub {
     pub forward: Arc<PortForwardManager>,
     pub x11: Arc<X11Manager>,
     pub proxy: Arc<DynamicProxyManager>,
-    next_conn_id: AtomicU64,
     next_callback_id: AtomicU64,
-    ui_conn: Mutex<Option<ActiveUiConnection>>,
-    pending_ui_commands: Mutex<VecDeque<Value>>,
     ui_attached_notify: Notify,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -207,7 +209,6 @@ impl DaemonHub {
             let proxy = DynamicProxyManager::new(weak.clone());
             Self {
                 state: RwLock::new(DaemonState::default()),
-                last_tray: Mutex::new(None),
                 ops_mcp,
                 workspace_ready: AtomicBool::new(false),
                 shutting_down: AtomicBool::new(false),
@@ -215,10 +216,7 @@ impl DaemonHub {
                 forward,
                 x11,
                 proxy,
-                next_conn_id: AtomicU64::new(1),
                 next_callback_id: AtomicU64::new(1),
-                ui_conn: Mutex::new(None),
-                pending_ui_commands: Mutex::new(VecDeque::new()),
                 ui_attached_notify: Notify::new(),
                 shutdown_tx: Mutex::new(Some(shutdown_tx)),
             }
@@ -227,52 +225,42 @@ impl DaemonHub {
 
     pub(crate) async fn open_local_ui_session(
         self: &Arc<Self>,
-    ) -> (
-        Arc<LocalUiSession>,
-        mpsc::Receiver<IpcMessage>,
-        HelloMetadata,
-    ) {
-        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        let ui_already_attached = self.ui_conn.lock().await.is_some();
+    ) -> (Arc<LocalUiSession>, mpsc::Receiver<IpcMessage>, IpcMessage) {
+        let ui_already_attached = self.state.read().await.ui.is_some();
         if ui_already_attached {
             self.send_event_to_ui("ui.focus", json!({})).await;
         }
-        let (tx, rx) = mpsc::channel::<IpcMessage>(128);
+        let (tx, rx) = mpsc::channel(128);
         let session = Arc::new(LocalUiSession {
             hub: self.clone(),
-            conn_id,
             tx,
             conn_cancel: CancellationToken::new(),
             ui_lifecycle_lock: Mutex::new(()),
-            closed: AtomicBool::new(false),
         });
-        let hello = HelloMetadata {
-            pid: std::process::id(),
-            version: IPC_PROTOCOL_VERSION,
-            ui_already_attached,
-        };
-        (session, rx, hello)
+        (session, rx, hello_ok(ui_already_attached))
     }
 
     pub(crate) async fn refresh_tray(&self) {
-        // Only the attached Flutter window owns a tray. Send its initial menu
-        // once per connection and suppress identical subsequent updates.
-        let mut last = self.last_tray.lock().await;
-        let (id, tx) = {
-            let ui = self.ui_conn.lock().await;
-            let Some(ui) = ui.as_ref().filter(|ui| ui.tray_updates) else {
+        // Serialize updates only for the same tray. No global lock is held
+        // while waiting for capacity on a slow or superseded UI.
+        let (tx, tray) = {
+            let state = self.state.read().await;
+            let Some(ActiveUiConnection {
+                tx,
+                tray: Some(tray),
+                ..
+            }) = state.ui.as_ref()
+            else {
                 return;
             };
-            (ui.conn_id, ui.tx.clone())
+            (tx.clone(), tray.clone())
         };
+        let mut last = tray.lock().await;
         let menu = {
             let guard = self.state.read().await;
             tray_menu::build_tray_menu(&guard)
         };
-        if last
-            .as_ref()
-            .is_some_and(|(old_id, old)| *old_id == id && old == &menu)
-        {
+        if last.as_ref() == Some(&menu) {
             return;
         }
         if tx
@@ -283,15 +271,12 @@ impl DaemonHub {
             .await
             .is_ok()
         {
-            *last = Some((id, menu));
+            *last = Some(menu);
         }
     }
 
     pub(crate) async fn send_event_to_ui(&self, event: &str, data: Value) {
-        let sender = {
-            let guard = self.ui_conn.lock().await;
-            guard.as_ref().map(|c| c.tx.clone())
-        };
+        let sender = self.state.read().await.ui.as_ref().map(|ui| ui.tx.clone());
         if let Some(tx) = sender {
             let _ = tx
                 .send(IpcMessage::Event {
@@ -313,7 +298,7 @@ impl DaemonHub {
         }
         self.workspace_ready.store(false, Ordering::Release);
         // Release pending approvals before waiting for services to finish.
-        self.ui_conn.lock().await.take();
+        self.state.write().await.ui.take();
         self.ui_attached_notify.notify_waiters();
         tokio::join!(
             self.proxy.shutdown(),
@@ -331,6 +316,106 @@ impl DaemonHub {
 
     pub(crate) async fn clear_secrets(&self) {
         self.state.write().await.secrets.clear();
+    }
+
+    pub(super) async fn record_known_hosts(&self, records: Vec<SyncedKnownHost>) {
+        if records.is_empty() {
+            return;
+        }
+        let mut state = self.state.write().await;
+        for record in records {
+            state.record_known_host(record);
+        }
+    }
+
+    /// Retry missing credentials once without holding a state lock across the UI round trip.
+    pub(super) async fn synced_ssh_chain(
+        &self,
+        target: SshTarget<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(ConnectChainRequest, String), ConnectError> {
+        let host_id = match target {
+            SshTarget::Ports(id, _) | SshTarget::X11(id) => id,
+            SshTarget::Project(project) => &project.host_id,
+        };
+        let build = |state: &DaemonState| {
+            build_connect_chain_from_state(state, host_id, matches!(target, SshTarget::Project(_)))
+        };
+        let initial = build(&*self.state.read().await);
+        if !matches!(
+            &initial,
+            Err(ConnectError::Other {
+                code: "ssh_credentials_unavailable" | "ssh_gateway_unavailable",
+                ..
+            })
+        ) || self.state.read().await.ui.is_none()
+        {
+            return initial;
+        }
+
+        let resolve = self.call_ui_callback(
+            "ui.resolve_host_secrets",
+            json!({ "hostId": host_id }),
+            false,
+            Duration::from_secs(10),
+        );
+        // Ports interrupt the callback. X11 checks cancellation before sending it.
+        match target {
+            SshTarget::Ports(..) => {
+                if cancel.run_until_cancelled(resolve).await.is_none() {
+                    return Err(ConnectError::other("cancelled", "已取消端口转发启动"));
+                }
+            }
+            SshTarget::X11(_) if cancel.is_cancelled() => return initial,
+            _ => {
+                let _ = resolve.await;
+            }
+        }
+        build(&*self.state.read().await)
+    }
+
+    pub(super) fn ssh_policy(
+        self: &Arc<Self>,
+        allow_prompt: bool,
+        target: SshTarget<'_>,
+    ) -> (HostKeyPolicy, Duration) {
+        if !allow_prompt {
+            return (HostKeyPolicy::StrictTrustedOnly, Duration::from_secs(35));
+        }
+        const TIMEOUT: Duration = Duration::from_secs(120);
+        // Only port forwarding sends commandId (including null). Projects use hostId for the hop.
+        let (method, base, endpoint) = match target {
+            SshTarget::Ports(host, id) => (
+                "ui.forward_host_key_review",
+                json!({"hostId": host, "commandId": id}),
+                "endpointHostId",
+            ),
+            SshTarget::X11(host) => (
+                "ui.x11_host_key_review",
+                json!({"hostId": host}),
+                "endpointHostId",
+            ),
+            SshTarget::Project(project) => (
+                "ssh.host_key_review",
+                json!({"projectId": project.id}),
+                "hostId",
+            ),
+        };
+        let hub = self.clone();
+        let confirm: HostKeyConfirmFn = Arc::new(move |prompt| {
+            let hub = hub.clone();
+            let mut params = base.clone();
+            params[endpoint] = prompt.host_id.into();
+            params["hostname"] = prompt.hostname.into();
+            params["port"] = prompt.port.into();
+            params["keyType"] = prompt.key_type.into();
+            params["fingerprint"] = prompt.fingerprint.into();
+            Box::pin(async move {
+                let reply = hub.call_ui_callback(method, params, false, TIMEOUT).await;
+                Ok(reply.is_ok_and(|v| v.get("approved") == Some(&Value::Bool(true))))
+            })
+        });
+        (HostKeyPolicy::Interactive(confirm), TIMEOUT)
     }
 
     pub(crate) async fn call_ui_callback(
@@ -370,7 +455,7 @@ impl DaemonHub {
         let deadline = tokio::time::Instant::now() + UI_WAKE_TIMEOUT;
         loop {
             let attached = self.ui_attached_notify.notified();
-            if let Some(ui) = self.ui_conn.lock().await.as_ref() {
+            if let Some(ui) = self.state.read().await.ui.as_ref() {
                 ui.callbacks
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -416,13 +501,8 @@ impl DaemonHub {
             }
             tray_menu::ACTION_STOP_ALL_X11 => {
                 self.x11.stop_all().await;
-                if self.ui_conn.lock().await.is_some() {
-                    self.send_event_to_ui(
-                        "ui.command",
-                        json!({ "action": tray_menu::ACTION_STOP_ALL_X11 }),
-                    )
+                self.send_event_to_ui("ui.command", json!({ "action": action_id }))
                     .await;
-                }
             }
             id if id.starts_with(tray_menu::X11_STOP_PREFIX) => {
                 let target = &id[tray_menu::X11_STOP_PREFIX.len()..];
@@ -464,13 +544,8 @@ impl DaemonHub {
             }
             tray_menu::ACTION_STOP_ALL_PROXIES => {
                 let _ = self.proxy.stop().await;
-                if self.ui_conn.lock().await.is_some() {
-                    self.send_event_to_ui(
-                        "ui.command",
-                        json!({ "action": tray_menu::ACTION_STOP_ALL_PROXIES }),
-                    )
+                self.send_event_to_ui("ui.command", json!({ "action": action_id }))
                     .await;
-                }
             }
             tray_menu::ACTION_TOGGLE_MINIMIZE_TO_TRAY => {
                 let next = {
@@ -495,10 +570,10 @@ impl DaemonHub {
 
     async fn send_ui_action(&self, action: &str) {
         let data = json!({ "action": action });
-        let guard = self.ui_conn.lock().await;
-        let Some(tx) = guard.as_ref().map(|ui| ui.tx.clone()) else {
+        let mut guard = self.state.write().await;
+        let Some(tx) = guard.ui.as_ref().map(|ui| ui.tx.clone()) else {
             // Publish the command before attach_ui can drain the queue.
-            let mut queue = self.pending_ui_commands.lock().await;
+            let queue = &mut guard.pending_ui_commands;
             if queue.len() >= 16 {
                 queue.pop_front();
             }
@@ -516,38 +591,35 @@ impl DaemonHub {
 
     async fn attach_ui(
         &self,
-        conn_id: u64,
-        tx: mpsc::Sender<IpcMessage>,
-        conn_cancel: &CancellationToken,
+        session: &LocalUiSession,
         tray_updates: bool,
     ) -> Result<Value, IpcError> {
         {
-            let mut ui_guard = self.ui_conn.lock().await;
-            if conn_cancel.is_cancelled() || self.is_shutting_down() {
+            let mut state = self.state.write().await;
+            if session.conn_cancel.is_cancelled() || self.is_shutting_down() {
                 return Err(IpcError::new("ui_unavailable", "UI 连接已关闭"));
             }
-            let mut guard = self.state.write().await;
-            if ui_guard.as_ref().is_none_or(|ui| ui.conn_id != conn_id) {
-                if ui_guard.is_some() {
-                    guard.ui_sessions.clear();
+            if let Some(ui) = state.ui.as_mut().filter(|ui| session.owns(ui)) {
+                ui.visible = true;
+            } else {
+                if state.ui.is_some() {
+                    state.ui_sessions.clear();
                 }
-                *ui_guard = Some(ActiveUiConnection {
-                    conn_id,
-                    tx: tx.clone(),
+                state.ui = Some(ActiveUiConnection {
+                    tx: session.tx.clone(),
                     callbacks: Arc::default(),
-                    tray_updates,
+                    tray: tray_updates.then(Arc::default),
+                    visible: true,
                 });
             }
-            guard.ui_attached = true;
-            guard.ui_visible = true;
-            drop(guard);
         }
         self.ui_attached_notify.notify_waiters();
         self.refresh_tray().await;
 
-        let queued: Vec<Value> = self.pending_ui_commands.lock().await.drain(..).collect();
+        let queued = std::mem::take(&mut self.state.write().await.pending_ui_commands);
         for cmd in &queued {
-            let _ = tx
+            let _ = session
+                .tx
                 .send(IpcMessage::Event {
                     event: "ui.command".to_owned(),
                     data: cmd.clone(),
@@ -557,20 +629,16 @@ impl DaemonHub {
         Ok(json!({ "attached": true, "queuedCommands": queued, "uiDelta": true }))
     }
 
-    async fn detach_ui(&self, conn_id: u64) {
+    async fn detach_ui(&self, session: &LocalUiSession) {
         {
-            let mut ui_guard = self.ui_conn.lock().await;
-            if ui_guard.as_ref().is_none_or(|c| c.conn_id != conn_id) {
+            let mut state = self.state.write().await;
+            if state.ui.as_ref().is_none_or(|ui| !session.owns(ui)) {
                 return;
             }
-            *ui_guard = None;
-            let mut guard = self.state.write().await;
-            guard.ui_attached = false;
-            guard.ui_visible = false;
-            guard.ui_sessions.clear();
-            drop(guard);
+            state.ui = None;
+            state.ui_sessions.clear();
         }
-        self.proxy.on_snapshot_updated().await;
+        self.proxy.on_snapshot_updated(self, true).await;
         self.x11.refresh_tray_summary().await;
         self.refresh_tray().await;
     }
@@ -579,23 +647,21 @@ impl DaemonHub {
     // attached, only that connection may replace the synchronized state.
     async fn sync_state(
         &self,
-        conn_id: u64,
-        conn_cancel: &CancellationToken,
+        session: &LocalUiSession,
     ) -> Result<tokio::sync::RwLockWriteGuard<'_, DaemonState>, IpcError> {
-        let ui = self.ui_conn.lock().await;
-        if ui.as_ref().is_some_and(|c| c.conn_id != conn_id)
-            || conn_cancel.is_cancelled()
+        let state = self.state.write().await;
+        if state.ui.as_ref().is_some_and(|c| !session.owns(c))
+            || session.conn_cancel.is_cancelled()
             || self.is_shutting_down()
         {
             return Err(IpcError::new("ui_unavailable", "UI 连接已失效"));
         }
-        Ok(self.state.write().await)
+        Ok(state)
     }
 
     async fn handle_sync_request(
         &self,
-        conn_id: u64,
-        conn_cancel: &CancellationToken,
+        session: &LocalUiSession,
         method: &str,
         raw: &str,
     ) -> Result<Value, IpcError> {
@@ -608,9 +674,7 @@ impl DaemonHub {
                 let forward_cfg_val = snapshot.settings.port_forward_config.take();
                 let x11_ids = std::mem::take(&mut snapshot.settings.x11_service_ids);
                 let mcp_cfg = snapshot.settings.mcp_config.take();
-                self.sync_state(conn_id, conn_cancel)
-                    .await?
-                    .apply_snapshot(snapshot);
+                self.sync_state(session).await?.apply_snapshot(snapshot);
                 let mcp_mode = resolve_mcp_access_mode(mcp_cfg.as_ref());
                 self.ops_mcp
                     .apply_snapshot_settings(rc_enabled, mcp_mode)
@@ -629,7 +693,7 @@ impl DaemonHub {
                     .and_then(|v| serde_json::from_value::<SyncedGlobalPortForwardConfig>(v).ok());
                 self.forward.sync_from_snapshot(self, forward_cfg).await;
                 self.x11.sync_from_snapshot(self, x11_ids).await;
-                self.proxy.on_snapshot_updated_for_snapshot(self).await;
+                self.proxy.on_snapshot_updated(self, false).await;
                 self.workspace_ready
                     .store(!self.is_shutting_down(), Ordering::Release);
                 self.refresh_tray().await;
@@ -642,18 +706,15 @@ impl DaemonHub {
                 } = serde_json::from_str(raw)
                     .map_err(|_| IpcError::new("invalid_params", "无效的 UI 变更"))?;
                 let (refresh, language_changed) = {
-                    let ui = self.ui_conn.lock().await;
-                    if conn_cancel.is_cancelled()
-                        || ui.as_ref().is_none_or(|c| c.conn_id != conn_id)
+                    let mut state = self.state.write().await;
+                    if session.conn_cancel.is_cancelled()
+                        || state.ui.as_ref().is_none_or(|ui| !session.owns(ui))
                     {
                         return Ok(json!({ "ok": false }));
                     }
-                    let mut state = self.state.write().await;
-                    if let Some(id) = active.as_ref() {
-                        let target = id.as_deref();
-                        for session in &mut state.ui_sessions {
-                            session.active = session.id.as_str() == target.unwrap_or_default()
-                                && target.is_some();
+                    if let Some(id) = active {
+                        for row in &mut state.ui_sessions {
+                            row.active = Some(row.id.as_str()) == id.as_deref();
                         }
                     }
                     let language_changed = preferences
@@ -684,12 +745,11 @@ impl DaemonHub {
                 let Sessions { sessions } = serde_json::from_str(raw)
                     .map_err(|_| IpcError::new("invalid_params", "无效会话列表"))?;
                 {
-                    let ui = self.ui_conn.lock().await;
-                    if ui.as_ref().is_none_or(|c| c.conn_id != conn_id) {
+                    let mut state = self.state.write().await;
+                    if state.ui.as_ref().is_none_or(|ui| !session.owns(ui)) {
                         return Ok(json!({ "ok": false }));
                     }
-                    let mut guard = self.state.write().await;
-                    guard.ui_sessions = sessions;
+                    state.ui_sessions = sessions;
                 }
                 self.x11.refresh_tray_summary().await;
                 Ok(json!({ "ok": true }))
@@ -703,7 +763,7 @@ impl DaemonHub {
                 let Secrets { entries } = serde_json::from_str(raw)
                     .map_err(|_| IpcError::new("invalid_params", "无效凭据更新参数"))?;
                 let count = {
-                    let mut guard = self.sync_state(conn_id, conn_cancel).await?;
+                    let mut guard = self.sync_state(session).await?;
                     guard.secrets.apply_updates(entries);
                     guard.secrets.len()
                 };
@@ -715,10 +775,7 @@ impl DaemonHub {
 
     async fn handle_request(
         &self,
-        conn_id: u64,
-        role: ClientRole,
-        tx: &mpsc::Sender<IpcMessage>,
-        conn_cancel: &CancellationToken,
+        session: &LocalUiSession,
         method: &str,
         raw: &str,
     ) -> Result<Value, IpcError> {
@@ -726,68 +783,64 @@ impl DaemonHub {
             return Err(IpcError::new("daemon_stopped", "本地服务正在退出"));
         }
         if method.starts_with("sync.") {
-            return self
-                .handle_sync_request(conn_id, conn_cancel, method, raw)
-                .await;
+            return self.handle_sync_request(session, method, raw).await;
         }
         let params: Value = serde_json::from_str(raw)
             .map_err(|_| IpcError::new("invalid_params", "无效的 IPC 请求参数"))?;
+        let missing = |name: &str| IpcError::new("invalid_params", format!("缺少 {name}"));
+        let required_str = |name: &str| {
+            params
+                .get(name)
+                .and_then(Value::as_str)
+                .ok_or_else(|| missing(name))
+        };
+        let required_bool = |name: &str| {
+            params
+                .get(name)
+                .and_then(Value::as_bool)
+                .ok_or_else(|| missing(name))
+        };
+        // The legacy allowPrompt alias is accepted only by proxy methods.
+        let proxy_prompt = || {
+            params
+                .get("allowHostKeyPrompt")
+                .or_else(|| params.get("allowPrompt"))
+                == Some(&Value::Bool(true))
+        };
         match method {
-            "daemon.ping" => {
-                let guard = self.state.read().await;
-                Ok(json!({
+            "daemon.ping" | "daemon.status" => {
+                let state = self.state.read().await;
+                let mut status = json!({
                     "pid": std::process::id(),
                     "version": IPC_PROTOCOL_VERSION,
-                    "uiAttached": guard.ui_attached,
-                    "uiVisible": guard.ui_visible,
-                }))
-            }
-            "daemon.status" => {
-                let guard = self.state.read().await;
-                Ok(json!({
-                    "pid": std::process::id(),
-                    "version": IPC_PROTOCOL_VERSION,
-                    "uiAttached": guard.ui_attached,
-                    "uiVisible": guard.ui_visible,
-                    "hostCount": guard.hosts.len(),
-                    "gatewayCount": guard.gateways.len(),
-                    "identityCount": guard.identities.len(),
-                    "knownHostCount": guard.known_hosts.len(),
-                    "uiSessionCount": guard.ui_sessions.len(),
-                    "secretCount": guard.secrets.len(),
-                    "services": guard.services,
-                }))
+                    "uiAttached": state.ui.is_some(),
+                    "uiVisible": state.ui_visible(),
+                });
+                if method == "daemon.status" {
+                    status["hostCount"] = state.hosts.len().into();
+                    status["gatewayCount"] = state.gateways.len().into();
+                    status["identityCount"] = state.identities.len().into();
+                    status["knownHostCount"] = state.known_hosts.len().into();
+                    status["uiSessionCount"] = state.ui_sessions.len().into();
+                    status["secretCount"] = state.secrets.len().into();
+                    status["services"] = state.services.snapshot();
+                }
+                Ok(status)
             }
             "daemon.shutdown" => self.shutdown_services().await,
             "ui.attach" => {
-                if role != ClientRole::Ui {
-                    return Err(IpcError::new("forbidden", "仅 UI 客户端可执行 ui.attach"));
-                }
                 let tray_updates = params.get("trayUpdates") == Some(&Value::Bool(true));
-                self.attach_ui(conn_id, tx.clone(), conn_cancel, tray_updates)
-                    .await
+                self.attach_ui(session, tray_updates).await
             }
             "ui.set_visible" => {
-                if role != ClientRole::Ui {
-                    return Err(IpcError::new(
-                        "forbidden",
-                        "仅 UI 客户端可执行 ui.set_visible",
-                    ));
-                }
                 let visible = params
                     .get("visible")
                     .and_then(Value::as_bool)
                     .ok_or_else(|| IpcError::new("invalid_params", "缺少 visible 布尔值"))?;
-                let is_active_ui = {
-                    let ui_guard = self.ui_conn.lock().await;
-                    if ui_guard.as_ref().is_some_and(|c| c.conn_id == conn_id) {
-                        self.state.write().await.ui_visible = visible;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if is_active_ui {
+                let mut state = self.state.write().await;
+                if let Some(ui) = state.ui.as_mut().filter(|ui| session.owns(ui)) {
+                    ui.visible = visible;
+                    drop(state);
                     self.refresh_tray().await;
                 }
                 Ok(json!({ "visible": visible }))
@@ -806,69 +859,42 @@ impl DaemonHub {
                 serde_json::to_value(menu).map_err(|e| IpcError::new("internal", e.to_string()))
             }
             "mcp.set_access_mode" => {
-                let mode = params
-                    .get("accessMode")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 accessMode"))?
-                    .to_owned();
+                let mode = required_str("accessMode")?.to_owned();
                 Ok(self.ops_mcp.set_access_mode(mode).await)
             }
             "mcp.set_remote_code_enabled" => {
-                let enabled = params
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 enabled"))?;
+                let enabled = required_bool("enabled")?;
                 Ok(self.ops_mcp.set_remote_code_enabled(enabled).await)
             }
             "mcp.clear_audit" => Ok(self.ops_mcp.clear_audit().await),
             "mcp.status" => Ok(self.ops_mcp.status_snapshot().await),
             "projects.sync" => {
-                let enabled = params
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 enabled"))?;
-                let projects: Vec<SyncedCodeProject> = serde_json::from_value(
-                    params
-                        .get("projects")
-                        .cloned()
-                        .unwrap_or_else(|| Value::Array(Vec::new())),
-                )
-                .map_err(|e| IpcError::new("invalid_params", format!("无效项目列表: {e}")))?;
+                let enabled = required_bool("enabled")?;
+                let projects = params
+                    .get("projects")
+                    .map(|v| decode_param(v, "项目列表"))
+                    .transpose()?
+                    .unwrap_or_default();
                 self.projects.sync(enabled, projects).await;
                 Ok(self.projects.status_snapshot().await)
             }
             "projects.status" => Ok(self.projects.status_snapshot().await),
             "projects.connect" => {
-                let project_id = params
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 projectId"))?;
-                let allow_trust = params
-                    .get("allowTrustPrompt")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let project_id = required_str("projectId")?;
+                let allow_trust = params.get("allowTrustPrompt") == Some(&Value::Bool(true));
                 self.projects
                     .connect(project_id, allow_trust)
                     .await
                     .map_err(|code| IpcError::new(code.clone(), code))
             }
             "projects.disconnect" => {
-                let project_id = params
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 projectId"))?;
+                let project_id = required_str("projectId")?;
                 self.projects.disconnect(project_id).await;
                 Ok(self.projects.status_snapshot().await)
             }
             "projects.call" => {
-                let project_id = params
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 projectId"))?;
-                let tool = params
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 tool"))?;
+                let project_id = required_str("projectId")?;
+                let tool = required_str("tool")?;
                 let args = params
                     .get("arguments")
                     .and_then(Value::as_object)
@@ -884,10 +910,7 @@ impl DaemonHub {
                     .map_err(|code| IpcError::new(code.clone(), code))
             }
             "projects.cancel_approval" => {
-                let project_id = params
-                    .get("projectId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 projectId"))?;
+                let project_id = required_str("projectId")?;
                 let caller = params
                     .get("caller")
                     .and_then(Value::as_str)
@@ -896,36 +919,16 @@ impl DaemonHub {
                 Ok(json!({ "ok": true }))
             }
             "forward.sync_config" => {
-                let config: SyncedGlobalPortForwardConfig = serde_json::from_value(params)
-                    .map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效端口转发配置: {e}"))
-                    })?;
+                let config = decode_param(&params, "端口转发配置")?;
                 self.forward.sync_config(config).await;
                 Ok(self.forward.status_snapshot().await)
             }
             "forward.status" => Ok(self.forward.status_snapshot().await),
             "forward.start" => {
-                let host_id = params
-                    .get("hostId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 hostId"))?;
-                let ports: Option<Vec<SyncedForwardPort>> = match params.get("ports") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效端口映射: {e}"))
-                    })?),
-                };
-                let allow_prompt = params
-                    .get("allowHostKeyPrompt")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let override_chain: Option<OverrideConnectChain> = match params.get("overrideChain")
-                {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效连接链参数: {e}"))
-                    })?),
-                };
+                let host_id = required_str("hostId")?;
+                let ports = optional_param(&params, "ports", "端口映射")?;
+                let allow_prompt = params.get("allowHostKeyPrompt") == Some(&Value::Bool(true));
+                let override_chain = optional_param(&params, "overrideChain", "连接链参数")?;
                 self.forward
                     .start(
                         host_id,
@@ -935,13 +938,10 @@ impl DaemonHub {
                         params.get("commandId").and_then(Value::as_u64),
                     )
                     .await
-                    .map_err(map_forward_ipc_error)
+                    .map_err(|err| forwarding_error(err, "forward_error"))
             }
             "forward.stop" => {
-                let host_id = params
-                    .get("hostId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 hostId"))?;
+                let host_id = required_str("hostId")?;
                 Ok(self
                     .forward
                     .stop(host_id, params.get("commandId").and_then(Value::as_u64))
@@ -952,111 +952,52 @@ impl DaemonHub {
                 .stop_all(params.get("commandId").and_then(Value::as_u64))
                 .await),
             "forward.clear_host_key_failure" => {
-                let host_id = params
-                    .get("hostId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 hostId"))?;
-                let trusted: Option<HostKeyRecordPayload> = match params.get("trusted") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效主机指纹参数: {e}"))
-                    })?),
-                };
+                let host_id = required_str("hostId")?;
+                let trusted = optional_param(&params, "trusted", "主机指纹参数")?;
                 Ok(self.forward.clear_host_key_failure(host_id, trusted).await)
             }
             "x11.sync_config" => {
-                let service_ids: Vec<String> = serde_json::from_value(
-                    params
-                        .get("serviceIds")
-                        .cloned()
-                        .unwrap_or_else(|| Value::Array(Vec::new())),
-                )
-                .map_err(|e| IpcError::new("invalid_params", format!("无效 X11 服务列表: {e}")))?;
+                let service_ids = params
+                    .get("serviceIds")
+                    .map(|v| decode_param(v, " X11 服务列表"))
+                    .transpose()?
+                    .unwrap_or_default();
                 self.x11.sync_config(service_ids).await;
                 Ok(self.x11.status_snapshot().await)
             }
             "x11.probe" => Ok(self.x11.probe().await),
             "x11.status" => Ok(self.x11.status_snapshot().await),
             "x11.start" => {
-                let host_id = params
-                    .get("hostId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 hostId"))?;
-                let allow_prompt = params
-                    .get("allowHostKeyPrompt")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let override_chain: Option<OverrideConnectChain> = match params.get("overrideChain")
-                {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效连接链参数: {e}"))
-                    })?),
-                };
+                let host_id = required_str("hostId")?;
+                let allow_prompt = params.get("allowHostKeyPrompt") == Some(&Value::Bool(true));
+                let override_chain = optional_param(&params, "overrideChain", "连接链参数")?;
                 self.x11
                     .start(host_id, allow_prompt, override_chain)
                     .await
-                    .map_err(map_x11_ipc_error)
+                    .map_err(|err| forwarding_error(err, "x11_error"))
             }
             "x11.stop" => {
-                let host_id = params
-                    .get("hostId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 hostId"))?;
+                let host_id = required_str("hostId")?;
                 Ok(self.x11.stop(host_id).await)
             }
             "x11.stop_all" => Ok(self.x11.stop_all().await),
             "x11.clear_host_key_failure" => {
-                let host_id = params
-                    .get("hostId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 hostId"))?;
-                let trusted: Option<HostKeyRecordPayload> = match params.get("trusted") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效主机指纹参数: {e}"))
-                    })?),
-                };
+                let host_id = required_str("hostId")?;
+                let trusted = optional_param(&params, "trusted", "主机指纹参数")?;
                 Ok(self.x11.clear_host_key_failure(host_id, trusted).await)
             }
             "proxy.sync_config" => {
-                let raw_cfg = params.get("config").cloned().unwrap_or(params);
-                let cfg: SyncedGlobalDynamicProxyConfig =
-                    serde_json::from_value(raw_cfg).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效动态代理配置: {e}"))
-                    })?;
-                self.proxy
-                    .sync_config(cfg)
-                    .await
-                    .map_err(map_proxy_ipc_error)
+                let cfg = decode_param(params.get("config").unwrap_or(&params), "动态代理配置")?;
+                self.proxy.sync_config(cfg).await
             }
             "proxy.status" => Ok(self.proxy.status_snapshot().await),
             "proxy.start" => {
-                let config_override: Option<SyncedGlobalDynamicProxyConfig> =
-                    match params.get("config") {
-                        None | Some(Value::Null) => None,
-                        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
-                            IpcError::new("invalid_params", format!("无效动态代理配置: {e}"))
-                        })?),
-                    };
-                let allow_prompt = params
-                    .get("allowHostKeyPrompt")
-                    .or_else(|| params.get("allowPrompt"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let override_chains: HashMap<String, OverrideConnectChain> =
-                    match params.get("overrideChains") {
-                        None | Some(Value::Null) => HashMap::new(),
-                        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                            IpcError::new("invalid_params", format!("无效网关链路参数: {e}"))
-                        })?,
-                    };
-                let failed_gateways: HashSet<String> = match params.get("failedGateways") {
-                    None | Some(Value::Null) => HashSet::new(),
-                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效失败网关参数: {e}"))
-                    })?,
-                };
+                let config_override = optional_param(&params, "config", "动态代理配置")?;
+                let allow_prompt = proxy_prompt();
+                let override_chains =
+                    optional_param(&params, "overrideChains", "网关链路参数")?.unwrap_or_default();
+                let failed_gateways =
+                    optional_param(&params, "failedGateways", "失败网关参数")?.unwrap_or_default();
                 self.proxy
                     .start(
                         config_override,
@@ -1065,44 +1006,27 @@ impl DaemonHub {
                         failed_gateways,
                     )
                     .await
-                    .map_err(map_proxy_ipc_error)
             }
             "proxy.cancel_start" => {
-                self.proxy.cancel_start().await;
+                self.proxy.cancel_start();
                 Ok(json!({ "ok": true }))
             }
-            "proxy.stop" => self.proxy.stop().await.map_err(map_proxy_ipc_error),
+            "proxy.stop" => self.proxy.stop().await,
             "proxy.set_routing_mode" => {
-                let mode = params
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 mode"))?;
+                let mode = required_str("mode")?;
                 let global_gateway_id = params
                     .get("globalGatewayId")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
-                let allow_prompt = params
-                    .get("allowHostKeyPrompt")
-                    .or_else(|| params.get("allowPrompt"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let override_chains: HashMap<String, OverrideConnectChain> =
-                    match params.get("overrideChains") {
-                        None | Some(Value::Null) => HashMap::new(),
-                        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                            IpcError::new("invalid_params", format!("无效网关链路参数: {e}"))
-                        })?,
-                    };
+                let allow_prompt = proxy_prompt();
+                let override_chains =
+                    optional_param(&params, "overrideChains", "网关链路参数")?.unwrap_or_default();
                 self.proxy
                     .set_routing_mode(mode, global_gateway_id, allow_prompt, override_chains)
                     .await
-                    .map_err(map_proxy_ipc_error)
             }
             "proxy.add_gateway" => {
-                let gateway_id = params
-                    .get("gatewayId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 gatewayId"))?;
+                let gateway_id = required_str("gatewayId")?;
                 let insert_at = params
                     .get("insertAt")
                     .and_then(Value::as_u64)
@@ -1111,24 +1035,9 @@ impl DaemonHub {
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let rules: Vec<SyncedProxyRule> = match params.get("rules") {
-                    None | Some(Value::Null) => Vec::new(),
-                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效代理规则: {e}"))
-                    })?,
-                };
-                let allow_prompt = params
-                    .get("allowHostKeyPrompt")
-                    .or_else(|| params.get("allowPrompt"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let override_chain: Option<OverrideConnectChain> = match params.get("overrideChain")
-                {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效网关链路参数: {e}"))
-                    })?),
-                };
+                let rules = optional_param(&params, "rules", "代理规则")?.unwrap_or_default();
+                let allow_prompt = proxy_prompt();
+                let override_chain = optional_param(&params, "overrideChain", "网关链路参数")?;
                 self.proxy
                     .add_gateway(
                         gateway_id,
@@ -1139,75 +1048,31 @@ impl DaemonHub {
                         override_chain,
                     )
                     .await
-                    .map_err(map_proxy_ipc_error)
             }
             "proxy.remove_gateway" => {
-                let gateway_id = params
-                    .get("gatewayId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 gatewayId"))?;
-                self.proxy
-                    .remove_gateway(gateway_id)
-                    .await
-                    .map_err(map_proxy_ipc_error)
+                let gateway_id = required_str("gatewayId")?;
+                self.proxy.remove_gateway(gateway_id).await
             }
             "proxy.set_gateway_enabled" => {
-                let gateway_id = params
-                    .get("gatewayId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 gatewayId"))?;
-                let enabled = params
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 enabled"))?;
-                let allow_prompt = params
-                    .get("allowHostKeyPrompt")
-                    .or_else(|| params.get("allowPrompt"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let override_chain: Option<OverrideConnectChain> = match params.get("overrideChain")
-                {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效网关链路参数: {e}"))
-                    })?),
-                };
+                let gateway_id = required_str("gatewayId")?;
+                let enabled = required_bool("enabled")?;
+                let allow_prompt = proxy_prompt();
+                let override_chain = optional_param(&params, "overrideChain", "网关链路参数")?;
                 self.proxy
                     .set_gateway_enabled(gateway_id, enabled, allow_prompt, override_chain)
                     .await
-                    .map_err(map_proxy_ipc_error)
             }
             "proxy.reconnect_gateway" => {
-                let gateway_id = params
-                    .get("gatewayId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 gatewayId"))?;
-                let allow_prompt = params
-                    .get("allowHostKeyPrompt")
-                    .or_else(|| params.get("allowPrompt"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let override_chain: Option<OverrideConnectChain> = match params.get("overrideChain")
-                {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
-                        IpcError::new("invalid_params", format!("无效网关链路参数: {e}"))
-                    })?),
-                };
+                let gateway_id = required_str("gatewayId")?;
+                let allow_prompt = proxy_prompt();
+                let override_chain = optional_param(&params, "overrideChain", "网关链路参数")?;
                 self.proxy
                     .reconnect_gateway(gateway_id, allow_prompt, override_chain)
                     .await
-                    .map_err(map_proxy_ipc_error)
             }
             "proxy.set_system_proxy" => {
-                let enabled = params
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 enabled"))?;
-                self.proxy
-                    .set_system_proxy(enabled)
-                    .await
-                    .map_err(map_proxy_ipc_error)
+                let enabled = required_bool("enabled")?;
+                self.proxy.set_system_proxy(enabled).await
             }
             "proxy.set_chain_system_proxy" => {
                 let enabled = params
@@ -1215,68 +1080,21 @@ impl DaemonHub {
                     .or_else(|| params.get("chain"))
                     .and_then(Value::as_bool)
                     .ok_or_else(|| IpcError::new("invalid_params", "缺少 enabled"))?;
-                self.proxy
-                    .set_chain_system_proxy(enabled)
-                    .await
-                    .map_err(map_proxy_ipc_error)
+                self.proxy.set_chain_system_proxy(enabled).await
             }
             "proxy.set_tun_enabled" => {
-                let enabled = params
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 enabled"))?;
-                self.proxy
-                    .set_tun_enabled(enabled)
-                    .await
-                    .map_err(map_proxy_ipc_error)
+                let enabled = required_bool("enabled")?;
+                self.proxy.set_tun_enabled(enabled).await
             }
-            "proxy.tun_inspect" => self
-                .proxy
-                .inspect_tun_installation()
-                .await
-                .map_err(map_proxy_ipc_error),
+            "proxy.tun_inspect" => self.proxy.inspect_tun_installation().await,
             "proxy.tun_install" => {
-                let install = params
-                    .get("install")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| IpcError::new("invalid_params", "缺少 install"))?;
-                self.proxy
-                    .change_tun_installation(install)
-                    .await
-                    .map_err(map_proxy_ipc_error)
+                let install = required_bool("install")?;
+                self.proxy.change_tun_installation(install).await
             }
             _ => Err(IpcError::new(
                 "method_not_found",
                 format!("未知方法: {method}"),
             )),
-        }
-    }
-
-    async fn handle_callback_reply(
-        &self,
-        conn_id: u64,
-        id: u64,
-        result: Option<Value>,
-        error: Option<IpcError>,
-    ) {
-        let waiter = self
-            .ui_conn
-            .lock()
-            .await
-            .as_ref()
-            .filter(|ui| ui.conn_id == conn_id)
-            .and_then(|ui| {
-                ui.callbacks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id)
-            });
-        if let Some(tx) = waiter {
-            let payload = match error {
-                Some(err) => Err(err),
-                None => Ok(result.unwrap_or(Value::Null)),
-            };
-            let _ = tx.send(payload);
         }
     }
 }
@@ -1331,7 +1149,7 @@ async fn serve_ipc(
                         let hub_clone = hub.clone();
                         let token_clone = token.clone();
                         tokio::spawn(async move {
-                            handle_client_stream(hub_clone, Some(token_clone), stream).await;
+                            handle_client_stream(hub_clone, token_clone, stream).await;
                         });
                     }
                     Err(err) => {
@@ -1380,7 +1198,7 @@ async fn serve_ipc(
                         let hub_clone = hub.clone();
                         let token_clone = token.clone();
                         tokio::spawn(async move {
-                            handle_client_stream(hub_clone, Some(token_clone), client).await;
+                            handle_client_stream(hub_clone, token_clone, client).await;
                         });
                     }
                     Err(err) => {
@@ -1513,13 +1331,12 @@ impl CurrentUserSecurityDescriptor {
     }
 }
 
-/// The UI command channel never leaves this process. External endpoints accept
-/// only authenticated MCP and an activation handshake from a second launch.
-#[cfg(test)]
-pub(super) fn open_ui_stream(hub: Arc<DaemonHub>) -> tokio::io::DuplexStream {
-    let (ui, services) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(handle_client_stream(hub, None, services));
-    ui
+fn hello_ok(ui_already_attached: bool) -> IpcMessage {
+    IpcMessage::HelloOk {
+        pid: std::process::id(),
+        version: IPC_PROTOCOL_VERSION,
+        ui_already_attached,
+    }
 }
 
 fn resolve_mcp_access_mode(mcp_cfg: Option<&Value>) -> String {
@@ -1537,186 +1354,74 @@ fn resolve_mcp_access_mode(mcp_cfg: Option<&Value>) -> String {
         .to_owned()
 }
 
-async fn handle_client_stream<S>(hub: Arc<DaemonHub>, external_token: Option<String>, stream: S)
+/// External endpoints accept only an activation handshake or a dedicated
+/// MCP connection. Neither path can obtain a LocalUiSession.
+async fn handle_client_stream<S>(hub: Arc<DaemonHub>, expected: String, mut stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut reader)).await {
-        Ok(Ok(Some(IpcMessage::McpHello {
-            version,
+    let Ok(Ok(Some(hello))) = tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut stream)).await
+    else {
+        return;
+    };
+    let authenticated = |token: &str, version| {
+        version == IPC_PROTOCOL_VERSION
+            && constant_time_eq(token, &expected)
+            && !hub.is_shutting_down()
+    };
+    match hello {
+        IpcMessage::Hello {
             token,
-            project_id,
-        }))) => {
-            if version != IPC_PROTOCOL_VERSION
-                || !external_token
-                    .as_ref()
-                    .is_some_and(|expected| constant_time_eq(&token, expected))
-                || !hub.workspace_ready.load(Ordering::Acquire)
-                || hub.is_shutting_down()
-            {
-                return;
+            role,
+            version,
+        } if authenticated(&token, version) => {
+            if role == ClientRole::Ui {
+                hub.send_ui_action(tray_menu::ACTION_SHOW_WINDOW).await;
             }
+            let _ = write_frame(&mut stream, &hello_ok(true)).await;
+        }
+        IpcMessage::McpHello {
+            token,
+            version,
+            project_id,
+        } if authenticated(&token, version) && hub.workspace_ready.load(Ordering::Acquire) => {
             let connection = match &project_id {
                 Some(id) => hub.projects.connect_mcp(id).await,
                 None => hub.ops_mcp.connect_mcp(),
             };
-            // A command connection cannot attach a UI, sync secrets, or send
-            // daemon control requests. Only the selected delegate sees stdin.
             if let Some(connection) = connection {
+                let (reader, writer) = tokio::io::split(stream);
                 let _ = connection.serve(reader, writer).await;
                 if project_id.is_none() {
                     hub.ops_mcp.release_idle_sessions().await;
                 }
             }
-            return;
         }
-        Ok(Ok(Some(IpcMessage::Hello {
-            token,
-            role,
-            version,
-        }))) => (token, role, version),
-        _ => return,
-    };
-    let (token, role, version) = hello;
-    if hub.is_shutting_down()
-        || version != IPC_PROTOCOL_VERSION
-        || external_token
-            .as_ref()
-            .is_some_and(|expected| !constant_time_eq(&token, expected))
-    {
-        return;
+        _ => {}
     }
-
-    if external_token.is_some() {
-        if role == ClientRole::Ui {
-            hub.send_ui_action(tray_menu::ACTION_SHOW_WINDOW).await;
-        }
-        let _ = write_frame(
-            &mut writer,
-            &IpcMessage::HelloOk {
-                pid: std::process::id(),
-                version: IPC_PROTOCOL_VERSION,
-                ui_already_attached: true,
-            },
-        )
-        .await;
-        return;
-    }
-
-    let conn_id = hub.next_conn_id.fetch_add(1, Ordering::Relaxed);
-    let ui_already_attached = hub.ui_conn.lock().await.is_some();
-    if write_frame(
-        &mut writer,
-        &IpcMessage::HelloOk {
-            pid: std::process::id(),
-            version: IPC_PROTOCOL_VERSION,
-            ui_already_attached,
-        },
-    )
-    .await
-    .is_err()
-    {
-        return;
-    }
-    if role == ClientRole::Ui && ui_already_attached {
-        hub.send_event_to_ui("ui.focus", json!({})).await;
-    }
-
-    let conn_cancel = CancellationToken::new();
-    let conn_ui_lock = Arc::new(Mutex::new(()));
-    let (tx, mut rx) = mpsc::channel::<IpcMessage>(128);
-    let writer_cancel = conn_cancel.clone();
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if write_frame(&mut writer, &msg).await.is_err() {
-                break;
-            }
-        }
-        writer_cancel.cancel();
-    });
-
-    loop {
-        let frame = tokio::select! {
-            biased;
-            _ = conn_cancel.cancelled() => break,
-            result = read_packet::<ClientPacket, _>(&mut reader) => match result {
-                Ok(Some(frame)) => frame,
-                _ => break,
-            }
-        };
-        let id = frame.id;
-        match frame.kind.as_str() {
-            "request" => {
-                let Some(method) = frame.method else { break };
-                let params = frame.params;
-                let hub_req = hub.clone();
-                let tx_req = tx.clone();
-                let cancel_req = conn_cancel.clone();
-                let ui_lock_req = conn_ui_lock.clone();
-                tokio::spawn(async move {
-                    let is_ui_lifecycle = matches!(method.as_str(), "ui.attach" | "ui.set_visible");
-                    let _ui_lifecycle = if is_ui_lifecycle {
-                        Some(ui_lock_req.lock().await)
-                    } else {
-                        None
-                    };
-                    let raw = params.as_deref().map_or("null", RawValue::get);
-                    let reply = match hub_req
-                        .handle_request(conn_id, role, &tx_req, &cancel_req, &method, raw)
-                        .await
-                    {
-                        Ok(result) => IpcMessage::Response {
-                            id,
-                            result: Some(result),
-                            error: None,
-                        },
-                        Err(err) => IpcMessage::Response {
-                            id,
-                            result: None,
-                            error: Some(err),
-                        },
-                    };
-                    let _ = tx_req.send(reply).await;
-                });
-            }
-            "callback_reply" => {
-                hub.handle_callback_reply(conn_id, id, frame.result, frame.error)
-                    .await;
-            }
-            _ => {}
-        }
-    }
-
-    conn_cancel.cancel();
-    // The active UI and outstanding requests can still own senders. Waiting
-    // for rx to close before detaching would leave a dead UI attached forever.
-    writer_task.abort();
-    let _ui_lifecycle = conn_ui_lock.lock().await;
-    hub.detach_ui(conn_id).await;
-    drop(tx);
-    let _ = writer_task.await;
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
     !b.is_empty() && a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
-fn map_forward_ipc_error(err: String) -> IpcError {
-    match err.as_str() {
-        "ssh_host_key_changed" => IpcError::new(
-            "ssh_host_key_changed",
-            "主机指纹已变化，请确认服务器身份后再连接",
-        ),
-        "ssh_host_key_untrusted" => IpcError::new(
-            "ssh_host_key_untrusted",
-            "主机指纹未受信任，请先核验主机身份",
-        ),
-        _ => IpcError::new("forward_error", err),
-    }
+fn decode_param<T: serde::de::DeserializeOwned>(value: &Value, label: &str) -> Result<T, IpcError> {
+    T::deserialize(value).map_err(|e| IpcError::new("invalid_params", format!("无效{label}: {e}")))
 }
 
-fn map_x11_ipc_error(err: String) -> IpcError {
+fn optional_param<T: serde::de::DeserializeOwned>(
+    params: &Value,
+    field: &str,
+    label: &str,
+) -> Result<Option<T>, IpcError> {
+    params
+        .get(field)
+        .filter(|v| !v.is_null())
+        .map(|v| decode_param(v, label))
+        .transpose()
+}
+
+fn forwarding_error(err: String, fallback: &'static str) -> IpcError {
     match err.as_str() {
         "ssh_host_key_changed" => IpcError::new(
             "ssh_host_key_changed",
@@ -1726,93 +1431,202 @@ fn map_x11_ipc_error(err: String) -> IpcError {
             "ssh_host_key_untrusted",
             "主机指纹未受信任，请先核验主机身份",
         ),
-        _ => IpcError::new("x11_error", err),
+        _ => IpcError::new(fallback, err),
     }
 }
 
 #[cfg(test)]
+#[path = "ssh_review_tests.rs"]
+mod ssh_review_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::ipc_client::IpcClient;
+    use crate::daemon::ipc_client::{activate_existing, open_stream};
+
+    #[tokio::test]
+    async fn list_parameters_distinguish_omitted_and_null_but_optional_fields_accept_both() {
+        let (shutdown, _) = oneshot::channel();
+        let hub = DaemonHub::new(shutdown);
+        let (ui, _rx, _) = hub.open_local_ui_session().await;
+        for (method, key, label) in [
+            ("projects.sync", "projects", "项目列表"),
+            ("x11.sync_config", "serviceIds", " X11 服务列表"),
+        ] {
+            let mut params = json!({"enabled":false});
+            let default = ui.request(method, params.clone()).await.unwrap();
+            params[key] = json!([]);
+            assert_eq!(default, ui.request(method, params.clone()).await.unwrap());
+            for value in [Value::Null, json!({}), json!([123])] {
+                params[key] = value;
+                let err = ui.request(method, params.clone()).await.unwrap_err();
+                assert!(err
+                    .to_string()
+                    .starts_with(&format!("invalid_params:无效{label}: ")));
+            }
+        }
+        for params in [json!({}), json!({"rules":null})] {
+            assert_eq!(
+                optional_param::<Vec<String>>(&params, "rules", "代理规则").unwrap(),
+                None
+            );
+        }
+        ui.close().await;
+        hub.shutdown_services().await.unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn ui_callback_cleanup_covers_cancel_timeout_and_replacement() {
         let (shutdown, _) = oneshot::channel();
         let hub = DaemonHub::new(shutdown);
-        let (tx, mut rx) = mpsc::channel(1);
-        hub.attach_ui(1, tx, &CancellationToken::new(), false)
-            .await
-            .unwrap();
+        let (ui, mut rx, _) = hub.open_local_ui_session().await;
+        ui.request("ui.attach", json!({})).await.unwrap();
         let callback =
             || hub.call_ui_callback("ui.mcp_ops_call", json!({}), false, Duration::from_secs(30));
         let mut cancelled = Box::pin(callback());
         assert!(futures_util::poll!(&mut cancelled).is_pending());
         drop(cancelled);
         {
-            let ui = hub.ui_conn.lock().await;
-            assert!(ui.as_ref().unwrap().callbacks.lock().unwrap().is_empty());
+            let state = hub.state.read().await;
+            assert!(state
+                .ui
+                .as_ref()
+                .unwrap()
+                .callbacks
+                .lock()
+                .unwrap()
+                .is_empty());
         }
 
-        // The cancelled callback still occupies the only outbound queue slot.
+        // A cancelled call leaves its event in the queue. Fill the remaining slots.
+        while rx.capacity() > 0 {
+            hub.send_event_to_ui("test", Value::Null).await;
+        }
         assert_eq!(callback().await.unwrap_err().code, "callback_timeout");
         assert!(matches!(rx.recv().await, Some(IpcMessage::Callback { .. })));
+        while rx.try_recv().is_ok() {}
         let mut pending = Box::pin(callback());
         assert!(futures_util::poll!(&mut pending).is_pending());
-        let (tx2, _rx2) = mpsc::channel(1);
-        hub.attach_ui(2, tx2, &CancellationToken::new(), false)
-            .await
-            .unwrap();
+        let (other, _rx, _) = hub.open_local_ui_session().await;
+        other.request("ui.attach", json!({})).await.unwrap();
         assert_eq!(pending.await.unwrap_err().code, "ui_unavailable");
     }
 
-    #[tokio::test]
-    async fn broken_writer_detaches_ui_even_if_client_keeps_sending() {
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_timeout_and_cancellation_do_not_leave_requests_behind() {
         let (shutdown, _) = oneshot::channel();
         let hub = DaemonHub::new(shutdown);
-        let (mut client_tx, server_rx) = tokio::io::duplex(4096);
-        let (server_tx, mut client_rx) = tokio::io::duplex(4096);
-        let server = tokio::spawn(handle_client_stream(
-            hub.clone(),
-            None,
-            tokio::io::join(server_rx, server_tx),
-        ));
-        write_frame(
-            &mut client_tx,
-            &IpcMessage::Hello {
-                token: "test-token".into(),
-                role: ClientRole::Ui,
-                version: IPC_PROTOCOL_VERSION,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            read_frame(&mut client_rx).await.unwrap(),
-            Some(IpcMessage::HelloOk { .. })
-        ));
-        write_frame(
-            &mut client_tx,
-            &IpcMessage::Request {
-                id: 1,
-                method: "ui.attach".into(),
-                params: json!({}),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            read_frame(&mut client_rx).await.unwrap(),
-            Some(IpcMessage::Response { id: 1, .. })
-        ));
-        assert!(hub.state.read().await.ui_attached);
-        drop(client_rx);
-        hub.send_event_to_ui("ui.focus", json!({})).await;
-        tokio::time::timeout(Duration::from_secs(2), server)
+        let (session, _rx, _) = hub.open_local_ui_session().await;
+        let lock = session.ui_lifecycle_lock.lock().await;
+        let err = session.request("ui.attach", json!({})).await.unwrap_err();
+        assert!(err.to_string().starts_with("daemon_timeout:"));
+        drop(lock);
+        assert!(hub.state.read().await.ui.is_none());
+        session.request("ui.attach", json!({})).await.unwrap();
+
+        let state = hub.state.write().await;
+        let mut pending = Box::pin(session.request("daemon.status", json!({})));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let mut closing = Box::pin(session.close());
+        assert!(futures_util::poll!(&mut closing).is_pending());
+        assert!(pending
             .await
-            .expect("broken writer did not close the UI")
+            .unwrap_err()
+            .to_string()
+            .starts_with("daemon_disconnected:"));
+        drop(state);
+        closing.await;
+        session.close().await;
+        assert!(hub.state.read().await.ui.is_none());
+    }
+
+    #[tokio::test]
+    async fn queued_actions_and_tray_state_belong_to_the_attached_window() {
+        let (shutdown, _) = oneshot::channel();
+        let hub = DaemonHub::new(shutdown);
+        for n in 0..18 {
+            hub.send_ui_action(&n.to_string()).await;
+        }
+        let (first, mut old_events, _) = hub.open_local_ui_session().await;
+        let (next, mut new_events, _) = hub.open_local_ui_session().await;
+        let options = json!({"trayUpdates": true});
+        let attached = first.request("ui.attach", options.clone()).await.unwrap();
+        let actions = attached["queuedCommands"].as_array().unwrap();
+        assert_eq!(actions.len(), 16);
+        assert!(
+            matches!(old_events.recv().await, Some(IpcMessage::Event {event, ..}) if event == "tray.state")
+        );
+        for (n, action) in (2..18).zip(actions) {
+            assert_eq!(action["action"], n.to_string());
+            assert_eq!(
+                old_events.recv().await,
+                Some(IpcMessage::Event {
+                    event: "ui.command".into(),
+                    data: action.clone(),
+                })
+            );
+        }
+        let again = first.request("ui.attach", options.clone()).await.unwrap();
+        assert_eq!(again["queuedCommands"], json!([]));
+        assert!(old_events.try_recv().is_err());
+
+        while old_events.capacity() > 0 {
+            hub.send_event_to_ui("test", Value::Null).await;
+        }
+        let mut blocked = Box::pin(first.request("ui.set_visible", json!({"visible": false})));
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+        let replacement = next.request("ui.attach", options).await.unwrap();
+        assert_eq!(replacement["queuedCommands"], json!([]));
+        assert!(
+            matches!(new_events.recv().await, Some(IpcMessage::Event {event, ..}) if event == "tray.state")
+        );
+        drop(old_events);
+        blocked.await.unwrap();
+        first.close().await;
+        hub.refresh_tray().await;
+        assert!(new_events.try_recv().is_err());
+        assert!(hub.state.read().await.ui_visible());
+    }
+
+    #[tokio::test]
+    async fn authenticated_external_clients_cannot_issue_ui_or_service_commands() {
+        let (shutdown, _) = oneshot::channel();
+        let hub = DaemonHub::new(shutdown);
+        let (ui, mut events, _) = hub.open_local_ui_session().await;
+        ui.request("ui.attach", json!({})).await.unwrap();
+
+        for role in [ClientRole::Control, ClientRole::Ui] {
+            let (mut caller, server) = tokio::io::duplex(4096);
+            write_frame(
+                &mut caller,
+                &IpcMessage::Hello {
+                    token: "local".into(),
+                    role,
+                    version: IPC_PROTOCOL_VERSION,
+                },
+            )
+            .await
             .unwrap();
-        assert!(!hub.state.read().await.ui_attached);
-        drop(client_tx);
+            for method in ["ui.attach", "ui.set_visible", "daemon.shutdown"] {
+                write_frame(
+                    &mut caller,
+                    &IpcMessage::Request {
+                        id: 1,
+                        method: method.into(),
+                        params: json!({"visible": false}),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            handle_client_stream(hub.clone(), "local".into(), server).await;
+            assert_eq!(read_frame(&mut caller).await.unwrap(), Some(hello_ok(true)));
+            assert!(read_frame(&mut caller).await.unwrap().is_none());
+            assert!(!hub.is_shutting_down());
+            assert!(hub.state.read().await.ui_visible());
+            assert!(ui.owns(hub.state.read().await.ui.as_ref().unwrap()));
+            assert_eq!(events.try_recv().is_ok(), role == ClientRole::Ui);
+        }
     }
 
     #[tokio::test]
@@ -1827,13 +1641,20 @@ mod tests {
             .await
             .unwrap();
 
-        let wrong =
-            IpcClient::connect_with(&paths.endpoint, &"0".repeat(64), ClientRole::Control).await;
-        assert!(wrong.is_err());
+        let mut wrong = open_stream(&paths.endpoint).await.unwrap();
+        write_frame(
+            &mut wrong,
+            &IpcMessage::Hello {
+                token: "0".repeat(64),
+                role: ClientRole::Control,
+                version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!matches!(read_frame(&mut wrong).await, Ok(Some(_))));
 
-        let (ui_client, mut ui_events) = IpcClient::connect_local(&hub, ClientRole::Ui)
-            .await
-            .unwrap();
+        let (ui_client, mut ui_events, _) = hub.open_local_ui_session().await;
 
         let ping = ui_client.request("daemon.ping", json!({})).await.unwrap();
         assert_eq!(ping["version"], IPC_PROTOCOL_VERSION);
@@ -1850,15 +1671,7 @@ mod tests {
         let status = ui_client.request("daemon.status", json!({})).await.unwrap();
         assert_eq!(status["uiAttached"], true);
         assert_eq!(status["uiVisible"], true);
-        let (external, _events) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui)
-            .await
-            .unwrap();
-        assert!(external.hello_ok.ui_already_attached);
-        assert_eq!(external.hello_ok.pid, std::process::id());
-        assert!(external
-            .request("daemon.shutdown", json!({}))
-            .await
-            .is_err());
+        assert_eq!(activate_existing(&paths).await.unwrap(), std::process::id());
         let Some(IpcMessage::Event { event, data }) = ui_events.recv().await else {
             panic!("second launch did not activate the existing window");
         };
@@ -1916,7 +1729,7 @@ mod tests {
             .request("ui.set_visible", json!({"visible": false}))
             .await
             .unwrap();
-        assert!(hub.state.read().await.ui_attached);
+        assert!(hub.state.read().await.ui.is_some());
         let hidden_menu = ui_client
             .request("tray.menu_state", json!({}))
             .await
@@ -1942,9 +1755,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (client, _rx) = IpcClient::connect_local(&hub, ClientRole::Ui)
-            .await
-            .unwrap();
+        let (client, _rx, _) = hub.open_local_ui_session().await;
         client.request("ui.attach", json!({})).await.unwrap();
 
         let proj = SyncedCodeProject {
@@ -1974,7 +1785,7 @@ mod tests {
             };
             let endpoint = paths.endpoint.clone();
             async move {
-                let mut stream = IpcClient::open_stream(&endpoint).await.unwrap();
+                let mut stream = open_stream(&endpoint).await.unwrap();
                 write_frame(&mut stream, &hello).await.unwrap();
                 matches!(
                     read_frame(&mut stream).await,
@@ -2129,9 +1940,7 @@ mod tests {
         let (tx, _shutdown) = oneshot::channel();
         let hub = DaemonHub::new(tx);
 
-        let (client, _rx) = IpcClient::connect_local(&hub, ClientRole::Ui)
-            .await
-            .unwrap();
+        let (client, _rx, _) = hub.open_local_ui_session().await;
         client.request("ui.attach", json!({})).await.unwrap();
         client
             .request(
@@ -2171,13 +1980,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ui_detach_and_set_visible_guard_against_stale_or_non_ui_conns() {
+    async fn ui_detach_and_set_visible_guard_against_stale_sessions() {
         let (tx, _shutdown) = oneshot::channel();
         let hub = DaemonHub::new(tx);
 
-        let (ui1, _rx1) = IpcClient::connect_local(&hub, ClientRole::Ui)
-            .await
-            .unwrap();
+        let (ui1, _rx1, _) = hub.open_local_ui_session().await;
         ui1.request("sync.secrets", json!({ "entries": { "startup": "ready" } }))
             .await
             .unwrap();
@@ -2193,17 +2000,7 @@ mod tests {
         assert!(hub.state.read().await.secrets.contains("startup"));
         assert_eq!(hub.state.read().await.ui_sessions[0].id, "s-old");
 
-        let (ctl, _rx_ctl) = IpcClient::connect_local(&hub, ClientRole::Control)
-            .await
-            .unwrap();
-        assert!(ctl
-            .request("ui.set_visible", json!({ "visible": false }))
-            .await
-            .is_err());
-
-        let (ui2, mut rx2) = IpcClient::connect_local(&hub, ClientRole::Ui)
-            .await
-            .unwrap();
+        let (ui2, mut rx2, _) = hub.open_local_ui_session().await;
         let attached = ui2.request("ui.attach", json!({})).await.unwrap();
         assert_eq!(attached["uiDelta"], true);
         assert!(hub.state.read().await.ui_sessions.is_empty());
@@ -2295,13 +2092,13 @@ mod tests {
         ui1.request("ui.set_visible", json!({ "visible": false }))
             .await
             .unwrap();
-        drop(ui1);
+        ui1.close().await;
         assert!(!cb_task.is_finished());
 
         {
             let st = hub.state.read().await;
-            assert!(st.ui_attached);
-            assert!(st.ui_visible);
+            assert!(st.ui.is_some());
+            assert!(st.ui_visible());
             assert_eq!(st.ui_sessions.len(), 1);
             assert_eq!(st.ui_sessions[0].id, "s-new");
         }
@@ -2311,17 +2108,10 @@ mod tests {
             .unwrap();
         assert_eq!(cb_task.await.unwrap().unwrap()["ok"], true);
 
-        // An unexpected EOF must detach even if the hub still owns the UI sender.
-        ui2.close();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while hub.state.read().await.ui_attached {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("UI remained attached after disconnect");
+        ui2.close().await;
+        assert!(hub.state.read().await.ui.is_none());
         assert!(hub.state.read().await.ui_sessions.is_empty());
-        let _ = ctl.request("daemon.shutdown", json!({})).await;
+        hub.shutdown_services().await.unwrap();
     }
 
     #[tokio::test]
@@ -2329,8 +2119,7 @@ mod tests {
         let (tx, _shutdown) = oneshot::channel();
         let hub = DaemonHub::new(tx);
         let (session, mut incoming, hello) = hub.open_local_ui_session().await;
-        assert_eq!(hello.pid, std::process::id());
-        assert!(!hello.ui_already_attached);
+        assert_eq!(hello, hello_ok(false));
 
         let attached: Value = serde_json::from_str(
             &session
@@ -2444,6 +2233,10 @@ mod tests {
             .unwrap_err()
             .to_string()
             .starts_with("frame_too_large:"));
+        assert_eq!(
+            session.request("daemon.ping", json!({})).await.unwrap()["uiAttached"],
+            true
+        );
 
         // Reverse callback round-trip works without duplex framing.
         let hub_cb = hub.clone();
@@ -2475,7 +2268,7 @@ mod tests {
 
         // Closing detaches the UI and rejects subsequent calls.
         session.close().await;
-        assert!(!hub.state.read().await.ui_attached);
+        assert!(hub.state.read().await.ui.is_none());
         assert!(session
             .request_json("daemon.ping", "{}", Duration::from_secs(5))
             .await

@@ -2,18 +2,11 @@ import '../config_text_decoder.dart';
 
 Map<String, Object?>? asJsonMap(Object? value) {
   if (value is Map<String, Object?>) return value;
-  if (value is Map<Object?, Object?>) {
-    final result = <String, Object?>{};
-    for (final entry in value.entries) {
-      if (entry.key is String) {
-        result[entry.key! as String] = entry.value;
-      } else if (entry.key != null) {
-        result['${entry.key}'] = entry.value;
-      }
-    }
-    return result;
-  }
-  return null;
+  if (value is! Map<Object?, Object?>) return null;
+  return {
+    for (final entry in value.entries)
+      if (entry.key != null) '${entry.key}': entry.value,
+  };
 }
 
 List<Object?>? asJsonList(Object? value) {
@@ -48,43 +41,28 @@ int? readJsonPort(Map<String, Object?> map, List<String> keys) {
   for (final key in keys) {
     if (!map.containsKey(key)) continue;
     final value = map[key];
-    if (value is int) {
-      if (value >= 1 && value <= 65535) return value;
-      return -1;
-    }
     if (value is num) {
       final port = value.toInt();
-      if (port >= 1 && port <= 65535 && port == value) return port;
-      return -1;
+      return port == value && port >= 1 && port <= 65535 ? port : -1;
     }
-    if (value is String) {
-      final trimmed = value.trim();
-      if (trimmed.isEmpty) continue;
-      final port = int.tryParse(trimmed);
-      if (port != null && port >= 1 && port <= 65535) return port;
-      return -1;
+    if (value is String && value.trim().isNotEmpty) {
+      final port = int.tryParse(value.trim());
+      return port != null && port >= 1 && port <= 65535 ? port : -1;
     }
   }
   return null;
 }
 
 List<String> readJsonStringList(Map<String, Object?> map, List<String> keys) {
+  List<String> clean(Iterable<String> parts) =>
+      parts.map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
   for (final key in keys) {
     final value = map[key];
     if (value is List<Object?>) {
-      final out = <String>[];
-      for (final item in value) {
-        if (item is String && item.trim().isNotEmpty) {
-          out.add(item.trim());
-        }
-      }
+      final out = clean(value.whereType<String>());
       if (out.isNotEmpty) return out;
     } else if (value is String && value.trim().isNotEmpty) {
-      return value
-          .split(RegExp(r'[,;|]+'))
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .toList();
+      return clean(value.split(RegExp(r'[,;|]+')));
     }
   }
   return const [];
@@ -108,15 +86,15 @@ bool looksLikeFilePath(String value) {
   if (trimmed.isEmpty || trimmed.contains('\n') || trimmed.contains('\r')) {
     return false;
   }
-  if (trimmed.startsWith('~/') ||
-      trimmed.startsWith('~\\') ||
-      trimmed.startsWith('/') ||
-      trimmed.startsWith('_CurrentDrive_') ||
-      trimmed.startsWith(r'$HOME/') ||
-      RegExp(r'^%USERPROFILE%[/\\]', caseSensitive: false).hasMatch(trimmed)) {
-    return true;
-  }
-  return RegExp(r'^[A-Za-z]:[/\\]').hasMatch(trimmed);
+  return const [
+        '~/',
+        '~\\',
+        '/',
+        '_CurrentDrive_',
+        r'$HOME/',
+      ].any(trimmed.startsWith) ||
+      RegExp(r'^%USERPROFILE%[/\\]', caseSensitive: false).hasMatch(trimmed) ||
+      RegExp(r'^[A-Za-z]:[/\\]').hasMatch(trimmed);
 }
 
 bool looksLikeInlinePrivateKey(String value) {

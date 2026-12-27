@@ -47,41 +47,25 @@ class RdpFrame {
   final int? textureId;
 }
 
-class RdpTile {
-  const RdpTile({
-    required this.x,
-    required this.y,
-    required this.width,
-    required this.height,
-    required this.sourceX,
-    required this.sourceY,
-  });
-  final int x;
-  final int y;
-  final int width;
-  final int height;
-  final int sourceX;
-  final int sourceY;
-}
+class const RdpTile({
+  required final int x,
+  required final int y,
+  required final int width,
+  required final int height,
+  required final int sourceX,
+  required final int sourceY,
+});
 
 enum RdpCursorKind { system, hidden, bitmap }
 
-class RdpCursor {
-  const RdpCursor({
-    required this.kind,
-    this.width = 0,
-    this.height = 0,
-    this.hotspotX = 0,
-    this.hotspotY = 0,
-    required this.rgba,
-  });
-  final RdpCursorKind kind;
-  final int width;
-  final int height;
-  final int hotspotX;
-  final int hotspotY;
-  final Uint8List rgba;
-}
+class const RdpCursor({
+  required final RdpCursorKind kind,
+  final int width = 0,
+  final int height = 0,
+  final int hotspotX = 0,
+  final int hotspotY = 0,
+  required final Uint8List rgba,
+});
 
 abstract interface class RdpEngineSession {
   Stream<RdpFrame> get frames;
@@ -111,22 +95,18 @@ sealed class RdpInputEvent {
   const RdpInputEvent();
 }
 
-final class RdpKeyInput extends RdpInputEvent {
-  const RdpKeyInput(this.scanCode, {required this.down, this.extended = false});
+final class const RdpKeyInput(
+  final int scanCode, {
+  required final bool down,
+  final bool extended = false,
+}) extends RdpInputEvent;
 
-  final int scanCode;
-  final bool down;
-  final bool extended;
-}
-
-final class RdpPointerInput extends RdpInputEvent {
-  const RdpPointerInput(this.x, this.y, this.flags, {this.wheel = 0});
-
-  final int x;
-  final int y;
-  final int flags;
-  final int wheel;
-}
+final class const RdpPointerInput(
+  final int x,
+  final int y,
+  final int flags, {
+  final int wheel = 0,
+}) extends RdpInputEvent;
 
 abstract interface class RdpBatchInputSession implements RdpEngineSession {
   Future<void> inputBatch(List<RdpInputEvent> events);

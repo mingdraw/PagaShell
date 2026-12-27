@@ -46,11 +46,10 @@ import 'workspace_side_split.dart';
 /// 主工作区：会话标签与内容。
 ///
 /// 会话视图按 ID 常驻挂载，切换和排序均保留终端、目录与滚动状态。
-class Workspace extends StatefulWidget {
-  const Workspace({super.key, this.onLocateService});
-
-  final void Function(String id, bool gateway)? onLocateService;
-
+class const Workspace({
+  super.key,
+  final void Function(String id, bool gateway)? onLocateService,
+}) extends StatefulWidget {
   @override
   State<Workspace> createState() => WorkspaceState();
 }
@@ -65,30 +64,16 @@ class WorkspaceState extends State<Workspace> {
   // 按会话缓存视图实例。外层 Obx 订阅整个会话列表，任一标签变化都会重跑；
   // 会话快照与激活状态都没变时返回同一个 widget 实例，Flutter 会跳过该子树，
   // 避免后台终端、SFTP 目录与代理面板随别的标签一起重建。
-  final Map<
-    String,
-    ({
-      Session session,
-      bool visible,
-      bool active,
-      _TerminalPlacement? placement,
-      Widget view,
-    })
-  >
-  _views = {};
-  final _paneKeys = <String, GlobalKey>{};
-  final _terminalHostKeys = <String, GlobalKey<_TerminalHostState>>{};
-  final _tabViews =
-      <
-        String,
-        ({SessionTab tab, List<Session> sessions, bool active, Widget view})
-      >{};
+  final _views = <String, ({_SessionView content, TickerMode pane})>{};
+  final _tabViews = <String, _WorkspaceOffstage>{};
 
   void _focusTerminal(String sessionId, {bool reveal = false}) =>
-      _terminalHostKeys[sessionId]?.currentState?.focusTerminal(reveal: reveal);
+      _views[sessionId]?.content.terminalHostKey.currentState?.focusTerminal(
+        reveal: reveal,
+      );
 
   void showServerStatus(String sessionId) {
-    final target = _terminalHostKeys[sessionId]?.currentContext;
+    final target = _views[sessionId]?.content.terminalHostKey.currentContext;
     if (target != null) {
       Actions.maybeInvoke(
         target,
@@ -109,56 +94,48 @@ class WorkspaceState extends State<Workspace> {
         session.phase == SessionPhase.failed &&
         session.kind.isInteractiveTerminal &&
         session.terminal == null &&
-        (cached == null || cached.session.phase.isBusy)) {
+        (cached == null || cached.content.session.phase.isBusy)) {
       _views.remove(session.id);
       return const SizedBox.shrink();
     }
+    final previous = cached?.content;
     if (cached != null &&
-        identical(cached.session, session) &&
-        cached.visible == visible &&
-        cached.active == active &&
-        cached.placement == placement) {
-      return cached.view;
+        identical(cached.content.session, session) &&
+        cached.pane.enabled == visible &&
+        cached.content.active == active &&
+        cached.content.placement == placement) {
+      return cached.pane;
     }
-    final view = TickerMode(
-      key: _paneKeys.putIfAbsent(session.id, GlobalKey.new),
-      // 当前标签内所有可见窗格都要同步 PTY 尺寸，仅选中窗格接收输入。
-      enabled: visible,
-      child: ExcludeFocus(
-        excluding: !active,
-        child: _SessionView(
-          session: session,
-          active: active,
-          placement: placement,
-          terminalHostKey: _terminalHostKeys.putIfAbsent(
-            session.id,
-            GlobalKey<_TerminalHostState>.new,
-          ),
-        ),
-      ),
-    );
-    _views[session.id] = (
+    final content = _SessionView(
       session: session,
-      visible: visible,
       active: active,
       placement: placement,
-      view: view,
+      terminalHostKey:
+          previous?.terminalHostKey ?? GlobalKey<_TerminalHostState>(),
     );
-    return view;
+    // 当前标签内所有可见窗格都要同步 PTY 尺寸，仅选中窗格接收输入。
+    final pane = TickerMode(
+      key: cached?.pane.key ?? GlobalKey(),
+      enabled: visible,
+      child: ExcludeFocus(excluding: !active, child: content),
+    );
+    _views[session.id] = (content: content, pane: pane);
+    return pane;
   }
 
   Widget _tabView(SessionTab tab, Map<String, Session> byId, bool active) {
     final cached = _tabViews[tab.id];
     if (cached != null &&
-        cached.active == active &&
+        cached.offstage == !active &&
         cached.tab.layout == tab.layout &&
         cached.tab.selectedSessionId == tab.selectedSessionId &&
         cached.sessions.every((s) => identical(s, byId[s.id]))) {
-      return cached.view;
+      return cached;
     }
     final sessions = [for (final id in tab.sessionIds) byId[id]!];
-    final view = _WorkspaceOffstage(
-      key: ValueKey(tab.id),
+    return _tabViews[tab.id] = _WorkspaceOffstage(
+      tab: tab,
+      sessions: sessions,
       offstage: !active,
       child: sessions.first.kind.isInteractiveTerminal
           ? TerminalTabWorkspace(
@@ -179,13 +156,6 @@ class WorkspaceState extends State<Workspace> {
             )
           : _viewFor(sessions.single, visible: active, active: active),
     );
-    _tabViews[tab.id] = (
-      tab: tab,
-      sessions: sessions,
-      active: active,
-      view: view,
-    );
-    return view;
   }
 
   @override
@@ -209,8 +179,6 @@ class WorkspaceState extends State<Workspace> {
         };
         // 会话数量不变时也可能发生替换，始终按 ID 清理已关闭会话的缓存。
         _views.removeWhere((id, _) => !sessionsById.containsKey(id));
-        _paneKeys.removeWhere((id, _) => !sessionsById.containsKey(id));
-        _terminalHostKeys.removeWhere((id, _) => !sessionsById.containsKey(id));
         final tabsById = {for (final tab in tabs) tab.id: tab};
         _tabViews.removeWhere((id, _) => !tabsById.containsKey(id));
 
@@ -255,7 +223,15 @@ class WorkspaceState extends State<Workspace> {
 /// Keep mounted tabs at their previous viewport size while hidden. A window or
 /// sidebar resize only has to lay out the visible tab's subtree.
 class _WorkspaceOffstage extends Offstage {
-  const _WorkspaceOffstage({super.key, required super.offstage, super.child});
+  _WorkspaceOffstage({
+    required this.tab,
+    required this.sessions,
+    required super.offstage,
+    super.child,
+  }) : super(key: ValueKey(tab.id));
+
+  final SessionTab tab;
+  final List<Session> sessions;
 
   @override
   RenderOffstage createRenderObject(BuildContext context) =>
@@ -278,164 +254,83 @@ class _RenderWorkspaceOffstage extends RenderOffstage {
   }
 }
 
-class _SessionView extends StatelessWidget {
-  const _SessionView({
-    required this.session,
-    required this.active,
-    required this.placement,
-    this.terminalHostKey,
-  });
+class const _SessionView({
+  required final Session session,
+  required final bool active,
+  required final _TerminalPlacement? placement,
+  required final GlobalKey<_TerminalHostState> terminalHostKey,
+}) extends StatelessWidget {
+  Widget _confirmKey([SessionController? controller]) => HostKeyConfirmation(
+    review: session.hostKeyReview!,
+    onDecision: (trust) => (controller ?? Get.find<SessionController>())
+        .confirmHostKey(session.id, trust: trust),
+  );
 
-  final Session session;
-  final bool active;
-  final _TerminalPlacement? placement;
-  final GlobalKey<_TerminalHostState>? terminalHostKey;
+  // 日志可在不中断原会话的情况下再次校验指纹。SFTP 只在相应阶段覆盖浏览器。
+  Widget _withHostKeyOverlay(
+    BuildContext context,
+    Widget panel, {
+    SessionController? controller,
+  }) {
+    final logs = session.kind == SessionKind.containerLogs;
+    Widget? overlay;
+    if (session.hostKeyReview != null &&
+        (logs || session.phase == SessionPhase.hostKeyPending)) {
+      overlay = _confirmKey(controller);
+    } else if (session.hostKeyFailure != null &&
+        (logs || session.phase == SessionPhase.failed)) {
+      overlay = _FailedView(session: session);
+    }
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        panel,
+        if (overlay != null)
+          ColoredBox(color: AppTheme.background(context), child: overlay),
+      ],
+    );
+  }
 
   @override
-  Widget build(BuildContext context) {
-    final fullscreen = RdpFullscreenScope.maybeOf(context);
-    if (session.kind == SessionKind.settings) {
-      return const SettingsPage();
-    }
-    if (session.kind == SessionKind.remoteCode) {
-      return ProjectCenter(Get.find<CodeProjectsController>());
-    }
-    if (session.kind == SessionKind.recordings) {
-      return RecordingPage(
-        library: Get.find<RecordingLibrary>(),
-        active: active,
-      );
-    }
-    if (session.kind == SessionKind.containerLogs) {
-      final controller = Get.find<SessionController>();
-      final id = session.id;
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          DockerLogsPanel(
-            session: session,
-            active: active,
-            output: controller.dockerLogOutput(id),
-            onEnded: (output, error) =>
-                controller.dockerLogEnded(id, output, error: error),
-            onReconnect: controller.canReconnect(id)
-                ? () => unawaited(controller.reconnect(id))
-                : null,
-          ),
-          if (session.hostKeyReview case final review?)
-            ColoredBox(
-              color: AppTheme.background(context),
-              child: HostKeyConfirmation(
-                review: review,
-                onDecision: (trust) =>
-                    controller.confirmHostKey(id, trust: trust),
-              ),
-            )
-          else if (session.hostKeyFailure != null)
-            ColoredBox(
-              color: AppTheme.background(context),
-              child: _FailedView(session: session),
-            ),
-        ],
-      );
-    }
-    if (session.kind == SessionKind.portForward) {
-      return const PortForwardCenterPanel();
-    }
-    if (session.kind == SessionKind.x11Forward) {
-      return const X11ForwardCenterPanel();
-    }
-    if (session.kind == SessionKind.publicKeyDeploy) {
-      return const PublicKeyDeployCenterPanel();
-    }
-    if (session.kind == SessionKind.dynamicProxy) {
-      if (session.id == SessionController.globalDynamicProxySessionId) {
-        return DynamicProxyCenterPanel(active: active);
-      }
-      return DynamicProxyPanel(session: session, active: active);
-    }
-    if (session.kind == SessionKind.fileTransfer &&
-        (session.isFileWorkspace || session.engineSession != null)) {
-      // 认证期间保留两侧浏览器；指纹确认仍覆盖在原面板之上。
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          SftpPanel(
-            key: ValueKey('sftp-${session.id}'),
-            session: session,
-            active: active && !session.phase.isBusy,
-            localFiles: Get.find<LocalFileRepository>(),
-            onReconnect: session.isFileWorkspace
-                ? null
-                : () => Get.find<SessionController>().reconnectFileTransfer(
-                    session.id,
-                  ),
-          ),
-          if (session.phase == SessionPhase.hostKeyPending &&
-              session.hostKeyReview != null)
-            ColoredBox(
-              color: AppTheme.background(context),
-              child: HostKeyConfirmation(
-                review: session.hostKeyReview!,
-                onDecision: (trust) => Get.find<SessionController>()
-                    .confirmHostKey(session.id, trust: trust),
-              ),
-            ),
-          if (session.phase == SessionPhase.failed &&
-              session.hostKeyFailure != null)
-            ColoredBox(
-              color: AppTheme.background(context),
-              child: _FailedView(session: session),
-            ),
-        ],
-      );
-    }
-    return switch (session.phase) {
+  Widget build(BuildContext context) => switch (session.kind) {
+    SessionKind.settings => const SettingsPage(),
+    SessionKind.remoteCode => ProjectCenter(Get.find<CodeProjectsController>()),
+    SessionKind.recordings => RecordingPage(
+      library: Get.find<RecordingLibrary>(),
+      active: active,
+    ),
+    SessionKind.portForward => const PortForwardCenterPanel(),
+    SessionKind.x11Forward => const X11ForwardCenterPanel(),
+    SessionKind.publicKeyDeploy => const PublicKeyDeployCenterPanel(),
+    SessionKind.containerLogs => _logs(context),
+    SessionKind.dynamicProxy =>
+      session.id == SessionController.globalDynamicProxySessionId
+          ? DynamicProxyCenterPanel(active: active)
+          : DynamicProxyPanel(session: session, active: active),
+    SessionKind.fileTransfer
+        when session.isFileWorkspace || session.engineSession != null =>
+      _withHostKeyOverlay(
+        context,
+        SftpPanel(
+          key: ValueKey('sftp-${session.id}'),
+          session: session,
+          active: active && !session.phase.isBusy,
+          localFiles: Get.find<LocalFileRepository>(),
+          onReconnect: session.isFileWorkspace
+              ? null
+              : () => Get.find<SessionController>().reconnectFileTransfer(
+                  session.id,
+                ),
+        ),
+      ),
+    _ => switch (session.phase) {
       SessionPhase.failed => _FailedView(session: session),
       SessionPhase.hostKeyPending when session.hostKeyReview != null =>
-        HostKeyConfirmation(
-          review: session.hostKeyReview!,
-          onDecision: (trust) => Get.find<SessionController>().confirmHostKey(
-            session.id,
-            trust: trust,
-          ),
-        ),
+        _confirmKey(),
       SessionPhase.ready
           when session.kind == SessionKind.remoteDesktop &&
               session.desktopSession != null =>
-        RdpDesktopPanel(
-          key: ObjectKey(session.desktopSession),
-          session: session.desktopSession!,
-          protocolLabel: session.host.serviceType.label,
-          active: active,
-          fullscreen: fullscreen?.sessionId == session.id,
-          fullscreenBusy: fullscreen?.busy ?? false,
-          onToggleFullscreen: fullscreen == null
-              ? null
-              : () => unawaited(
-                  fullscreen.fullscreen
-                      ? fullscreen.exit()
-                      : fullscreen.enter(session.id),
-                ),
-          onCloseFullscreenTab: fullscreen == null
-              ? null
-              : () => unawaited(fullscreen.closeTab(session.id)),
-          onReconnectAudio:
-              session.host.isRdp &&
-                  Get.find<SessionController>().canReconnect(session.id)
-              ? (enabled) =>
-                    Get.find<SessionController>().reconnectDesktopAudio(
-                      session.id,
-                      source: session.desktopSession!,
-                      enabled: enabled,
-                    )
-              : null,
-          onError: (message) => Get.find<SessionController>().desktopFailed(
-            session.id,
-            message,
-            source: session.desktopSession,
-          ),
-        ),
+        _desktop(context),
       SessionPhase.ready ||
       SessionPhase.closed when session.terminal != null => _TerminalHost(
         key: terminalHostKey,
@@ -444,15 +339,68 @@ class _SessionView extends StatelessWidget {
         placement: placement,
       ),
       _ => _ConnectingView(session: session),
-    };
+    },
+  };
+
+  Widget _logs(BuildContext context) {
+    final controller = Get.find<SessionController>();
+    final id = session.id;
+    return _withHostKeyOverlay(
+      context,
+      DockerLogsPanel(
+        session: session,
+        active: active,
+        output: controller.dockerLogOutput(id),
+        onEnded: (output, error) =>
+            controller.dockerLogEnded(id, output, error: error),
+        onReconnect: controller.canReconnect(id)
+            ? () => unawaited(controller.reconnect(id))
+            : null,
+      ),
+      controller: controller,
+    );
+  }
+
+  Widget _desktop(BuildContext context) {
+    final fullscreen = RdpFullscreenScope.maybeOf(context);
+    final source = session.desktopSession!;
+    return RdpDesktopPanel(
+      key: ObjectKey(source),
+      session: source,
+      protocolLabel: session.host.serviceType.label,
+      active: active,
+      fullscreen: fullscreen?.sessionId == session.id,
+      fullscreenBusy: fullscreen?.busy ?? false,
+      onToggleFullscreen: fullscreen == null
+          ? null
+          : () => unawaited(
+              fullscreen.fullscreen
+                  ? fullscreen.exit()
+                  : fullscreen.enter(session.id),
+            ),
+      onCloseFullscreenTab: fullscreen == null
+          ? null
+          : () => unawaited(fullscreen.closeTab(session.id)),
+      onReconnectAudio:
+          session.host.isRdp &&
+              Get.find<SessionController>().canReconnect(session.id)
+          ? (enabled) => Get.find<SessionController>().reconnectDesktopAudio(
+              session.id,
+              source: source,
+              enabled: enabled,
+            )
+          : null,
+      onError: (message) => Get.find<SessionController>().desktopFailed(
+        session.id,
+        message,
+        source: source,
+      ),
+    );
   }
 }
 
-class _ConnectingView extends StatelessWidget {
-  const _ConnectingView({required this.session});
-
-  final Session session;
-
+class const _ConnectingView({required final Session session})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final controller = Get.find<SessionController>();
@@ -491,18 +439,12 @@ class _ConnectingView extends StatelessWidget {
 }
 
 /// 终端宿主：常驻于工作区中，成为激活标签时把焦点交还终端。
-class _TerminalHost extends StatefulWidget {
-  const _TerminalHost({
-    required this.session,
-    required this.active,
-    required this.placement,
-    super.key,
-  });
-
-  final Session session;
-  final bool active;
-  final _TerminalPlacement? placement;
-
+class const _TerminalHost({
+  required final Session session,
+  required final bool active,
+  required final _TerminalPlacement? placement,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<_TerminalHost> createState() => _TerminalHostState();
 }
@@ -665,17 +607,11 @@ class _TerminalHostState extends State<_TerminalHost> {
   }
 }
 
-class _DisconnectedTerminalActions extends StatelessWidget {
-  const _DisconnectedTerminalActions({
-    required this.onClose,
-    this.onReconnect,
-    required this.local,
-  });
-
-  final VoidCallback onClose;
-  final VoidCallback? onReconnect;
-  final bool local;
-
+class const _DisconnectedTerminalActions({
+  required final VoidCallback onClose,
+  final VoidCallback? onReconnect,
+  required final bool local,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
@@ -684,6 +620,19 @@ class _DisconnectedTerminalActions extends StatelessWidget {
       const closeKey = ValueKey('terminal-disconnected-close');
       const reconnectKey = ValueKey('terminal-disconnected-reconnect');
       final reconnectLabel = (local ? '重新启动' : '重新连接').tr;
+      Widget iconButton(
+        Key key,
+        String label,
+        AppIcons icon,
+        VoidCallback action,
+      ) => AppIconButton(
+        key: key,
+        semanticLabel: label,
+        tooltip: label,
+        onPressed: action,
+        icon: AppIcon(icon, size: 13, color: AppTheme.terminalForeground),
+      );
+
       return Row(
         children: [
           if (!compact) ...[
@@ -711,28 +660,13 @@ class _DisconnectedTerminalActions extends StatelessWidget {
             ),
           ),
           if (compact) ...[
-            AppIconButton(
-              key: closeKey,
-              semanticLabel: '关闭'.tr,
-              tooltip: '关闭'.tr,
-              onPressed: onClose,
-              icon: const AppIcon(
-                AppIcons.x,
-                size: 13,
-                color: AppTheme.terminalForeground,
-              ),
-            ),
-            if (onReconnect != null)
-              AppIconButton(
-                key: reconnectKey,
-                semanticLabel: reconnectLabel,
-                tooltip: reconnectLabel,
-                onPressed: onReconnect,
-                icon: const AppIcon(
-                  AppIcons.rotateCw,
-                  size: 13,
-                  color: AppTheme.terminalForeground,
-                ),
+            iconButton(closeKey, '关闭'.tr, AppIcons.x, onClose),
+            if (onReconnect case final reconnect?)
+              iconButton(
+                reconnectKey,
+                reconnectLabel,
+                AppIcons.rotateCw,
+                reconnect,
               ),
           ] else ...[
             const SizedBox(width: 8),
@@ -759,11 +693,8 @@ class _DisconnectedTerminalActions extends StatelessWidget {
   );
 }
 
-class _FailedView extends StatelessWidget {
-  const _FailedView({required this.session});
-
-  final Session session;
-
+class const _FailedView({required final Session session})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final controller = Get.find<SessionController>();

@@ -32,39 +32,22 @@ class RemoteProcess {
 }
 
 /// 仅在用户打开详情时读取，不参与列表定时采样。
-class ProcessDetails {
-  const ProcessDetails({
-    required this.process,
-    required this.parentPid,
-    required this.state,
-    required this.nice,
-    required this.elapsed,
-    required this.memoryPercent,
-    required this.virtualMemoryBytes,
-    this.executablePath,
-  });
+class const ProcessDetails({
+  required final RemoteProcess process,
+  required final int parentPid,
+  required final String state,
+  required final int nice,
+  required final String elapsed,
+  required final double memoryPercent,
+  required final int virtualMemoryBytes,
+  final String? executablePath,
+});
 
-  final RemoteProcess process;
-  final int parentPid;
-  final String state;
-  final int nice;
-  final String elapsed;
-  final double memoryPercent;
-  final int virtualMemoryBytes;
-  final String? executablePath;
-}
-
-class ProcessSnapshot {
-  const ProcessSnapshot({
-    required this.sampledAtSeconds,
-    required this.memoryTotal,
-    required this.processes,
-  });
-
-  final double sampledAtSeconds;
-  final int memoryTotal;
-  final List<RemoteProcess> processes;
-}
+class const ProcessSnapshot({
+  required final double sampledAtSeconds,
+  required final int memoryTotal,
+  required final List<RemoteProcess> processes,
+});
 
 /// 引擎持有不可变的采样表，视图按需读取已排序的行。
 abstract interface class IndexedProcessSnapshot implements ProcessSnapshot {

@@ -104,8 +104,12 @@ pub(super) async fn copy_between(
     anyhow::ensure!(src_id != dst_id, "请选择另一台 SSH 服务");
     let plan = {
         let sessions = SESSIONS.lock().await;
-        let src = &sessions.get(&src_id).context(SSH_CONNECTION_CLOSED)?.peer;
-        let destination = sessions.get(&dst_id).context(SSH_CONNECTION_CLOSED)?;
+        let (Some(Connection::Ready(source)), Some(Connection::Ready(destination))) =
+            (sessions.get(&src_id), sessions.get(&dst_id))
+        else {
+            anyhow::bail!(SSH_CONNECTION_CLOSED);
+        };
+        let src = &source.peer;
         destination.check_write_target(dst_path)?;
         let dst = &destination.peer;
         if src.key.key_data() == dst.key.key_data() && src_path == dst_path {
@@ -214,7 +218,7 @@ pub(super) async fn transfer(
     // These are private channels. Window::next enforces 30 s without
     // head-of-queue progress. A queued reply may have up to MAX_WINDOW-1 older
     // requests ahead of it, each making progress within that interval.
-    let queue_deadline = TRANSFER_STALL.as_secs() * relay::MAX_WINDOW as u64;
+    let queue_deadline = relay::QUEUE_DEADLINE;
     src.session.set_timeout(queue_deadline);
     dst.session.set_timeout(queue_deadline);
     let (src_initial, before) = tokio::try_join!(
@@ -316,11 +320,7 @@ pub(super) async fn transfer(
             if !matches!(closed, Ok(Ok(_))) {
                 // Cancellation suppresses the error stream, so the next
                 // task must also see this even when it uses a new ID.
-                if let Some(id) = dst.ssh_session {
-                    if let Some(session) = SESSIONS.lock().await.get_mut(&id) {
-                        session.unconfirmed_copy_targets.insert(dst_path.to_owned());
-                    }
-                }
+                mark_unconfirmed(dst.ssh_session, dst_path).await;
                 if interrupted(&error) {
                     return Err(error.context(UnconfirmedTarget));
                 }
@@ -334,11 +334,7 @@ pub(super) async fn transfer(
             );
             if let Err(error) = dst_close {
                 if interrupted(&error) {
-                    if let Some(id) = dst.ssh_session {
-                        if let Some(session) = SESSIONS.lock().await.get_mut(&id) {
-                            session.unconfirmed_copy_targets.insert(dst_path.to_owned());
-                        }
-                    }
+                    mark_unconfirmed(dst.ssh_session, dst_path).await;
                     return Err(error.context(UnconfirmedTarget));
                 }
                 return Err(error).context("关闭远程文件失败");
@@ -355,6 +351,15 @@ pub(super) async fn transfer(
         completed: true,
     });
     Ok(())
+}
+
+async fn mark_unconfirmed(session: Option<u32>, path: &str) {
+    if let Some(id) = session {
+        session_data(id, |entry| {
+            entry.unconfirmed_copy_targets.insert(path.to_owned())
+        })
+        .await;
+    }
 }
 
 struct CopyJob<'a> {
@@ -422,8 +427,8 @@ impl<'a> CopyJob<'a> {
             .transport
             .read_len
             .min(self.target.transport.read_len);
-        let mut source = relay::Reader::new(self.source, 0, offset, common);
-        let mut target = relay::Reader::new(self.target, 0, offset, common);
+        let mut source = relay::Reader::copy(self.source, 0, offset, common);
+        let mut target = relay::Reader::copy(self.target, 0, offset, common);
         let mut checked = 0;
         let mut last = tokio::time::Instant::now();
         while checked < offset {

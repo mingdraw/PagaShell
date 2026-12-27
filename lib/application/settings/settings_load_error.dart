@@ -1,10 +1,8 @@
 /// 脱敏后的本地设置读取失败摘要，仅包含错误分类与错误码，不含凭据、配置内容或文件路径。
-class SettingsLoadError {
-  const SettingsLoadError(this.key, [this.params = const {}]);
-
-  final String key;
-  final Map<String, String> params;
-
+class const SettingsLoadError(
+  final String key, [
+  final Map<String, String> params = const {},
+]) {
   static SettingsLoadError from(Object error) {
     if (error is FormatException) {
       return const SettingsLoadError('本地配置格式无效');

@@ -4,51 +4,23 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
-class CustomTextEdit extends StatefulWidget {
-  const CustomTextEdit({
-    super.key,
-    required this.child,
-    required this.onInsert,
-    required this.onDelete,
-    required this.onComposing,
-    required this.onAction,
-    required this.onKeyEvent,
-    required this.focusNode,
-    this.autofocus = false,
-    this.readOnly = false,
-    // this.initEditingState = TextEditingValue.empty,
-    this.inputType = TextInputType.text,
-    this.inputAction = TextInputAction.newline,
-    this.keyboardAppearance = Brightness.light,
-    this.deleteDetection = false,
-  });
-
-  final Widget child;
-
-  final void Function(String) onInsert;
-
-  final void Function() onDelete;
-
-  final void Function(String?) onComposing;
-
-  final void Function(TextInputAction) onAction;
-
-  final KeyEventResult Function(FocusNode, KeyEvent) onKeyEvent;
-
-  final FocusNode focusNode;
-
-  final bool autofocus;
-
-  final bool readOnly;
-
-  final TextInputType inputType;
-
-  final TextInputAction inputAction;
-
-  final Brightness keyboardAppearance;
-
-  final bool deleteDetection;
-
+class const CustomTextEdit({
+  super.key,
+  required final Widget child,
+  required final void Function(String) onInsert,
+  required final void Function() onDelete,
+  required final void Function(String?) onComposing,
+  required final void Function(TextInputAction) onAction,
+  required final KeyEventResult Function(FocusNode, KeyEvent) onKeyEvent,
+  required final FocusNode focusNode,
+  final bool autofocus = false,
+  final bool readOnly = false,
+  // this.initEditingState = TextEditingValue.empty,
+  final TextInputType inputType = TextInputType.text,
+  final TextInputAction inputAction = TextInputAction.newline,
+  final Brightness keyboardAppearance = Brightness.light,
+  final bool deleteDetection = false,
+}) extends StatefulWidget {
   @override
   CustomTextEditState createState() => CustomTextEditState();
 }

@@ -2,7 +2,7 @@
 use std::io;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -86,12 +86,6 @@ pub(crate) enum IpcMessage {
 }
 
 pub(crate) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<IpcMessage>> {
-    read_packet(reader).await
-}
-
-pub(crate) async fn read_raw_frame<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -108,22 +102,14 @@ pub(crate) async fn read_raw_frame<R: AsyncRead + Unpin>(
         .read_exact(&mut payload)
         .await
         .context("读取 IPC 帧内容失败")?;
-    Ok(Some(payload))
-}
-
-pub(crate) async fn read_packet<T: DeserializeOwned, R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> Result<Option<T>> {
-    let Some(payload) = read_raw_frame(reader).await? else {
-        return Ok(None);
-    };
-    let msg = serde_json::from_slice::<T>(&payload).map_err(|e| anyhow!("解析 IPC 帧失败: {e}"))?;
+    let msg = serde_json::from_slice(&payload).map_err(|e| anyhow!("解析 IPC 帧失败: {e}"))?;
     Ok(Some(msg))
 }
 
-/// Encode before queueing, so a rejected frame cannot close the writer or
-/// strand unrelated requests. One write covers the length and body.
-pub(crate) fn encode_frame(message: &impl Serialize) -> Result<Vec<u8>> {
+pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &IpcMessage,
+) -> Result<()> {
     let mut payload = Vec::with_capacity(128);
     payload.extend_from_slice(&[0; 4]);
     serde_json::to_writer(&mut payload, message).context("序列化 IPC 帧失败")?;
@@ -133,14 +119,6 @@ pub(crate) fn encode_frame(message: &impl Serialize) -> Result<Vec<u8>> {
         "frame_too_large:IPC 发送帧大小超出限制: {len}"
     );
     payload[..4].copy_from_slice(&(len as u32).to_be_bytes());
-    Ok(payload)
-}
-
-pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    message: &IpcMessage,
-) -> Result<()> {
-    let payload = encode_frame(message)?;
     writer
         .write_all(&payload)
         .await

@@ -8,17 +8,11 @@ import '../../domain/entities/host.dart';
 import '../../domain/entities/host_label_catalog.dart';
 import '../../domain/entities/sidebar_state.dart';
 
-class HostTagPillStyle {
-  const HostTagPillStyle({
-    required this.background,
-    required this.border,
-    required this.foreground,
-  });
-
-  final Color background;
-  final Color border;
-  final Color foreground;
-}
+class const HostTagPillStyle({
+  required final Color background,
+  required final Color border,
+  required final Color foreground,
+});
 
 /// 应用外壳使用 shadcn Neutral 主题；终端配色独立。
 abstract final class AppTheme {

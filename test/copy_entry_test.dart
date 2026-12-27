@@ -289,6 +289,26 @@ void main() {
     return controller;
   }
 
+  testWidgets('服务复制中切换协议，迟到的源密码不能覆盖已清空的登录字段', (tester) async {
+    final pending = Completer<String?>();
+    final secrets = _ControlledSecrets()..pending = pending;
+    await standalone(tester, secrets, identity: false);
+    expect(find.text('读取中…'), findsOneWidget);
+    await tester.tap(find.text(ServiceType.rdp.label));
+    await tester.pumpAndSettle();
+    expect(fieldText(tester, '端口'), '${ServiceType.rdp.defaultPort}');
+    pending.complete('source-value');
+    await tester.pumpAndSettle();
+    expect(fieldText(tester, '密码'), isEmpty);
+    secrets.pending = null;
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    final hosts = Get.find<HostController>();
+    final copy = hosts.hosts.singleWhere((h) => h.id != 'host');
+    expect(copy.serviceType, ServiceType.rdp);
+    expect(await hosts.passwordOf(copy.id), isNull);
+  });
+
   for (final identity in [false, true]) {
     testWidgets('${identity ? '凭证' : '服务'}复制等待读取密码，失败可重试且不提前创建', (
       tester,

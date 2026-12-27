@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../config_text_decoder.dart';
 import '../ssh_tool_import.dart';
+import 'import_batch.dart';
 import 'parser_helpers.dart';
 
 SshToolImportPreview parseFinalShellImport(
@@ -9,46 +10,29 @@ SshToolImportPreview parseFinalShellImport(
   required String localUsername,
 }) {
   final nodes = <Map<String, Object?>>[];
-  var nonEmptyFileCount = 0;
-  var decodedFileCount = 0;
+  var decodedAny = false;
   FormatException? lastJsonError;
 
   for (final file in files) {
     final text = decodeConfigText(file.bytes).trim();
     if (text.isEmpty) continue;
-    nonEmptyFileCount++;
     try {
       final Object? decoded = jsonDecode(text);
-      decodedFileCount++;
-      if (decoded is List<Object?>) {
-        for (final item in decoded) {
-          final map = asJsonMap(item);
-          if (map != null) nodes.add(map);
-        }
-      } else {
-        final map = asJsonMap(decoded);
-        if (map != null) {
-          final nestedList = asJsonList(
-            map['connections'] ?? map['hosts'] ?? map['list'] ?? map['items'],
-          );
-          if (nestedList != null) {
-            for (final item in nestedList) {
-              final nested = asJsonMap(item);
-              if (nested != null) nodes.add(nested);
-            }
-          } else {
-            nodes.add(map);
-          }
-        }
-      }
+      decodedAny = true;
+      nodes.addAll(
+        jsonConnections(decoded, const [
+          'connections',
+          'hosts',
+          'list',
+          'items',
+        ]),
+      );
     } on FormatException catch (e) {
       lastJsonError = e;
     }
   }
 
-  if (nonEmptyFileCount > 0 && decodedFileCount == 0 && lastJsonError != null) {
-    throw lastJsonError;
-  }
+  if (!decodedAny && lastJsonError != null) throw lastJsonError;
 
   final folders = <String, ({String name, String? parentId})>{};
   final referencedParents = <String>{};
@@ -90,60 +74,24 @@ SshToolImportPreview parseFinalShellImport(
     if (explicitGroup != null) {
       return normalizeFolderSegments([explicitGroup]);
     }
-    final chain = <String>[];
-    final visited = <String>{};
-    var currentParent = readJsonString(node, const ['parent_id', 'parentId']);
-    while (currentParent != null &&
-        currentParent.isNotEmpty &&
-        currentParent.toLowerCase() != 'root' &&
-        visited.add(currentParent)) {
-      final folder = folders[currentParent];
-      if (folder == null) break;
-      chain.insert(0, folder.name);
-      currentParent = folder.parentId;
-    }
-    return List.unmodifiable(chain);
+    final parent = readJsonString(node, const ['parent_id', 'parentId']);
+    if (parent?.toLowerCase() == 'root') return const [];
+    return importGroupPath(parent, (id) => folders[id]);
   }
 
-  final entries = <ImportedServiceEntry>[];
-  var skippedNonSsh = 0;
-  var hasEncryptedCreds = false;
+  final batch = ImportBatch(SshImportSource.finalShell, localUsername);
 
   for (final node in nodes) {
     final rawHost = readJsonString(node, const ['host', 'hostname', 'ip']);
     if (rawHost == null || rawHost.isEmpty) continue;
 
     final connType = _readFinalShellType(node);
-    final protocolStr =
-        readJsonString(node, const ['protocol'])?.toLowerCase() ?? '';
-    final isNonSsh =
-        (connType != null && connType != 100) ||
-        (protocolStr.isNotEmpty &&
-            !const {'ssh', 'sftp'}.contains(protocolStr));
-    if (isNonSsh) {
-      skippedNonSsh++;
+    if (connType != null && connType != 100) {
+      batch.skippedNonSsh++;
       continue;
     }
+    if (batch.skipProtocol(readJsonString(node, const ['protocol']))) continue;
 
-    enforceEntryCap(entries.length);
-    final spec = parseHostSpec(rawHost);
-    final host = spec?.host ?? rawHost;
-    final name = sanitizeDisplayName(
-      readJsonString(node, const ['name', 'title', 'label']) ?? host,
-      host,
-    );
-    final port = readJsonPort(node, const ['port']) ?? spec?.port ?? 22;
-    final username =
-        readJsonString(node, const [
-          'user_name',
-          'userName',
-          'username',
-          'user',
-        ]) ??
-        spec?.user ??
-        localUsername;
-    final description =
-        readJsonString(node, const ['description', 'note', 'remark']) ?? '';
     final keyPath = readJsonString(node, const [
       'key_path',
       'keyPath',
@@ -156,39 +104,27 @@ SshToolImportPreview parseFinalShellImport(
       'secret_key_id',
       'secretKeyId',
     ]);
-    final hasSecret =
-        (password != null && password.trim().isNotEmpty) || secretKeyId != null;
-    if (hasSecret) hasEncryptedCreds = true;
-
-    final endpoint = ImportedEndpoint.tryCreate(
-      alias: name,
-      hostname: host,
-      username: username,
-      port: port,
-      identityFiles: keyPath != null && looksLikeFilePath(keyPath)
-          ? [normalizeKeyFilePath(keyPath)]
-          : const [],
-    );
-
-    entries.add(
-      ImportedServiceEntry(
-        name: name,
-        source: SshImportSource.finalShell,
-        endpoint: endpoint,
-        folderPath: resolveFolderPath(node),
-        note: description,
-        hasEncryptedCredential: hasSecret,
-        issue: endpoint == null ? ImportedServiceIssue.invalidEndpoint : null,
+    batch.add(
+      batch.target(
+        rawHost,
+        name: readJsonString(node, const ['name', 'title', 'label']),
+        username: readJsonString(node, const [
+          'user_name',
+          'userName',
+          'username',
+          'user',
+        ]),
+        port: readJsonPort(node, const ['port']),
+        identityFiles: importKeyFiles(keyPath),
       ),
+      folderPath: resolveFolderPath(node),
+      note: readJsonString(node, const ['description', 'note', 'remark']) ?? '',
+      encrypted:
+          (password != null && password.trim().isNotEmpty) ||
+          secretKeyId != null,
     );
   }
-
-  return SshToolImportPreview(
-    detectedSource: SshImportSource.finalShell,
-    entries: List.unmodifiable(entries),
-    skippedNonSshCount: skippedNonSsh,
-    hasEncryptedCredentials: hasEncryptedCreds,
-  );
+  return batch.preview();
 }
 
 int? _readFinalShellType(Map<String, Object?> node) {

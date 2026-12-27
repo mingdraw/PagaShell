@@ -1,6 +1,14 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/domain/entities/host.dart';
 
+class _HostWithLazyFolder extends Host {
+  const _HostWithLazyFolder()
+    : super(id: 'lazy', name: 'Lazy', hostname: 'test');
+
+  @override
+  String? get folderId => throw StateError('folder unavailable');
+}
+
 void main() {
   const host = Host(
     id: 'h1',
@@ -39,6 +47,48 @@ void main() {
       expect(bound.copyWith(name: 'x').identityId, 'idn-1');
       // 显式传 null 清除绑定。
       expect(bound.copyWith(identityId: null).identityId, isNull);
+    });
+
+    test('copyWith 提供了新值时不会访问被覆盖的旧字段', () {
+      const lazy = _HostWithLazyFolder();
+      expect(lazy.copyWith(folderId: 'new').folderId, 'new');
+      expect(lazy.copyWith(folderId: null).folderId, isNull);
+      expect(() => lazy.copyWith(), throwsStateError);
+    });
+
+    test('copyWith 区分未传、显式清空和非法类型，并保留 Mosh 与颜色的独立规则', () {
+      final configured = host.copyWith(
+        folderId: 'folder',
+        gatewayId: 'gateway',
+        sshAuth: SshServiceAuth.agent,
+        sshAgentFingerprint: 'fingerprint',
+        moshEnabled: true,
+        moshUdpPorts: '62000',
+        colorValue: 7,
+      );
+      final preserved = configured.copyWith(name: 'other');
+      expect(preserved.folderId, 'folder');
+      expect(preserved.gatewayId, 'gateway');
+      expect(preserved.sshAuth, SshServiceAuth.agent);
+      expect(preserved.sshAgentFingerprint, 'fingerprint');
+      expect(preserved.moshUdpPorts, '62000');
+      expect(preserved.colorValue, 7);
+      final cleared = configured.copyWith(
+        folderId: null,
+        gatewayId: null,
+        sshAuth: null,
+        sshAgentFingerprint: null,
+        moshEnabled: false,
+        clearColorValue: true,
+      );
+      expect(cleared.folderId, isNull);
+      expect(cleared.gatewayId, isNull);
+      expect(cleared.sshAuth, isNull);
+      expect(cleared.sshAgentFingerprint, isNull);
+      expect(cleared.moshUdpPorts, isNull);
+      expect(cleared.colorValue, isNull);
+      expect(() => host.copyWith(sshAuth: 'agent'), throwsA(isA<TypeError>()));
+      expect(() => host.copyWith(folderId: 12), throwsA(isA<TypeError>()));
     });
   });
 }

@@ -2,12 +2,11 @@ part of 'agent_controller.dart';
 
 /// Render deltas at frame-friendly intervals; only final snapshots are saved
 /// by the request lifecycle. Preview text never feeds back into tool arguments.
-class _AgentTurnPreview {
-  _AgentTurnPreview(this.controller, this.generation, this.key);
-
-  final AgentController controller;
-  final int generation;
-  final String key;
+class _AgentTurnPreview(
+  final AgentController controller,
+  final int generation,
+  final String key,
+) {
   final _answer = StringBuffer();
   final _reasoning = StringBuffer();
   AgentEntry? _answerEntry;

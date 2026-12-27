@@ -12,22 +12,14 @@ import '../theme/app_theme.dart';
 /// directions of I/O; internal gaps are kept where a baseline was unavailable,
 /// while leading all-null slots (such as the initial Linux CPU delta) are
 /// trimmed so the curve uses the full width cleanly.
-class ServerStatusTrend extends StatefulWidget {
-  const ServerStatusTrend({
-    required this.series,
-    required this.colors,
-    this.upperBound,
-    this.peakLabel,
-    this.valueFormatter,
-    super.key,
-  });
-
-  final List<List<double?>> series;
-  final List<Color> colors;
-  final double? upperBound;
-  final String Function(double maximum)? peakLabel;
-  final String Function(double value)? valueFormatter;
-
+class const ServerStatusTrend({
+  required final List<List<double?>> series,
+  required final List<Color> colors,
+  final double? upperBound,
+  final String Function(double maximum)? peakLabel,
+  final String Function(double value)? valueFormatter,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<ServerStatusTrend> createState() => _ServerStatusTrendState();
 }
@@ -235,19 +227,12 @@ class _ServerStatusTrendState extends State<ServerStatusTrend> {
   }
 }
 
-class _TrendPainter extends CustomPainter {
-  const _TrendPainter({
-    required this.series,
-    required this.colors,
-    required this.scaleMax,
-    required this.hoveredIndex,
-  });
-
-  final List<List<double?>> series;
-  final List<Color> colors;
-  final double scaleMax;
-  final int? hoveredIndex;
-
+class const _TrendPainter({
+  required final List<List<double?>> series,
+  required final List<Color> colors,
+  required final double scaleMax,
+  required final int? hoveredIndex,
+}) extends CustomPainter {
   static const _leftPad = 5.0;
   static const _rightPad = 6.0;
   static const _topPad = 6.0;

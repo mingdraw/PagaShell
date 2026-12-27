@@ -4,18 +4,12 @@ import 'package:flutter/widgets.dart';
 import 'package:pagashell/terminal/paga_terminal.dart';
 import 'package:pagashell/terminal/src/ui/painter.dart';
 
-class TerminalAppearancePreview extends StatefulWidget {
-  const TerminalAppearancePreview({
-    required this.textStyle,
-    required this.theme,
-    required this.cursorType,
-    super.key,
-  });
-
-  final TerminalStyle textStyle;
-  final TerminalTheme theme;
-  final TerminalCursorType cursorType;
-
+class const TerminalAppearancePreview({
+  required final TerminalStyle textStyle,
+  required final TerminalTheme theme,
+  required final TerminalCursorType cursorType,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<TerminalAppearancePreview> createState() =>
       _TerminalAppearancePreviewState();
@@ -114,21 +108,13 @@ class _PreviewPainter extends CustomPainter {
       oldDelegate.cursorType != cursorType;
 }
 
-class _PreviewRun {
-  const _PreviewRun(
-    this.text, {
-    this.foreground,
-    this.background,
-    this.bold = false,
-    this.wide = false,
-  });
-
-  final String text;
-  final int? foreground;
-  final int? background;
-  final bool bold;
-  final bool wide;
-}
+class const _PreviewRun(
+  final String text, {
+  final int? foreground,
+  final int? background,
+  final bool bold = false,
+  final bool wide = false,
+});
 
 BufferLine _previewLine(List<_PreviewRun> runs) {
   int color(int? index) =>

@@ -5,17 +5,15 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/forward/x11_forwarding_controller.dart';
-import '../../application/gateways/gateway_controller.dart';
 import '../../application/session/session.dart';
 import '../../domain/entities/host.dart';
-import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/ssh/x11_forwarding.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
-import '../components/connection_tree_select_popup.dart';
 import '../navigation/app_notice.dart';
 import '../shell/connect_flow.dart';
 import '../shell/session_presentation.dart';
+import '../shell/widgets/host_card_panel.dart';
 import '../shell/widgets/reorderable_host_card.dart';
 import '../theme/app_theme.dart';
 import 'x11_status.dart';
@@ -27,15 +25,16 @@ class X11ForwardCenterPanel extends StatefulWidget {
   State<X11ForwardCenterPanel> createState() => _X11ForwardCenterPanelState();
 }
 
-class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
+class _X11ForwardCenterPanelState
+    extends HostCardPanelState<X11ForwardCenterPanel> {
+  _X11ForwardCenterPanelState() : super(HostCardGroup.x11);
+
   final _center = Get.find<X11ForwardingController>();
-  final _scroll = ScrollController();
   final _search = TextEditingController();
-  final _popover = shadcn.OverlayController();
-  final _keys = <String, GlobalKey>{};
-  late final Worker _focus;
-  String? _dragging;
   String _query = '';
+
+  @override
+  List<Host> get availableHosts => _center.availableServicesToAdd;
 
   @override
   void initState() {
@@ -45,34 +44,17 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
       final query = _search.text.trim().toLowerCase();
       if (_query != query) setState(() => _query = query);
     });
-    _focus = ever(_center.focusedHostId, _reveal);
-    _reveal(_center.focusedHostId.value);
+    listenForFocus(_center.focusedHostId, _reveal);
+    if (_center.focusedHostId.value case final id?) _reveal(id);
   }
 
-  void _reveal(String? id) {
-    if (id == null || !mounted) return;
+  void _reveal(String id) {
     _search.clear();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final target = _keys[id]?.currentContext;
-      if (target != null) {
-        unawaited(
-          Scrollable.ensureVisible(
-            target,
-            alignment: 0.1,
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOut,
-          ),
-        );
-      }
-    });
+    scrollToHost(id);
   }
 
   @override
   void dispose() {
-    _focus.dispose();
-    _popover.close();
-    _scroll.dispose();
     _search.dispose();
     super.dispose();
   }
@@ -99,22 +81,9 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
     }
   }
 
-  void _add(String id, {int? insertAt}) =>
+  @override
+  void addHost(String id, {int? insertAt}) =>
       unawaited(_save(() => _center.addService(id, insertAt: insertAt)));
-
-  Future<void> _pick(BuildContext anchor) async {
-    final id = await toggleConnectionTreeMenu(
-      anchor,
-      controller: _popover,
-      popupKey: const ValueKey('global-x11-add-service-popover'),
-      popup: ConnectionTreeSelectPopup.sshServices(
-        keyPrefix: 'global-x11-add-service',
-        optionKeyPrefix: 'global-x11-pick-svc',
-        candidates: () => _center.availableServicesToAdd,
-      ),
-    );
-    if (mounted && id != null) _add(id);
-  }
 
   Future<void> _remove(Host host) async {
     if (!await confirmHostCardRemoval(host, HostCardGroup.x11) || !mounted) {
@@ -137,7 +106,7 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
           _center.hasActiveDaemonTunnels;
       final display = _center.displayStatus.value ?? X11Status.requesting;
       final ids = {for (final h in services) h.id};
-      _keys.removeWhere((k, _) => !ids.contains(k));
+      cardKeys.removeWhere((k, _) => !ids.contains(k));
       final cards = <Widget>[
         for (final (index, host) in services.indexed)
           if (_query.isEmpty ||
@@ -153,78 +122,57 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
             ),
       ];
       final muted = TextStyle(fontSize: 12, color: colors.mutedForeground);
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Wrap(
-              spacing: 12,
-              runSpacing: 6,
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                WorkspaceCenter.x11.panelHeading(
-                  summary.detail,
-                  summary.dot ?? StatusColors.closed,
-                  dotKey: const ValueKey('global-x11-status-dot'),
-                ),
-                if (active)
-                  shadcn.DestructiveButton(
-                    key: const ValueKey('global-x11-stop-all'),
-                    size: shadcn.ButtonSize.small,
-                    leading: const AppIcon(AppIcons.square, size: 14),
-                    onPressed: () => unawaited(_stop()),
-                    child: Text('全部停止'.tr),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Text('启动后，在专用 SSH 终端运行图形程序。关闭终端会结束转发，停止转发会保留终端。'.tr, style: muted),
-            const SizedBox(height: 10),
-            _displayCheck(display, colors, muted),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (services.isNotEmpty) _searchField(),
-                if (_center.availableServicesToAdd.isNotEmpty)
-                  Builder(
-                    builder: (anchor) => shadcn.OutlineButton(
-                      key: const ValueKey('global-x11-add-service'),
-                      size: shadcn.ButtonSize.small,
-                      leading: const AppIcon(AppIcons.plus, size: 13),
-                      onPressed: () => unawaited(_pick(anchor)),
-                      child: Text('添加服务'.tr),
-                    ),
-                  ),
-                if (services.isNotEmpty)
-                  Text(
-                    '已加入 @count 个服务'.trParams({'count': '${services.length}'}),
-                    style: muted,
-                  ),
-                if (_center.loadFailed.value)
-                  Text(
-                    '无法读取 X11 服务列表'.tr,
-                    style: muted.copyWith(color: StatusColors.failed),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Expanded(
-              child: HostCardList(
-                group: HostCardGroup.x11,
-                controller: _scroll,
-                canAcceptService: _center.canAddService,
-                onDrop: _add,
-                filteredEmpty: services.isNotEmpty && cards.isEmpty,
-                cards: cards,
+      return panel(
+        cards: cards,
+        canAcceptService: _center.canAddService,
+        filteredEmpty: services.isNotEmpty && cards.isEmpty,
+        header: [
+          Wrap(
+            spacing: 12,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              WorkspaceCenter.x11.panelHeading(
+                summary.detail,
+                summary.dot ?? StatusColors.closed,
+                dotKey: const ValueKey('global-x11-status-dot'),
               ),
-            ),
-          ],
-        ),
+              if (active)
+                shadcn.DestructiveButton(
+                  key: const ValueKey('global-x11-stop-all'),
+                  size: shadcn.ButtonSize.small,
+                  leading: const AppIcon(AppIcons.square, size: 14),
+                  onPressed: () => unawaited(_stop()),
+                  child: Text('全部停止'.tr),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text('启动后，在专用 SSH 终端运行图形程序。关闭终端会结束转发，停止转发会保留终端。'.tr, style: muted),
+          const SizedBox(height: 10),
+          _displayCheck(display, colors, muted),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (services.isNotEmpty) serviceSearch(_search, '搜索服务名称或地址'.tr),
+              if (availableHosts.isNotEmpty) addHostButton(),
+              if (services.isNotEmpty)
+                Text(
+                  '已加入 @count 个服务'.trParams({'count': '${services.length}'}),
+                  style: muted,
+                ),
+              if (_center.loadFailed.value)
+                Text(
+                  '无法读取 X11 服务列表'.tr,
+                  style: muted.copyWith(color: StatusColors.failed),
+                ),
+            ],
+          ),
+        ],
       );
     });
   }
@@ -291,33 +239,6 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
     );
   }
 
-  Widget _searchField() => SizedBox(
-    width: 224,
-    height: AppTheme.inputCompactMinHeight,
-    child: shadcn.TextField(
-      key: const ValueKey('global-x11-search'),
-      controller: _search,
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-      placeholder: Text(
-        '搜索服务名称或地址'.tr,
-        style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
-      ),
-      style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
-      features: [
-        const shadcn.InputFeature.leading(AppIcon(AppIcons.search, size: 13)),
-        if (_query.isNotEmpty)
-          shadcn.InputFeature.trailing(
-            AppIconButton(
-              icon: const AppIcon(AppIcons.x, size: 12),
-              semanticLabel: '清空搜索'.tr,
-              density: shadcn.ButtonDensity.compact,
-              onPressed: _search.clear,
-            ),
-          ),
-      ],
-    ),
-  );
-
   Widget _card(
     Host host,
     Session? session,
@@ -338,16 +259,12 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
         session?.phase == SessionPhase.failed ||
         (daemon != null && !daemon.active && daemon.error != null);
     final canReorder = services.length > 1 && _query.isEmpty;
-    String? gateway;
-    if (host.gatewayId case final gatewayId?
-        when Get.isRegistered<GatewayController>()) {
-      final chain = describeGatewayChainById(
-        gatewayId,
-        Get.find<GatewayController>().entriesById,
-      );
-      gateway =
-          chain.error?.tr ?? '经 @gateway'.trParams({'gateway': chain.label});
-    }
+    final drag = dragFor(
+      id,
+      index,
+      order: () => services,
+      save: (next) => unawaited(_save(() => _center.reorderServices(next))),
+    );
     final actions = Wrap(
       spacing: 4,
       runSpacing: 4,
@@ -392,25 +309,12 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
     return ReorderableHostCard(
       key: ValueKey('x11-card-$id'),
       group: HostCardGroup.x11,
-      cardKey: _keys.putIfAbsent(id, GlobalKey.new),
+      cardKey: drag.key,
       hostId: id,
-      dragging: _dragging == id,
+      dragging: drag.dragging,
       canAcceptService: _center.canAddService,
-      onSidebarDrop: (dragged, {required after}) =>
-          _add(dragged, insertAt: after ? index + 1 : index),
-      onReorder: !canReorder
-          ? null
-          : (dragged, {required after}) {
-              final next = reorderedHostIds(
-                services,
-                dragged,
-                id,
-                after: after,
-              );
-              if (next != null) {
-                unawaited(_save(() => _center.reorderServices(next)));
-              }
-            },
+      onSidebarDrop: drag.sidebarDrop,
+      onReorder: canReorder ? drag.reorder : null,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         child: LayoutBuilder(
@@ -427,17 +331,13 @@ class _X11ForwardCenterPanelState extends State<X11ForwardCenterPanel> {
                         group: HostCardGroup.x11,
                         colors: colors,
                         host: host,
-                        onDragStarted: () => setState(() => _dragging = id),
-                        onDragEnded: () {
-                          if (mounted && _dragging == id) {
-                            setState(() => _dragging = null);
-                          }
-                        },
+                        onDragStarted: drag.start,
+                        onDragEnded: drag.end,
                       ),
                     hostCardSummary(
                       colors: colors,
                       host: host,
-                      upstream: gateway,
+                      upstream: serviceGatewayLabel(host),
                       statusLabel: failed
                           ? '连接失败'.tr
                           : status?.label ?? '未运行'.tr,

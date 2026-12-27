@@ -9,11 +9,9 @@ import 'package:path_provider/path_provider.dart';
 import '../../domain/vault/secret_store.dart';
 import '../../src/rust/api/desktop.dart';
 
-class RdpBitmapCache {
-  RdpBitmapCache(this._secrets);
-
+class RdpBitmapCache(final SecretStore _secrets) {
   static const _keyRef = 'pagashell-rdp-bitmap-cache-key-v1';
-  final SecretStore _secrets;
+
   Future<DesktopBitmapCache?>? _loading;
 
   Future<DesktopBitmapCache?> config() async {

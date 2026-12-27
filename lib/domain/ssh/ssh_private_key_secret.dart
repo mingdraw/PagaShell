@@ -3,13 +3,8 @@ import 'dart:convert';
 import 'ssh_engine.dart';
 
 /// A private key and its optional passphrase as stored in the vault.
-class SshPrivateKeySecret {
-  const SshPrivateKeySecret(this.key, this.passphrase);
-
+class const SshPrivateKeySecret(final String key, final String? passphrase) {
   static const maxKeyBytes = 1024 * 1024;
-
-  final String key;
-  final String? passphrase;
 
   static Future<String> validateAndEncode(
     String privateKey,

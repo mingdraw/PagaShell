@@ -1,25 +1,15 @@
 part of 'agent_workspace.dart';
 
 /// 复用同一份对话和标签树。收起、放大及窄窗口避让都不关闭会话。
-class _AiModeWorkspace extends StatefulWidget {
-  const _AiModeWorkspace({
-    required this.panelKey,
-    required this.overHeader,
-    required this.windowWidth,
-    required this.fullscreen,
-    required this.sidebar,
-    required this.child,
-    required this.onShowStatus,
-  });
-
-  final GlobalKey<AgentPanelState> panelKey;
-  final ValueNotifier<bool> overHeader;
-  final double windowWidth;
-  final bool fullscreen;
-  final Widget sidebar;
-  final Widget child;
-  final ValueChanged<String>? onShowStatus;
-
+class const _AiModeWorkspace({
+  required final GlobalKey<AgentPanelState> panelKey,
+  required final ValueNotifier<bool> overHeader,
+  required final double windowWidth,
+  required final bool fullscreen,
+  required final Widget sidebar,
+  required final Widget child,
+  required final ValueChanged<String>? onShowStatus,
+}) extends StatefulWidget {
   @override
   State<_AiModeWorkspace> createState() => _AiModeWorkspaceState();
 }
@@ -732,18 +722,12 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
 }
 
 /// 与工作台使用相同的页头渐变。进入对话后收起装饰线，避免在正文下叠图。
-class _ConversationSurface extends StatelessWidget {
-  const _ConversationSurface({
-    required this.split,
-    required this.welcome,
-    required this.child,
-    super.key,
-  });
-
-  final bool split;
-  final bool welcome;
-  final Widget child;
-
+class const _ConversationSurface({
+  required final bool split,
+  required final bool welcome,
+  required final Widget child,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);

@@ -1,10 +1,8 @@
 import 'package:flutter/services.dart';
 
 /// A local IME buffer for a remote surface. Only committed text crosses RDP.
-class RdpLocalTextInput with TextInputClient {
-  RdpLocalTextInput(this.onCommit);
-
-  final ValueChanged<String> onCommit;
+class RdpLocalTextInput(final ValueChanged<String> onCommit)
+    with TextInputClient {
   static const _empty = TextEditingValue(
     selection: TextSelection.collapsed(offset: 0),
   );

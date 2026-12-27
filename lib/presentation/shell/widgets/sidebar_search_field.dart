@@ -7,26 +7,16 @@ import '../../components/app_icon_button.dart';
 import '../../theme/app_theme.dart';
 
 /// 资源树与对话历史共用搜索栏。各自保留控制器、快捷键和搜索逻辑。
-class SidebarSearchField extends StatelessWidget {
-  const SidebarSearchField({
-    required this.fieldKey,
-    required this.clearKey,
-    required this.controller,
-    required this.focusNode,
-    required this.hint,
-    required this.onClear,
-    this.onChanged,
-    super.key,
-  });
-
-  final Key fieldKey;
-  final Key clearKey;
-  final TextEditingController controller;
-  final FocusNode focusNode;
-  final String hint;
-  final VoidCallback onClear;
-  final ValueChanged<String>? onChanged;
-
+class const SidebarSearchField({
+  required final Key fieldKey,
+  required final Key clearKey,
+  required final TextEditingController controller,
+  required final FocusNode focusNode,
+  required final String hint,
+  required final VoidCallback onClear,
+  final ValueChanged<String>? onChanged,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => shadcn.TextField(
     key: fieldKey,

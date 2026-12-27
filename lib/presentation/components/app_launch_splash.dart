@@ -10,11 +10,10 @@ import '../theme/app_theme.dart';
 /// Pure-Flutter splash displayed while startup settings, locale assets, or the
 /// app lock check are initializing, avoiding a blank frame or flash before
 /// `ShadcnApp` mounts.
-class AppLaunchSplash extends StatelessWidget {
-  const AppLaunchSplash({this.themeMode = AppThemeMode.system, super.key});
-
-  final AppThemeMode themeMode;
-
+class const AppLaunchSplash({
+  final AppThemeMode themeMode = AppThemeMode.system,
+  super.key,
+}) extends StatelessWidget {
   static const _brandAsset = 'assets/branding/app_icon_256.png';
   static const _windowChannel = MethodChannel('pagashell/window');
 

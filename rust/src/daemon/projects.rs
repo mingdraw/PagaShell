@@ -10,7 +10,7 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use serde_json::{json, Map, Value};
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{
@@ -19,18 +19,15 @@ use crate::api::{
 };
 
 use super::{
-    ipc_server::DaemonHub,
+    ipc_server::{DaemonHub, SshTarget},
     mcp::{
         McpConnection, McpDelegate, McpPromptDefinition, McpPromptResult, McpResourceContent,
         McpResourceDefinition, McpScope, McpSessionHandle, McpToolDefinition, McpToolResult,
     },
     mcp_ops::McpInvocation,
     project_protocol::{validate_project_response, ProjectCapabilities, ProjectTool},
-    ssh_connect::{
-        build_connect_chain_from_state, connect_chain, ConnectError, HostKeyConfirmFn,
-        HostKeyPolicy,
-    },
-    state::{SyncedCodeProject, SyncedKnownHost},
+    ssh_connect::connect_chain,
+    state::SyncedCodeProject,
 };
 
 const MAX_PENDING_CALLS: usize = 8;
@@ -103,31 +100,11 @@ impl ProjectTransport for SshPagaCodeTransport {
                 return Err("disconnected".into());
             }
 
-            let mut chain_res = {
-                let state = hub.state.read().await;
-                build_connect_chain_from_state(&state, &project.host_id, true)
-            };
-            if let Err(ConnectError::Other {
-                code: "ssh_credentials_unavailable" | "ssh_gateway_unavailable",
-                ..
-            }) = &chain_res
-            {
-                let ui_attached = hub.state.read().await.ui_attached;
-                if ui_attached {
-                    let _ = hub
-                        .call_ui_callback(
-                            "ui.resolve_host_secrets",
-                            json!({ "hostId": project.host_id }),
-                            false,
-                            Duration::from_secs(10),
-                        )
-                        .await;
-                    let state = hub.state.read().await;
-                    chain_res = build_connect_chain_from_state(&state, &project.host_id, true);
-                }
-            }
-
-            let (chain, effective_addr) = chain_res.map_err(|e| e.code().to_owned())?;
+            let target = SshTarget::Project(&project);
+            let (chain, effective_addr) = hub
+                .synced_ssh_chain(target, &cancel)
+                .await
+                .map_err(|e| e.code().to_owned())?;
             if effective_addr != project.address {
                 return Err("ssh_service_changed".into());
             }
@@ -135,44 +112,7 @@ impl ProjectTransport for SshPagaCodeTransport {
                 return Err("disconnected".into());
             }
 
-            let policy = if allow_trust_prompt {
-                let hub_cb = hub.clone();
-                let pid = project.id.clone();
-                let confirm: HostKeyConfirmFn = Arc::new(move |prompt| {
-                    let hub_inner = hub_cb.clone();
-                    let pid_inner = pid.clone();
-                    Box::pin(async move {
-                        match hub_inner
-                            .call_ui_callback(
-                                "ssh.host_key_review",
-                                json!({
-                                    "projectId": pid_inner,
-                                    "hostId": prompt.host_id,
-                                    "hostname": prompt.hostname,
-                                    "port": prompt.port,
-                                    "keyType": prompt.key_type,
-                                    "fingerprint": prompt.fingerprint,
-                                }),
-                                false,
-                                PROJECT_REVIEW_TIMEOUT,
-                            )
-                            .await
-                        {
-                            Ok(val) => Ok(val.get("approved") == Some(&Value::Bool(true))),
-                            Err(_) => Ok(false),
-                        }
-                    })
-                });
-                HostKeyPolicy::Interactive(confirm)
-            } else {
-                HostKeyPolicy::StrictTrustedOnly
-            };
-
-            let timeout_dur = if allow_trust_prompt {
-                Duration::from_secs(120)
-            } else {
-                Duration::from_secs(35)
-            };
+            let (policy, timeout_dur) = hub.ssh_policy(allow_trust_prompt, target);
 
             let connected =
                 tokio::time::timeout(timeout_dur, connect_chain(chain, policy, &cancel))
@@ -181,30 +121,12 @@ impl ProjectTransport for SshPagaCodeTransport {
                         cancel.cancel();
                         "ssh_timeout".to_owned()
                     })?
-                    .map_err(|e| match e {
-                        ConnectError::HostKeyUntrusted(_) => "ssh_host_key_untrusted".to_owned(),
-                        ConnectError::HostKeyChanged { .. } => "ssh_host_key_changed".to_owned(),
-                        ConnectError::Other { code, .. } => {
-                            if code == "cancelled" {
-                                "disconnected".to_owned()
-                            } else {
-                                code.to_owned()
-                            }
-                        }
+                    .map_err(|e| match e.code() {
+                        "cancelled" => "disconnected".to_owned(),
+                        code => code.to_owned(),
                     })?;
 
-            if !connected.newly_trusted.is_empty() {
-                let mut state = hub.state.write().await;
-                for rec in connected.newly_trusted {
-                    state.record_known_host(SyncedKnownHost {
-                        protocol: rec.protocol,
-                        hostname: rec.hostname,
-                        port: rec.port,
-                        key_type: rec.key_type,
-                        fingerprint: rec.fingerprint,
-                    });
-                }
-            }
+            hub.record_known_hosts(connected.newly_trusted).await;
 
             if cancel.is_cancelled() {
                 let _ = ssh_disconnect(connected.session_id).await;
@@ -1025,7 +947,6 @@ pub(crate) struct ProjectsManager {
     transport: Arc<dyn ProjectTransport>,
     review_gate: Arc<Mutex<()>>,
     inner: RwLock<ProjectsInner>,
-    state_notify: Notify,
 }
 
 impl ProjectsManager {
@@ -1047,7 +968,6 @@ impl ProjectsManager {
                 saved: HashMap::new(),
                 clients: HashMap::new(),
             }),
-            state_notify: Notify::new(),
         })
     }
 
@@ -1306,7 +1226,6 @@ impl ProjectsManager {
     }
 
     async fn emit_state(&self) {
-        self.state_notify.notify_waiters();
         if let Some(hub) = self.hub.upgrade() {
             let snap = self.status_snapshot().await;
             hub.send_event_to_ui("projects.state", snap).await;
@@ -1328,8 +1247,7 @@ impl ProjectsManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::ipc_client::IpcClient;
-    use crate::daemon::protocol::{ClientRole, IpcMessage};
+    use crate::daemon::protocol::IpcMessage;
     use tokio::sync::oneshot;
 
     fn sample_project() -> SyncedCodeProject {
@@ -1424,9 +1342,7 @@ mod tests {
         let (tx, _shutdown) = oneshot::channel();
         let hub = DaemonHub::new(tx);
 
-        let (ui_client, mut ui_events) = IpcClient::connect_local(&hub, ClientRole::Ui)
-            .await
-            .unwrap();
+        let (ui_client, mut ui_events, _) = hub.open_local_ui_session().await;
         ui_client.request("ui.attach", json!({})).await.unwrap();
 
         let saw_if_sha = Arc::new(AtomicBool::new(false));

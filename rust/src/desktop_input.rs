@@ -6,28 +6,23 @@ use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp::pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp::session::encode_fastpath_input;
 use ironrdp_tokio::FramedWrite;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, Mutex};
+use tokio_util::sync::CancellationToken;
 
 /// FastPath encoding and writes need no framebuffer. This task stays runnable
 /// while the session is synchronously decoding a graphics update.
 pub(crate) async fn write_to_peer<W: FramedWrite + Send>(
     writer: Arc<Mutex<W>>,
     mut commands: mpsc::Receiver<Vec<FastPathInputEvent>>,
-    mut cancel: watch::Receiver<bool>,
-    mut stop: watch::Receiver<bool>,
+    cancel: CancellationToken,
     timeout: Duration,
 ) -> Result<()> {
     let mut held = HeldInputs::default();
-    while !*cancel.borrow() && !*stop.borrow() {
-        let events = tokio::select! {
-            biased;
-            _ = cancel.changed() => break,
-            _ = stop.changed() => break,
-            events = commands.recv() => match events {
-                Some(events) => events,
-                None => break,
-            },
-        };
+    while let Some(events) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        events = commands.recv() => events,
+    } {
         tokio::time::timeout(timeout, write_batch(&writer, &events))
             .await
             .context("RDP 输入发送超时")??;

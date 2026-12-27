@@ -1,8 +1,8 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:io' show Platform;
 import 'dart:math' as math;
 
+import 'package:collection/collection.dart' show IterableExtension;
 import 'package:path/path.dart' as p;
 
 import '../../domain/entities/file_entry.dart';
@@ -76,10 +76,8 @@ class _DirectoryCancellation {
   bool cancelled = false;
   Object? failure;
   StackTrace? failureStack;
-  final currentFiles = <StreamIterator<SftpTransferProgress>>{};
-  final _fileCancellations =
-      <StreamIterator<SftpTransferProgress>, Future<void>>{};
-  final Set<Future<void>> currentDirectoryWrites = {};
+  // 值为空表示正在传输，取消时登记同一个清理 Future，防止重入。
+  final files = <StreamIterator<SftpTransferProgress>, Future<void>?>{};
   Completer<Never>? _interrupt;
 
   bool get stopped => cancelled || failure != null;
@@ -115,31 +113,18 @@ class _DirectoryCancellation {
   }
 
   Future<void> cancelFile(StreamIterator<SftpTransferProgress> file) {
-    if (_fileCancellations[file] case final pending?) return pending;
-    // 先登记 Future，避免同步取消引发其他文件收尾时重复取消同一流。
+    if (files[file] case final pending?) return pending;
     final completed = Completer<void>();
-    _fileCancellations[file] = completed.future;
-    unawaited(() async {
-      try {
-        await file.cancel();
-        completed.complete();
-      } on Object catch (error, stack) {
-        completed.completeError(error, stack);
-      }
-    }());
+    files[file] = completed.future;
+    completed.complete(Future<void>.sync(file.cancel));
     return completed.future;
   }
 
   Future<void> stopFiles() async {
+    // 关闭其他传输时保留最初的错误。
     await Future.wait([
-      for (final file in currentFiles.toList())
-        () async {
-          try {
-            await cancelFile(file);
-          } on Object {
-            // 关闭剩余传输时保留最初的错误。
-          }
-        }(),
+      for (final file in files.keys.toList())
+        cancelFile(file).catchError((Object _) {}),
     ]);
   }
 
@@ -160,29 +145,17 @@ class _DirectoryCancellation {
 
   Future<void> writeDirectory(Future<void> Function() write) async {
     check();
-    final pending = write();
-    currentDirectoryWrites.add(pending);
-    try {
-      await pending;
-    } finally {
-      currentDirectoryWrites.remove(pending);
-    }
+    await write();
     check();
   }
 }
 
-class _Entry {
-  const _Entry(
-    this.sourcePath,
-    this.destinationPath, [
-    this.size = 0,
-    this.depth = 0,
-  ]);
-  final String sourcePath;
-  final String destinationPath;
-  final int size;
-  final int depth;
-}
+class const _Entry(
+  final String sourcePath,
+  final String destinationPath, [
+  final int size = 0,
+  final int depth = 0,
+]);
 
 /// 一个目录对应一个进度流；重试时重新扫描，保留空目录并合并已有目录。
 Stream<SftpTransferProgress> transferDirectory({
@@ -230,360 +203,233 @@ Stream<SftpTransferProgress> copyDirectory({
   assert(source != null || destination != null);
   assert(localFiles != null || (source != null && destination != null));
   final cancellation = _DirectoryCancellation();
-  StreamSubscription<SftpTransferProgress>? subscription;
-  var completed = false;
-  late final StreamController<SftpTransferProgress> output;
-  output = StreamController<SftpTransferProgress>(
-    onListen: () {
-      subscription =
-          _transferDirectory(
-            sourceEngine: source,
-            destination: destination,
-            passwordGrant: passwordGrant,
-            relayOnly: relayOnly,
-            localFiles: localFiles,
-            sourcePath: sourcePath,
-            destinationPath: destinationPath,
-            onConflict: onConflict,
-            authorizeLocalDirectory: authorizeLocalDirectory,
-            state: state,
-            resume: resume,
-            scheduleFile: scheduleFile,
-            maxPendingFiles: maxPendingFiles,
-            cancellation: cancellation,
-          ).listen(
-            (event) {
-              if (!cancellation.cancelled) output.add(event);
-            },
-            onError: (Object error, StackTrace stack) {
-              if (!cancellation.cancelled) output.addError(error, stack);
-            },
-            onDone: () {
-              completed = true;
-              unawaited(output.close());
-            },
-          );
-    },
-    onCancel: () async {
-      cancellation.cancel();
-      if (completed) return;
-      // async* 在等待下一块数据时不会自行取消内层流，显式唤醒全部文件。
-      await cancellation.stopFiles();
-      // mkdir 接口无法中断；已发出的创建请求收尾后才释放源目录权限。
-      if (cancellation.currentDirectoryWrites.isNotEmpty) {
-        await Future.wait([
-          for (final pending in cancellation.currentDirectoryWrites.toList())
-            pending.catchError((Object _) {}),
-        ]);
-      }
-      await subscription?.cancel();
-    },
-  );
-  return output.stream;
-}
-
-Stream<SftpTransferProgress> _transferDirectory({
-  required SshEngineSession? sourceEngine,
-  required SshEngineSession? destination,
-  SftpPasswordGrant? passwordGrant,
-  required bool relayOnly,
-  required LocalFileRepository? localFiles,
-  required String sourcePath,
-  required String destinationPath,
-  required _DirectoryCancellation cancellation,
-  DirectoryConflictResolver? onConflict,
-  DirectoryAccessRequest? authorizeLocalDirectory,
-  DirectoryTransferState? state,
-  required bool resume,
-  DirectoryFileScheduler? scheduleFile,
-  required int maxPendingFiles,
-}) async* {
-  Future<List<LocalFileEntry>> listLocal(String path) async {
-    try {
-      return await cancellation.wait(localFiles!.listDirectory(path));
-    } on LocalDirectoryAccessDenied {
-      if (authorizeLocalDirectory == null ||
-          !await cancellation.wait(authorizeLocalDirectory(path))) {
-        rethrow;
-      }
-      return cancellation.wait(localFiles!.listDirectory(path));
-    }
-  }
-
-  void validateName(String name) {
-    if (name.isEmpty ||
-        name == '.' ||
-        name == '..' ||
-        name.contains('/') ||
-        (destination == null && Platform.isWindows && name.contains('\\'))) {
-      throw const SshEngineException('文件传输路径无效');
-    }
-  }
-
-  String targetNameKey(String name) =>
-      destination == null && Platform.isWindows ? name.toLowerCase() : name;
-
-  final root = _Entry(sourcePath, destinationPath);
-  final directories = <_Entry>[root];
-  final pending = Queue<_Entry>()..add(root);
-  final files = <_Entry>[];
-  var total = 0;
-  var transferred = 0;
-  SftpCopyRoute? lastRoute;
-  SftpTransferProgress progress(String path) => SftpTransferProgress(
-    route: lastRoute,
-    transferred: transferred,
-    total: total,
-    currentPath: path,
-  );
-
-  // 扫描时保持可取消；不把目录自身的文件系统大小计入传输字节。
-  yield progress(root.sourcePath);
-  void collectEntries(_Entry directory, List<DirectoryEntry> entries) {
-    for (final entry in entries) {
-      if (sourceEngine == null
-          ? entry.isSymlink && entry.isDir
-          : entry.name == '.' || entry.name == '..') {
-        continue;
-      }
-      if (entry.isSymlink && sourceEngine != null && destination != null) {
-        throw const SshEngineException('服务间传输不支持符号链接');
-      }
-      validateName(entry.name);
-      final _Entry child;
+  final output = StreamController<SftpTransferProgress>();
+  Future<void> run() async {
+    Future<List<LocalFileEntry>> listLocal(String path) async {
       try {
-        child = _Entry(
-          sourceEngine == null
-              ? localFiles!.pathOf(directory.sourcePath, entry.name)
-              : p.posix.join(directory.sourcePath, entry.name),
-          destination == null
-              ? localFiles!.pathOf(directory.destinationPath, entry.name)
-              : p.posix.join(directory.destinationPath, entry.name),
-          math.max(0, entry.size),
-          directory.depth + 1,
-        );
-      } on ArgumentError {
-        throw const SshEngineException('文件名包含当前系统不支持的字符');
-      }
-      if (entry.isDir) {
-        directories.add(child);
-        pending.add(child);
-      } else {
-        files.add(child);
-        total += child.size;
+        return await cancellation.wait(localFiles!.listDirectory(path));
+      } on LocalDirectoryAccessDenied {
+        if (authorizeLocalDirectory == null ||
+            !await cancellation.wait(authorizeLocalDirectory(path))) {
+          rethrow;
+        }
+        return cancellation.wait(localFiles!.listDirectory(path));
       }
     }
-  }
 
-  while (pending.isNotEmpty) {
-    if (sourceEngine == null) {
-      final directory = pending.removeFirst();
-      final entries = await listLocal(directory.sourcePath);
-      collectEntries(directory, entries);
-    } else {
-      final batch = <_Entry>[];
-      while (pending.isNotEmpty && batch.length < _remoteScanConcurrency) {
-        batch.add(pending.removeFirst());
-      }
-      final results = await cancellation.wait(
-        Future.wait([
-          for (final directory in batch)
-            sourceEngine.listDir(directory.sourcePath),
-        ]),
-      );
-      for (var i = 0; i < batch.length; i++) {
-        collectEntries(batch[i], results[i]);
+    void validateName(String name) {
+      if (name.isEmpty ||
+          name == '.' ||
+          name == '..' ||
+          name.contains('/') ||
+          (destination == null && Platform.isWindows && name.contains('\\'))) {
+        throw const SshEngineException('文件传输路径无效');
       }
     }
-    // 大小扫描结束前保持不定进度，并给取消订阅一个检查点。
-    yield SftpTransferProgress(
-      transferred: 0,
-      total: 0,
-      currentPath: root.sourcePath,
+
+    String targetNameKey(String name) =>
+        destination == null && Platform.isWindows ? name.toLowerCase() : name;
+
+    final root = _Entry(sourcePath, destinationPath);
+    final directories = <_Entry>[root];
+    final files = <_Entry>[];
+    var total = 0;
+    var transferred = 0;
+    SftpCopyRoute? lastRoute;
+    SftpTransferProgress progress(String path) => SftpTransferProgress(
+      route: lastRoute,
+      transferred: transferred,
+      total: total,
+      currentPath: path,
     );
-  }
-  yield progress(root.sourcePath);
 
-  final targetDirectories = <String, Map<String, bool>>{};
-  Future<Map<String, bool>> targetEntries(String directory) async {
-    if (targetDirectories[directory] case final entries?) return entries;
-    final entries = destination != null
-        ? {
-            for (final entry in await cancellation.wait(
-              destination.listDir(directory),
-            ))
-              entry.name: entry.isDir,
-          }
-        : {
-            for (final entry in await listLocal(directory))
-              targetNameKey(entry.name): entry.isDir,
-          };
-    targetDirectories[directory] = entries;
-    return entries;
-  }
-
-  if (destination == null) {
-    final local = localFiles!;
-    for (final directory in directories) {
-      final target = directory.destinationPath;
-      final parent = local.parentOf(target);
-      final name = p.basename(target);
-      final nameKey = targetNameKey(name);
-      final entries = await targetEntries(parent);
-      yield progress(directory.sourcePath);
-      if (entries.containsKey(nameKey)) {
-        if (!entries[nameKey]!) {
-          throw const SshEngineException('目标文件与目录类型不一致');
-        }
-      } else {
-        try {
-          await cancellation.writeDirectory(
-            () => local.createDirectory(target),
-          );
-        } on LocalDirectoryAccessDenied catch (error) {
-          if (cancellation.cancelled) throw const DirectoryTransferCancelled();
-          if (authorizeLocalDirectory == null ||
-              !await cancellation.wait(authorizeLocalDirectory(error.path))) {
-            rethrow;
-          }
-          await cancellation.writeDirectory(
-            () => local.createDirectory(target),
-          );
-        }
-        state?._hasCopiedEntries = true;
-        entries[nameKey] = true;
-        targetDirectories[target] = <String, bool>{};
-      }
-      yield progress(directory.sourcePath);
+    // 与文件分块不同，扫描和建目录的进度也是允许订阅者取消的检查点。
+    Future<void> report(SftpTransferProgress event) async {
+      output.add(event);
+      await Future<void>.value();
+      cancellation.check();
     }
-  } else {
-    var index = 0;
-    while (index < directories.length) {
-      final depth = directories[index].depth;
-      final levelStart = index;
-      while (index < directories.length && directories[index].depth == depth) {
-        index++;
-      }
-      final levelDirs = directories.sublist(levelStart, index);
-      final missingParents = <String>[];
-      final seenParents = <String>{};
-      for (final directory in levelDirs) {
-        final parent = p.posix.dirname(directory.destinationPath);
-        if (!targetDirectories.containsKey(parent) && seenParents.add(parent)) {
-          missingParents.add(parent);
+
+    await report(progress(root.sourcePath));
+    void collectEntries(_Entry directory, List<DirectoryEntry> entries) {
+      for (final entry in entries) {
+        if (source == null
+            ? entry.isSymlink && entry.isDir
+            : entry.name == '.' || entry.name == '..') {
+          continue;
+        }
+        if (entry.isSymlink && source != null && destination != null) {
+          throw const SshEngineException('服务间传输不支持符号链接');
+        }
+        validateName(entry.name);
+        final _Entry child;
+        try {
+          child = _Entry(
+            source == null
+                ? localFiles!.pathOf(directory.sourcePath, entry.name)
+                : p.posix.join(directory.sourcePath, entry.name),
+            destination == null
+                ? localFiles!.pathOf(directory.destinationPath, entry.name)
+                : p.posix.join(directory.destinationPath, entry.name),
+            math.max(0, entry.size),
+            directory.depth + 1,
+          );
+        } on ArgumentError {
+          throw const SshEngineException('文件名包含当前系统不支持的字符');
+        }
+        if (entry.isDir) {
+          directories.add(child);
+        } else {
+          files.add(child);
+          total += child.size;
         }
       }
-      for (var i = 0; i < missingParents.length; i += _remoteScanConcurrency) {
-        final end = math.min(i + _remoteScanConcurrency, missingParents.length);
-        final batch = missingParents.sublist(i, end);
+    }
+
+    // 目录按发现顺序追加，未扫描的尾部就是广度优先队列。
+    var cursor = 0;
+    while (cursor < directories.length) {
+      if (source == null) {
+        final directory = directories[cursor++];
+        collectEntries(directory, await listLocal(directory.sourcePath));
+      } else {
+        final end = math.min(
+          cursor + _remoteScanConcurrency,
+          directories.length,
+        );
+        final batch = directories.sublist(cursor, end);
+        cursor = end;
         final results = await cancellation.wait(
           Future.wait([
-            for (final parent in batch) destination.listDir(parent),
+            for (final directory in batch) source.listDir(directory.sourcePath),
           ]),
         );
-        for (var j = 0; j < batch.length; j++) {
-          targetDirectories[batch[j]] = {
-            for (final entry in results[j]) entry.name: entry.isDir,
-          };
+        for (var i = 0; i < batch.length; i++) {
+          collectEntries(batch[i], results[i]);
         }
       }
-      final toCreate =
-          <
-            ({
-              _Entry dir,
-              String target,
-              String nameKey,
-              Map<String, bool> entries,
-            })
-          >[];
-      final pendingTargets = <String>{};
-      for (final directory in levelDirs) {
+      // 大小扫描结束前保持不定进度，并给取消订阅一个检查点。
+      await report(
+        SftpTransferProgress(
+          transferred: 0,
+          total: 0,
+          currentPath: root.sourcePath,
+        ),
+      );
+    }
+    await report(progress(root.sourcePath));
+
+    final targetDirectories = <String, Map<String, bool>>{};
+    Future<Map<String, bool>> targetEntries(String directory) async {
+      if (targetDirectories[directory] case final entries?) return entries;
+      final children = destination == null
+          ? await listLocal(directory)
+          : await cancellation.wait(destination.listDir(directory));
+      return targetDirectories[directory] = {
+        for (final entry in children) targetNameKey(entry.name): entry.isDir,
+      };
+    }
+
+    if (destination == null) {
+      final local = localFiles!;
+      for (final directory in directories) {
         final target = directory.destinationPath;
-        final parent = p.posix.dirname(target);
-        final name = p.posix.basename(target);
-        final entries = targetDirectories[parent]!;
-        if (entries.containsKey(name)) {
-          if (!entries[name]!) {
+        final parent = local.parentOf(target);
+        final name = p.basename(target);
+        final nameKey = targetNameKey(name);
+        final entries = await targetEntries(parent);
+        await report(progress(directory.sourcePath));
+        if (entries.containsKey(nameKey)) {
+          if (!entries[nameKey]!) {
             throw const SshEngineException('目标文件与目录类型不一致');
           }
-        } else if (pendingTargets.add(target)) {
-          toCreate.add((
-            dir: directory,
-            target: target,
-            nameKey: name,
-            entries: entries,
-          ));
+        } else {
+          try {
+            await cancellation.writeDirectory(
+              () => local.createDirectory(target),
+            );
+          } on LocalDirectoryAccessDenied catch (error) {
+            cancellation.check();
+            if (authorizeLocalDirectory == null ||
+                !await cancellation.wait(authorizeLocalDirectory(error.path))) {
+              rethrow;
+            }
+            await cancellation.writeDirectory(
+              () => local.createDirectory(target),
+            );
+          }
+          state?._hasCopiedEntries = true;
+          entries[nameKey] = true;
+          targetDirectories[target] = <String, bool>{};
+        }
+        await report(progress(directory.sourcePath));
+      }
+    } else {
+      // 同级目录共用父目录快照。文件预取失败时留给逐文件检查报告错误。
+      Future<void> prefetch(
+        Iterable<_Entry> items, {
+        bool optional = false,
+      }) async {
+        final missing = items
+            .map((item) => p.posix.dirname(item.destinationPath))
+            .where((parent) => !targetDirectories.containsKey(parent))
+            .toSet();
+        for (final batch in missing.slices(_remoteScanConcurrency)) {
+          cancellation.check();
+          await cancellation.wait(
+            Future.wait(
+              batch.map((parent) async {
+                try {
+                  final entries = await destination.listDir(parent);
+                  targetDirectories[parent] = {
+                    for (final entry in entries) entry.name: entry.isDir,
+                  };
+                } on Object {
+                  if (!optional) rethrow;
+                }
+              }),
+            ),
+          );
         }
       }
-      for (var i = 0; i < toCreate.length; i += _remoteMkdirConcurrency) {
-        cancellation.check();
-        final end = math.min(i + _remoteMkdirConcurrency, toCreate.length);
-        final batch = toCreate.sublist(i, end);
-        yield progress(batch.first.dir.sourcePath);
-        await Future.wait([
-          for (final item in batch)
-            cancellation.writeDirectory(() async {
-              await destination.createDir(item.target);
-              state?._hasCopiedEntries = true;
-              item.entries[item.nameKey] = true;
-              targetDirectories[item.target] = <String, bool>{};
-            }),
-        ]);
-        yield progress(batch.last.dir.sourcePath);
-      }
-      if (toCreate.isEmpty) {
-        yield progress(levelDirs.last.sourcePath);
-      }
-    }
-    // Pre-fetch existing remote target parent directories in parallel before
-    // file dispatch so merge/overwrite/resume runs do not serialize listDir.
-    final missingFileParents = <String>[];
-    final seenFileParents = <String>{};
-    for (final file in files) {
-      final parent = p.posix.dirname(file.destinationPath);
-      if (!targetDirectories.containsKey(parent) &&
-          seenFileParents.add(parent)) {
-        missingFileParents.add(parent);
-      }
-    }
-    for (
-      var i = 0;
-      i < missingFileParents.length;
-      i += _remoteScanConcurrency
-    ) {
-      cancellation.check();
-      final end = math.min(
-        i + _remoteScanConcurrency,
-        missingFileParents.length,
-      );
-      final batch = missingFileParents.sublist(i, end);
-      await cancellation.wait(
-        Future.wait([
-          for (final parent in batch)
-            () async {
-              try {
-                final list = await destination.listDir(parent);
-                targetDirectories[parent] = {
-                  for (final entry in list) entry.name: entry.isDir,
-                };
-              } on Object {
-                // Leave uncached so the sequential per-file path surfaces errors identically.
-              }
-            }(),
-        ]),
-      );
-    }
-  }
 
-  Stream<SftpTransferProgress> runFiles() {
-    final fallbackLimiter = TransferLimiter(1);
-    final DirectoryFileScheduler schedule =
-        scheduleFile ?? (open) => fallbackLimiter.schedule(open);
+      for (final level in directories.splitBetween(
+        (a, b) => a.depth != b.depth,
+      )) {
+        await prefetch(level);
+        final missing = <String, _Entry>{};
+        for (final directory in level) {
+          final target = directory.destinationPath;
+          final entries = targetDirectories[p.posix.dirname(target)]!;
+          final isDir = entries[p.posix.basename(target)];
+          if (isDir == false) throw const SshEngineException('目标文件与目录类型不一致');
+          if (isDir == null) missing.putIfAbsent(target, () => directory);
+        }
+        for (final batch in missing.values.slices(_remoteMkdirConcurrency)) {
+          cancellation.check();
+          await report(progress(batch.first.sourcePath));
+          await Future.wait([
+            for (final dir in batch)
+              cancellation.writeDirectory(() async {
+                final target = dir.destinationPath;
+                await destination.createDir(target);
+                state?._hasCopiedEntries = true;
+                final parent = p.posix.dirname(target);
+                targetDirectories[parent]![p.posix.basename(target)] = true;
+                targetDirectories[target] = {};
+              }),
+          ]);
+          await report(progress(batch.last.sourcePath));
+        }
+        if (missing.isEmpty) await report(progress(level.last.sourcePath));
+      }
+      await prefetch(files, optional: true);
+    }
+
+    final schedule =
+        scheduleFile ?? TransferLimiter(1).schedule<SftpTransferProgress>;
     final workers = <Future<void>>{};
     Completer<void>? vacancy;
-    late final StreamController<SftpTransferProgress> output;
-    Future<void>? work;
-    var finished = false;
 
     void emit(String path) {
       if (!cancellation.stopped) output.add(progress(path));
@@ -591,30 +437,28 @@ Stream<SftpTransferProgress> _transferDirectory({
 
     Future<void> transferOne(
       _Entry file,
-      String source,
-      String target,
       String name,
       Map<String, bool> entries,
       bool resumeFile,
     ) async {
+      final target = file.destinationPath;
       var fileSize = file.size;
-      var fileTransferred = 0;
-      SftpTransferProgress? last;
+      int? fileTransferred;
       final current = StreamIterator(
         schedule(() {
           state?._started.add(target);
           return openSftpFile(
-            source: sourceEngine,
+            source: source,
             destination: destination,
             passwordGrant: passwordGrant,
             relayOnly: relayOnly,
             sourcePath: file.sourcePath,
-            destinationPath: file.destinationPath,
+            destinationPath: target,
             resume: resumeFile,
           );
         }),
       );
-      cancellation.currentFiles.add(current);
+      cancellation.files[current] = null;
       var ended = false;
       try {
         // StreamIterator.cancel 会让正在等待的 moveNext 返回 false。
@@ -628,29 +472,28 @@ Stream<SftpTransferProgress> _transferDirectory({
               SftpTransferProgress(
                 transferred: event.transferred,
                 total: event.total,
-                currentPath: source,
+                currentPath: file.sourcePath,
                 verifying: true,
               ),
             );
             continue;
           }
-          last = event;
           if (event.total != fileSize) {
             total += event.total - fileSize;
             fileSize = event.total;
           }
-          transferred += event.transferred - fileTransferred;
+          transferred += event.transferred - (fileTransferred ?? 0);
           fileTransferred = event.transferred;
-          emit(source);
+          emit(file.sourcePath);
         }
         cancellation.check();
         ended = true;
-        if (last == null || last.transferred < fileSize) {
+        if (fileTransferred == null || fileTransferred < fileSize) {
           throw const SshEngineException('传输未完成，请检查连接后重试');
         }
         state?._hasCopiedEntries = true;
         entries[name] = false;
-        emit(source);
+        emit(file.sourcePath);
       } on Object catch (error, stack) {
         cancellation.fail(error, stack);
       } finally {
@@ -661,94 +504,88 @@ Stream<SftpTransferProgress> _transferDirectory({
             cancellation.fail(error, stack);
           }
         }
-        cancellation.currentFiles.remove(current);
-        unawaited(cancellation._fileCancellations.remove(current));
+        unawaited(cancellation.files.remove(current));
       }
     }
 
-    Future<void> run() async {
-      try {
-        for (final file in files) {
-          cancellation.check();
-          final source = file.sourcePath;
-          final target = file.destinationPath;
-          final parent = destination != null
-              ? p.posix.dirname(target)
-              : localFiles!.parentOf(target);
-          final name = destination != null
-              ? p.posix.basename(target)
-              : p.basename(target);
-          final nameKey = targetNameKey(name);
-          final entries = await targetEntries(parent);
-          cancellation.check();
-          final resumeFile =
-              resume && (state?._started.contains(target) ?? false);
-          emit(source);
-          if (entries.containsKey(nameKey)) {
-            if (entries[nameKey]!) {
-              throw const SshEngineException('目标文件与目录类型不一致');
-            }
-            if (!resumeFile) {
-              if (onConflict == null) {
-                throw const SshEngineException('目标文件已存在');
-              }
-              final decision = await cancellation.wait(onConflict(name));
-              cancellation.check();
-              emit(source);
-              if (decision == DirectoryConflictAction.cancel) {
-                throw const DirectoryTransferCancelled();
-              }
-              if (decision == DirectoryConflictAction.skip) {
-                total -= file.size;
-                emit(source);
-                continue;
-              }
-            }
+    try {
+      for (final file in files) {
+        cancellation.check();
+        final target = file.destinationPath;
+        final parent = destination != null
+            ? p.posix.dirname(target)
+            : localFiles!.parentOf(target);
+        final name = destination != null
+            ? p.posix.basename(target)
+            : p.basename(target);
+        final nameKey = targetNameKey(name);
+        final entries = await targetEntries(parent);
+        cancellation.check();
+        final resumeFile =
+            resume && (state?._started.contains(target) ?? false);
+        emit(file.sourcePath);
+        if (entries.containsKey(nameKey)) {
+          if (entries[nameKey]!) {
+            throw const SshEngineException('目标文件与目录类型不一致');
           }
-          final worker = transferOne(
-            file,
-            source,
-            target,
-            nameKey,
-            entries,
-            resumeFile,
-          ).catchError(cancellation.fail);
-          workers.add(worker);
-          unawaited(
-            worker.whenComplete(() {
-              workers.remove(worker);
-              vacancy?.complete();
-              vacancy = null;
-            }),
-          );
-          // 只等待下一次空位，避免每个小文件都给尚未结束的大文件注册回调。
-          if (workers.length >= maxPendingFiles) {
-            await (vacancy = Completer<void>()).future;
+          if (!resumeFile) {
+            if (onConflict == null) {
+              throw const SshEngineException('目标文件已存在');
+            }
+            final decision = await cancellation.wait(onConflict(name));
+            cancellation.check();
+            emit(file.sourcePath);
+            if (decision == DirectoryConflictAction.cancel) {
+              throw const DirectoryTransferCancelled();
+            }
+            if (decision == DirectoryConflictAction.skip) {
+              total -= file.size;
+              emit(file.sourcePath);
+              continue;
+            }
           }
         }
-      } on Object catch (error, stack) {
-        cancellation.fail(error, stack);
+        final worker = transferOne(
+          file,
+          nameKey,
+          entries,
+          resumeFile,
+        ).catchError(cancellation.fail);
+        workers.add(worker);
+        unawaited(
+          worker.whenComplete(() {
+            workers.remove(worker);
+            vacancy?.complete();
+            vacancy = null;
+          }),
+        );
+        // 只等待下一次空位，避免每个小文件都给尚未结束的大文件注册回调。
+        if (workers.length >= maxPendingFiles) {
+          await (vacancy = Completer<void>()).future;
+        }
       }
-      if (cancellation.stopped) await cancellation.stopFiles();
-      await Future.wait(workers);
-      if (!cancellation.cancelled && cancellation.failure != null) {
-        output.addError(cancellation.failure!, cancellation.failureStack);
-      }
-      finished = true;
-      unawaited(output.close());
+    } on Object catch (error, stack) {
+      cancellation.fail(error, stack);
     }
-
-    output = StreamController<SftpTransferProgress>(
-      onListen: () => work = run(),
-      onCancel: () async {
-        if (finished) return;
-        cancellation.cancel();
-        await cancellation.stopFiles();
-        await work;
-      },
-    );
-    return output.stream;
+    if (cancellation.stopped) await cancellation.stopFiles();
+    await Future.wait(workers);
+    cancellation.check();
   }
 
-  yield* runFiles();
+  // 扫描、建目录和并发传输只有一个订阅。取消能唤醒读取和交互，
+  // 已发出的目录写入由 run 等待，全部结束后才能交还源目录权限。
+  late final Future<void> work;
+  output.onListen = () {
+    work = run()
+        .catchError((Object error, StackTrace stack) {
+          if (!cancellation.cancelled) output.addError(error, stack);
+        })
+        .whenComplete(() => unawaited(output.close()));
+  };
+  output.onCancel = () async {
+    cancellation.cancel();
+    await cancellation.stopFiles();
+    await work;
+  };
+  return output.stream;
 }

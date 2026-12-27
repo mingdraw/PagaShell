@@ -75,7 +75,6 @@ pub(crate) struct McpAuditEntry {
     pub summary: String,
 }
 
-#[derive(Clone)]
 struct DaemonSshSession {
     session_id: String,
     ssh_session_id: u32,
@@ -223,7 +222,7 @@ pub(crate) struct OpsMcpManager {
     code_generation: AtomicU64,
     code_cache: Arc<RemoteCodeCache>,
     audit_logs: OnceCell<Mutex<VecDeque<McpAuditEntry>>>,
-    daemon_sessions: Mutex<HashMap<String, DaemonSshSession>>,
+    daemon_sessions: Mutex<HashMap<String, Arc<DaemonSshSession>>>,
     host_catalog: std::sync::Mutex<Option<CachedHostCatalog>>,
     next_session_seq: AtomicU64,
     in_flight_cancels: std::sync::Mutex<HashMap<u64, CancellationToken>>,
@@ -425,7 +424,7 @@ impl OpsMcpManager {
         }
     }
 
-    async fn register_cancel(&self) -> (u64, CancellationToken) {
+    fn register_cancel(&self) -> (u64, CancellationToken) {
         let id = self.next_exec_seq.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
         self.in_flight_cancels
@@ -435,7 +434,7 @@ impl OpsMcpManager {
         (id, token)
     }
 
-    async fn unregister_cancel(&self, id: u64) {
+    fn unregister_cancel(&self, id: u64) {
         self.in_flight_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -495,7 +494,7 @@ impl OpsMcpManager {
     // Operations clients can share headless SSH channels. The last client
     // releases them without touching SSH sessions opened by the UI.
     pub(crate) async fn release_idle_sessions(&self) {
-        let drained: Vec<DaemonSshSession> = {
+        let drained: Vec<_> = {
             let mut guard = self.daemon_sessions.lock().await;
             if self.scope.has_clients() {
                 return;
@@ -507,22 +506,22 @@ impl OpsMcpManager {
         }
     }
 
-    async fn live_daemon_sessions(&self) -> Vec<DaemonSshSession> {
-        let snapshot: Vec<DaemonSshSession> = {
-            self.daemon_sessions
-                .lock()
-                .await
-                .values()
-                .cloned()
-                .collect()
-        };
+    async fn live_daemon_sessions(&self) -> Vec<Arc<DaemonSshSession>> {
+        // Snapshot shared handles so liveness checks never wait under the pool lock.
+        let snapshot: Vec<_> = self
+            .daemon_sessions
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect();
         let mut live = Vec::with_capacity(snapshot.len());
         let mut dead_ids = Vec::new();
         for s in snapshot {
             if ssh_session_is_alive(s.ssh_session_id).await {
                 live.push(s);
             } else {
-                dead_ids.push(s.session_id);
+                dead_ids.push(s.session_id.clone());
             }
         }
         if !dead_ids.is_empty() {
@@ -534,7 +533,7 @@ impl OpsMcpManager {
         live
     }
 
-    async fn session_summaries(&self) -> Vec<Value> {
+    async fn session_summaries(&self) -> (usize, String) {
         let rc_enabled = self.runtime.read().await.remote_code_enabled;
         let ui_sessions = if let Some(hub) = self.hub() {
             hub.state.read().await.ui_sessions.clone()
@@ -543,70 +542,45 @@ impl OpsMcpManager {
         };
         let daemon_sessions = self.live_daemon_sessions().await;
 
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(ui_sessions.len() + daemon_sessions.len());
         for s in ui_sessions {
-            let ready_ops = is_ready_ui_ssh(&s);
-            let mut obj = Map::new();
-            obj.insert("session_id".into(), json!(s.id));
-            obj.insert("host_id".into(), json!(s.host_id));
-            obj.insert("name".into(), json!(s.title));
-            obj.insert("hostname".into(), json!(s.hostname));
-            obj.insert("port".into(), json!(s.port));
-            obj.insert("username".into(), json!(s.username));
-            obj.insert(
-                "protocol".into(),
-                json!(if s.protocol.is_empty() {
-                    if s.is_vnc {
-                        "vnc"
-                    } else {
-                        "ssh"
-                    }
-                } else {
-                    s.protocol.as_str()
-                }),
-            );
-            obj.insert("tab".into(), json!(s.kind));
-            obj.insert("phase".into(), json!(s.phase));
-            obj.insert("viaGateway".into(), json!(s.via_gateway));
-            obj.insert("active".into(), json!(s.active));
-            obj.insert("supportsOps".into(), json!(ready_ops));
+            let ready = is_ready_ui_ssh(&s);
+            let protocol = match s.protocol.as_str() {
+                "" if s.is_vnc => "vnc",
+                "" => "ssh",
+                protocol => protocol,
+            };
+            let mut item = json!({
+                "session_id": s.id, "host_id": s.host_id, "name": s.title,
+                "hostname": s.hostname, "port": s.port, "username": s.username,
+                "protocol": protocol, "tab": s.kind, "phase": s.phase,
+                "viaGateway": s.via_gateway, "active": s.active, "supportsOps": ready,
+            });
             if rc_enabled {
-                obj.insert(
-                    "supportsRemoteCode".into(),
-                    json!(ready_ops && s.supports_remote_code),
-                );
+                item["supportsRemoteCode"] = json!(ready && s.supports_remote_code);
             }
-            obj.insert("supportsExec".into(), json!(ready_ops && s.supports_exec));
-            obj.insert(
-                "supportsFileOps".into(),
-                json!(ready_ops && s.supports_file_ops),
-            );
-            out.push(Value::Object(obj));
+            item["supportsExec"] = json!(ready && s.supports_exec);
+            item["supportsFileOps"] = json!(ready && s.supports_file_ops);
+            out.push(item);
         }
-
         for d in daemon_sessions {
-            let mut obj = Map::new();
-            obj.insert("session_id".into(), json!(d.session_id));
-            obj.insert("host_id".into(), json!(d.host_id));
-            obj.insert("name".into(), json!(d.name));
-            obj.insert("hostname".into(), json!(d.hostname));
-            obj.insert("port".into(), json!(d.port));
-            obj.insert("username".into(), json!(d.username));
-            obj.insert("protocol".into(), json!("ssh"));
-            obj.insert("tab".into(), json!("terminal"));
-            obj.insert("phase".into(), json!("ready"));
-            obj.insert("viaGateway".into(), json!(d.via_gateway));
-            obj.insert("active".into(), json!(false));
-            obj.insert("supportsOps".into(), json!(true));
+            let mut item = json!({
+                "session_id": d.session_id, "host_id": d.host_id, "name": d.name,
+                "hostname": d.hostname, "port": d.port, "username": d.username,
+                "protocol": "ssh", "tab": "terminal", "phase": "ready",
+                "viaGateway": d.via_gateway, "active": false, "supportsOps": true,
+            });
             if rc_enabled {
-                obj.insert("supportsRemoteCode".into(), json!(true));
+                item["supportsRemoteCode"] = Value::Bool(true);
             }
-            obj.insert("supportsExec".into(), json!(true));
-            obj.insert("supportsFileOps".into(), json!(true));
-            out.push(Value::Object(obj));
+            item["supportsExec"] = Value::Bool(true);
+            item["supportsFileOps"] = Value::Bool(true);
+            out.push(item);
         }
-
-        out
+        let count = out.len();
+        let mut result = json!({});
+        result["sessions"] = Value::Array(out);
+        (count, result.to_string())
     }
 
     async fn host_summaries(&self, query: Option<&str>, include_all: bool) -> (usize, String) {
@@ -772,48 +746,42 @@ impl OpsMcpManager {
         raw_id: Option<&Value>,
     ) -> std::result::Result<ResolvedSessionTarget, String> {
         let daemon_live = self.live_daemon_sessions().await;
-        let ui_sessions = if let Some(hub) = self.hub() {
-            hub.state.read().await.ui_sessions.clone()
-        } else {
-            Vec::new()
+        let hub = self.hub();
+        let state = match &hub {
+            Some(hub) => Some(hub.state.read().await),
+            None => None,
         };
 
-        if let Some(id_str) = raw_id
+        let requested = raw_id
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(ui) = ui_sessions
-                .into_iter()
-                .find(|s| s.id == id_str && is_ready_ui_ssh(s))
-            {
-                let label = format!("{} · {}", ui.title, format_ui_address(&ui));
-                return Ok(ResolvedSessionTarget::Ui {
-                    session_id: ui.id,
-                    label,
-                });
-            }
-            if let Some(d) = daemon_live.into_iter().find(|s| s.session_id == id_str) {
-                let label = format!("{} · {}", d.name, format_daemon_address(&d));
-                return Ok(ResolvedSessionTarget::Daemon { label, session: d });
-            }
-            return Err(format!(
+            .filter(|s| !s.is_empty());
+        let ui = state
+            .iter()
+            .flat_map(|s| &s.ui_sessions)
+            .filter(|s| requested.is_none_or(|id| id == s.id) && is_ready_ui_ssh(s))
+            .map(|s| {
+                // An omitted port in a UI snapshot is the default SSH port.
+                let port = if s.port == 0 { 22 } else { s.port };
+                ResolvedSessionTarget::Ui {
+                    label: session_label(&s.title, &s.username, &s.hostname, port),
+                    session_id: s.id.clone(),
+                }
+            });
+        let daemon = daemon_live
+            .into_iter()
+            .filter(|s| requested.is_none_or(|id| id == s.session_id))
+            .map(|s| ResolvedSessionTarget::Daemon {
+                label: session_label(&s.name, &s.username, &s.hostname, s.port),
+                session: s,
+            });
+        let mut candidates = ui.chain(daemon);
+        if let Some(id_str) = requested {
+            return candidates.next().ok_or_else(|| format!(
                 "No ready SSH terminal session with session_id \"{id_str}\". Call list_sessions or connect_host first."
             ));
         }
-
-        let mut candidates: Vec<ResolvedSessionTarget> = Vec::new();
-        for ui in ui_sessions.into_iter().filter(is_ready_ui_ssh) {
-            let label = format!("{} · {}", ui.title, format_ui_address(&ui));
-            candidates.push(ResolvedSessionTarget::Ui {
-                session_id: ui.id,
-                label,
-            });
-        }
-        for d in daemon_live {
-            let label = format!("{} · {}", d.name, format_daemon_address(&d));
-            candidates.push(ResolvedSessionTarget::Daemon { label, session: d });
-        }
+        let candidates: Vec<_> = candidates.collect();
 
         match candidates.len() {
             0 => Err("No ready SSH session is currently open. Call list_hosts and connect_host, or open an SSH session in PagaShell first.".into()),
@@ -845,114 +813,197 @@ impl OpsMcpManager {
         client_session: Option<Arc<McpSessionHandle>>,
     ) -> McpToolResult {
         let started = Instant::now();
+        let empty = Map::new();
+        let args = arguments.as_object().unwrap_or(&empty);
+        let (target, (result, note, status)) = self.execute_tool(&name, args, client_session).await;
+        self.record_audit(
+            McpInvocation {
+                scope: "operations",
+                tool: name,
+                target,
+                arguments,
+                started,
+            },
+            &result,
+            status,
+            note,
+        )
+        .await;
+        result
+    }
 
-        let args_map = arguments.as_object().cloned().unwrap_or_default();
-
-        let finish = |mgr: Arc<Self>,
-                      tool: String,
-                      target: Option<String>,
-                      res: McpToolResult,
-                      override_status: Option<&'static str>,
-                      note: Option<String>| async move {
-            mgr.record_audit(
-                McpInvocation {
-                    scope: "operations",
-                    tool,
-                    target,
-                    arguments,
-                    started,
-                },
-                &res,
-                override_status,
-                note,
-            )
-            .await;
-            res
-        };
-
-        let access_mode = self.runtime.read().await.access_mode.clone();
-        let read_only = access_mode == "readOnly";
+    async fn execute_tool(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+        client_session: Option<Arc<McpSessionHandle>>,
+    ) -> (Option<String>, ToolOutcome) {
+        let read_only = self.runtime.read().await.access_mode == "readOnly";
         let rc_enabled = self.runtime.read().await.remote_code_enabled;
-
-        if is_remote_code_tool(&name) {
+        let remote = is_remote_code_tool(name);
+        let generation = if remote {
             let generation = self.code_generation.load(Ordering::Acquire);
             let allowed = rc_enabled
                 && client_session.as_ref().is_none_or(|s| s.is_active())
-                && (!remote_code_tool_writes(&name) || !read_only);
+                && (!remote_code_tool_writes(name) || !read_only);
             if !allowed {
                 let reason = if !rc_enabled {
                     "Remote code development is disabled."
                 } else {
                     "MCP server is in read-only mode."
                 };
-                return finish(
-                    self.clone(),
-                    name,
-                    None,
-                    McpToolResult {
-                        text: reason.into(),
-                        is_error: true,
-                        structured_content: None,
-                    },
-                    Some("denied"),
-                    Some(reason.into()),
-                )
-                .await;
+                return (None, tool_denied(reason, reason));
             }
+            Some(generation)
+        } else {
+            match name {
+                "list_sessions" => {
+                    let (count, text) = self.session_summaries().await;
+                    return (None, tool_ok(text, format!("{count} session(s)")));
+                }
+                "list_hosts" => {
+                    let query = args.get("query").and_then(Value::as_str);
+                    let include_all = args.get("include_all") == Some(&Value::Bool(true));
+                    let (count, text) = self.host_summaries(query, include_all).await;
+                    let note = if include_all {
+                        format!("{count} service(s)")
+                    } else {
+                        format!("{count} SSH host(s)")
+                    };
+                    return (None, tool_ok(text, note));
+                }
+                "open_service" => {
+                    let (host_id, target_name) = host_args(args);
+                    let (ui_attached, target_label) = if let Some(hub) = self.hub() {
+                        let state = hub.state.read().await;
+                        let label = if !host_id.is_empty() {
+                            state
+                                .hosts
+                                .get(host_id)
+                                .map(|h| {
+                                    format!(
+                                        "{} · {}",
+                                        h.name,
+                                        h.display_address_with_user(&h.username)
+                                    )
+                                })
+                                .or_else(|| Some(host_id.to_owned()))
+                        } else if !target_name.is_empty() {
+                            Some(target_name.to_owned())
+                        } else {
+                            None
+                        };
+                        (state.ui.is_some(), label)
+                    } else {
+                        (false, None)
+                    };
+                    if !ui_attached {
+                        return (target_label, tool_failure(
+                            "PagaShell desktop UI is not open. Open PagaShell to launch interactive workspace tabs, or use connect_host for a headless SSH session.",
+                            "ui unavailable",
+                        ));
+                    }
+                    let (result, denied) = self
+                        .forward_to_ui(name, Value::Object(args.clone()), None, client_session)
+                        .await;
+                    let note = if denied {
+                        "denied"
+                    } else if result.is_error {
+                        "failed"
+                    } else {
+                        "opened"
+                    };
+                    return (
+                        target_label,
+                        (result, Some(note.into()), denied.then_some("denied")),
+                    );
+                }
+                "connect_host" => return self.connect_host(args, client_session).await,
+                "read_skill" => {
+                    let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                    let Some(skill) = find_skill(id) else {
+                        return (None, tool_err("Unknown skill."));
+                    };
+                    return (
+                        Some(skill.id.to_owned()),
+                        tool_ok(skill.instructions, skill.title),
+                    );
+                }
+                "edit_remote_file" | "rollback_remote_file" | "send_terminal_command" => {
+                    if read_only {
+                        return (
+                            None,
+                            tool_denied(
+                                format!("MCP server is in read-only mode. {name} is disabled."),
+                                "blocked by read-only mode",
+                            ),
+                        );
+                    }
+                }
+                "get_server_status"
+                | "inspect_server_profile"
+                | "get_processes"
+                | "get_network_ports"
+                | "get_docker_resources"
+                | "list_remote_dir"
+                | "read_remote_file"
+                | "read_terminal_output"
+                | "exec_ssh_command" => {}
+                _ => return (None, tool_err(format!("Unknown tool: {name}"))),
+            }
+            None
+        };
 
-            let target = match self
-                .resolve_session_target(args_map.get("session_id"))
-                .await
-            {
-                Ok(t) => t,
-                Err(msg) => {
-                    return finish(
-                        self.clone(),
+        let target = match self.resolve_session_target(args.get("session_id")).await {
+            Ok(target) => target,
+            Err(msg) => {
+                return (
+                    None,
+                    if remote {
+                        tool_failure(msg, "SSH session unavailable")
+                    } else {
+                        tool_err(msg)
+                    },
+                );
+            }
+        };
+        let (label, (res, note, status)) = match target {
+            ResolvedSessionTarget::Ui { session_id, label } => {
+                let mut forwarded = args.clone();
+                // Standard tools always receive the resolved ID. Remote code keeps
+                // an explicitly supplied nonblank ID for the interactive UI.
+                if !remote {
+                    forwarded.insert("session_id".into(), Value::String(session_id.clone()));
+                }
+                let (res, denied) = self
+                    .forward_to_ui(
                         name,
-                        None,
-                        McpToolResult {
-                            text: msg,
-                            is_error: true,
-                            structured_content: None,
-                        },
-                        None,
-                        Some("SSH session unavailable".into()),
+                        Value::Object(forwarded),
+                        Some(session_id),
+                        client_session,
                     )
                     .await;
-                }
-            };
-
-            let (label, res, ui_denied) = match target {
-                ResolvedSessionTarget::Ui { session_id, label } => {
-                    let (res, denied) = self
-                        .forward_to_ui(
-                            &name,
-                            Value::Object(args_map),
-                            Some(session_id),
-                            client_session,
-                        )
-                        .await;
-                    (label, res, denied)
-                }
-                ResolvedSessionTarget::Daemon { session, label } => {
-                    let (exec_id, exec_cancel) = self.register_cancel().await;
-                    let (combined_cancel, _watch_guard) =
-                        link_client_cancel(&exec_cancel, client_session.as_deref());
-
+                (label, (res, None, denied.then_some("denied")))
+            }
+            ResolvedSessionTarget::Daemon { session, label } => {
+                let (exec_id, exec_cancel) = self.register_cancel();
+                let (combined_cancel, _watch_guard) =
+                    link_client_cancel(&exec_cancel, client_session.as_deref());
+                let outcome = if let Some(generation) = generation {
                     let data = execute_remote_code_tool(
-                        &name,
-                        &args_map,
+                        name,
+                        args,
                         &session.session_id,
                         session.ssh_session_id,
                         &self.code_cache,
                         &combined_cancel,
                     )
                     .await;
-                    self.unregister_cancel(exec_id).await;
+                    self.unregister_cancel(exec_id);
 
                     let val = if generation != self.code_generation.load(Ordering::Acquire)
                         || !self.runtime.read().await.remote_code_enabled
-                        || (remote_code_tool_writes(&name)
+                        || (remote_code_tool_writes(name)
                             && self.runtime.read().await.access_mode == "readOnly")
                         || client_session.as_ref().is_some_and(|s| !s.is_active())
                     {
@@ -971,10 +1022,19 @@ impl OpsMcpManager {
                         is_error: failed,
                         structured_content: Some(val),
                     };
-                    (label, res, false)
-                }
-            };
-            let denied = ui_denied
+                    (res, None, None)
+                } else {
+                    let result = self
+                        .execute_ops_on_daemon_session(name, args, &session, &combined_cancel)
+                        .await;
+                    self.unregister_cancel(exec_id);
+                    result
+                };
+                (label, outcome)
+            }
+        };
+        if remote {
+            let denied = status == Some("denied")
                 || (res.is_error
                     && res
                         .structured_content
@@ -987,365 +1047,79 @@ impl OpsMcpManager {
             } else {
                 "ok"
             };
-            return finish(
-                self.clone(),
-                name,
+            return (
                 Some(label),
-                res,
-                denied.then_some("denied"),
-                Some(note.into()),
-            )
-            .await;
+                (res, Some(note.into()), denied.then_some("denied")),
+            );
         }
-
-        // Standard 16 Ops tools
-        match name.as_str() {
-            "list_sessions" => {
-                let list = self.session_summaries().await;
-                let count = list.len();
-                return finish(
-                    self.clone(),
-                    name,
-                    None,
-                    McpToolResult {
-                        text: json!({ "sessions": list }).to_string(),
-                        is_error: false,
-                        structured_content: None,
-                    },
-                    None,
-                    Some(format!("{count} session(s)")),
-                )
-                .await;
-            }
-            "list_hosts" => {
-                let q = args_map.get("query").and_then(Value::as_str);
-                let include_all = args_map.get("include_all") == Some(&Value::Bool(true));
-                let (count, text) = self.host_summaries(q, include_all).await;
-                return finish(
-                    self.clone(),
-                    name,
-                    None,
-                    McpToolResult {
-                        text,
-                        is_error: false,
-                        structured_content: None,
-                    },
-                    None,
-                    Some(if include_all {
-                        format!("{count} service(s)")
-                    } else {
-                        format!("{count} SSH host(s)")
-                    }),
-                )
-                .await;
-            }
-            "open_service" => {
-                let host_id = args_map
-                    .get("host_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let target_name = args_map
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                let (ui_attached, target_label) = if let Some(hub) = self.hub() {
-                    let state = hub.state.read().await;
-                    let label = if !host_id.is_empty() {
-                        state
-                            .hosts
-                            .get(host_id)
-                            .map(|h| {
-                                format!("{} · {}", h.name, h.display_address_with_user(&h.username))
-                            })
-                            .or_else(|| Some(host_id.to_owned()))
-                    } else if !target_name.is_empty() {
-                        Some(target_name.to_owned())
-                    } else {
-                        None
-                    };
-                    (state.ui_attached, label)
-                } else {
-                    (false, None)
-                };
-                if !ui_attached {
-                    return finish(
-                        self.clone(),
-                        name,
-                        target_label,
-                        McpToolResult {
-                            text: "PagaShell desktop UI is not open. Open PagaShell to launch interactive workspace tabs, or use connect_host for a headless SSH session.".into(),
-                            is_error: true,
-                            structured_content: None,
-                        },
-                        None,
-                        Some("ui unavailable".into()),
-                    )
-                    .await;
-                }
-                let (res, denied) = self
-                    .forward_to_ui(
-                        "open_service",
-                        Value::Object(args_map),
-                        None,
-                        client_session,
-                    )
-                    .await;
-                let note = if denied {
-                    "denied"
-                } else if res.is_error {
-                    "failed"
-                } else {
-                    "opened"
-                };
-                return finish(
-                    self.clone(),
-                    name,
-                    target_label,
-                    res,
-                    denied.then_some("denied"),
-                    Some(note.into()),
-                )
-                .await;
-            }
-            "connect_host" => {
-                let (res, tgt, note, denied) = self.connect_host(&args_map, client_session).await;
-                return finish(
-                    self.clone(),
-                    name,
-                    tgt,
-                    res,
-                    if denied { Some("denied") } else { None },
-                    Some(note),
-                )
-                .await;
-            }
-            "read_skill" => {
-                let id = args_map.get("id").and_then(Value::as_str).unwrap_or("");
-                let Some(skill) = find_skill(id) else {
-                    return finish(
-                        self.clone(),
-                        name,
-                        None,
-                        McpToolResult {
-                            text: "Unknown skill.".into(),
-                            is_error: true,
-                            structured_content: None,
-                        },
-                        None,
-                        None,
-                    )
-                    .await;
-                };
-                return finish(
-                    self.clone(),
-                    name,
-                    Some(skill.id.to_owned()),
-                    McpToolResult {
-                        text: skill.instructions.to_owned(),
-                        is_error: false,
-                        structured_content: None,
-                    },
-                    None,
-                    Some(skill.title.to_owned()),
-                )
-                .await;
-            }
-            "edit_remote_file" | "rollback_remote_file" | "send_terminal_command" => {
-                if read_only {
-                    return finish(
-                        self.clone(),
-                        name.clone(),
-                        None,
-                        McpToolResult {
-                            text: format!("MCP server is in read-only mode. {name} is disabled."),
-                            is_error: true,
-                            structured_content: None,
-                        },
-                        Some("denied"),
-                        Some("blocked by read-only mode".into()),
-                    )
-                    .await;
-                }
-            }
-            "get_server_status"
-            | "inspect_server_profile"
-            | "get_processes"
-            | "get_network_ports"
-            | "get_docker_resources"
-            | "list_remote_dir"
-            | "read_remote_file"
-            | "read_terminal_output"
-            | "exec_ssh_command" => {}
-            _ => {
-                return finish(
-                    self.clone(),
-                    name.clone(),
-                    None,
-                    McpToolResult {
-                        text: format!("Unknown tool: {name}"),
-                        is_error: true,
-                        structured_content: None,
-                    },
-                    None,
-                    None,
-                )
-                .await;
-            }
-        }
-
-        let target = match self
-            .resolve_session_target(args_map.get("session_id"))
-            .await
-        {
-            Ok(t) => t,
-            Err(msg) => {
-                return finish(
-                    self.clone(),
-                    name,
-                    None,
-                    McpToolResult {
-                        text: msg,
-                        is_error: true,
-                        structured_content: None,
-                    },
-                    None,
-                    None,
-                )
-                .await;
-            }
-        };
-
         let is_mutating_invalidate = matches!(
-            name.as_str(),
+            name,
             "exec_ssh_command"
                 | "edit_remote_file"
                 | "rollback_remote_file"
                 | "send_terminal_command"
         );
-
-        let (target_label, res, note, override_st) = match target {
-            ResolvedSessionTarget::Ui { session_id, label } => {
-                let mut forwarded_args = args_map;
-                forwarded_args.insert("session_id".into(), Value::String(session_id.clone()));
-                let (r, denied) = self
-                    .forward_to_ui(
-                        &name,
-                        Value::Object(forwarded_args),
-                        Some(session_id),
-                        client_session,
-                    )
-                    .await;
-                (Some(label), r, None, denied.then_some("denied"))
-            }
-            ResolvedSessionTarget::Daemon { session, label } => {
-                let (exec_id, exec_cancel) = self.register_cancel().await;
-                let (combined_cancel, _watch_guard) =
-                    link_client_cancel(&exec_cancel, client_session.as_deref());
-                let (r, note, st) = self
-                    .execute_ops_on_daemon_session(&name, &args_map, &session, &combined_cancel)
-                    .await;
-                self.unregister_cancel(exec_id).await;
-                (Some(label), r, note, st)
-            }
-        };
-
         if is_mutating_invalidate {
             self.code_cache.invalidate().await;
         }
-
-        finish(self.clone(), name, target_label, res, override_st, note).await
+        (Some(label), (res, note, status))
     }
 
     async fn connect_host(
         &self,
         args: &Map<String, Value>,
         client_session: Option<Arc<McpSessionHandle>>,
-    ) -> (McpToolResult, Option<String>, String, bool) {
-        let host_id = args
-            .get("host_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let name = args
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
+    ) -> (Option<String>, ToolOutcome) {
+        let (host_id, name) = host_args(args);
         let reuse_existing = args.get("reuse_existing") != Some(&Value::Bool(false));
-
         if host_id.is_empty() && name.is_empty() {
             return (
-                McpToolResult {
-                    text: "Provide host_id or name from list_hosts.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
                 None,
-                "missing host_id/name".into(),
-                false,
+                tool_failure(
+                    "Provide host_id or name from list_hosts.",
+                    "missing host_id/name",
+                ),
             );
         }
 
         let Some(hub) = self.hub() else {
             return (
-                McpToolResult {
-                    text: "Daemon unavailable.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
                 None,
-                "daemon unavailable".into(),
-                false,
+                tool_failure("Daemon unavailable.", "daemon unavailable"),
             );
         };
 
-        let host_opt = {
+        let host = {
             let state = hub.state.read().await;
             if !host_id.is_empty() {
                 state.hosts.get(host_id).cloned()
             } else {
-                let matches: Vec<SyncedHost> = state
+                let matches: Vec<_> = state
                     .hosts
                     .values()
                     .filter(|h| h.supports_ssh_channels() && h.name == name)
-                    .cloned()
                     .collect();
                 if matches.len() > 1 {
-                    let ids: Vec<&str> = matches.iter().map(|h| h.id.as_str()).collect();
-                    return (
-                        McpToolResult {
-                            text: format!(
+                    let ids: Vec<_> = matches.iter().map(|h| h.id.as_str()).collect();
+                    return (Some(name.to_owned()), tool_failure(
+                            format!(
                                 "Multiple saved SSH hosts share the name \"{name}\" (host_ids: {}). Specify host_id explicitly.",
                                 ids.join(", ")
                             ),
-                            is_error: true,
-                            structured_content: None,
-                        },
-                        Some(name.to_owned()),
-                        "ambiguous host name".into(),
-                        false,
-                    );
+                        "ambiguous host name",
+                    ));
                 }
-                matches.into_iter().next()
+                matches.into_iter().next().cloned()
             }
         };
-
-        let Some(host) = host_opt else {
+        let Some(host) = host else {
+            let target = if !host_id.is_empty() { host_id } else { name };
             return (
-                McpToolResult {
-                    text: "Saved host not found. Call list_hosts first.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
-                Some(if !host_id.is_empty() {
-                    host_id.to_owned()
-                } else {
-                    name.to_owned()
-                }),
-                "host not found".into(),
-                false,
+                Some(target.to_owned()),
+                tool_failure(
+                    "Saved host not found. Call list_hosts first.",
+                    "host not found",
+                ),
             );
         };
 
@@ -1355,83 +1129,63 @@ impl OpsMcpManager {
             host.display_address_with_user(&host.username)
         );
         if !host.supports_ssh_channels() {
-            let msg = if host.mosh_enabled {
-                "MCP SSH tools require a regular SSH connection. Mosh is enabled for this service."
+            let (message, note) = if host.mosh_enabled {
+                ("MCP SSH tools require a regular SSH connection. Mosh is enabled for this service.", "Mosh enabled")
             } else {
-                "RDP and VNC desktop services are not supported by MCP SSH tools."
+                (
+                    "RDP and VNC desktop services are not supported by MCP SSH tools.",
+                    "unsupported desktop protocol",
+                )
             };
-            return (
-                McpToolResult {
-                    text: msg.into(),
-                    is_error: true,
-                    structured_content: None,
-                },
-                Some(target),
-                if host.mosh_enabled {
-                    "Mosh enabled".into()
-                } else {
-                    "unsupported desktop protocol".into()
-                },
-                true,
-            );
+            return (Some(target), tool_denied(message, note));
         }
 
+        let ready =
+            |sid: &str, name: &str, hostname: &str, port: u16, username: &str, reused: bool| {
+                let text = json!({
+                    "session_id": sid, "host_id": host.id, "name": name,
+                    "hostname": hostname, "port": port, "username": username,
+                    "reused": reused, "phase": "ready",
+                });
+                let action = if reused { "reused" } else { "connected" };
+                tool_ok(text.to_string(), format!("{action} {sid}"))
+            };
         if reuse_existing {
-            // Check ready UI sessions first
-            let existing_ui = {
+            let ui = {
                 let state = hub.state.read().await;
                 state
                     .ui_sessions
                     .iter()
                     .find(|s| s.host_id.as_deref() == Some(host.id.as_str()) && is_ready_ui_ssh(s))
-                    .cloned()
+                    .map(|s| (s.id.clone(), s.username.clone()))
             };
-            if let Some(ui) = existing_ui {
-                let sid = ui.id.clone();
+            if let Some((sid, username)) = ui {
+                let user = if username.is_empty() {
+                    &host.username
+                } else {
+                    &username
+                };
                 return (
-                    McpToolResult {
-                        text: json!({
-                            "session_id": sid,
-                            "host_id": host.id,
-                            "name": host.name,
-                            "hostname": host.hostname,
-                            "port": host.port,
-                            "username": if ui.username.is_empty() { host.username } else { ui.username },
-                            "reused": true,
-                            "phase": "ready",
-                        })
-                        .to_string(),
-                        is_error: false,
-                        structured_content: None,
-                    },
                     Some(target),
-                    format!("reused {sid}"),
-                    false,
+                    ready(&sid, &host.name, &host.hostname, host.port, user, true),
                 );
             }
-            // Check ready daemon headless SSH sessions
-            let live_daemon = self.live_daemon_sessions().await;
-            if let Some(d) = live_daemon.into_iter().find(|s| s.host_id == host.id) {
-                let sid = d.session_id.clone();
+            if let Some(d) = self
+                .live_daemon_sessions()
+                .await
+                .into_iter()
+                .find(|s| s.host_id == host.id)
+            {
                 return (
-                    McpToolResult {
-                        text: json!({
-                            "session_id": sid,
-                            "host_id": d.host_id,
-                            "name": d.name,
-                            "hostname": d.hostname,
-                            "port": d.port,
-                            "username": d.username,
-                            "reused": true,
-                            "phase": "ready",
-                        })
-                        .to_string(),
-                        is_error: false,
-                        structured_content: None,
-                    },
                     Some(target),
-                    format!("reused {sid}"),
-                    false,
+                    ready(
+                        &d.session_id,
+                        &d.name,
+                        &d.hostname,
+                        d.port,
+                        &d.username,
+                        true,
+                    ),
                 );
             }
         }
@@ -1446,7 +1200,7 @@ impl OpsMcpManager {
             ..
         }) = &chain_res
         {
-            let ui_attached = hub.state.read().await.ui_attached;
+            let ui_attached = hub.state.read().await.ui.is_some();
             if ui_attached {
                 let _ = hub
                     .call_ui_callback(
@@ -1465,14 +1219,11 @@ impl OpsMcpManager {
             Ok(pair) => pair,
             Err(err) => {
                 return (
-                    McpToolResult {
-                        text: format!("{}: {}", err.code(), err.message()),
-                        is_error: true,
-                        structured_content: None,
-                    },
                     Some(target),
-                    "missing saved credentials".into(),
-                    true,
+                    tool_denied(
+                        format!("{}: {}", err.code(), err.message()),
+                        "missing saved credentials",
+                    ),
                 );
             }
         };
@@ -1495,14 +1246,11 @@ impl OpsMcpManager {
                     let _ = ssh_disconnect(late.session_id).await;
                 }
                 return (
-                    McpToolResult {
-                        text: "SSH connection timed out after 30 seconds.".into(),
-                        is_error: true,
-                        structured_content: None,
-                    },
                     Some(target),
-                    "connection timeout".into(),
-                    false,
+                    tool_failure(
+                        "SSH connection timed out after 30 seconds.",
+                        "connection timeout",
+                    ),
                 );
             }
             Ok(Err(err)) => {
@@ -1519,20 +1267,12 @@ impl OpsMcpManager {
                 if host_key_rejected {
                     body["code"] = json!("host_key_verification_failed");
                 }
-                return (
-                    McpToolResult {
-                        text: body.to_string(),
-                        is_error: true,
-                        structured_content: None,
-                    },
-                    Some(target),
-                    if host_key_rejected {
-                        "host key rejected".into()
-                    } else {
-                        "connection failed".into()
-                    },
-                    host_key_rejected,
-                );
+                let error = if host_key_rejected {
+                    tool_denied(body.to_string(), "host key rejected")
+                } else {
+                    tool_failure(body.to_string(), "connection failed")
+                };
+                return (Some(target), error);
             }
             Ok(Ok(c)) => c,
         };
@@ -1554,38 +1294,22 @@ impl OpsMcpManager {
             drop(sessions);
             let _ = ssh_disconnect(connected.session_id).await;
             return (
-                McpToolResult {
-                    text: "MCP request cancelled.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
                 Some(target),
-                "cancelled".into(),
-                false,
+                tool_failure("MCP request cancelled.", "cancelled"),
             );
         }
-        sessions.insert(session_id.clone(), entry);
+        sessions.insert(session_id.clone(), Arc::new(entry));
         drop(sessions);
-
         (
-            McpToolResult {
-                text: json!({
-                    "session_id": session_id,
-                    "host_id": host.id,
-                    "name": host.name,
-                    "hostname": host.hostname,
-                    "port": host.port,
-                    "username": effective_username,
-                    "reused": false,
-                    "phase": "ready",
-                })
-                .to_string(),
-                is_error: false,
-                structured_content: None,
-            },
             Some(target),
-            format!("connected {session_id}"),
-            false,
+            ready(
+                &session_id,
+                &host.name,
+                &host.hostname,
+                host.port,
+                &effective_username,
+                false,
+            ),
         )
     }
 
@@ -1596,16 +1320,7 @@ impl OpsMcpManager {
         session_id: Option<String>,
         client_session: Option<Arc<McpSessionHandle>>,
     ) -> (McpToolResult, bool) {
-        let failed = |text: &str| {
-            (
-                McpToolResult {
-                    text: text.into(),
-                    is_error: true,
-                    structured_content: None,
-                },
-                false,
-            )
-        };
+        let failed = |text: &str| (text_result(text, true), false);
         if client_session.as_ref().is_some_and(|s| !s.is_active()) {
             return failed("MCP session closed.");
         }
@@ -1671,229 +1386,106 @@ impl OpsMcpManager {
         args: &Map<String, Value>,
         session: &DaemonSshSession,
         cancel: &CancellationToken,
-    ) -> (McpToolResult, Option<String>, Option<&'static str>) {
+    ) -> ToolOutcome {
         let sid = &session.session_id;
         let ssh_id = session.ssh_session_id;
+        let summary = |result: Value| {
+            tool_ok(
+                json!({ "session_id": sid, "result": result }).to_string(),
+                "ok",
+            )
+        };
         match name {
-            "read_terminal_output" | "send_terminal_command" => (
-                McpToolResult {
-                    text: "Daemon background SSH sessions do not have an interactive terminal PTY. Use exec_ssh_command instead.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
-                Some("terminal unavailable".into()),
-                None,
+            "read_terminal_output" | "send_terminal_command" => tool_failure(
+                "Daemon background SSH sessions do not have an interactive terminal PTY. Use exec_ssh_command instead.",
+                "terminal unavailable",
             ),
-            "get_server_status" => {
-                match tokio::time::timeout(Duration::from_secs(20), ssh_read_server_status(ssh_id))
-                    .await
-                {
-                    Ok(Ok(raw)) => match parse_server_status_snapshot(sid, &raw) {
-                        Ok(snap) => {
-                            let note = snap
-                                .get("system")
-                                .and_then(Value::as_str)
-                                .unwrap_or("ok")
-                                .to_owned();
-                            (
-                                McpToolResult {
-                                    text: snap.to_string(),
-                                    is_error: false,
-                                    structured_content: None,
-                                },
-                                Some(note),
-                                None,
-                            )
-                        }
-                        Err(e) => tool_err(e),
-                    },
-                    Ok(Err(_)) => tool_err("Failed to read server status.".into()),
-                    Err(_) => tool_timeout(),
-                }
-            }
-            "inspect_server_profile" => {
-                match tokio::time::timeout(Duration::from_secs(20), ssh_read_server_profile(ssh_id))
-                    .await
-                {
-                    Ok(Ok(raw)) => {
-                        let profile = parse_server_profile(&raw);
-                        (
-                            McpToolResult {
-                                text: json!({ "session_id": sid, "result": profile }).to_string(),
-                                is_error: false,
-                                structured_content: None,
-                            },
-                            Some("ok".into()),
-                            None,
-                        )
+            "get_server_status" => read_sample(
+                ssh_read_server_status(ssh_id),
+                "Failed to read server status.",
+                |raw| match parse_server_status_snapshot(sid, &raw) {
+                    Ok(snap) => {
+                        let note = snap.get("system").and_then(Value::as_str).unwrap_or("ok");
+                        tool_ok(snap.to_string(), note)
                     }
-                    Ok(Err(_)) => tool_err("Failed to inspect server profile.".into()),
-                    Err(_) => tool_timeout(),
+                    Err(err) => tool_err(err),
                 }
-            }
+            ).await,
+            "inspect_server_profile" => read_sample(
+                ssh_read_server_profile(ssh_id),
+                "Failed to inspect server profile.",
+                |raw| summary(parse_server_profile(&raw)),
+            ).await,
             "get_processes" => {
                 let by_mem = args.get("sort").and_then(Value::as_str) == Some("memory");
                 let limit = bounded_usize(args.get("limit"), 20, 1, 100);
-                match tokio::time::timeout(Duration::from_secs(20), ssh_read_processes(ssh_id, None))
-                    .await
-                {
-                    Ok(Ok(sample)) => (
-                            McpToolResult {
-                                text: json!({ "session_id": sid, "result": process_summary(&sample, by_mem, limit) }).to_string(),
-                                is_error: false,
-                                structured_content: None,
-                            },
-                            Some("ok".into()),
-                            None,
-                        ),
-                    Ok(Err(_)) => tool_err("Failed to read processes.".into()),
-                    Err(_) => tool_timeout(),
-                }
+                read_sample(
+                    ssh_read_processes(ssh_id, None), "Failed to read processes.",
+                    |sample| summary(process_summary(&sample, by_mem, limit)),
+                ).await
             }
-            "get_network_ports" => {
-                match tokio::time::timeout(Duration::from_secs(20), ssh_read_network_ports(ssh_id))
-                    .await
-                {
-                    Ok(Ok(sample)) => (
-                            McpToolResult {
-                                text: json!({ "session_id": sid, "result": port_summary(&sample) }).to_string(),
-                                is_error: false,
-                                structured_content: None,
-                            },
-                            Some("ok".into()),
-                            None,
-                        ),
-                    Ok(Err(_)) => tool_err("Failed to read network ports.".into()),
-                    Err(_) => tool_timeout(),
-                }
-            }
+            "get_network_ports" => read_sample(
+                ssh_read_network_ports(ssh_id),
+                "Failed to read network ports.",
+                |sample| summary(port_summary(&sample)),
+            ).await,
             "get_docker_resources" => {
                 let kind_str = args
                     .get("kind")
                     .and_then(Value::as_str)
                     .unwrap_or("container");
                 let Some(kind) = parse_docker_kind(kind_str) else {
-                    return tool_err("Unknown Docker resource kind.".into());
+                    return tool_err("Unknown Docker resource kind.");
                 };
-                match tokio::time::timeout(
-                    Duration::from_secs(20),
-                    ssh_read_docker_resources(ssh_id, kind),
-                )
-                .await
-                {
-                    Ok(Ok(raw)) => match parse_docker_resources(&raw, kind) {
-                        Ok(resources) => {
-                            if let Some(id_val) = args.get("resource_id") {
-                                let Some(rid) = id_val.as_str() else {
-                                    return tool_err("No such resource in the selected session. Get its exact ID first.".into());
-                                };
-                                let Some(found) = resources.iter().find(|r| r.id == rid) else {
-                                    return tool_err("No such resource in the selected session. Get its exact ID first.".into());
-                                };
-                                match tokio::time::timeout(
-                                    Duration::from_secs(20),
-                                    ssh_read_docker_details(ssh_id, kind, rid.to_owned()),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(det_raw)) => match parse_docker_details(&det_raw, found, kind) {
-                                        Ok(detail) => (
-                                            McpToolResult {
-                                                text: json!({ "session_id": sid, "result": docker_resource_summary(&detail) }).to_string(),
-                                                is_error: false,
-                                                structured_content: None,
-                                            },
-                                            Some("ok".into()),
-                                            None,
-                                        ),
-                                        Err(e) => tool_err(e),
-                                    },
-                                    Ok(Err(_)) => tool_err("Failed to inspect Docker resource.".into()),
-                                    Err(_) => tool_timeout(),
-                                }
-                            } else {
-                                let total = resources.len();
-                                let list: Vec<Value> = resources
-                                    .iter()
-                                    .take(50)
-                                    .map(docker_resource_summary)
-                                    .collect();
-                                (
-                                    McpToolResult {
-                                        text: json!({
-                                            "session_id": sid,
-                                            "result": { "total": total, "resources": list }
-                                        })
-                                        .to_string(),
-                                        is_error: false,
-                                        structured_content: None,
-                                    },
-                                    Some("ok".into()),
-                                    None,
-                                )
-                            }
-                        }
-                        Err(e) => tool_err(e),
+                let raw = match tokio::time::timeout(
+                    Duration::from_secs(20), ssh_read_docker_resources(ssh_id, kind),
+                ).await {
+                    Ok(Ok(raw)) => raw,
+                    Ok(Err(_)) => return tool_err("Failed to read Docker resources."),
+                    Err(_) => return tool_timeout(),
+                };
+                let resources = match parse_docker_resources(&raw, kind) {
+                    Ok(items) => items,
+                    Err(err) => return tool_err(err),
+                };
+                let Some(id) = args.get("resource_id") else {
+                    let list: Vec<_> = resources.iter().take(50).map(docker_resource_summary).collect();
+                    return summary(json!({ "total": resources.len(), "resources": list }));
+                };
+                let Some(found) = resources.iter().find(|r| Some(r.id.as_str()) == id.as_str()) else {
+                    return tool_err("No such resource in the selected session. Get its exact ID first.");
+                };
+                read_sample(
+                    ssh_read_docker_details(ssh_id, kind, found.id.clone()),
+                    "Failed to inspect Docker resource.",
+                    |raw| match parse_docker_details(&raw, found, kind) {
+                        Ok(detail) => summary(docker_resource_summary(&detail)),
+                        Err(err) => tool_err(err),
                     },
-                    Ok(Err(_)) => tool_err("Failed to read Docker resources.".into()),
-                    Err(_) => tool_timeout(),
-                }
+                ).await
             }
             "list_remote_dir" => {
                 let path_opt = args.get("path").and_then(Value::as_str);
                 let Some(path) = path_opt.filter(|p| is_valid_agent_path(p, true)) else {
-                    return tool_err("An absolute directory path is required.".into());
+                    return tool_err("An absolute directory path is required.");
                 };
-                match tokio::time::timeout(
-                    Duration::from_secs(20),
+                read_sample(
                     sftp_list_dir(ssh_id, path.to_owned()),
-                )
-                .await
-                {
-                    Ok(Ok(entries)) => {
-                        let filtered: Vec<_> = entries
-                            .into_iter()
-                            .filter(|e| e.name != "." && e.name != "..")
-                            .collect();
-                        let total = filtered.len();
-                        let rows: Vec<Value> = filtered
-                            .into_iter()
-                            .take(120)
-                            .map(|e| {
-                                let modified = if e.modified_unix == 0 {
-                                    Value::Null
-                                } else {
-                                    Value::String(format_unix_iso8601(e.modified_unix))
-                                };
-                                json!({
-                                    "name": e.name,
-                                    "directory": e.is_dir,
-                                    "sizeBytes": e.size,
-                                    "modified": modified,
-                                })
-                            })
-                            .collect();
-                        (
-                            McpToolResult {
-                                text: json!({
-                                    "session_id": sid,
-                                    "result": {
-                                        "path": path,
-                                        "total": total,
-                                        "entries": rows,
-                                    }
-                                })
-                                .to_string(),
-                                is_error: false,
-                                structured_content: None,
-                            },
-                            Some(path.to_owned()),
-                            None,
-                        )
-                    }
-                    Ok(Err(_)) => tool_err("Failed to list remote directory.".into()),
-                    Err(_) => tool_timeout(),
-                }
+                    "Failed to list remote directory.",
+                    |mut entries| {
+                        entries.retain(|e| e.name != "." && e.name != "..");
+                        let total = entries.len();
+                        let rows: Vec<_> = entries.into_iter().take(120).map(|e| json!({
+                            "name": e.name,
+                            "directory": e.is_dir,
+                            "sizeBytes": e.size,
+                            "modified": (e.modified_unix != 0).then(|| format_unix_iso8601(e.modified_unix)),
+                        })).collect();
+                        tool_ok(json!({
+                            "session_id": sid, "result": { "path": path, "total": total, "entries": rows }
+                        }).to_string(), path)
+                    },
+                ).await
             }
             "read_remote_file" => self.daemon_read_remote_file(args, sid, ssh_id).await,
             "exec_ssh_command" => self.daemon_exec_ssh_command(args, sid, ssh_id, cancel).await,
@@ -1908,21 +1500,9 @@ impl OpsMcpManager {
         args: &Map<String, Value>,
         sid: &str,
         ssh_id: u32,
-    ) -> (McpToolResult, Option<String>, Option<&'static str>) {
-        let Some(path) = args
-            .get("path")
-            .and_then(Value::as_str)
-            .filter(|p| is_valid_agent_path(p, false))
-        else {
-            return (
-                McpToolResult {
-                    text: "An absolute file path is required.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
-                Some("invalid path".into()),
-                None,
-            );
+    ) -> ToolOutcome {
+        let Some(path) = remote_file_path(args) else {
+            return tool_failure("An absolute file path is required.", "invalid path");
         };
         let use_sudo = args.get("use_sudo") == Some(&Value::Bool(true));
         match tokio::time::timeout(
@@ -1939,15 +1519,7 @@ impl OpsMcpManager {
                     args.get("start_line"),
                     args.get("max_lines"),
                 );
-                (
-                    McpToolResult {
-                        text: page.to_string(),
-                        is_error: false,
-                        structured_content: None,
-                    },
-                    Some(path.to_owned()),
-                    None,
-                )
+                tool_ok(page.to_string(), path)
             }
             Ok(Err(e)) => file_error_result(&e, path),
             Err(_) => tool_timeout(),
@@ -1960,7 +1532,7 @@ impl OpsMcpManager {
         sid: &str,
         ssh_id: u32,
         cancel: &CancellationToken,
-    ) -> (McpToolResult, Option<String>, Option<&'static str>) {
+    ) -> ToolOutcome {
         let command_val = args.get("command").and_then(Value::as_str);
         let purpose_ok = match args.get("purpose") {
             None | Some(Value::Null) => true,
@@ -1968,31 +1540,13 @@ impl OpsMcpManager {
             _ => false,
         };
         let Some(command) = command_val.filter(|c| is_valid_agent_command(c) && purpose_ok) else {
-            return (
-                McpToolResult {
-                    text: "Invalid command or purpose (empty, too long, control characters, or embedded credentials/secrets are rejected). Nothing executed.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
-                Some("invalid command".into()),
-                Some("denied"),
-            );
+            return tool_denied("Invalid command or purpose (empty, too long, control characters, or embedded credentials/secrets are rejected). Nothing executed.", "invalid command");
         };
         let risk = classify_shell_command(command);
         let read_only = self.runtime.read().await.access_mode == "readOnly";
         if read_only && risk != AgentCommandRisk::ReadOnly {
-            return (
-                McpToolResult {
-                    text: "MCP server is in read-only mode; only allowlisted read-only commands are permitted. Nothing executed.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
-                Some(format!(
-                    "blocked ({}): {}",
-                    risk.as_str(),
-                    truncate_tool_output(command, 80)
-                )),
-                Some("denied"),
+            return tool_denied("MCP server is in read-only mode; only allowlisted read-only commands are permitted. Nothing executed.",
+                format!("blocked ({}): {}",risk.as_str(),truncate_tool_output(command, 80)),
             );
         }
 
@@ -2013,50 +1567,29 @@ impl OpsMcpManager {
         let stdout = clean_ssh_output_text(&res.stdout);
         let stderr = clean_ssh_output_text(&res.stderr);
         let truncated = res.truncated || utf16_len(&stdout) > 12000 || utf16_len(&stderr) > 12000;
-        let mut payload = Map::new();
-        payload.insert("session_id".into(), Value::String(sid.to_owned()));
-        payload.insert("risk".into(), Value::String(risk.as_str().into()));
-        payload.insert(
-            "exitCode".into(),
-            res.exit_code.map_or(Value::Null, |c| json!(c)),
-        );
-        payload.insert(
-            "stdout".into(),
-            Value::String(truncate_tool_output(&stdout, 12000)),
-        );
-        payload.insert(
-            "stderr".into(),
-            Value::String(truncate_tool_output(&stderr, 12000)),
-        );
-        payload.insert("durationMs".into(), json!(duration_ms));
-        payload.insert("timedOut".into(), json!(res.timed_out));
-        payload.insert("cancelled".into(), json!(res.cancelled));
-        payload.insert("truncated".into(), json!(truncated));
-        payload.insert("sudoPasswordRequired".into(), json!(sudo_req));
-        payload.insert(
-            "completionKnown".into(),
-            json!(res.exit_code.is_some() && !res.timed_out && !res.cancelled),
-        );
+        let mut payload = json!({
+            "session_id": sid,
+            "risk": risk.as_str(),
+            "exitCode": res.exit_code,
+            "stdout": truncate_tool_output(&stdout, 12000),
+            "stderr": truncate_tool_output(&stderr, 12000),
+            "durationMs": duration_ms,
+            "timedOut": res.timed_out,
+            "cancelled": res.cancelled,
+            "truncated": truncated,
+            "sudoPasswordRequired": sudo_req,
+            "completionKnown": res.exit_code.is_some() && !res.timed_out && !res.cancelled,
+        });
         if sudo_req {
-            payload.insert(
-                "note".into(),
-                Value::String("Noninteractive sudo requires a password. Ask the user to run this step directly in PagaShell terminal.".into()),
-            );
+            payload["note"] = Value::String("Noninteractive sudo requires a password. Ask the user to run this step directly in PagaShell terminal.".into());
         } else if res.timed_out || res.cancelled {
-            payload.insert(
-                "note".into(),
-                Value::String("The exec channel was interrupted. A remote service or child process may still have changed state; verify before retrying.".into()),
-            );
+            payload["note"] = Value::String("The exec channel was interrupted. A remote service or child process may still have changed state; verify before retrying.".into());
         }
         let exit_label = res
             .exit_code
             .map_or_else(|| "unknown".into(), |c| c.to_string());
         (
-            McpToolResult {
-                text: Value::Object(payload).to_string(),
-                is_error: res.exit_code.is_none(),
-                structured_content: None,
-            },
+            text_result(payload.to_string(), res.exit_code.is_none()),
             Some(format!(
                 "exit={exit_label} · {}",
                 truncate_tool_output(command, 80)
@@ -2071,22 +1604,17 @@ impl OpsMcpManager {
         sid: &str,
         ssh_id: u32,
         cancel: &CancellationToken,
-    ) -> (McpToolResult, Option<String>, Option<&'static str>) {
-        let Some(path) = args
-            .get("path")
-            .and_then(Value::as_str)
-            .filter(|p| is_valid_agent_path(p, false))
-        else {
+    ) -> ToolOutcome {
+        let Some(path) = remote_file_path(args) else {
             return invalid_edit_params();
         };
-        let Some(purpose) = args
+        if !args
             .get("purpose")
             .and_then(Value::as_str)
-            .filter(|p| !p.trim().is_empty() && utf16_len(p) <= 2000)
-        else {
+            .is_some_and(|p| !p.trim().is_empty() && utf16_len(p) <= 2000)
+        {
             return invalid_edit_params();
-        };
-        let _ = purpose;
+        }
         let content_str = args.get("content").and_then(Value::as_str);
         let edits_arr = args.get("edits").and_then(Value::as_array);
         if content_str.is_some() == edits_arr.is_some() {
@@ -2107,14 +1635,9 @@ impl OpsMcpManager {
         let explicit_sudo = args.get("use_sudo") == Some(&Value::Bool(true));
         let sudo = explicit_sudo || is_protected_config(path);
         if parents && !create {
-            return (
-                McpToolResult {
-                    text: "create_parent_dirs can only be used with create_if_missing.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
-                Some("invalid parent dir flag".into()),
-                None,
+            return tool_failure(
+                "create_parent_dirs can only be used with create_if_missing.",
+                "invalid parent dir flag",
             );
         }
 
@@ -2146,19 +1669,14 @@ impl OpsMcpManager {
         let orig_sha = original.as_ref().map(|o| o.sha256.clone());
         if let Some(exp) = expected_sha {
             if !exp.is_empty() && orig_sha.as_deref() != Some(exp) {
-                return (
-                    McpToolResult {
-                        text: json!({
+                return tool_failure(
+                        json!({
                             "error": "conflict",
                             "path": path,
                             "note": "Read the current file and inspect any backups before proposing another change."
                         })
                         .to_string(),
-                        is_error: true,
-                        structured_content: None,
-                    },
-                    Some(format!("sha256 conflict: {path}")),
-                    None,
+                    format!("sha256 conflict: {path}"),
                 );
             }
         }
@@ -2169,16 +1687,9 @@ impl OpsMcpManager {
         } else {
             let edits_list = edits_arr.unwrap();
             if edits_list.is_empty() || edits_list.len() > 32 || orig_text.is_none() {
-                return (
-                    McpToolResult {
-                        text:
-                            "Use 1–32 exact edits for an existing file, or content for a new file."
-                                .into(),
-                        is_error: true,
-                        structured_content: None,
-                    },
-                    Some("invalid edits".into()),
-                    None,
+                return tool_failure(
+                    "Use 1–32 exact edits for an existing file, or content for a new file.",
+                    "invalid edits",
                 );
             }
             let mut pairs = Vec::with_capacity(edits_list.len());
@@ -2199,48 +1710,28 @@ impl OpsMcpManager {
             }
             match apply_text_file_edits(orig_text.unwrap(), &pairs) {
                 Ok(u) => u,
-                Err(msg) => {
-                    return (
-                        McpToolResult {
-                            text: msg,
-                            is_error: true,
-                            structured_content: None,
-                        },
-                        Some("edit match failed".into()),
-                        None,
-                    );
-                }
+                Err(msg) => return tool_failure(msg, "edit match failed"),
             }
         };
 
         if updated.len() > 2 * 1024 * 1024 {
-            return (
-                McpToolResult {
-                    text: "Configuration exceeds the 2 MiB limit. Nothing written.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
-                Some("too large".into()),
-                None,
+            return tool_failure(
+                "Configuration exceeds the 2 MiB limit. Nothing written.",
+                "too large",
             );
         }
 
         if orig_text == Some(updated.as_str()) {
-            return (
-                McpToolResult {
-                    text: json!({
-                        "session_id": sid,
-                        "path": path,
-                        "applied": false,
-                        "unchanged": true,
-                        "sha256": orig_sha,
-                    })
-                    .to_string(),
-                    is_error: false,
-                    structured_content: None,
-                },
-                Some(format!("unchanged: {path}")),
-                None,
+            return tool_ok(
+                json!({
+                    "session_id": sid,
+                    "path": path,
+                    "applied": false,
+                    "unchanged": true,
+                    "sha256": orig_sha,
+                })
+                .to_string(),
+                format!("unchanged: {path}"),
             );
         }
 
@@ -2248,14 +1739,9 @@ impl OpsMcpManager {
             || orig_text.is_some_and(contains_sensitive_output)
             || has_ssh_control_characters(&updated)
         {
-            return (
-                McpToolResult {
-                    text: "Possible credentials, private key, or nontext content detected. Nothing written.".into(),
-                    is_error: true,
-                    structured_content: None,
-                },
-                Some("sensitive content blocked".into()),
-                Some("denied"),
+            return tool_denied(
+                "Possible credentials, private key, or nontext content detected. Nothing written.",
+                "sensitive content blocked",
             );
         }
 
@@ -2284,12 +1770,9 @@ impl OpsMcpManager {
             Err(_) => return tool_timeout(),
         };
 
-        let mut validation_passed: Option<bool> = None;
-        let mut validation_output: Option<String> = None;
-        if let Some(val_cmd) = validation {
+        let (validation_passed, validation_output) = if let Some(val_cmd) = validation {
             let vres = run_exec_capture(ssh_id, val_cmd.to_owned(), 30, cancel).await;
-            validation_passed =
-                Some(vres.exit_code == Some(0) && !vres.timed_out && !vres.cancelled);
+            let passed = vres.exit_code == Some(0) && !vres.timed_out && !vres.cancelled;
             let combined = [
                 clean_ssh_output_text(&vres.stdout),
                 clean_ssh_output_text(&vres.stderr),
@@ -2299,51 +1782,29 @@ impl OpsMcpManager {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
-            validation_output = Some(truncate_tool_output(&combined, 8000));
-        }
+            (Some(passed), Some(truncate_tool_output(&combined, 8000)))
+        } else {
+            (None, None)
+        };
 
-        let mut out = Map::new();
-        out.insert("session_id".into(), Value::String(sid.to_owned()));
-        out.insert("path".into(), Value::String(path.to_owned()));
-        out.insert("applied".into(), Value::Bool(true));
-        out.insert(
-            "backupPath".into(),
-            written.backup_path.map_or(Value::Null, Value::String),
-        );
-        out.insert("sha256".into(), Value::String(written.new_sha256));
-        out.insert(
-            "previousSha256".into(),
-            orig_sha.map_or(Value::Null, Value::String),
-        );
-        out.insert("createdNew".into(), Value::Bool(written.created_new));
-        out.insert("usedSudo".into(), Value::Bool(sudo));
-        out.insert("addedLines".into(), json!(added));
-        out.insert("removedLines".into(), json!(removed));
-        out.insert("diff".into(), Value::String(scrub_agent_output(&diff_text)));
-        out.insert(
-            "validationPassed".into(),
-            validation_passed.map_or(Value::Null, Value::Bool),
-        );
-        out.insert(
-            "validationOutput".into(),
-            validation_output.map_or(Value::Null, Value::String),
-        );
+        let mut out = json!({
+            "session_id": sid, "path": path, "applied": true,
+            "backupPath": written.backup_path,
+            "sha256": written.new_sha256,
+            "previousSha256": orig_sha,
+            "createdNew": written.created_new,
+            "usedSudo": sudo,
+            "addedLines": added,
+            "removedLines": removed,
+            "diff": scrub_agent_output(&diff_text),
+            "validationPassed": validation_passed,
+            "validationOutput": validation_output,
+        });
         if validation_passed == Some(false) {
-            out.insert(
-                "note".into(),
-                Value::String("Validation did not pass. Do not reload the service; call rollback_remote_file with backupPath and sha256 to revert.".into()),
-            );
+            out["note"] = Value::String("Validation did not pass. Do not reload the service; call rollback_remote_file with backupPath and sha256 to revert.".into());
         }
 
-        (
-            McpToolResult {
-                text: Value::Object(out).to_string(),
-                is_error: false,
-                structured_content: None,
-            },
-            Some(format!("{path} (+{added}/-{removed})")),
-            None,
-        )
+        tool_ok(out.to_string(), format!("{path} (+{added}/-{removed})"))
     }
 
     async fn daemon_rollback_remote_file(
@@ -2351,12 +1812,8 @@ impl OpsMcpManager {
         args: &Map<String, Value>,
         sid: &str,
         ssh_id: u32,
-    ) -> (McpToolResult, Option<String>, Option<&'static str>) {
-        let Some(path) = args
-            .get("path")
-            .and_then(Value::as_str)
-            .filter(|p| is_valid_agent_path(p, false))
-        else {
+    ) -> ToolOutcome {
+        let Some(path) = remote_file_path(args) else {
             return invalid_rollback_params();
         };
         let Some(current_sha) = args
@@ -2391,20 +1848,15 @@ impl OpsMcpManager {
         )
         .await
         {
-            Ok(Ok(())) => (
-                McpToolResult {
-                    text: json!({
-                        "session_id": sid,
-                        "path": path,
-                        "rolledBack": true,
-                        "backupPath": backup_path,
-                    })
-                    .to_string(),
-                    is_error: false,
-                    structured_content: None,
-                },
-                Some(format!("rolled back {path}")),
-                None,
+            Ok(Ok(())) => tool_ok(
+                json!({
+                    "session_id": sid,
+                    "path": path,
+                    "rolledBack": true,
+                    "backupPath": backup_path,
+                })
+                .to_string(),
+                format!("rolled back {path}"),
             ),
             Ok(Err(e)) => file_error_result(&e, path),
             Err(_) => tool_timeout(),
@@ -2418,7 +1870,7 @@ enum ResolvedSessionTarget {
         label: String,
     },
     Daemon {
-        session: DaemonSshSession,
+        session: Arc<DaemonSshSession>,
         label: String,
     },
 }
@@ -2508,11 +1960,11 @@ impl McpDelegate for OpsMcpDelegate {
         let mgr = self.manager.clone();
         Box::pin(async move {
             if uri == "pagashell://sessions" {
-                let sessions = mgr.session_summaries().await;
+                let (_, text) = mgr.session_summaries().await;
                 return Some(McpResourceContent {
                     uri,
                     mime_type: "application/json".into(),
-                    text: json!({ "sessions": sessions }).to_string(),
+                    text,
                 });
             }
             if uri == "pagashell://hosts" {
@@ -2585,30 +2037,14 @@ fn is_ready_ui_ssh(s: &SyncedUiSession) -> bool {
         && s.supports_ops
 }
 
-fn format_ui_address(s: &SyncedUiSession) -> String {
-    let user = if s.username.is_empty() {
-        String::new()
-    } else {
-        format!("{}@", s.username)
-    };
-    if s.port == 22 || s.port == 0 {
-        format!("{user}{}", s.hostname)
-    } else {
-        format!("{user}{}:{}", s.hostname, s.port)
+fn session_label(title: &str, username: &str, hostname: &str, port: u16) -> String {
+    let separator = if username.is_empty() { "" } else { "@" };
+    let mut label = format!("{title} · {username}{separator}{hostname}");
+    if port != 22 {
+        label.push(':');
+        label.push_str(&port.to_string());
     }
-}
-
-fn format_daemon_address(d: &DaemonSshSession) -> String {
-    let user = if d.username.is_empty() {
-        String::new()
-    } else {
-        format!("{}@", d.username)
-    };
-    if d.port == 22 {
-        format!("{user}{}", d.hostname)
-    } else {
-        format!("{user}{}:{}", d.hostname, d.port)
-    }
+    label
 }
 
 fn has_credentials_in_state(state: &DaemonState, host: &SyncedHost) -> bool {
@@ -2750,10 +2186,13 @@ fn map_remote_file_err(err: &anyhow::Error) -> &'static str {
     }
 }
 
-fn file_error_result(
-    err: &anyhow::Error,
-    path: &str,
-) -> (McpToolResult, Option<String>, Option<&'static str>) {
+fn remote_file_path(args: &Map<String, Value>) -> Option<&str> {
+    args.get("path")
+        .and_then(Value::as_str)
+        .filter(|p| is_valid_agent_path(p, false))
+}
+
+fn file_error_result(err: &anyhow::Error, path: &str) -> ToolOutcome {
     let code = map_remote_file_err(err);
     let mut map = Map::new();
     map.insert("error".into(), Value::String(code.into()));
@@ -2773,73 +2212,81 @@ fn file_error_result(
         );
     }
     (
-        McpToolResult {
-            text: Value::Object(map).to_string(),
-            is_error: true,
-            structured_content: None,
-        },
+        text_result(Value::Object(map).to_string(), true),
         Some(format!("{code}: {path}")),
         (code == "sensitive").then_some("denied"),
     )
 }
 
-fn tool_err(msg: String) -> (McpToolResult, Option<String>, Option<&'static str>) {
-    (
-        McpToolResult {
-            text: msg,
-            is_error: true,
-            structured_content: None,
-        },
-        None,
-        None,
+async fn read_sample<T, E>(
+    read: impl std::future::Future<Output = Result<T, E>>,
+    failure: &str,
+    render: impl FnOnce(T) -> ToolOutcome,
+) -> ToolOutcome {
+    match tokio::time::timeout(Duration::from_secs(20), read).await {
+        Ok(Ok(sample)) => render(sample),
+        Ok(Err(_)) => tool_err(failure),
+        Err(_) => tool_timeout(),
+    }
+}
+
+// Keep the audit summary and the explicit policy status separate from tool output.
+type ToolOutcome = (McpToolResult, Option<String>, Option<&'static str>);
+
+fn host_args(args: &Map<String, Value>) -> (&str, &str) {
+    let read = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    (read("host_id"), read("name"))
+}
+
+fn text_result(text: impl Into<String>, is_error: bool) -> McpToolResult {
+    McpToolResult {
+        text: text.into(),
+        is_error,
+        structured_content: None,
+    }
+}
+
+fn tool_ok(text: impl Into<String>, note: impl Into<String>) -> ToolOutcome {
+    (text_result(text, false), Some(note.into()), None)
+}
+
+fn tool_err(text: impl Into<String>) -> ToolOutcome {
+    (text_result(text, true), None, None)
+}
+
+fn tool_failure(text: impl Into<String>, note: impl Into<String>) -> ToolOutcome {
+    (text_result(text, true), Some(note.into()), None)
+}
+
+fn tool_denied(text: impl Into<String>, note: impl Into<String>) -> ToolOutcome {
+    (text_result(text, true), Some(note.into()), Some("denied"))
+}
+
+fn tool_timeout() -> ToolOutcome {
+    tool_failure(
+        "Operation timed out. Check connection and remote state before retrying.",
+        "timeout",
     )
 }
 
-fn tool_timeout() -> (McpToolResult, Option<String>, Option<&'static str>) {
-    (
-        McpToolResult {
-            text: "Operation timed out. Check connection and remote state before retrying.".into(),
-            is_error: true,
-            structured_content: None,
-        },
-        Some("timeout".into()),
-        None,
+fn invalid_edit_params() -> ToolOutcome {
+    tool_failure(
+        "Invalid edit parameters. Supply an absolute path, purpose, either content or exact edits, and only a supported validation_command. Nothing written.",
+        "invalid edit params",
     )
 }
 
-fn invalid_edit_params() -> (McpToolResult, Option<String>, Option<&'static str>) {
-    (
-        McpToolResult {
-            text: "Invalid edit parameters. Supply an absolute path, purpose, either content or exact edits, and only a supported validation_command. Nothing written.".into(),
-            is_error: true,
-            structured_content: None,
-        },
-        Some("invalid edit params".into()),
-        None,
+fn invalid_edit_entry() -> ToolOutcome {
+    tool_failure(
+        "Every edit needs exact oldText and newText strings. Nothing written.",
+        "invalid edit entry",
     )
 }
 
-fn invalid_edit_entry() -> (McpToolResult, Option<String>, Option<&'static str>) {
-    (
-        McpToolResult {
-            text: "Every edit needs exact oldText and newText strings. Nothing written.".into(),
-            is_error: true,
-            structured_content: None,
-        },
-        Some("invalid edit entry".into()),
-        None,
-    )
-}
-
-fn invalid_rollback_params() -> (McpToolResult, Option<String>, Option<&'static str>) {
-    (
-        McpToolResult {
-            text: "Invalid rollback parameters. Supply absolute path, current_sha256, and optional absolute backup_path/backup_sha256.".into(),
-            is_error: true,
-            structured_content: None,
-        },
-        Some("invalid rollback params".into()),
-        None,
+fn invalid_rollback_params() -> ToolOutcome {
+    tool_failure(
+        "Invalid rollback parameters. Supply absolute path, current_sha256, and optional absolute backup_path/backup_sha256.",
+        "invalid rollback params",
     )
 }
 
@@ -3094,6 +2541,14 @@ mod tests {
             .await;
         assert!(!res.is_error);
         assert!(res.text.contains("\"session_id\":\"s1\""));
+        let resource = delegate
+            .read_resource("pagashell://sessions".into())
+            .await
+            .unwrap();
+        assert_eq!(resource.text, res.text);
+        let sessions: Value = serde_json::from_str(&res.text).unwrap();
+        assert_eq!(sessions["sessions"][0]["supportsRemoteCode"], false);
+        assert_eq!(sessions["sessions"][0]["supportsExec"], true);
 
         // Verify read_skill + resource + prompt
         let skill = delegate
@@ -3123,6 +2578,22 @@ mod tests {
         let snap2 = mgr.status_snapshot().await;
         assert_eq!(snap2["auditLogs"].as_array().unwrap().len(), 4);
         assert_eq!(snap2["auditLogs"][0]["status"], "denied");
+
+        let reused = delegate
+            .call_tool("connect_host".into(), json!({"host_id":" h1 "}), None)
+            .await;
+        assert!(!reused.is_error);
+        assert_eq!(
+            serde_json::from_str::<Value>(&reused.text).unwrap(),
+            json!({
+                "session_id": "s1", "host_id": "h1", "name": "prod-api",
+                "hostname": "10.0.0.5", "port": 22, "username": "deploy",
+                "reused": true, "phase": "ready"
+            })
+        );
+        let status = mgr.status_snapshot().await;
+        assert_eq!(status["auditLogs"].as_array().unwrap().len(), 5);
+        assert_eq!(status["auditLogs"][0]["summary"], "reused s1");
 
         // forward_to_ui injects resolved UI session_id even when caller omits it on remote code tools.
         let (fwd, denied) = mgr
@@ -3202,15 +2673,12 @@ mod tests {
 
     #[tokio::test]
     async fn forward_to_ui_preserves_session_id_and_audits_each_outcome_once() {
-        use crate::daemon::ipc_client::IpcClient;
-        use crate::daemon::protocol::{ClientRole, IpcMessage};
+        use crate::daemon::protocol::IpcMessage;
 
         let (tx, _shutdown) = oneshot::channel();
         let hub = DaemonHub::new(tx);
 
-        let (ui, mut rx_ui) = IpcClient::connect_local(&hub, ClientRole::Ui)
-            .await
-            .unwrap();
+        let (ui, mut rx_ui, _) = hub.open_local_ui_session().await;
         ui.request("ui.attach", json!({})).await.unwrap();
 
         let mgr = hub.ops_mcp.clone();
@@ -3232,11 +2700,14 @@ mod tests {
             let call_task = tokio::spawn({
                 let mgr = mgr.clone();
                 async move {
-                    let args = if tool == "exec_ssh_command" {
+                    let mut args = if tool == "exec_ssh_command" {
                         json!({"command":"systemctl restart mysql"})
                     } else {
                         json!({"path":"/repo/Cargo.toml"})
                     };
+                    if index > 2 {
+                        args["session_id"] = json!(" s-ui-1 ");
+                    }
                     mgr.call_tool_inner(tool.into(), args, None).await
                 }
             });
@@ -3252,7 +2723,8 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(cb_params["tool"], tool);
-            assert_eq!(cb_params["arguments"]["session_id"], "s-ui-1");
+            let id = if index > 2 && tool == "read_remote_code" { " s-ui-1 " } else { "s-ui-1" };
+            assert_eq!(cb_params["arguments"]["session_id"], id);
             ui.reply_callback(cb_id, Some(reply.clone()), None).await.unwrap();
             let res = call_task.await.unwrap();
             assert_eq!(res.text, reply["text"]);
@@ -3268,8 +2740,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_hosts_include_all_and_open_service_ui_forwarding() {
-        use crate::daemon::ipc_client::IpcClient;
-        use crate::daemon::protocol::{ClientRole, IpcMessage};
+        use crate::daemon::protocol::IpcMessage;
 
         let (tx, _shutdown) = oneshot::channel();
         let hub = DaemonHub::new(tx);
@@ -3357,9 +2828,7 @@ mod tests {
         assert!(detached.is_error);
         assert!(detached.text.contains("desktop UI is not open"));
 
-        let (ui, mut rx_ui) = IpcClient::connect_local(&hub, ClientRole::Ui)
-            .await
-            .unwrap();
+        let (ui, mut rx_ui, _) = hub.open_local_ui_session().await;
         ui.request("ui.attach", json!({})).await.unwrap();
         let call_task = tokio::spawn({
             let mgr = mgr.clone();

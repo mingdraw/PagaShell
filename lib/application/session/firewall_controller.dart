@@ -5,23 +5,17 @@ import 'package:get/get.dart';
 import '../../domain/ssh/firewall.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import 'operations_controller.dart';
+import 'src/refresh_cycle.dart';
 
 enum FirewallActionFilter { all, allow, deny }
 
 enum FirewallProtocolFilter { all, tcp, udp }
 
-class FirewallController extends OperationsController
-    with OperationsListController {
-  FirewallController({
-    required this.source,
-    this.queryTimeout = firewallQueryTimeout,
-    this.mutateTimeout = firewallMutateTimeout,
-  });
-
-  final FirewallSource source;
-  final Duration queryTimeout;
-  final Duration mutateTimeout;
-
+class FirewallController({
+  required final FirewallSource source,
+  final Duration queryTimeout = firewallQueryTimeout,
+  final Duration mutateTimeout = firewallMutateTimeout,
+}) extends OperationsController with OperationsListController {
   final snapshot = Rxn<FirewallSnapshot>();
   final _filter = PanelFilter<FirewallRule>();
   final actionFilter = FirewallActionFilter.all.obs;
@@ -34,11 +28,7 @@ class FirewallController extends OperationsController
   @override
   final updatedAt = Rxn<DateTime>();
 
-  bool _enabled = false;
-  bool _disposed = false;
-  bool _inFlight = false;
-  bool _queuedRefresh = false;
-  int _generation = 0;
+  final _refresh = RefreshCycle();
 
   @override
   bool get busy => mutating.value || busyRuleIds.isNotEmpty;
@@ -74,128 +64,91 @@ class FirewallController extends OperationsController
 
   @override
   void setEnabled(bool enabled) {
-    if (_disposed || enabled == _enabled) return;
-    _enabled = enabled;
-    _generation++;
+    if (!_refresh.setEnabled(enabled)) return;
     loading.value = false;
-    if (enabled) {
-      unawaited(refreshFirewall());
-    }
+    if (enabled) unawaited(refreshFirewall());
   }
 
   @override
   Future<void> refreshPanel() => refreshFirewall();
 
   Future<void> refreshFirewall() async {
-    if (_disposed || !_enabled) return;
-    if (_inFlight) {
-      _queuedRefresh = true;
-      return;
-    }
-    _inFlight = true;
-    _queuedRefresh = false;
-    final generation = _generation;
+    final request = _refresh.begin(RefreshRequest.manual);
+    if (request == null) return;
     loading.value = true;
     try {
       final result = await source.readFirewall().timeout(queryTimeout);
-      if (_disposed || !_enabled || generation != _generation) return;
+      if (!_refresh.current(request)) return;
       snapshot.value = result;
       updatedAt.value = DateTime.now();
       error.value = null;
     } on Object catch (e) {
-      if (_disposed || !_enabled || generation != _generation) return;
+      if (!_refresh.current(request)) return;
       error.value = e is TimeoutException
           ? '防火墙查询超时，请重试'
           : e is SshEngineException
           ? e.message
           : '无法读取防火墙配置，请重试';
     } finally {
-      _inFlight = false;
-      if (!_disposed && _enabled) {
+      _refresh.running = false;
+      if (_refresh.enabled) {
         loading.value = false;
-        if (_queuedRefresh) {
-          _queuedRefresh = false;
-          unawaited(refreshFirewall());
-        }
+        if (_refresh.manual) unawaited(refreshFirewall());
       }
     }
   }
 
-  Future<void> addRules(List<FirewallRuleInput> inputs) async {
-    final current = snapshot.value;
-    if (_disposed || !_enabled || current == null || busy) {
-      throw const SshEngineException('防火墙状态未就绪，请刷新后重试');
-    }
-    mutating.value = true;
-    clearActionFeedback();
-    try {
-      await source
-          .addFirewallRules(current.backend, inputs)
-          .timeout(mutateTimeout);
-      if (_disposed) return;
-      notice.value = '防火墙规则已创建';
-      expireActionFeedback();
-      await refreshFirewall();
-    } on TimeoutException {
-      throw const SshEngineException('防火墙操作超时，请刷新规则列表确认状态');
-    } finally {
-      if (!_disposed) mutating.value = false;
-    }
-  }
+  Future<void> addRules(List<FirewallRuleInput> inputs) => _mutate(
+    (backend) => source.addFirewallRules(backend, inputs),
+    '防火墙规则已创建',
+  );
 
-  Future<void> deleteRule(FirewallRule rule) async {
-    if (_disposed || !_enabled || busy) {
+  Future<void> deleteRule(FirewallRule rule) => _mutate(
+    (_) => source.deleteFirewallRule(rule),
+    '防火墙规则已删除',
+    deleting: rule,
+  );
+
+  Future<void> runServiceAction(FirewallServiceAction action) => _mutate(
+    (backend) => source.runFirewallServiceAction(backend, action),
+    switch (action) {
+      FirewallServiceAction.enable => '防火墙已开启',
+      FirewallServiceAction.disable => '防火墙已关闭',
+      FirewallServiceAction.reload => '防火墙规则已重载',
+    },
+  );
+
+  Future<void> _mutate(
+    Future<void> Function(FirewallBackend) action,
+    String success, {
+    FirewallRule? deleting,
+  }) async {
+    final backend = deleting?.backend ?? snapshot.value?.backend;
+    if (!_refresh.enabled || backend == null || busy) {
       throw const SshEngineException('防火墙状态未就绪，请刷新后重试');
     }
     mutating.value = true;
-    busyRuleIds.add(rule.id);
+    if (deleting != null) busyRuleIds.add(deleting.id);
     clearActionFeedback();
     try {
-      await source.deleteFirewallRule(rule).timeout(mutateTimeout);
-      if (_disposed) return;
-      notice.value = '防火墙规则已删除';
+      await action(backend).timeout(mutateTimeout);
+      if (_refresh.disposed) return;
+      notice.value = success;
       expireActionFeedback();
       await refreshFirewall();
     } on TimeoutException {
       throw const SshEngineException('防火墙操作超时，请刷新规则列表确认状态');
     } finally {
-      if (!_disposed) {
+      if (!_refresh.disposed) {
         mutating.value = false;
-        busyRuleIds.remove(rule.id);
+        if (deleting != null) busyRuleIds.remove(deleting.id);
       }
-    }
-  }
-
-  Future<void> runServiceAction(FirewallServiceAction action) async {
-    final current = snapshot.value;
-    if (_disposed || !_enabled || current == null || busy) {
-      throw const SshEngineException('防火墙状态未就绪，请刷新后重试');
-    }
-    mutating.value = true;
-    clearActionFeedback();
-    try {
-      await source
-          .runFirewallServiceAction(current.backend, action)
-          .timeout(mutateTimeout);
-      if (_disposed) return;
-      notice.value = switch (action) {
-        FirewallServiceAction.enable => '防火墙已开启',
-        FirewallServiceAction.disable => '防火墙已关闭',
-        FirewallServiceAction.reload => '防火墙规则已重载',
-      };
-      expireActionFeedback();
-      await refreshFirewall();
-    } on TimeoutException {
-      throw const SshEngineException('防火墙操作超时，请刷新规则列表确认状态');
-    } finally {
-      if (!_disposed) mutating.value = false;
     }
   }
 
   @override
   void onClose() {
-    _disposed = true;
-    _generation++;
+    _refresh.dispose();
     super.onClose();
   }
 }

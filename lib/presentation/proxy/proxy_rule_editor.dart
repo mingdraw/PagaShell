@@ -50,20 +50,13 @@ class ProxyRuleEditor {
 }
 
 /// 滚出视口时释放输入框及其监听，草稿只保留编辑值和选择范围。
-class ProxyRuleValue extends StatefulWidget {
-  const ProxyRuleValue(
-    this.row, {
-    this.enabled = true,
-    this.onSubmit,
-    this.onChanged,
-    super.key,
-  });
-
-  final ProxyRuleEditor row;
-  final bool enabled;
-  final VoidCallback? onSubmit;
-  final VoidCallback? onChanged;
-
+class const ProxyRuleValue(
+  final ProxyRuleEditor row, {
+  final bool enabled = true,
+  final VoidCallback? onSubmit,
+  final VoidCallback? onChanged,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<ProxyRuleValue> createState() => _ProxyRuleValueState();
 }

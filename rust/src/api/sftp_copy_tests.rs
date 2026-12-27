@@ -137,12 +137,12 @@ async fn cancelled_writer_without_close_ack_cannot_overlap_a_new_job() {
     // Either half of the relay can observe cancellation first.
     assert_eq!(result.unwrap_err().root_cause().to_string(), "传输已取消");
     assert_eq!(state.writes.load(Ordering::Relaxed), 0);
-    {
-        let sessions = SESSIONS.lock().await;
-        let destination = sessions.get(&b).unwrap();
+    session_data(b, |destination| {
         destination.check_write_target("/another-file").unwrap();
         assert!(destination.check_write_target("/target").is_err());
-    }
+    })
+    .await
+    .unwrap();
     assert!(ssh_session_is_alive(b).await);
     let next = CancellationToken::new();
     let retry = tokio::time::timeout(Duration::from_secs(5), run(&next))
@@ -1028,10 +1028,11 @@ async fn pooled_transfer_channels_are_reused_across_copies_and_recovered_when_st
     assert_eq!(dst_subsystems.load(Ordering::SeqCst), 3);
 
     // Disconnect must clean up pooled channels and session entries.
-    {
-        let sessions = SESSIONS.lock().await;
-        assert_eq!(sessions[&a].transfer_sftp_pool.len(), 1);
-        assert_eq!(sessions[&b].transfer_sftp_pool.len(), 1);
+    for id in [a, b] {
+        assert_eq!(
+            session_data(id, |s| s.transfer_sftp_pool.len()).await,
+            Some(1)
+        );
     }
     let _ = ssh_disconnect(a).await;
     let _ = ssh_disconnect(b).await;

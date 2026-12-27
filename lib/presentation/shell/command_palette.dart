@@ -50,10 +50,7 @@ typedef _PaletteGroup = ({
 });
 
 // 分组从始至终连续，按组保留结果，避免每次按键都复制服务再扫描边界。
-class _PaletteEntries {
-  _PaletteEntries(this.hosts);
-
-  final List<_HostPaletteEntry> hosts;
+class _PaletteEntries(final List<_HostPaletteEntry> hosts) {
   final tabs = <_TabPaletteEntry>[];
   final actions = <_ActionPaletteEntry>[];
 
@@ -78,11 +75,10 @@ final class _HostPaletteEntry extends HostSearchEntry implements _PaletteEntry {
   late final actions = _HostActions(host);
 }
 
-final class _TabPaletteEntry extends _PaletteEntry {
-  const _TabPaletteEntry({required this.tab, required this.session});
-
-  final SessionTab tab;
-  final Session session;
+final class const _TabPaletteEntry({
+  required final SessionTab tab,
+  required final Session session,
+}) extends _PaletteEntry {
   bool get isSplit => tab.layout is SessionSplit;
   String get paneLabel => '窗格 @index/@total'.trParams({
     'index': '${tab.sessionIds.toList().indexOf(session.id) + 1}',
@@ -90,27 +86,16 @@ final class _TabPaletteEntry extends _PaletteEntry {
   });
 }
 
-final class _ActionPaletteEntry extends _PaletteEntry {
-  const _ActionPaletteEntry({
-    required this.id,
-    required this.icon,
-    required this.title,
-    required this.keywords,
-    required this.onRun,
-  });
+final class const _ActionPaletteEntry({
+  required final String id,
+  required final AppIcons icon,
+  required final String title,
+  required final String keywords,
+  required final void Function(BuildContext workspaceContext) onRun,
+}) extends _PaletteEntry;
 
-  final String id;
-  final AppIcons icon;
-  final String title;
-  final String keywords;
-  final void Function(BuildContext workspaceContext) onRun;
-}
-
-class _CommandPalette extends StatefulWidget {
-  const _CommandPalette({this.sidebar});
-
-  final AgentSidebarScope? sidebar;
-
+class const _CommandPalette({final AgentSidebarScope? sidebar})
+    extends StatefulWidget {
   @override
   State<_CommandPalette> createState() => _CommandPaletteState();
 }
@@ -752,11 +737,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
 }
 
 // 按钮只依赖服务和语言，搜索词或键盘选中行改变时复用。
-class _HostActions extends StatelessWidget {
-  const _HostActions(this.host);
-
-  final Host host;
-
+class const _HostActions(final Host host) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     Localizations.localeOf(context);

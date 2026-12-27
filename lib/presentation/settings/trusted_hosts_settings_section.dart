@@ -5,12 +5,12 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/host_key.dart';
 import '../components/app_copy_button.dart';
-import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_select_field.dart';
 import '../components/app_text_badge.dart';
 import '../components/app_text_form_field.dart';
+import '../components/src/confirmation_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import 'settings_page_layout.dart';
@@ -54,25 +54,17 @@ class _TrustedHostsState extends State<TrustedHostsSettingsSection> {
     setState(() => _removing = true);
     try {
       final confirmed = await AppNavigation.dialog<bool>(
-        AppDialog(
-          title: Text('移除信任'.tr),
+        confirmationDialog(
+          title: '移除信任'.tr,
           content: Text(
             '移除 @protocol @address 的信任记录？下次连接时将重新核验。'.trParams({
               'protocol': key.protocol.name.toUpperCase(),
               'address': _address(key),
             }),
           ),
-          actions: [
-            shadcn.OutlineButton(
-              onPressed: () => AppNavigation.closeDialog(result: false),
-              child: Text('取消'.tr),
-            ),
-            shadcn.DestructiveButton(
-              key: const ValueKey('trusted-host-confirm-remove'),
-              onPressed: () => AppNavigation.closeDialog(result: true),
-              child: Text('移除信任'.tr),
-            ),
-          ],
+          action: '移除信任'.tr,
+          actionKey: const ValueKey('trusted-host-confirm-remove'),
+          destructive: true,
         ),
       );
       if (!mounted || confirmed != true) return;

@@ -5,16 +5,11 @@ import '../theme/app_theme.dart';
 import 'app_icon.dart';
 
 /// 展开时逐步显示子项，收起动画结束后移除子项及其拖放目标。
-class AppTreeExpansion extends StatefulWidget {
-  const AppTreeExpansion({
-    required this.expanded,
-    required this.children,
-    super.key,
-  });
-
-  final bool expanded;
-  final List<Widget> children;
-
+class const AppTreeExpansion({
+  required final bool expanded,
+  required final List<Widget> children,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AppTreeExpansion> createState() => _AppTreeExpansionState();
 }
@@ -74,11 +69,8 @@ class _AppTreeExpansionState extends State<AppTreeExpansion> {
   }
 }
 
-class AppTreeChevron extends StatelessWidget {
-  const AppTreeChevron({required this.expanded, super.key});
-
-  final bool expanded;
-
+class const AppTreeChevron({required final bool expanded, super.key})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => AnimatedRotation(
     turns: expanded ? 0.25 : 0,

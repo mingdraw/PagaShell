@@ -97,16 +97,12 @@ void toggleAgentPanel() {
 
 /// 在主工作区外侧提供独立右栏，收放方式与左侧服务栏一致。
 /// 窄窗口暂时收起左栏，保留中间工作区与独立右栏，收放后恢复左栏。
-class AgentWorkspace extends StatefulWidget {
-  const AgentWorkspace({
-    required this.sidebar,
-    required this.child,
-    this.onShowStatus,
-    super.key,
-  });
-  final Widget sidebar;
-  final Widget child;
-  final ValueChanged<String>? onShowStatus;
+class const AgentWorkspace({
+  required final Widget sidebar,
+  required final Widget child,
+  final ValueChanged<String>? onShowStatus,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AgentWorkspace> createState() => _AgentWorkspaceState();
 }
@@ -116,11 +112,9 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
   bool _panelMounted = false;
   final _overHeader = ValueNotifier<bool>(false);
 
-  void _quoteTerminalSelection(String text) {
-    unawaited(_openAgentWithQuote(text));
-  }
-
-  Future<void> _openAgentWithQuote(String text) async {
+  Future<void> _withVisiblePanel(
+    FutureOr<void> Function(AgentPanelState) action,
+  ) async {
     final settings = Get.find<AiSettingsController>();
     try {
       if (!settings.state.value.panelVisible) {
@@ -131,27 +125,9 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
       return;
     }
     await WidgetsBinding.instance.endOfFrame;
-    if (mounted) _agentPanel.currentState?.quoteTerminalSelection(text);
-  }
-
-  void _handleDropHost(Host host) {
-    unawaited(_openAgentWithHost(host));
-  }
-
-  Future<void> _openAgentWithHost(Host host) async {
-    final settings = Get.find<AiSettingsController>();
-    try {
-      if (!settings.state.value.panelVisible) {
-        await settings.setPanel(visible: true);
-      }
-    } on Object {
-      AppNotice.error('AI 设置保存失败，请重试');
-      return;
-    }
-    await WidgetsBinding.instance.endOfFrame;
-    if (mounted) {
-      await _agentPanel.currentState?.openAndAttachHost(host);
-    }
+    if (!mounted) return;
+    final panel = _agentPanel.currentState;
+    if (panel != null) await action(panel);
   }
 
   Future<void> _saveSidebarWidth(double width) async {
@@ -353,7 +329,11 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
                   WindowHeaderButton(
                     child: AgentToggleButton(
                       expanded: agentVisible,
-                      onDropHost: _handleDropHost,
+                      onDropHost: (host) => unawaited(
+                        _withVisiblePanel(
+                          (panel) => panel.openAndAttachHost(host),
+                        ),
+                      ),
                     ),
                   ),
                 trailingActions,
@@ -378,17 +358,17 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
         await ai.setPanel(visible: false);
         await settings.setSidebarVisible(true);
       },
-      onQuoteTerminalSelection: _quoteTerminalSelection,
+      onQuoteTerminalSelection: (text) => unawaited(
+        _withVisiblePanel((panel) => panel.quoteTerminalSelection(text)),
+      ),
       child: layout,
     );
   }
 }
 
 /// 分隔线的命中区贯穿全高，进入标题栏后把点击留给贴边标签和拖窗区域。
-class _HeaderMouseRegion extends StatelessWidget {
-  const _HeaderMouseRegion(this.overHeader);
-  final ValueNotifier<bool> overHeader;
-
+class const _HeaderMouseRegion(final ValueNotifier<bool> overHeader)
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Positioned(
     top: 0,

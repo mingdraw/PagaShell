@@ -22,6 +22,7 @@ use crate::desktop_transport::{Packet, PacketReader};
 use crate::desktop_udp::Sideband;
 use crate::rdp::ServerDisconnect;
 use anyhow::{anyhow, bail, Context, Result};
+use futures_util::FutureExt;
 use ironrdp::connector::{self, ClientConnector, Credentials};
 use ironrdp::core::WriteBuf;
 use ironrdp::dvc::{
@@ -41,6 +42,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::time::Instant;
 use tokio_rustls::{client::TlsStream, rustls, TlsConnector};
+use tokio_util::sync::CancellationToken;
 use x509_cert::der::Decode;
 
 pub(crate) enum Transport {
@@ -55,6 +57,41 @@ pub(crate) enum Transport {
     #[cfg(unix)]
     Pipe(tokio::net::UnixStream),
 }
+impl Transport {
+    pub(crate) async fn connect(
+        host: &str,
+        port: u16,
+        ssh_gateway: Option<u32>,
+        page_gateway: Option<crate::api::page::PageGateway>,
+        deadline: Instant,
+        tcp_error: &'static str,
+    ) -> Result<Self> {
+        if let Some(gateway) = page_gateway {
+            return Ok(Self::Page(Box::new(
+                crate::page::connect(gateway, host, port, deadline).await?,
+            )));
+        }
+        if let Some(id) = ssh_gateway {
+            return Ok(Self::Ssh(
+                crate::api::ssh::desktop_tunnel(id, host.to_owned(), port).await?,
+            ));
+        }
+        let stream = TcpStream::connect((host, port)).await.context(tcp_error)?;
+        stream.set_nodelay(true)?;
+        Ok(Self::Direct {
+            stream,
+            probe: Arc::default(),
+        })
+    }
+
+    pub(crate) fn tcp_probe(&self) -> Option<Arc<TcpInfoSampler>> {
+        match self {
+            Self::Direct { probe, .. } => Some(Arc::clone(probe)),
+            _ => None,
+        }
+    }
+}
+
 impl AsyncRead for Transport {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -115,9 +152,7 @@ const REDRAW_INTERVAL: Duration = Duration::from_secs(2);
 const DISPLAY_CHANGE_WINDOW: Duration = Duration::from_secs(3);
 static SESSIONS: LazyLock<Mutex<HashMap<u32, Arc<Desktop>>>> = LazyLock::new(Default::default);
 
-pub(crate) fn reserve_session_id() -> u32 {
-    crate::desktop_frame::reserve_desktop_session_id()
-}
+pub(crate) use crate::desktop_frame::reserve_desktop_session_id as reserve_session_id;
 
 struct Pending {
     connector: ClientConnector,
@@ -126,42 +161,80 @@ struct Pending {
     public_key: Vec<u8>,
     host: String,
     port: u16,
-    display: DisplayControl,
-    clipboard: Clipboard,
-    graphics: GraphicsEvents,
     udp: Sideband,
     tcp_probe: Option<Arc<TcpInfoSampler>>,
-    transport_kind: u8,
-    handshake_rtt: Option<Duration>,
+    tracker: DesktopNetworkTracker,
 }
 
 struct SessionChannels {
+    result: connector::ConnectionResult,
     display: DisplayControl,
     audio: SessionAudio,
-    clipboard: Clipboard,
     graphics: GraphicsEvents,
     decode: GraphicsDecode,
     udp: Sideband,
     tcp_probe: Option<Arc<TcpInfoSampler>>,
-    transport_kind: u8,
-    handshake_rtt: Option<Duration>,
+    tracker: DesktopNetworkTracker,
+    quality_mode: watch::Receiver<u8>,
 }
+
+// Authentication consumes the handshake. Only the running worker can take
+// the three receivers, and it always takes them together.
+struct Startup {
+    pending: Option<Box<Pending>>,
+    commands: mpsc::Receiver<Vec<FastPathInputEvent>>,
+    requests: mpsc::Receiver<FrameRequest>,
+    resizes: mpsc::Receiver<ResizeRequest>,
+}
+
 struct Desktop {
     fingerprint: String,
     audio: std::sync::OnceLock<SessionAudio>,
-    pending: Mutex<Option<Pending>>,
-    cancel: watch::Sender<bool>,
-    gpu_disable: watch::Sender<bool>,
+    startup: Mutex<Option<Startup>>,
+    cancel: CancellationToken,
+    gpu_disable: CancellationToken,
     network_stats: watch::Sender<DesktopNetworkStats>,
     quality_mode: watch::Sender<u8>,
     commands: mpsc::Sender<Vec<FastPathInputEvent>>,
-    receiver: Mutex<Option<mpsc::Receiver<Vec<FastPathInputEvent>>>>,
     frames: mpsc::Sender<FrameRequest>,
-    requests: Mutex<Option<mpsc::Receiver<FrameRequest>>>,
     finished: watch::Sender<Option<String>>,
     resizes: mpsc::Sender<ResizeRequest>,
-    resize_receiver: Mutex<Option<mpsc::Receiver<ResizeRequest>>>,
     clipboard: Clipboard,
+}
+
+impl Desktop {
+    fn new(fingerprint: String, clipboard: Clipboard, pending: Option<Pending>) -> Self {
+        let stats = pending
+            .as_ref()
+            .map(|p| p.tracker.snapshot())
+            .unwrap_or_default();
+        let (commands, input) = mpsc::channel(256);
+        let (frames, requests) = mpsc::channel(4);
+        let (resizes, resize) = mpsc::channel(4);
+        Self {
+            fingerprint,
+            audio: Default::default(),
+            startup: Mutex::new(Some(Startup {
+                pending: pending.map(Box::new),
+                commands: input,
+                requests,
+                resizes: resize,
+            })),
+            cancel: CancellationToken::new(),
+            gpu_disable: CancellationToken::new(),
+            network_stats: watch::channel(stats).0,
+            quality_mode: watch::channel(QUALITY_MODE_AUTO).0,
+            finished: watch::channel(None).0,
+            commands,
+            frames,
+            resizes,
+            clipboard,
+        }
+    }
+
+    async fn take_handshake(&self) -> Option<Box<Pending>> {
+        self.startup.lock().await.as_mut()?.pending.take()
+    }
 }
 
 const GRAPHICS_RESET: u8 = 1 << 0;
@@ -426,22 +499,15 @@ pub(crate) async fn prepare_with_page(
 ) -> Result<DesktopHandshake> {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     prepare_inner(deadline, async move {
-        let stream = if let Some(gateway) = page_gateway {
-            Transport::Page(Box::new(
-                crate::page::connect(gateway, &host, port, deadline).await?,
-            ))
-        } else if let Some(id) = ssh_gateway {
-            Transport::Ssh(crate::api::ssh::desktop_tunnel(id, host.clone(), port).await?)
-        } else {
-            let tcp = TcpStream::connect((host.as_str(), port))
-                .await
-                .context("RDP TCP 连接失败")?;
-            tcp.set_nodelay(true)?;
-            Transport::Direct {
-                stream: tcp,
-                probe: Arc::new(TcpInfoSampler::default()),
-            }
-        };
+        let stream = Transport::connect(
+            &host,
+            port,
+            ssh_gateway,
+            page_gateway,
+            deadline,
+            "RDP TCP 连接失败",
+        )
+        .await?;
         Ok((host, port, stream))
     })
     .await
@@ -460,141 +526,121 @@ async fn prepare_inner(
     deadline: tokio::time::Instant,
     open_stream: impl std::future::Future<Output = Result<(String, u16, Transport)>>,
 ) -> Result<DesktopHandshake> {
-    let pending = tokio::time::timeout_at(deadline, async {
-        let (host, port, stream) = open_stream.await?;
-        let (udp_peer, tcp_probe, transport_kind) = match &stream {
-            Transport::Direct { stream: tcp, probe } => (
-                (std::env::var_os("PAGASHELL_RDP_UDP").as_deref() != Some("0".as_ref()))
-                    .then(|| tcp.peer_addr().ok())
-                    .flatten(),
-                Some(Arc::clone(probe)),
-                TRANSPORT_TCP,
-            ),
-            _ => (None, None, TRANSPORT_TUNNEL),
-        };
-        let mut config = crate::rdp::config();
-        if udp_peer.is_some() {
-            config.multitransport_flags = Some(crate::desktop_udp::advertised_flags());
-        }
-        config.desktop_size = connector::DesktopSize {
-            width: 1280,
-            height: 800,
-        };
-        config.bitmap = Some(crate::rdp::bitmap_config(
-            std::env::var_os("PAGASHELL_RDP_GDI_CACHE").as_deref() != Some("0".as_ref()),
-        )?);
-        // Cursor shapes are sent separately and positioned locally by Flutter.
-        // Moving the pointer must not trigger full framebuffer transfers.
-        config.enable_server_pointer = true;
-        config.pointer_software_rendering = false;
-        let mut connector = ClientConnector::new(config, "0.0.0.0:0".parse()?);
-        let display = DisplayControl::default();
-        let clipboard = Clipboard::new();
-        let graphics = GraphicsEvents::default();
-        connector.attach_static_channel(clipboard.client());
-        let mut framed = TokioFramed::new(stream);
-        let negotiation_started = Instant::now();
-        let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
-            .await
-            .context("RDP 安全协议协商失败")?;
-        let handshake_rtt = Some(negotiation_started.elapsed());
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let verifier = Arc::new(crate::rdp::FingerprintVerifier::new(provider.clone()));
-        let mut tls_config = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier.clone())
-            .with_no_client_auth();
-        tls_config.resumption = rustls::client::Resumption::disabled();
-        let tls = TlsConnector::from(Arc::new(tls_config))
-            .connect(
-                rustls::pki_types::ServerName::try_from(host.clone())?,
-                framed.into_inner_no_leftover(),
-            )
-            .await
-            .context("RDP TLS 握手失败")?;
-        let cert = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|c| c.first())
-            .context("RDP 服务器未提供证书")?;
-        let udp = match udp_peer {
-            Some(peer) => Sideband::direct(peer, host.clone(), cert.clone())?,
-            None => Sideband::default(),
-        };
-        let fingerprint = format!(
-            "SHA256:{}",
-            Sha256::digest(cert.as_ref())
-                .iter()
-                .map(|b| format!("{b:02X}"))
-                .collect::<Vec<_>>()
-                .join(":")
-        );
-        let cert = x509_cert::Certificate::from_der(cert.as_ref()).context("RDP 证书解析失败")?;
-        let public_key = cert
-            .tbs_certificate()
-            .subject_public_key_info()
-            .subject_public_key
-            .as_bytes()
-            .context("RDP 证书公钥无效")?
-            .to_vec();
-        let upgraded = ironrdp_tokio::mark_as_upgraded(upgrade, &mut connector);
-        Ok::<_, anyhow::Error>((
-            Pending {
-                connector,
-                upgraded,
-                framed: TokioFramed::new(tls),
-                public_key,
-                host,
-                port,
-                display,
+    let (pending, fingerprint, certificate_error, clipboard) =
+        tokio::time::timeout_at(deadline, async {
+            let (host, port, stream) = open_stream.await?;
+            let tcp_probe = stream.tcp_probe();
+            let udp_peer = match &stream {
+                Transport::Direct { stream: tcp, .. }
+                    if std::env::var_os("PAGASHELL_RDP_UDP").as_deref() != Some("0".as_ref()) =>
+                {
+                    tcp.peer_addr().ok()
+                }
+                _ => None,
+            };
+            let mut config = crate::rdp::config();
+            if udp_peer.is_some() {
+                config.multitransport_flags = Some(crate::desktop_udp::advertised_flags());
+            }
+            config.desktop_size = connector::DesktopSize {
+                width: 1280,
+                height: 800,
+            };
+            config.bitmap = Some(crate::rdp::bitmap_config(
+                std::env::var_os("PAGASHELL_RDP_GDI_CACHE").as_deref() != Some("0".as_ref()),
+            )?);
+            // Cursor shapes are sent separately and positioned locally by Flutter.
+            // Moving the pointer must not trigger full framebuffer transfers.
+            config.enable_server_pointer = true;
+            config.pointer_software_rendering = false;
+            let mut connector = ClientConnector::new(config, "0.0.0.0:0".parse()?);
+            let clipboard = Clipboard::new();
+            connector.attach_static_channel(clipboard.client());
+            let mut framed = TokioFramed::new(stream);
+            let negotiation_started = Instant::now();
+            let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+                .await
+                .context("RDP 安全协议协商失败")?;
+            let handshake_rtt = Some(negotiation_started.elapsed());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let verifier = Arc::new(crate::rdp::FingerprintVerifier::new(provider.clone()));
+            let mut tls_config = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier.clone())
+                .with_no_client_auth();
+            tls_config.resumption = rustls::client::Resumption::disabled();
+            let tls = TlsConnector::from(Arc::new(tls_config))
+                .connect(
+                    rustls::pki_types::ServerName::try_from(host.clone())?,
+                    framed.into_inner_no_leftover(),
+                )
+                .await
+                .context("RDP TLS 握手失败")?;
+            let cert = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .context("RDP 服务器未提供证书")?;
+            let udp = match udp_peer {
+                Some(peer) => Sideband::direct(peer, host.clone(), cert.clone())?,
+                None => Sideband::default(),
+            };
+            let fingerprint = format!(
+                "SHA256:{}",
+                Sha256::digest(cert.as_ref())
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(":")
+            );
+            let cert =
+                x509_cert::Certificate::from_der(cert.as_ref()).context("RDP 证书解析失败")?;
+            let public_key = cert
+                .tbs_certificate()
+                .subject_public_key_info()
+                .subject_public_key
+                .as_bytes()
+                .context("RDP 证书公钥无效")?
+                .to_vec();
+            let upgraded = ironrdp_tokio::mark_as_upgraded(upgrade, &mut connector);
+            Ok::<_, anyhow::Error>((
+                Pending {
+                    connector,
+                    upgraded,
+                    framed: TokioFramed::new(tls),
+                    public_key,
+                    host,
+                    port,
+                    udp,
+                    tracker: DesktopNetworkTracker::new(
+                        if tcp_probe.is_some() {
+                            TRANSPORT_TCP
+                        } else {
+                            TRANSPORT_TUNNEL
+                        },
+                        handshake_rtt,
+                    ),
+                    tcp_probe,
+                },
+                fingerprint,
+                verifier.certificate_error(),
                 clipboard,
-                graphics,
-                udp,
-                tcp_probe,
-                transport_kind,
-                handshake_rtt,
-            },
-            fingerprint,
-            verifier.certificate_error(),
-        ))
-    })
-    .await
-    .map_err(|_| anyhow!("RDP 服务连接超时"))?
-    .map_err(|error| anyhow!("RDP 服务连接失败：{error:#}"))?;
+            ))
+        })
+        .await
+        .map_err(|_| anyhow!("RDP 服务连接超时"))?
+        .map_err(|error| anyhow!("RDP 服务连接失败：{error:#}"))?;
     let id = reserve_session_id();
-    let (commands, receiver) = mpsc::channel(256);
-    let (frames, requests) = mpsc::channel(4);
-    let (resizes, resize_receiver) = mpsc::channel(4);
-    let fingerprint = pending.1;
-    let clipboard = pending.0.clipboard.clone();
-    let initial_stats =
-        DesktopNetworkTracker::new(pending.0.transport_kind, pending.0.handshake_rtt).snapshot();
-    let entry = Arc::new(Desktop {
-        fingerprint: fingerprint.clone(),
-        audio: Default::default(),
-        pending: Mutex::new(Some(pending.0)),
-        cancel: watch::channel(false).0,
-        gpu_disable: watch::channel(false).0,
-        network_stats: watch::channel(initial_stats).0,
-        quality_mode: watch::channel(QUALITY_MODE_AUTO).0,
-        commands,
-        receiver: Mutex::new(Some(receiver)),
-        frames,
-        requests: Mutex::new(Some(requests)),
-        finished: watch::channel(None).0,
-        resizes,
-        resize_receiver: Mutex::new(Some(resize_receiver)),
-        clipboard,
-    });
+    let entry = Arc::new(Desktop::new(fingerprint.clone(), clipboard, Some(pending)));
     let weak = Arc::downgrade(&entry);
     SESSIONS.lock().await.insert(id, entry);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(180)).await;
         if let Some(entry) = weak.upgrade() {
-            let pending = entry.pending.lock().await.is_some();
-            if pending {
+            // Compete with authentication for the same one-shot handshake.
+            if entry.take_handshake().await.is_some() {
                 disconnect(id).await;
             }
         }
@@ -602,7 +648,7 @@ async fn prepare_inner(
     Ok(DesktopHandshake {
         session_id: id,
         fingerprint,
-        certificate_error: pending.2,
+        certificate_error,
     })
 }
 
@@ -642,20 +688,13 @@ pub(crate) async fn authenticate_with_gpu(
         bail!("RDP 证书未获信任，已拒绝认证");
     }
     let pending = entry
-        .pending
-        .lock()
+        .take_handshake()
         .await
-        .take()
         .context("RDP 会话已经认证或已关闭")?;
-    let mut cancel = entry.cancel.subscribe();
-    let gpu_disable = entry.gpu_disable.subscribe();
     let audio = SessionAudio::default();
     if preferences.audio_playback {
         audio.set_enabled(true);
         let _ = entry.audio.set(audio.clone());
-    }
-    if *cancel.borrow() {
-        bail!("连接已取消");
     }
     let task = async {
         let Pending {
@@ -665,14 +704,12 @@ pub(crate) async fn authenticate_with_gpu(
             public_key,
             host,
             port,
-            display,
-            clipboard,
-            graphics,
             mut udp,
             tcp_probe,
-            transport_kind,
-            handshake_rtt,
-        } = pending;
+            tracker,
+        } = *pending;
+        let display = DisplayControl::default();
+        let graphics = GraphicsEvents::default();
         let cache = if let Some(config) = &preferences.bitmap_cache {
             crate::desktop_bitmap_cache::BitmapCache::open(
                 config,
@@ -719,85 +756,38 @@ pub(crate) async fn authenticate_with_gpu(
         )
         .await?;
         Ok::<_, anyhow::Error>((
-            result,
             framed,
-            display,
-            clipboard,
-            graphics,
-            decode,
-            udp,
-            tcp_probe,
-            transport_kind,
-            handshake_rtt,
+            SessionChannels {
+                result,
+                display,
+                audio,
+                graphics,
+                decode,
+                udp,
+                tcp_probe,
+                tracker,
+                quality_mode: entry.quality_mode.subscribe(),
+            },
         ))
     };
     let result = tokio::select! { biased;
-        _ = cancel.changed() => Err(anyhow!("连接已取消")),
+        _ = entry.cancel.cancelled() => Err(anyhow!("连接已取消")),
         result = task => result,
     };
-    let (
-        result,
-        framed,
-        display,
-        clipboard,
-        graphics,
-        decode,
-        udp,
-        tcp_probe,
-        transport_kind,
-        handshake_rtt,
-    ) = match result {
+    let (framed, channels) = match result {
         Ok(value) => value,
         Err(error) => {
             disconnect(id).await;
             return Err(error);
         }
     };
-    let commands = entry
-        .receiver
+    let startup = entry
+        .startup
         .lock()
         .await
         .take()
         .context("RDP 会话已关闭")?;
-    let requests = entry
-        .requests
-        .lock()
-        .await
-        .take()
-        .context("RDP 会话已关闭")?;
-    let resizes = entry
-        .resize_receiver
-        .lock()
-        .await
-        .take()
-        .context("RDP 会话已关闭")?;
-    let network_stats = entry.network_stats.clone();
-    let quality_mode = entry.quality_mode.subscribe();
-    start_session(
-        entry,
-        run(
-            result,
-            framed,
-            commands,
-            cancel,
-            gpu_disable,
-            network_stats,
-            quality_mode,
-            requests,
-            SessionChannels {
-                display,
-                audio,
-                clipboard,
-                graphics,
-                decode,
-                udp,
-                tcp_probe,
-                transport_kind,
-                handshake_rtt,
-            },
-            resizes,
-        ),
-    );
+    start_session(entry.clone(), run(entry, framed, startup, channels));
     Ok(())
 }
 
@@ -828,7 +818,7 @@ pub(crate) async fn set_quality_mode(id: u32, mode: u8) -> Result<()> {
 
 pub(crate) async fn disable_gpu(id: u32) {
     if let Ok(entry) = session(id).await {
-        entry.gpu_disable.send_replace(true);
+        entry.gpu_disable.cancel();
     }
 }
 
@@ -836,9 +826,9 @@ fn start_session(
     entry: Arc<Desktop>,
     session: impl std::future::Future<Output = Result<()>> + Send + 'static,
 ) {
-    let worker = tokio::spawn(session);
     tokio::spawn(async move {
-        let reason = match worker.await {
+        // The failed future is discarded. Never resume a panicking decoder.
+        let reason = match std::panic::AssertUnwindSafe(session).catch_unwind().await {
             Ok(Err(error)) => format!("RDP 会话运行失败：{error:#}").replace('\n', " "),
             Ok(Ok(())) => "远程桌面已断开，请重新连接".into(),
             // Do not expose panic payloads, which may contain arbitrary data.
@@ -854,21 +844,12 @@ fn start_session(
 
 async fn session_end(entry: &Desktop) -> anyhow::Error {
     let mut finished = entry.finished.subscribe();
-    let mut cancel = entry.cancel.subscribe();
-    loop {
-        if *cancel.borrow() {
-            return anyhow!("RDP 会话已关闭");
-        }
-        if let Some(reason) = finished.borrow().as_ref() {
-            return anyhow!(reason.clone());
-        }
-        tokio::select! {
-            _ = cancel.changed() => {},
-            result = finished.changed() => {
-                if result.is_err() {
-                    return anyhow!("远程桌面已断开，请重新连接");
-                }
-            }
+    tokio::select! {
+        biased;
+        _ = entry.cancel.cancelled() => anyhow!("RDP 会话已关闭"),
+        result = finished.wait_for(Option::is_some) => match result {
+            Ok(reason) => anyhow!(reason.as_ref().unwrap().clone()),
+            Err(_) => anyhow!("远程桌面已断开，请重新连接"),
         }
     }
 }
@@ -880,6 +861,29 @@ pub(crate) async fn frame_stream_end(id: u32) -> anyhow::Error {
     }
 }
 
+async fn request<T, R>(
+    entry: &Desktop,
+    queue: &mpsc::Sender<T>,
+    timeout: Duration,
+    build: impl FnOnce(oneshot::Sender<R>) -> T,
+) -> Result<Option<R>> {
+    let (reply, receiver) = oneshot::channel();
+    let wait = async {
+        queue.send(build(reply)).await.ok()?;
+        receiver.await.ok()
+    };
+    tokio::select! {
+        biased;
+        error = session_end(entry) => Err(error),
+        result = tokio::time::timeout(timeout, wait) => match result {
+            Ok(Some(value)) => Ok(Some(value)),
+            // Channels can close just before their worker reports the reason.
+            Ok(None) => Err(session_end(entry).await),
+            Err(_) => Ok(None),
+        },
+    }
+}
+
 pub(crate) async fn frame_delivery(
     id: u32,
     after: u32,
@@ -887,31 +891,15 @@ pub(crate) async fn frame_delivery(
     destination: Option<Box<dyn crate::desktop_frame::FrameDestination>>,
 ) -> Result<Option<FrameDelivery>> {
     let entry = session(id).await?;
-    let (reply, receiver) = oneshot::channel();
-    let wait = async {
-        entry
-            .frames
-            .send(FrameRequest {
-                after,
-                mode,
-                destination,
-                reply,
-            })
-            .await
-            .map_err(|_| ())?;
-        receiver.await.map(Some).map_err(|_| ())
-    };
-    tokio::select! {
-        biased;
-        error = session_end(&entry) => Err(error),
-        result = tokio::time::timeout(Duration::from_millis(500), wait) => match result {
-            Ok(Ok(frame)) => Ok(frame),
-            // The worker drops its channels before its result is observed.
-            // Wait for that result instead of racing it with a generic error.
-            Ok(Err(())) => Err(session_end(&entry).await),
-            Err(_) => Ok(None),
-        },
-    }
+    request(&entry, &entry.frames, Duration::from_millis(500), |reply| {
+        FrameRequest {
+            after,
+            mode,
+            destination,
+            reply,
+        }
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -924,28 +912,15 @@ pub(crate) async fn frame(id: u32, after: u32) -> Result<Option<DesktopFrame>> {
 pub(crate) async fn resize(id: u32, width: u16, height: u16) -> Result<bool> {
     DisplayControl::validate_size(width, height)?;
     let entry = session(id).await?;
-    let (reply, receiver) = oneshot::channel();
-    let request = async {
-        entry
-            .resizes
-            .send(ResizeRequest {
-                width,
-                height,
-                reply,
-            })
-            .await
-            .map_err(|_| ())?;
-        receiver.await.map_err(|_| ())
-    };
-    tokio::select! {
-        biased;
-        error = session_end(&entry) => Err(error),
-        result = tokio::time::timeout(Duration::from_secs(8), request) => match result {
-            Ok(Ok(result)) => result,
-            Ok(Err(())) => Err(session_end(&entry).await),
-            Err(_) => Err(anyhow!("RDP 分辨率调整超时，请重试")),
-        },
-    }
+    request(&entry, &entry.resizes, Duration::from_secs(8), |reply| {
+        ResizeRequest {
+            width,
+            height,
+            reply,
+        }
+    })
+    .await?
+    .context("RDP 分辨率调整超时，请重试")?
 }
 
 pub(crate) async fn input(
@@ -1058,12 +1033,9 @@ fn input_event(pointer: bool, code: u16, flags: u16, x: u16, y: u16) -> Result<F
 pub(crate) async fn disconnect(id: u32) {
     let entry = SESSIONS.lock().await.remove(&id);
     if let Some(entry) = entry {
-        entry.cancel.send_replace(true);
+        entry.cancel.cancel();
         entry.clipboard.cancel();
-        entry.pending.lock().await.take();
-        entry.receiver.lock().await.take();
-        entry.requests.lock().await.take();
-        entry.resize_receiver.lock().await.take();
+        entry.startup.lock().await.take();
     }
 }
 
@@ -1071,7 +1043,7 @@ pub(crate) async fn disconnect_worker(id: u32) {
     let Ok(entry) = session(id).await else {
         return;
     };
-    let active = entry.receiver.lock().await.is_none();
+    let active = entry.startup.lock().await.is_none();
     let mut finished = entry.finished.subscribe();
     disconnect(id).await;
     if active {
@@ -1134,46 +1106,28 @@ pub(crate) async fn clipboard_request(id: u32, offer_id: u32, file_list_only: bo
         .request(offer_id, file_list_only)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run(
-    result: connector::ConnectionResult,
+    entry: Arc<Desktop>,
     framed: Framed,
-    commands: mpsc::Receiver<Vec<FastPathInputEvent>>,
-    cancel: watch::Receiver<bool>,
-    gpu_disable: watch::Receiver<bool>,
-    network_stats: watch::Sender<DesktopNetworkStats>,
-    quality_mode: watch::Receiver<u8>,
-    requests: mpsc::Receiver<FrameRequest>,
+    startup: Startup,
     channels: SessionChannels,
-    resizes: mpsc::Receiver<ResizeRequest>,
 ) -> Result<()> {
     #[cfg(windows)]
     let _timer = RdpTimerResolution::new();
     let (reader, writer) = split_tokio_framed(framed);
     let reader = PacketReader::spawn(reader);
     let writer = Arc::new(Mutex::new(writer));
-    let (stop_input, input_stop) = watch::channel(false);
+    let input_stop = entry.cancel.child_token();
+    let stop_input = input_stop.clone().drop_guard();
     let mut input = tokio::spawn(crate::desktop_input::write_to_peer(
         Arc::clone(&writer),
-        commands,
-        cancel.clone(),
+        startup.commands,
         input_stop,
         TIMEOUT,
     ));
     tokio::select! {
-        result = run_stage(
-            result,
-            reader,
-            &writer,
-            cancel,
-            gpu_disable,
-            network_stats,
-            quality_mode,
-            requests,
-            channels,
-            resizes,
-        ) => {
-            let _ = stop_input.send(true);
+        result = run_stage(&entry, reader, &writer, startup.requests, startup.resizes, channels) => {
+            drop(stop_input);
             if tokio::time::timeout(Duration::from_millis(750), &mut input).await.is_err() {
                 input.abort();
             }
@@ -1509,30 +1463,32 @@ impl ImageLease {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_stage(
-    result: connector::ConnectionResult,
+    entry: &Desktop,
     mut reader: PacketReader,
     writer: &Mutex<Writer>,
-    mut cancel: watch::Receiver<bool>,
-    mut gpu_disable: watch::Receiver<bool>,
-    network_stats: watch::Sender<DesktopNetworkStats>,
-    mut quality_mode: watch::Receiver<u8>,
     mut requests: mpsc::Receiver<FrameRequest>,
-    channels: SessionChannels,
     mut resizes: mpsc::Receiver<ResizeRequest>,
+    channels: SessionChannels,
 ) -> Result<()> {
     let SessionChannels {
+        result,
         display,
         audio,
-        clipboard,
         graphics,
         mut decode,
         mut udp,
         tcp_probe,
-        transport_kind,
-        handshake_rtt,
+        mut tracker,
+        mut quality_mode,
     } = channels;
+    let Desktop {
+        cancel,
+        gpu_disable,
+        network_stats,
+        clipboard,
+        ..
+    } = entry;
     let mut clipboard_commands = clipboard.receiver();
     let mut clipboard_tick = tokio::time::interval(Duration::from_secs(5));
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1573,14 +1529,14 @@ async fn run_stage(
     if udp.transport.is_some() {
         stage.enable_reliable_udp_dvc_tunnel()?;
     }
-    let mut tracker = DesktopNetworkTracker::new(
-        if stage.reliable_udp_dvc_tunnel_in_use() {
-            TRANSPORT_UDP
-        } else {
-            transport_kind
-        },
-        handshake_rtt,
-    );
+    let transport_kind = if tcp_probe.is_some() {
+        TRANSPORT_TCP
+    } else {
+        TRANSPORT_TUNNEL
+    };
+    if stage.reliable_udp_dvc_tunnel_in_use() {
+        tracker.set_transport_kind(TRANSPORT_UDP);
+    }
     if let Some(nc) = initial_network {
         tracker.observe_auto_detect(nc.base_rtt_ms, nc.average_rtt_ms, nc.bandwidth_kbps);
     }
@@ -1609,7 +1565,7 @@ async fn run_stage(
     let mut udp_attempt: Option<(u32, UdpAttempt)> = None;
     let mut frame_decode_time = Duration::ZERO;
     loop {
-        if *cancel.borrow() {
+        if cancel.is_cancelled() {
             break;
         }
         let now = Instant::now();
@@ -1669,7 +1625,7 @@ async fn run_stage(
         });
         let need_cpu_fallback = matches!(gpu_action, Some(GpuDeliveryAction::FallbackToCpu));
         let waiting_for_gpu_fallback =
-            !gpu_disabled && (*gpu_disable.borrow() || need_cpu_fallback);
+            !gpu_disabled && (gpu_disable.is_cancelled() || need_cpu_fallback);
         let leased = lease.active();
         let can_render = !leased
             && availability.ready
@@ -1728,7 +1684,7 @@ async fn run_stage(
         let can_read =
             !leased && !reactivation_pending && !waiting_for_gpu_fallback && decode.can_read();
         let outputs = tokio::select! {
-                _ = cancel.changed() => break,
+                _ = cancel.cancelled() => break,
                 _ = lease.released(), if leased => continue,
                 transport = async { udp_attempt.as_mut().unwrap().1.as_mut().await }, if udp_attempt.is_some() => {
                     let (id, _) = udp_attempt.take().unwrap();
@@ -1744,23 +1700,17 @@ async fn run_stage(
                     }
                     continue;
                 }
-                disable = async {
-                    if *gpu_disable.borrow() || need_cpu_fallback {
-                        true
-                    } else {
-                        gpu_disable.wait_for(|disable| *disable).await.is_ok()
-                    }
+                _ = async {
+                    if !need_cpu_fallback { gpu_disable.cancelled().await; }
                 }, if !gpu_disabled && decoder_idle => {
-                    if disable {
-                        gpu_disabled = true;
-                        gpu_compositing = false;
-                        pending_gpu_frame = None;
-                        availability.ready = false;
-                        gpu_redraw_requested = false;
-                        if request_gpu_fallback(&mut stage, decode.client_mut(), writer, &udp, &mut flow, &mut encoder, &mut recovery, &image).await? {
-                            graphics_timeline.client_reset = Some(("gpu", Instant::now()));
-                            graphics_resetting = true;
-                        }
+                    gpu_disabled = true;
+                    gpu_compositing = false;
+                    pending_gpu_frame = None;
+                    availability.ready = false;
+                    gpu_redraw_requested = false;
+                    if request_gpu_fallback(&mut stage, decode.client_mut(), writer, &udp, &mut flow, &mut encoder, &mut recovery, &image).await? {
+                        graphics_timeline.client_reset = Some(("gpu", Instant::now()));
+                        graphics_resetting = true;
                     }
                     continue;
                 }
@@ -3139,61 +3089,71 @@ mod tests {
         peer.await.unwrap();
     }
 
+    async fn local_handshake(
+        protocol: SecurityProtocol,
+    ) -> (DesktopHandshake, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut framed = TokioFramed::new(tcp);
+            let (_, request) = framed.read_pdu().await.unwrap();
+            let request = decode::<X224<ConnectionRequest>>(&request).unwrap().0;
+            assert!(request.protocol.contains(SecurityProtocol::SSL));
+            assert!(request.protocol.contains(SecurityProtocol::HYBRID));
+            let response = encode_vec(&X224(ConnectionConfirm::Response {
+                flags: ResponseFlags::empty(),
+                protocol,
+            }))
+            .unwrap();
+            framed.write_all(&response).await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(server))
+                .accept(framed.into_inner_no_leftover())
+                .await
+                .unwrap();
+            // The client must stop at certificate review for both modes;
+            // neither CredSSP nor the TLS Client Info packet may be sent.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), tls.read_u8())
+                    .await
+                    .is_err()
+            );
+        });
+        let handshake = prepare("127.0.0.1".into(), port, None).await.unwrap();
+        (handshake, peer)
+    }
+
     #[tokio::test]
     async fn tls_and_nla_servers_reach_certificate_review_before_any_credentials() {
         for protocol in [SecurityProtocol::SSL, SecurityProtocol::HYBRID] {
             tokio::time::timeout(Duration::from_secs(5), async {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let port = listener.local_addr().unwrap().port();
-                let key = rcgen::KeyPair::generate().unwrap();
-                let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
-                    .unwrap()
-                    .self_signed(&key)
-                    .unwrap();
-                let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![cert.der().clone()],
-                    rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-                )
-                .unwrap();
-                let peer = tokio::spawn(async move {
-                    let (tcp, _) = listener.accept().await.unwrap();
-                    let mut framed = TokioFramed::new(tcp);
-                    let (_, request) = framed.read_pdu().await.unwrap();
-                    let request = decode::<X224<ConnectionRequest>>(&request).unwrap().0;
-                    assert!(request.protocol.contains(SecurityProtocol::SSL));
-                    assert!(request.protocol.contains(SecurityProtocol::HYBRID));
-                    let response = encode_vec(&X224(ConnectionConfirm::Response {
-                        flags: ResponseFlags::empty(),
-                        protocol,
-                    }))
-                    .unwrap();
-                    framed.write_all(&response).await.unwrap();
-                    let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(server))
-                        .accept(framed.into_inner_no_leftover())
-                        .await
-                        .unwrap();
-                    // The client must stop at certificate review for both modes;
-                    // neither CredSSP nor the TLS Client Info packet may be sent.
-                    assert!(
-                        tokio::time::timeout(Duration::from_millis(50), tls.read_u8())
-                            .await
-                            .is_err()
-                    );
-                });
-                let handshake = prepare("127.0.0.1".into(), port, None).await.unwrap();
+                let (handshake, peer) = local_handshake(protocol).await;
                 assert!(handshake.certificate_error.is_some());
                 let entry = session(handshake.session_id).await.unwrap();
                 assert_eq!(
                     entry
-                        .pending
+                        .startup
                         .lock()
                         .await
+                        .as_ref()
+                        .unwrap()
+                        .pending
                         .as_ref()
                         .unwrap()
                         .connector
@@ -3206,6 +3166,55 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn expiry_drops_only_unclaimed_handshakes_and_their_queues() {
+        let (idle, peer) = local_handshake(SecurityProtocol::SSL).await;
+        peer.await.unwrap();
+        let (claimed, peer) = local_handshake(SecurityProtocol::SSL).await;
+        peer.await.unwrap();
+        let waiting = session(idle.session_id).await.unwrap();
+        let authenticating = session(claimed.session_id).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(170)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiting.cancel.is_cancelled());
+        let pending = authenticating.take_handshake().await.unwrap();
+        assert!(authenticating.take_handshake().await.is_none());
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(session(idle.session_id).await.is_err());
+        assert!(waiting.commands.is_closed());
+        assert!(waiting.frames.is_closed());
+        assert!(waiting.resizes.is_closed());
+        assert!(!authenticating.cancel.is_cancelled());
+        assert!(session(claimed.session_id).await.is_ok());
+        drop(pending);
+        disconnect(claimed.session_id).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn frame_and_resize_have_independent_deadlines_and_timeout_results() {
+        let (id, entry) = test_session().await;
+        let mut queues = entry.startup.lock().await.take().unwrap();
+        let still = tokio::spawn(frame(id, 0));
+        let changing = tokio::spawn(resize(id, 1920, 1080));
+        let frame = queues.requests.recv().await.unwrap();
+        let resize = queues.resizes.recv().await.unwrap();
+        tokio::time::advance(Duration::from_millis(510)).await;
+        assert!(still.await.unwrap().unwrap().is_none());
+        assert!(frame.reply.is_closed());
+        assert!(!changing.is_finished());
+        assert!(!resize.reply.is_closed());
+        tokio::time::advance(Duration::from_millis(7500)).await;
+        assert_eq!(
+            changing.await.unwrap().unwrap_err().to_string(),
+            "RDP 分辨率调整超时，请重试"
+        );
+        assert!(resize.reply.is_closed());
+        assert!(!entry.cancel.is_cancelled());
+        disconnect(id).await;
     }
 
     #[tokio::test]
@@ -3289,9 +3298,12 @@ mod tests {
                 println!(
                     "CredSSP selected: {}",
                     entry
-                        .pending
+                        .startup
                         .lock()
                         .await
+                        .as_ref()
+                        .unwrap()
+                        .pending
                         .as_ref()
                         .unwrap()
                         .connector
@@ -3304,26 +3316,7 @@ mod tests {
     }
 
     async fn test_session() -> (u32, Arc<Desktop>) {
-        let (commands, receiver) = mpsc::channel(8);
-        let (frames, requests) = mpsc::channel(4);
-        let (resizes, resize_receiver) = mpsc::channel(4);
-        let entry = Arc::new(Desktop {
-            fingerprint: "trusted-cert".into(),
-            audio: Default::default(),
-            clipboard: Clipboard::new(),
-            pending: Mutex::new(None),
-            cancel: watch::channel(false).0,
-            gpu_disable: watch::channel(false).0,
-            network_stats: watch::channel(DesktopNetworkStats::default()).0,
-            quality_mode: watch::channel(QUALITY_MODE_AUTO).0,
-            commands,
-            receiver: Mutex::new(Some(receiver)),
-            frames,
-            requests: Mutex::new(Some(requests)),
-            finished: watch::channel(None).0,
-            resizes,
-            resize_receiver: Mutex::new(Some(resize_receiver)),
-        });
+        let entry = Arc::new(Desktop::new("trusted-cert".into(), Clipboard::new(), None));
         let id = reserve_session_id();
         SESSIONS.lock().await.insert(id, entry.clone());
         (id, entry)
@@ -3345,8 +3338,8 @@ mod tests {
         assert_eq!(error.to_string(), "RDP 证书未获信任，已拒绝认证");
         assert!(!error.to_string().contains("secret-password"));
         assert!(session(id).await.is_err());
-        assert!(*entry.cancel.borrow());
-        assert!(entry.receiver.lock().await.is_none());
+        assert!(entry.cancel.is_cancelled());
+        assert!(entry.startup.lock().await.is_none());
     }
 
     #[tokio::test]
@@ -3354,15 +3347,13 @@ mod tests {
         use ironrdp::pdu::input::fast_path::FastPathInput;
 
         let (id, entry) = test_session().await;
-        let receiver = entry.receiver.lock().await.take().unwrap();
+        let receiver = entry.startup.lock().await.take().unwrap().commands;
         let (ours, peer) = tokio::io::duplex(1024);
         let mut peer = TokioFramed::new(peer);
-        let (stop, stopped) = watch::channel(false);
         let input_task = tokio::spawn(crate::desktop_input::write_to_peer(
             Arc::new(Mutex::new(TokioFramed::new(ours))),
             receiver,
-            entry.cancel.subscribe(),
-            stopped,
+            entry.cancel.clone(),
             Duration::from_secs(1),
         ));
         let key = |flags| DesktopInputEvent {
@@ -3422,7 +3413,6 @@ mod tests {
             [FastPathInputEvent::KeyboardEvent(flags, 0x1d)] if *flags == KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE)
         );
         input_task.await.unwrap().unwrap();
-        drop(stop);
     }
 
     #[tokio::test]
@@ -3442,8 +3432,11 @@ mod tests {
     #[tokio::test]
     async fn worker_failure_reaches_inflight_and_later_polls_and_input() {
         let (id, entry) = test_session().await;
-        let mut requests = entry.requests.lock().await.take().unwrap();
-        let commands = entry.receiver.lock().await.take().unwrap();
+        let Startup {
+            mut requests,
+            commands,
+            ..
+        } = entry.startup.lock().await.take().unwrap();
         let (fail, failed) = oneshot::channel();
         start_session(entry.clone(), async move {
             let request = requests.recv().await.unwrap();
@@ -3490,7 +3483,7 @@ mod tests {
     #[tokio::test]
     async fn frame_poll_requests_pixels_on_demand_and_disconnect_wakes_waiter() {
         let (id, entry) = test_session().await;
-        let mut requests = entry.requests.lock().await.take().unwrap();
+        let mut requests = entry.startup.lock().await.take().unwrap().requests;
         assert!(requests.try_recv().is_err());
         let polling = tokio::spawn(frame(id, 0));
         let request = requests.recv().await.unwrap();
@@ -3533,8 +3526,11 @@ mod tests {
     #[tokio::test]
     async fn resize_waits_independently_of_input_and_disconnect_wakes_it() {
         let (id, entry) = test_session().await;
-        let mut resizes = entry.resize_receiver.lock().await.take().unwrap();
-        let mut commands = entry.receiver.lock().await.take().unwrap();
+        let Startup {
+            mut resizes,
+            mut commands,
+            ..
+        } = entry.startup.lock().await.take().unwrap();
         let resizing = tokio::spawn(resize(id, 1920, 1080));
         let request = resizes.recv().await.unwrap();
         assert_eq!((request.width, request.height), (1920, 1080));
@@ -3549,13 +3545,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "RDP 会话已关闭");
         assert!(request.reply.is_closed());
-        assert!(entry.resize_receiver.lock().await.is_none());
+        assert!(entry.startup.lock().await.is_none());
     }
 
     #[tokio::test]
     async fn unsupported_resize_keeps_session_usable_and_failure_reaches_resize() {
         let (id, entry) = test_session().await;
-        let mut resizes = entry.resize_receiver.lock().await.take().unwrap();
+        let mut resizes = entry.startup.lock().await.take().unwrap().resizes;
         let resizing = tokio::spawn(resize(id, 3840, 2160));
         resizes.recv().await.unwrap().reply.send(Ok(false)).unwrap();
         assert!(!resizing.await.unwrap().unwrap());

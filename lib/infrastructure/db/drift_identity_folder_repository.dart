@@ -4,10 +4,8 @@ import '../../domain/entities/folder.dart';
 import '../../domain/repositories/identity_folder_repository.dart';
 import 'app_database.dart';
 
-class DriftIdentityFolderRepository implements IdentityFolderRepository {
-  DriftIdentityFolderRepository(this._db);
-  final AppDatabase _db;
-
+class DriftIdentityFolderRepository(final AppDatabase _db)
+    implements IdentityFolderRepository {
   Folder _toEntity(IdentityFolderRow row) => Folder(
     id: row.id,
     name: row.name,

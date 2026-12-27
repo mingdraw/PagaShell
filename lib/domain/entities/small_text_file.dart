@@ -2,12 +2,7 @@ import 'dart:convert';
 
 const smallTextFileByteLimit = 2 * 1024 * 1024;
 
-class SmallTextFile {
-  const SmallTextFile(this.text, this.modified);
-
-  final String text;
-  final DateTime? modified;
-}
+class const SmallTextFile(final String text, final DateTime? modified);
 
 /// Bounded UTF-8 access. Save must compare the original snapshot and reject
 /// stale files before writing.
@@ -16,11 +11,7 @@ abstract interface class SmallTextFileAccess {
   Future<void> saveSmallText(String path, SmallTextFile original, String text);
 }
 
-class SmallTextFileException implements Exception {
-  const SmallTextFileException(this.message);
-
-  final String message;
-}
+class const SmallTextFileException(final String message) implements Exception;
 
 void validateSmallText(String text) {
   if (utf8.encode(text).length > smallTextFileByteLimit) {

@@ -198,10 +198,9 @@ class DesktopProxyTun implements ProxyTun {
 
 /// Both the global and per-gateway proxy use this same installer. Only an
 /// explicit install/update/removal or the first proxy takeover can elevate.
-class MacNetworkHelper extends DesktopProxyTun implements SharedNetworkHelper {
-  MacNetworkHelper({required this.prompt});
-
-  final String Function(bool uninstall) prompt;
+class MacNetworkHelper({required final String Function(bool uninstall) prompt})
+    extends DesktopProxyTun
+    implements SharedNetworkHelper {
   static const _socketPath =
       '/Library/Application Support/PagaShell Virtual Adapter/network.sock';
   bool _changing = false;
@@ -802,10 +801,7 @@ class DesktopTunLease implements ProxyTunLease {
   };
 }
 
-class _TunHelperAttempt {
-  _TunHelperAttempt({required this.recovery});
-
-  final bool recovery;
+class _TunHelperAttempt({required final bool recovery}) {
   final result = Completer<String>();
   ServerSocket? server;
   Socket? socket;

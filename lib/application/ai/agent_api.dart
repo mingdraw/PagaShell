@@ -1,14 +1,11 @@
 part of 'agent_controller.dart';
 
 class _AgentApiState {
-  final capabilityRevision = 0.obs;
   final loadingModels = false.obs;
-  final modelLimits = <(String, String), int>{};
-  final modelDetails = <(String, String), AiAvailableModel>{};
+  final models =
+      <(String, String), ({AiAvailableModel info, int? lastLimit})>{}.obs;
   String? scope;
-  String? lastModelId;
-  Future<List<String>>? modelsFetch;
-  String? modelsFetchScope;
+  ({String scope, Future<List<String>> future})? modelsFetch;
   AgentStreamReader? activeStream;
 }
 
@@ -204,17 +201,13 @@ extension _AgentApiOperations on AgentController {
       (_providerScope(model), model.model);
 
   void _rememberModels(AiModelConfig api, Iterable<AiAvailableModel> models) {
-    final namespace = _capabilityScope(api).$1;
-    _api.modelDetails.removeWhere((scope, _) => scope.$1 == namespace);
-    _api.modelLimits.removeWhere((scope, _) => scope.$1 == namespace);
-    for (final model in models) {
-      final scope = (namespace, model.id);
-      _api.modelDetails[scope] = model;
-      if (model.maxOutputTokens != null) {
-        _api.modelLimits[scope] = model.maxOutputTokens!;
-      }
-    }
-    _api.capabilityRevision.value++;
+    final namespace = _providerScope(api);
+    _api.models.value = {
+      for (final entry in _api.models.entries)
+        if (entry.key.$1 != namespace) entry.key: entry.value,
+      for (final model in models)
+        (namespace, model.id): (info: model, lastLimit: model.maxOutputTokens),
+    };
   }
 
   Future<Map<String, dynamic>> _getModelData(
@@ -400,24 +393,23 @@ extension _AgentApiOperations on AgentController {
     if (model.format != AiApiFormat.anthropic) return null;
     final endpoint = model.modelsUri;
     final scope = _capabilityScope(model);
-    if (cache && _api.modelLimits.containsKey(scope)) {
-      return _api.modelLimits[scope];
-    }
+    final cached = cache ? _api.models[scope]?.lastLimit : null;
+    if (cached != null) return cached;
     try {
       final data = await _getModelData(
         endpoint.replace(pathSegments: [...endpoint.pathSegments, model.model]),
         model.format,
         key,
       );
+      final info = _modelInfo({...data, 'id': model.model});
       if (cache) {
-        _api.modelDetails[scope] = _modelInfo({...data, 'id': model.model});
-        _api.capabilityRevision.value++;
+        // 详情可能晚于并行的目录请求返回，缺失字段不能抹掉已知的输出上限。
+        _api.models[scope] = (
+          info: info,
+          lastLimit: info.maxOutputTokens ?? _api.models[scope]?.lastLimit,
+        );
       }
-      final limit = data['max_tokens'];
-      if (limit is int && limit > 0) {
-        if (cache) _api.modelLimits[scope] = limit;
-        return limit;
-      }
+      if (info.maxOutputTokens != null) return info.maxOutputTokens;
     } on AgentApiException catch (error) {
       if (error.message == 'AI API 认证失败，请检查 API Key' ||
           error.message == 'AI API 请求受限，请稍后重试') {
@@ -442,7 +434,7 @@ extension _AgentApiOperations on AgentController {
         rethrow;
       }
     }
-    return cache ? _api.modelLimits[scope] : null;
+    return cache ? _api.models[scope]?.lastLimit : null;
   }
 
   Future<void> _testConnection(AiModelConfig model, {String? apiKey}) async {

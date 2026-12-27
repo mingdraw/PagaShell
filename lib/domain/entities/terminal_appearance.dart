@@ -19,26 +19,18 @@ enum TerminalColorSchemeId {
 
 enum TerminalCursorStyle { block, bar, underline }
 
-final class TerminalAppearance {
-  const TerminalAppearance({
-    this.fontFamily = cascadiaMono,
-    this.fontWeight = TerminalFontWeight.regular,
-    this.lineHeight = defaultLineHeight,
-    this.colorSchemeId = TerminalColorSchemeId.pagaDark,
-    this.cursorStyle = TerminalCursorStyle.block,
-  });
-
+final class const TerminalAppearance({
+  final String fontFamily = cascadiaMono,
+  final TerminalFontWeight fontWeight = TerminalFontWeight.regular,
+  final double lineHeight = defaultLineHeight,
+  final TerminalColorSchemeId colorSchemeId = TerminalColorSchemeId.pagaDark,
+  final TerminalCursorStyle cursorStyle = TerminalCursorStyle.block,
+}) {
   static const cascadiaMono = 'Cascadia Mono';
   static const jetBrainsMono = 'JetBrains Mono';
   static const builtInFonts = [cascadiaMono, jetBrainsMono];
   static const defaultLineHeight = 1.25;
   static const lineHeights = [1.15, 1.2, defaultLineHeight, 1.35];
-
-  final String fontFamily;
-  final TerminalFontWeight fontWeight;
-  final double lineHeight;
-  final TerminalColorSchemeId colorSchemeId;
-  final TerminalCursorStyle cursorStyle;
 
   TerminalAppearance copyWith({
     String? fontFamily,

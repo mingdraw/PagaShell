@@ -26,8 +26,8 @@ pub(crate) const QUALITY_MODE_BALANCED: u8 = 2;
 pub(crate) const QUALITY_MODE_LOW: u8 = 3;
 
 const TCP_SAMPLE_INTERVAL_MS: u64 = 900;
-const DEGRADE_STREAK_TICKS: u8 = 3;
-const UPGRADE_STREAK_TICKS: u8 = 12;
+const DEGRADE_STREAK_TICKS: i8 = 3;
+const UPGRADE_STREAK_TICKS: i8 = 12;
 // Hold recent active throughput/FPS briefly when an on-demand RDP/VNC screen goes
 // static (e.g., while moving the pointer off the canvas to inspect the toolbar).
 const IDLE_HOLD_TICKS: u8 = 4;
@@ -293,8 +293,53 @@ pub(crate) struct TickOutcome {
     pub flow_config: FrameFlowConfig,
 }
 
+// VNC and RDP both measure a two-tick rate. Do not smooth the first active
+// tick against an idle one. The UI holds the last rate briefly, but adaptive
+// quality must see zero during that hold.
+#[derive(Default)]
+struct Rate<const SCALE: u64> {
+    current: u64,
+    previous: u64,
+    shown: u32,
+    idle: u8,
+}
+
+impl<const SCALE: u64> Rate<SCALE> {
+    fn per_second(count: u64, ms: u64) -> u32 {
+        count
+            .saturating_mul(SCALE)
+            .div_ceil(ms)
+            .min(u64::from(u32::MAX)) as u32
+    }
+
+    fn value(&self, first: bool) -> u32 {
+        if first {
+            Self::per_second(self.current, 1000)
+        } else {
+            self.shown
+        }
+    }
+
+    fn roll(&mut self, ms: u64, previous_ms: u64) -> u32 {
+        let current = std::mem::take(&mut self.current);
+        let previous = std::mem::replace(&mut self.previous, current);
+        if current == 0 {
+            self.idle = self.idle.saturating_add(1);
+            if self.idle > IDLE_HOLD_TICKS {
+                self.shown = 0;
+            }
+            return 0;
+        }
+        self.idle = 0;
+        let window = if previous == 0 { ms } else { ms + previous_ms };
+        self.shown = Self::per_second(current.saturating_add(previous), window);
+        self.shown
+    }
+}
+
 /// Tracks RDP link health (RTT, receive speed, bandwidth, packet loss, FPS)
 /// and runs a hysteresis-protected adaptive quality state machine.
+#[derive(Default)]
 pub(crate) struct DesktopNetworkTracker {
     transport_kind: u8,
     quality_mode: u8,
@@ -309,30 +354,21 @@ pub(crate) struct DesktopNetworkTracker {
 
     // Bandwidth / throughput
     server_bandwidth_kbps: Option<u32>,
-    observed_peak_kbps: Option<u32>,
+    observed_peak_kbps: u32,
     last_tick_at: Option<Instant>,
     prev_tick_ms: u64,
-    rx_bytes_current: u64,
-    rx_bytes_previous: u64,
-    frames_current: u32,
-    frames_previous: u32,
-    throughput_kbps: u32,
-    last_active_kbps: u32,
-    rx_idle_ticks: u8,
-    fps: u16,
-    last_active_fps: u16,
-    fps_idle_ticks: u8,
+    bytes: Rate<8>,
+    frames: Rate<1000>,
 
     // Packet loss / drops
     prev_tcp_loss: Option<(u64, u64)>,
     prev_udp_loss: Option<(u64, u64)>,
     packet_loss_permille: Option<u16>,
     last_egfx_drops: u64,
-    recent_egfx_drops: u64,
+    recent_egfx_drop: bool,
 
-    // Hysteresis counters
-    degrade_streak: u8,
-    upgrade_streak: u8,
+    // Positive while degrading and negative while recovering.
+    quality_streak: i8,
 }
 
 impl DesktopNetworkTracker {
@@ -341,34 +377,9 @@ impl DesktopNetworkTracker {
             handshake_rtt.map(|d| d.as_millis().clamp(1, u128::from(u32::MAX)) as u32);
         Self {
             transport_kind,
-            quality_mode: QUALITY_MODE_AUTO,
-            quality_tier: QualityTier::High,
             handshake_rtt_ms,
             autodetect_base_rtt_ms: handshake_rtt_ms,
-            autodetect_avg_rtt_ms: None,
-            tcp_rtt_ms: None,
-            udp_rtt_ms: None,
-            server_bandwidth_kbps: None,
-            observed_peak_kbps: None,
-            last_tick_at: None,
-            prev_tick_ms: 0,
-            rx_bytes_current: 0,
-            rx_bytes_previous: 0,
-            frames_current: 0,
-            frames_previous: 0,
-            throughput_kbps: 0,
-            last_active_kbps: 0,
-            rx_idle_ticks: 0,
-            fps: 0,
-            last_active_fps: 0,
-            fps_idle_ticks: 0,
-            prev_tcp_loss: None,
-            prev_udp_loss: None,
-            packet_loss_permille: None,
-            last_egfx_drops: 0,
-            recent_egfx_drops: 0,
-            degrade_streak: 0,
-            upgrade_streak: 0,
+            ..Self::default()
         }
     }
 
@@ -408,13 +419,9 @@ impl DesktopNetworkTracker {
             );
         }
         if self.transport_kind != TRANSPORT_UDP && sample.loss_denominator > 0 {
-            self.update_loss_ratio(
-                &mut self.prev_tcp_loss.clone(),
-                sample.loss_numerator,
-                sample.loss_denominator,
-                false,
-            );
-            self.prev_tcp_loss = Some((sample.loss_numerator, sample.loss_denominator));
+            let counters = (sample.loss_numerator, sample.loss_denominator);
+            let previous = self.prev_tcp_loss.replace(counters);
+            self.update_loss_ratio(previous, counters, false);
         }
     }
 
@@ -427,27 +434,20 @@ impl DesktopNetworkTracker {
             );
         }
         // The UDP driver's sent counter already includes timeout retransmissions.
-        let total = stats.packets_sent;
-        if total > 0 || stats.recv_gaps {
-            let prev = self.prev_udp_loss;
-            self.update_loss_ratio(
-                &mut prev.clone(),
-                stats.packets_retransmitted,
-                total,
-                stats.recv_gaps,
-            );
-            self.prev_udp_loss = Some((stats.packets_retransmitted, total));
+        if stats.packets_sent > 0 || stats.recv_gaps {
+            let counters = (stats.packets_retransmitted, stats.packets_sent);
+            let previous = self.prev_udp_loss.replace(counters);
+            self.update_loss_ratio(previous, counters, stats.recv_gaps);
         }
     }
 
     fn update_loss_ratio(
         &mut self,
-        prev: &mut Option<(u64, u64)>,
-        numerator: u64,
-        denominator: u64,
+        prev: Option<(u64, u64)>,
+        (numerator, denominator): (u64, u64),
         recv_gaps: bool,
     ) {
-        let Some((prev_num, prev_den)) = *prev else {
+        let Some((prev_num, prev_den)) = prev else {
             // Establish baseline without counting historical handshake bursts.
             if self.packet_loss_permille.is_none() {
                 self.packet_loss_permille = Some(if recv_gaps { 10 } else { 0 });
@@ -472,17 +472,20 @@ impl DesktopNetworkTracker {
     }
 
     pub(crate) fn record_rx_bytes(&mut self, bytes: usize) {
-        self.rx_bytes_current = self.rx_bytes_current.saturating_add(bytes as u64);
+        self.bytes.current = self.bytes.current.saturating_add(bytes as u64);
     }
 
     pub(crate) fn record_frame_delivered(&mut self) {
-        self.frames_current = self.frames_current.saturating_add(1);
+        self.frames.current = self.frames.current.saturating_add(1);
     }
 
     pub(crate) fn observe_egfx_drops(&mut self, total_drops: u64) {
-        let delta = total_drops.saturating_sub(self.last_egfx_drops);
+        self.recent_egfx_drop |= total_drops > self.last_egfx_drops;
         self.last_egfx_drops = total_drops;
-        self.recent_egfx_drops = self.recent_egfx_drops.saturating_add(delta);
+    }
+
+    pub(crate) fn quality(&self) -> (QualityTier, u8) {
+        (self.quality_tier, self.quality_mode)
     }
 
     pub(crate) fn set_quality_mode(&mut self, mode: u8) -> TickOutcome {
@@ -492,8 +495,7 @@ impl DesktopNetworkTracker {
             QUALITY_MODE_AUTO
         };
         self.quality_mode = mode;
-        self.degrade_streak = 0;
-        self.upgrade_streak = 0;
+        self.quality_streak = 0;
         if let Some(forced) = QualityTier::from_mode(mode) {
             self.quality_tier = forced;
         }
@@ -508,16 +510,7 @@ impl DesktopNetworkTracker {
 
     /// A VNC server can spend most of the frame interval encoding even on a
     /// fast LAN. Only the VNC producer can identify these completed updates.
-    pub(crate) fn tick_vnc(
-        &mut self,
-        now: Instant,
-        frame_backlog: usize,
-        slow_active_updates: bool,
-    ) -> TickOutcome {
-        self.tick_with_activity(now, frame_backlog, slow_active_updates)
-    }
-
-    fn tick_with_activity(
+    pub(crate) fn tick_with_activity(
         &mut self,
         now: Instant,
         frame_backlog: usize,
@@ -533,86 +526,14 @@ impl DesktopNetworkTracker {
             .unwrap_or(1000);
         self.last_tick_at = Some(now);
 
-        // When active across consecutive ticks, smooth over a two-second window.
-        // On startup or immediately after an idle period (previous == 0), use
-        // only dt_ms so the first active second is not artificially halved.
-        // When the current tick is idle (current == 0), hold the recent active
-        // reading briefly so hovering the toolbar doesn't cliff-drop to 0.
-        let live_kbps = if self.rx_bytes_current > 0 {
-            let (bytes, window_ms) = if self.rx_bytes_previous > 0 && self.prev_tick_ms > 0 {
-                (
-                    self.rx_bytes_current.saturating_add(self.rx_bytes_previous),
-                    dt_ms.saturating_add(self.prev_tick_ms),
-                )
-            } else {
-                (self.rx_bytes_current, dt_ms)
-            };
-            bytes
-                .saturating_mul(8)
-                .div_ceil(window_ms)
-                .clamp(1, u64::from(u32::MAX)) as u32
-        } else {
-            0
-        };
-        let live_fps = if self.frames_current > 0 {
-            let (frames, window_ms) = if self.frames_previous > 0 && self.prev_tick_ms > 0 {
-                (
-                    u64::from(self.frames_current.saturating_add(self.frames_previous)),
-                    dt_ms.saturating_add(self.prev_tick_ms),
-                )
-            } else {
-                (u64::from(self.frames_current), dt_ms)
-            };
-            frames
-                .saturating_mul(1000)
-                .div_ceil(window_ms)
-                .clamp(1, u64::from(u16::MAX)) as u16
-        } else {
-            0
-        };
-
-        if live_kbps > 0 {
-            self.throughput_kbps = live_kbps;
-            self.last_active_kbps = live_kbps;
-            self.rx_idle_ticks = 0;
-            self.observed_peak_kbps = Some(
-                self.observed_peak_kbps
-                    .map_or(live_kbps, |peak| peak.max(live_kbps)),
-            );
-        } else {
-            self.rx_idle_ticks = self.rx_idle_ticks.saturating_add(1);
-            if self.rx_idle_ticks <= IDLE_HOLD_TICKS && self.last_active_kbps > 0 {
-                self.throughput_kbps = self.last_active_kbps;
-            } else {
-                self.throughput_kbps = 0;
-            }
-        }
-
-        if live_fps > 0 {
-            self.fps = live_fps;
-            self.last_active_fps = live_fps;
-            self.fps_idle_ticks = 0;
-        } else {
-            self.fps_idle_ticks = self.fps_idle_ticks.saturating_add(1);
-            if self.fps_idle_ticks <= IDLE_HOLD_TICKS && self.last_active_fps > 0 {
-                self.fps = self.last_active_fps;
-            } else {
-                self.fps = 0;
-            }
-        }
-
+        let live_kbps = self.bytes.roll(dt_ms, self.prev_tick_ms);
+        let live_fps = self.frames.roll(dt_ms, self.prev_tick_ms);
         self.prev_tick_ms = dt_ms;
-        self.rx_bytes_previous = self.rx_bytes_current;
-        self.rx_bytes_current = 0;
-        self.frames_previous = self.frames_current;
-        self.frames_current = 0;
-
+        self.observed_peak_kbps = self.observed_peak_kbps.max(live_kbps);
         if self.quality_mode == QUALITY_MODE_AUTO {
             self.evaluate_auto_quality(frame_backlog, live_fps, vnc_slow_active_updates);
-        } else if let Some(forced) = QualityTier::from_mode(self.quality_mode) {
-            self.quality_tier = forced;
         }
-        self.recent_egfx_drops = 0;
+        self.recent_egfx_drop = false;
 
         self.outcome()
     }
@@ -638,11 +559,7 @@ impl DesktopNetworkTracker {
     }
 
     pub(crate) fn effective_bandwidth_kbps(&self) -> Option<u32> {
-        let live_or_peak = self
-            .observed_peak_kbps
-            .map_or(self.live_throughput_kbps(), |peak| {
-                peak.max(self.live_throughput_kbps())
-            });
+        let live_or_peak = self.observed_peak_kbps.max(self.live_throughput_kbps());
         match (self.server_bandwidth_kbps, live_or_peak) {
             (Some(server), live) => Some(server.max(live)),
             (None, 0) => None,
@@ -651,27 +568,19 @@ impl DesktopNetworkTracker {
     }
 
     fn live_throughput_kbps(&self) -> u32 {
-        if self.last_tick_at.is_none() && self.throughput_kbps == 0 && self.rx_bytes_current > 0 {
-            return self
-                .rx_bytes_current
-                .saturating_mul(8)
-                .div_ceil(1000)
-                .clamp(1, u64::from(u32::MAX)) as u32;
-        }
-        self.throughput_kbps
+        self.bytes.value(self.last_tick_at.is_none())
     }
 
     fn live_fps(&self) -> u16 {
-        if self.last_tick_at.is_none() && self.fps == 0 && self.frames_current > 0 {
-            return self.frames_current.min(u32::from(u16::MAX)) as u16;
-        }
-        self.fps
+        self.frames
+            .value(self.last_tick_at.is_none())
+            .min(u32::from(u16::MAX)) as u16
     }
 
     fn evaluate_auto_quality(
         &mut self,
         frame_backlog: usize,
-        active_fps: u16,
+        active_fps: u32,
         vnc_slow_active_updates: bool,
     ) {
         let rtt = self.current_rtt_ms();
@@ -693,14 +602,14 @@ impl DesktopNetworkTracker {
             || loss >= 10
             || server_bw.is_some_and(|bw| bw <= 3000)
             || rtt_inflation >= 60
-            || self.recent_egfx_drops > 0
+            || self.recent_egfx_drop
             || (frame_backlog >= 4 && active_fps > 0 && active_fps <= 18);
 
         let healthy = rtt.is_none_or(|r| r < 75)
             && loss < 5
             && server_bw.is_none_or(|bw| bw > 4500)
             && rtt_inflation < 30
-            && self.recent_egfx_drops == 0
+            && !self.recent_egfx_drop
             && frame_backlog <= 1;
 
         let desired = if severe {
@@ -714,27 +623,21 @@ impl DesktopNetworkTracker {
             self.quality_tier
         };
 
-        if desired > self.quality_tier {
-            self.upgrade_streak = 0;
-            self.degrade_streak = self.degrade_streak.saturating_add(1);
-            if self.degrade_streak >= DEGRADE_STREAK_TICKS {
-                self.quality_tier = desired;
-                self.degrade_streak = 0;
-            }
-        } else if desired < self.quality_tier {
-            self.degrade_streak = 0;
-            self.upgrade_streak = self.upgrade_streak.saturating_add(1);
-            if self.upgrade_streak >= UPGRADE_STREAK_TICKS {
-                // Step up one tier at a time for smooth recovery.
-                self.quality_tier = match self.quality_tier {
-                    QualityTier::Low => QualityTier::Balanced,
-                    QualityTier::Balanced | QualityTier::High => QualityTier::High,
-                };
-                self.upgrade_streak = 0;
-            }
-        } else {
-            self.degrade_streak = 0;
-            self.upgrade_streak = 0;
+        self.quality_streak = match desired.cmp(&self.quality_tier) {
+            std::cmp::Ordering::Greater => self.quality_streak.max(0) + 1,
+            std::cmp::Ordering::Less => self.quality_streak.min(0) - 1,
+            std::cmp::Ordering::Equal => 0,
+        };
+        if self.quality_streak >= DEGRADE_STREAK_TICKS {
+            self.quality_tier = desired;
+            self.quality_streak = 0;
+        } else if self.quality_streak <= -UPGRADE_STREAK_TICKS {
+            // Step up one tier at a time for smooth recovery.
+            self.quality_tier = match self.quality_tier {
+                QualityTier::Low => QualityTier::Balanced,
+                _ => QualityTier::High,
+            };
+            self.quality_streak = 0;
         }
     }
 
@@ -787,7 +690,7 @@ mod tests {
                 vnc.record_frame_delivered();
                 rdp.record_frame_delivered();
             }
-            let vnc = vnc.tick_vnc(now, 0, true);
+            let vnc = vnc.tick_with_activity(now, 0, true);
             let expected = if second < 2 {
                 QualityTier::High
             } else {
@@ -799,7 +702,7 @@ mod tests {
                 QualityTier::High.as_u8()
             );
             assert_eq!(
-                idle.tick_vnc(now, 0, true).stats.quality_tier,
+                idle.tick_with_activity(now, 0, true).stats.quality_tier,
                 QualityTier::High.as_u8()
             );
         }

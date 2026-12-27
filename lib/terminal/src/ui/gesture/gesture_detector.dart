@@ -3,59 +3,25 @@ import 'dart:async';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 
-class TerminalGestureDetector extends StatefulWidget {
-  const TerminalGestureDetector({
-    super.key,
-    this.child,
-    this.onSingleTapUp,
-    this.onTapUp,
-    this.onTapDown,
-    this.onTapCancel,
-    this.onSecondaryTapDown,
-    this.onSecondaryTapUp,
-    this.onTertiaryTapDown,
-    this.onTertiaryTapUp,
-    this.onLongPressStart,
-    this.onLongPressMoveUpdate,
-    this.onLongPressUp,
-    this.onDragStart,
-    this.onDragUpdate,
-    this.onDoubleTapDown,
-    this.onTripleTapDown,
-  });
-
-  final Widget? child;
-
-  final GestureTapUpCallback? onTapUp;
-
-  final GestureTapUpCallback? onSingleTapUp;
-
-  final GestureTapDownCallback? onTapDown;
-
-  final GestureTapCancelCallback? onTapCancel;
-
-  final GestureTapDownCallback? onSecondaryTapDown;
-
-  final GestureTapUpCallback? onSecondaryTapUp;
-
-  final GestureTapDownCallback? onDoubleTapDown;
-
-  final GestureTapDownCallback? onTripleTapDown;
-
-  final GestureTapDownCallback? onTertiaryTapDown;
-
-  final GestureTapUpCallback? onTertiaryTapUp;
-
-  final GestureLongPressStartCallback? onLongPressStart;
-
-  final GestureLongPressMoveUpdateCallback? onLongPressMoveUpdate;
-
-  final GestureLongPressUpCallback? onLongPressUp;
-
-  final GestureDragStartCallback? onDragStart;
-
-  final GestureDragUpdateCallback? onDragUpdate;
-
+class const TerminalGestureDetector({
+  super.key,
+  final Widget? child,
+  final GestureTapUpCallback? onSingleTapUp,
+  final GestureTapUpCallback? onTapUp,
+  final GestureTapDownCallback? onTapDown,
+  final GestureTapCancelCallback? onTapCancel,
+  final GestureTapDownCallback? onSecondaryTapDown,
+  final GestureTapUpCallback? onSecondaryTapUp,
+  final GestureTapDownCallback? onTertiaryTapDown,
+  final GestureTapUpCallback? onTertiaryTapUp,
+  final GestureLongPressStartCallback? onLongPressStart,
+  final GestureLongPressMoveUpdateCallback? onLongPressMoveUpdate,
+  final GestureLongPressUpCallback? onLongPressUp,
+  final GestureDragStartCallback? onDragStart,
+  final GestureDragUpdateCallback? onDragUpdate,
+  final GestureTapDownCallback? onDoubleTapDown,
+  final GestureTapDownCallback? onTripleTapDown,
+}) extends StatefulWidget {
   @override
   State<TerminalGestureDetector> createState() =>
       _TerminalGestureDetectorState();

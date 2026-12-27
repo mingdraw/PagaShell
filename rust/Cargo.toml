@@ -59,7 +59,7 @@ hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 ipnet = "2"
-tokio-util = { version = "0.7", features = ["rt", "codec"] }
+tokio-util = { version = "0.7", features = ["rt", "codec", "io"] }
 unicode-width = "0.2"
 argon2 = { version = "0.6", features = ["zeroize"] }
 zeroize = "1"

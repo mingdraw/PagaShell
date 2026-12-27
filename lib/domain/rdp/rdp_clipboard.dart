@@ -75,22 +75,14 @@ enum RdpClipboardEventKind {
   fileOffer,
 }
 
-class RdpClipboardEvent {
-  const RdpClipboardEvent({
-    required this.kind,
-    this.offerId = 0,
-    this.content = const ClipboardContent(),
-    this.transferred = 0,
-    this.total = 0,
-    this.error,
-  });
-  final RdpClipboardEventKind kind;
-  final int offerId;
-  final ClipboardContent content;
-  final int transferred;
-  final int total;
-  final String? error;
-}
+class const RdpClipboardEvent({
+  required final RdpClipboardEventKind kind,
+  final int offerId = 0,
+  final ClipboardContent content = const ClipboardContent(),
+  final int transferred = 0,
+  final int total = 0,
+  final String? error,
+});
 
 /// Optional clipboard capability for RDP and VNC sessions.
 abstract interface class RdpClipboardSession implements RdpEngineSession {

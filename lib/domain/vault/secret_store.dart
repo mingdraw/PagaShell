@@ -25,11 +25,7 @@ abstract interface class BatchSecretStore implements SecretStore {
 }
 
 /// 仅包含可展示的操作说明，不保留可能含敏感信息的平台异常原文。
-class SecretStoreException implements Exception {
-  const SecretStoreException(this.message);
-
-  final String message;
-
+class const SecretStoreException(final String message) implements Exception {
   @override
   String toString() => message;
 }

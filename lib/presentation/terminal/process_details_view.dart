@@ -1,93 +1,43 @@
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
-import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../domain/ssh/operation_format.dart';
 import '../../domain/ssh/process_manager.dart';
-import '../../domain/ssh/ssh_engine.dart';
-import '../localization/app_translations.dart';
+import 'operation_details_state.dart';
 import 'operations_details_scaffold.dart';
 
-class ProcessDetailsView extends StatefulWidget {
-  const ProcessDetailsView({
-    required this.process,
-    required this.readDetails,
-    required this.onBack,
-    super.key,
-  });
-
-  final RemoteProcess process;
-  final Future<ProcessDetails> Function(RemoteProcess) readDetails;
-  final VoidCallback onBack;
-
+class const ProcessDetailsView({
+  required final RemoteProcess process,
+  required final Future<ProcessDetails> Function(RemoteProcess) readDetails,
+  required final VoidCallback onBack,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<ProcessDetailsView> createState() => _ProcessDetailsViewState();
 }
 
-class _ProcessDetailsViewState extends State<ProcessDetailsView> {
-  late Future<ProcessDetails> _details;
+class _ProcessDetailsViewState
+    extends OperationDetailsState<ProcessDetailsView, ProcessDetails> {
+  @override
+  Future<ProcessDetails> readDetails() => widget.readDetails(widget.process);
 
   @override
-  void initState() {
-    super.initState();
-    _details = widget.readDetails(widget.process);
-  }
-
-  @override
-  Widget build(BuildContext context) => FutureBuilder<ProcessDetails>(
-    future: _details,
-    builder: (context, snapshot) {
-      final loading = snapshot.connectionState != ConnectionState.done;
-      return OperationsDetailsScaffold(
-        title: '进程详情'.tr,
-        onBack: widget.onBack,
-        backKey: const ValueKey('process-details-close'),
-        refreshKey: const ValueKey('process-details-refresh'),
-        hasError: snapshot.hasError,
-        onRefresh: loading
-            ? null
-            : () => setState(() {
-                _details = widget.readDetails(widget.process);
-              }),
-        child: loading
-            ? Padding(
-                padding: const EdgeInsets.symmetric(vertical: 24),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const SizedBox.square(
-                      dimension: 16,
-                      child: shadcn.CircularProgressIndicator(),
-                    ),
-                    const SizedBox(width: 10),
-                    Flexible(child: Text('正在获取进程详情…'.tr)),
-                  ],
-                ),
-              )
-            : snapshot.hasError
-            ? Text(
-                AppTranslations.error(
-                  snapshot.error is SshEngineException
-                      ? (snapshot.error! as SshEngineException).message
-                      : '无法读取进程详情，请重试',
-                ),
-                key: const ValueKey('process-details-error'),
-                style: TextStyle(
-                  color: shadcn.Theme.of(context).colorScheme.destructive,
-                ),
-              )
-            : _content(snapshot.requireData),
-      );
-    },
+  Widget build(BuildContext context) => buildDetails(
+    id: 'process-details',
+    title: '进程详情'.tr,
+    onBack: widget.onBack,
+    loadingLabel: '正在获取进程详情…'.tr,
+    fallbackError: '无法读取进程详情，请重试',
+    content: _content,
   );
 
   Widget _content(ProcessDetails details) {
     final process = details.process;
-    final name = process.name.split('/').last;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        _row('进程名称'.tr, name.isEmpty ? process.name : name),
+        _row('进程名称'.tr, processDisplayName(process.name)),
         _row(
           'PID',
           '${process.pid}',
@@ -102,9 +52,9 @@ class _ProcessDetailsViewState extends State<ProcessDetailsView> {
         _row('CPU', '${process.cpuPercent.toStringAsFixed(1)}%'),
         _row(
           '内存占用'.tr,
-          '${details.memoryPercent.toStringAsFixed(1)}% / ${_bytes(process.memoryBytes)}',
+          '${details.memoryPercent.toStringAsFixed(1)}% / ${formatBinaryBytes(process.memoryBytes)}',
         ),
-        _row('虚拟内存'.tr, _bytes(details.virtualMemoryBytes)),
+        _row('虚拟内存'.tr, formatBinaryBytes(details.virtualMemoryBytes)),
         _row('Nice 值'.tr, '${details.nice}'),
         _row(
           '执行路径'.tr,
@@ -130,15 +80,4 @@ class _ProcessDetailsViewState extends State<ProcessDetailsView> {
     copyable: copyable,
     copyKey: copyKey,
   );
-
-  static String _bytes(int value) {
-    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-    var amount = value.toDouble();
-    var index = 0;
-    while (amount >= 1024 && index < units.length - 1) {
-      amount /= 1024;
-      index++;
-    }
-    return '${amount.toStringAsFixed(index == 0 ? 0 : 1)} ${units[index]}';
-  }
 }

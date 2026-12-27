@@ -18,22 +18,14 @@ import 'settings_page_layout.dart';
 
 /// Do not mount the workspace (including GetX bindings and auto-start services)
 /// until the local credential check has completed.
-class AppPasswordGate extends StatefulWidget {
-  const AppPasswordGate({
-    required this.controller,
-    required this.child,
-    this.showWindow,
-    this.initialRequiresUnlock,
-    this.preResolvedUnlocked = false,
-    super.key,
-  });
-
-  final AppPasswordController controller;
-  final Widget child;
-  final VoidCallback? showWindow;
-  final Future<bool>? initialRequiresUnlock;
-  final bool preResolvedUnlocked;
-
+class const AppPasswordGate({
+  required final AppPasswordController controller,
+  required final Widget child,
+  final VoidCallback? showWindow,
+  final Future<bool>? initialRequiresUnlock,
+  final bool preResolvedUnlocked = false,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AppPasswordGate> createState() => _AppPasswordGateState();
 }
@@ -177,16 +169,11 @@ class AppPasswordSection extends StatelessWidget {
   }
 }
 
-class _PasswordForm extends StatefulWidget {
-  const _PasswordForm({
-    required this.controller,
-    this.onUnlocked,
-    this.disable = false,
-  });
-  final AppPasswordController controller;
-  final VoidCallback? onUnlocked;
-  final bool disable;
-
+class const _PasswordForm({
+  required final AppPasswordController controller,
+  final VoidCallback? onUnlocked,
+  final bool disable = false,
+}) extends StatefulWidget {
   @override
   State<_PasswordForm> createState() => _PasswordFormState();
 }

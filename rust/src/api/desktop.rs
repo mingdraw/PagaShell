@@ -1,16 +1,18 @@
 //! Interactive RDP desktop APIs, over direct TCP or an SSH gateway.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use flutter_rust_bridge::{for_generated::DcoCodec, frb};
 
+use crate::desktop_worker::{Rdp, Request};
 use crate::frb_generated::StreamSink;
 
 macro_rules! route_worker {
-    ($id:expr, $method:ident($($arg:expr),* $(,)?)) => {
-        if let Some(worker) = crate::desktop_worker::get($id).await {
+    ($protocol:ident, $id:expr, $method:ident($($arg:expr),* $(,)?)) => {
+        if let Some(worker) = $protocol.get($id).await {
             return worker.$method($($arg),*).await;
         }
     };
 }
+pub(super) use route_worker;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct DesktopHandshake {
@@ -41,7 +43,14 @@ pub async fn desktop_clipboard_active(
     active: bool,
     cache_directory: String,
 ) -> Result<()> {
-    route_worker!(session_id, clipboard_active(active, cache_directory));
+    route_worker!(
+        Rdp,
+        session_id,
+        done(Request::ClipboardActive {
+            active,
+            directory: cache_directory
+        })
+    );
     crate::desktop::clipboard_active(session_id, active, cache_directory).await
 }
 
@@ -50,7 +59,11 @@ pub async fn desktop_clipboard_update(
     text: Option<String>,
     files: Vec<String>,
 ) -> Result<()> {
-    route_worker!(session_id, clipboard_update(text, files));
+    route_worker!(
+        Rdp,
+        session_id,
+        done(Request::ClipboardUpdate { text, files })
+    );
     crate::desktop::clipboard_update(session_id, text, files).await
 }
 
@@ -58,7 +71,7 @@ pub async fn desktop_clipboard_event(
     session_id: u32,
     after_sequence: u32,
 ) -> Result<Option<DesktopClipboardEvent>> {
-    route_worker!(session_id, clipboard_event(after_sequence));
+    route_worker!(Rdp, session_id, clipboard_event(after_sequence));
     crate::desktop::clipboard_event(session_id, after_sequence).await
 }
 
@@ -67,12 +80,19 @@ pub async fn desktop_clipboard_request(
     offer_id: u32,
     file_list_only: bool,
 ) -> Result<()> {
-    route_worker!(session_id, clipboard_request(offer_id, file_list_only));
+    route_worker!(
+        Rdp,
+        session_id,
+        done(Request::ClipboardReadOffer {
+            offer_id,
+            file_list_only
+        })
+    );
     crate::desktop::clipboard_request(session_id, offer_id, file_list_only).await
 }
 
 pub async fn desktop_clipboard_cancel(session_id: u32) -> Result<()> {
-    route_worker!(session_id, clipboard_cancel());
+    route_worker!(Rdp, session_id, done(Request::ClipboardCancel));
     crate::desktop::clipboard_cancel(session_id).await
 }
 
@@ -146,7 +166,7 @@ pub struct DesktopWorkerStarted {
 /// Starts an RDP worker and returns its cancellable session before
 /// any network operation starts. No target or credentials are passed on argv.
 pub async fn desktop_worker_open() -> Result<DesktopWorkerStarted> {
-    crate::desktop_worker::open().await
+    Rdp.open().await
 }
 
 pub async fn desktop_worker_handshake(
@@ -154,9 +174,11 @@ pub async fn desktop_worker_handshake(
     host: String,
     port: u16,
 ) -> Result<DesktopHandshake> {
-    route_worker!(session_id, handshake(session_id, host, port));
-    let _ = (session_id, host, port);
-    anyhow::bail!("RDP 会话进程已关闭");
+    Rdp.get(session_id)
+        .await
+        .context("RDP 会话进程已关闭")?
+        .handshake(session_id, host, port)
+        .await
 }
 
 pub async fn desktop_worker_handshake_via_page(
@@ -165,12 +187,11 @@ pub async fn desktop_worker_handshake_via_page(
     port: u16,
     gateway: crate::api::page::PageGateway,
 ) -> Result<DesktopHandshake> {
-    route_worker!(
-        session_id,
-        handshake_via_page(session_id, host, port, gateway)
-    );
-    let _ = (session_id, host, port, gateway);
-    anyhow::bail!("RDP 会话进程已关闭");
+    Rdp.get(session_id)
+        .await
+        .context("RDP 会话进程已关闭")?
+        .handshake_via_page(session_id, host, port, gateway)
+        .await
 }
 
 pub async fn desktop_worker_handshake_via_ssh(
@@ -179,12 +200,11 @@ pub async fn desktop_worker_handshake_via_ssh(
     port: u16,
     ssh_gateway_id: u32,
 ) -> Result<DesktopHandshake> {
-    route_worker!(
-        session_id,
-        handshake_via_ssh(session_id, host, port, ssh_gateway_id)
-    );
-    let _ = (session_id, host, port, ssh_gateway_id);
-    anyhow::bail!("RDP 会话进程已关闭");
+    Rdp.get(session_id)
+        .await
+        .context("RDP 会话进程已关闭")?
+        .handshake_via_ssh(session_id, host, port, ssh_gateway_id)
+        .await
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -235,15 +255,16 @@ pub async fn desktop_authenticate(
     let gpu_adapter_luid = gpu_adapter_luid.filter(|_| gpu_compositing);
 
     route_worker!(
+        Rdp,
         session_id,
-        authenticate(
-            expected_fingerprint,
+        authenticate(Request::Authenticate {
+            fingerprint: expected_fingerprint,
             username,
             password,
             domain,
             preferences,
             gpu_adapter_luid,
-        )
+        })
     );
     crate::desktop::authenticate_with_gpu(
         session_id,
@@ -269,15 +290,33 @@ pub async fn desktop_frame(
     Ok(())
 }
 
+// A borrowed or packed patch is never a valid Flutter base if a texture is lost.
+async fn full_atlas(id: u32) -> Result<Option<DesktopFrame>> {
+    Ok(crate::desktop::frame_delivery(
+        id,
+        0,
+        crate::desktop_frame::SnapshotMode::FlutterAtlas,
+        None,
+    )
+    .await?
+    .map(|d| d.frame))
+}
+
 async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<DesktopFrame>> {
     if let Some(worker) = crate::desktop_worker::get(session_id).await {
         return worker.frame(session_id, after_sequence).await;
     }
-    if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
-        return worker.vnc_frame(session_id, after_sequence).await;
-    }
     if crate::vnc::is_session(session_id).await {
-        return super::vnc::frame_once(session_id, after_sequence).await;
+        let frame = crate::vnc::request_frame(session_id, after_sequence, Some(session_id)).await?;
+        // macOS and Linux present the borrowed source inside request_frame.
+        #[cfg(windows)]
+        if let Some(frame) = frame {
+            return match crate::desktop_texture::present(session_id, frame).await {
+                Ok(frame) => Ok(Some(frame)),
+                Err(()) => crate::vnc::request_frame(session_id, 0, None).await,
+            };
+        }
+        return Ok(frame);
     }
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     let native = crate::desktop_texture::Presenter::for_session(session_id).is_some();
@@ -312,16 +351,7 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
             } else {
                 drop(source);
             }
-            // The texture can disappear while a long poll is in progress.
-            // A borrowed frame never contains a usable Flutter base.
-            crate::desktop::frame_delivery(
-                session_id,
-                0,
-                crate::desktop_frame::SnapshotMode::FlutterAtlas,
-                None,
-            )
-            .await?
-            .map(|d| d.frame)
+            return full_atlas(session_id).await;
         }
         Some(crate::desktop_frame::FrameDelivery { frame, gpu, .. }) => {
             #[cfg(any(windows, target_os = "macos"))]
@@ -330,17 +360,10 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
                     Ok(frame) => Ok(frame),
                     Err(()) => {
                         crate::desktop::disable_gpu(session_id).await;
-                        let Some(cpu) = crate::desktop::frame_delivery(
-                            session_id,
-                            0,
-                            crate::desktop_frame::SnapshotMode::FlutterAtlas,
-                            None,
-                        )
-                        .await?
-                        else {
+                        let Some(cpu) = full_atlas(session_id).await? else {
                             return Ok(None);
                         };
-                        crate::desktop_texture::present(session_id, cpu.frame).await
+                        crate::desktop_texture::present(session_id, cpu).await
                     }
                 }
             } else {
@@ -358,16 +381,7 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
             };
             match presented {
                 Ok(frame) if !native || frame.texture_id.is_some() => Some(frame),
-                // The texture can be detached while the long poll is waiting.
-                // Never send a packed texture patch to Dart's tiled renderer.
-                _ => crate::desktop::frame_delivery(
-                    session_id,
-                    0,
-                    crate::desktop_frame::SnapshotMode::FlutterAtlas,
-                    None,
-                )
-                .await?
-                .map(|d| d.frame),
+                _ => return full_atlas(session_id).await,
             }
         }
     };
@@ -381,9 +395,6 @@ pub fn desktop_frame_stream_open(session_id: u32) -> u32 {
 
 async fn frame_stream_end(session_id: u32) -> anyhow::Error {
     if let Some(worker) = crate::desktop_worker::get(session_id).await {
-        return worker.frame_stream_end().await;
-    }
-    if let Some(worker) = crate::desktop_worker::get_vnc(session_id).await {
         return worker.frame_stream_end().await;
     }
     if crate::vnc::is_session(session_id).await {
@@ -487,7 +498,18 @@ pub async fn desktop_input(
     y: u16,
     text: String,
 ) -> Result<()> {
-    route_worker!(session_id, input(kind, code, flags, x, y, text));
+    route_worker!(
+        Rdp,
+        session_id,
+        done(Request::Input {
+            kind,
+            code,
+            flags,
+            x,
+            y,
+            text
+        })
+    );
     crate::desktop::input(session_id, kind, code, flags, x, y, text).await
 }
 
@@ -502,42 +524,35 @@ pub struct DesktopInputEvent {
 
 /// Send ordered keyboard and pointer edges in one Fast-Path input PDU.
 pub async fn desktop_input_batch(session_id: u32, events: Vec<DesktopInputEvent>) -> Result<()> {
-    route_worker!(session_id, input_batch(events));
+    route_worker!(Rdp, session_id, done(Request::InputBatch(events)));
     crate::desktop::input_batch(session_id, events).await
 }
 
 /// Requests a remote monitor size. False means Display Control was unavailable.
 pub async fn desktop_resize(session_id: u32, width: u16, height: u16) -> Result<bool> {
-    route_worker!(session_id, resize(width, height));
+    route_worker!(Rdp, session_id, resize(width, height));
     crate::desktop::resize(session_id, width, height).await
 }
 
 /// Returns the latest RDP network latency, speed, packet loss, and adaptive quality snapshot.
 pub async fn desktop_network_stats(session_id: u32) -> Result<DesktopNetworkStats> {
-    route_worker!(session_id, network_stats());
+    route_worker!(Rdp, session_id, network_stats());
     crate::desktop::network_stats(session_id).await
 }
 
 /// Selects the RDP adaptive quality policy: 0 = Auto, 1 = High, 2 = Balanced, 3 = Low.
 pub async fn desktop_set_quality_mode(session_id: u32, mode: u8) -> Result<()> {
-    route_worker!(session_id, set_quality_mode(mode));
+    route_worker!(Rdp, session_id, done(Request::SetQualityMode { mode }));
     crate::desktop::set_quality_mode(session_id, mode).await
 }
 
 /// Mute or resume an already negotiated RDP audio channel.
 pub async fn desktop_set_audio_playback(session_id: u32, enabled: bool) -> Result<()> {
-    route_worker!(session_id, set_audio_playback(enabled));
+    route_worker!(Rdp, session_id, done(Request::SetAudioPlayback(enabled)));
     crate::desktop::set_audio_playback(session_id, enabled).await
 }
 
 pub async fn desktop_disconnect(session_id: u32) -> Result<()> {
-    crate::desktop_frame_stream::stop(session_id, None);
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    crate::desktop_texture::pagashell_rdp_texture_detach(session_id);
-    if let Some(worker) = crate::desktop_worker::remove(session_id).await {
-        worker.close().await;
-        return Ok(());
-    }
-    crate::desktop::disconnect(session_id).await;
+    Rdp.disconnect(session_id).await;
     Ok(())
 }

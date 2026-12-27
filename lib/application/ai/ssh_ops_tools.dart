@@ -347,21 +347,13 @@ class _TailWindow {
   }
 }
 
-class SshExecCollectedResult {
-  const SshExecCollectedResult({
-    required this.stdout,
-    required this.stderr,
-    required this.terminal,
-    required this.durationMs,
-    required this.sudoPasswordRequired,
-  });
-
-  final String stdout;
-  final String stderr;
-  final SshExecEvent terminal;
-  final int durationMs;
-  final bool sudoPasswordRequired;
-
+class const SshExecCollectedResult({
+  required final String stdout,
+  required final String stderr,
+  required final SshExecEvent terminal,
+  required final int durationMs,
+  required final bool sudoPasswordRequired,
+}) {
   bool get success =>
       terminal.exitCode == 0 && !terminal.timedOut && !terminal.cancelled;
 

@@ -570,53 +570,23 @@ class TerminalViewState extends State<TerminalView> {
   }
 }
 
-class _TerminalView extends LeafRenderObjectWidget {
-  const _TerminalView({
-    super.key,
-    required this.terminal,
-    required this.controller,
-    required this.offset,
-    required this.padding,
-    required this.autoResize,
-    required this.textStyle,
-    required this.textScaler,
-    required this.devicePixelRatio,
-    required this.theme,
-    required this.focusNode,
-    required this.cursorType,
-    required this.alwaysShowCursor,
-    this.onEditableRect,
-    this.composingText,
-  });
-
-  final Terminal terminal;
-
-  final TerminalController controller;
-
-  final ViewportOffset offset;
-
-  final EdgeInsets padding;
-
-  final bool autoResize;
-
-  final TerminalStyle textStyle;
-
-  final TextScaler textScaler;
-
-  final double devicePixelRatio;
-
-  final TerminalTheme theme;
-
-  final FocusNode focusNode;
-
-  final TerminalCursorType cursorType;
-
-  final bool alwaysShowCursor;
-
-  final EditableRectCallback? onEditableRect;
-
-  final String? composingText;
-
+class const _TerminalView({
+  super.key,
+  required final Terminal terminal,
+  required final TerminalController controller,
+  required final ViewportOffset offset,
+  required final EdgeInsets padding,
+  required final bool autoResize,
+  required final TerminalStyle textStyle,
+  required final TextScaler textScaler,
+  required final double devicePixelRatio,
+  required final TerminalTheme theme,
+  required final FocusNode focusNode,
+  required final TerminalCursorType cursorType,
+  required final bool alwaysShowCursor,
+  final EditableRectCallback? onEditableRect,
+  final String? composingText,
+}) extends LeafRenderObjectWidget {
   @override
   RenderTerminal createRenderObject(BuildContext context) {
     final resizeSuspended =

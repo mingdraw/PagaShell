@@ -23,10 +23,7 @@ Future<ui.Image> decodeRdpPixels(Uint8List rgba, int width, int height) {
   return completer.future;
 }
 
-class _Atlas {
-  _Atlas(this.image, [this.regions = const []]);
-  final ui.Image image;
-  final List<RdpTile> regions;
+class _Atlas(final ui.Image image, [final List<RdpTile> regions = const []]) {
   late final _AtlasBatch batch = _AtlasBatch(regions);
 
   // Remove an old batch only if every destination is fully replaced.

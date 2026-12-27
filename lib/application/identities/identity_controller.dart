@@ -62,17 +62,15 @@ class IdentityController extends DirectoryController<Identity> {
     String? folderId,
     ServiceType serviceType = ServiceType.ssh,
     String? rdpDomain,
-  }) async {
-    return _save(
-      name,
-      username,
-      AuthType.password,
-      password,
-      folderId,
-      serviceType,
-      rdpDomain: rdpDomain,
-    );
-  }
+  }) async => _save(
+    name,
+    username,
+    AuthType.password,
+    password,
+    folderId,
+    serviceType,
+    rdpDomain: rdpDomain,
+  );
 
   /// 私钥与口令一起保存到系统钥匙串，普通存储仅保存引用。
   Future<Identity> saveWithPrivateKey({
@@ -81,17 +79,14 @@ class IdentityController extends DirectoryController<Identity> {
     required String privateKey,
     String? passphrase,
     String? folderId,
-  }) async {
-    final secret = await _encodePrivateKey(privateKey, passphrase);
-    return _save(
-      name,
-      username,
-      AuthType.privateKey,
-      secret,
-      folderId,
-      ServiceType.ssh,
-    );
-  }
+  }) async => _save(
+    name,
+    username,
+    AuthType.privateKey,
+    await _encodePrivateKey(privateKey, passphrase),
+    folderId,
+    ServiceType.ssh,
+  );
 
   Future<Identity> saveWithAgent({
     required String name,
@@ -131,13 +126,10 @@ class IdentityController extends DirectoryController<Identity> {
     if (generator == null) {
       throw const SshEngineException('当前引擎不支持生成 SSH 密钥对');
     }
-    final normalizedPassphrase = passphrase == null || passphrase.isEmpty
-        ? null
-        : passphrase;
     return generator.generateKeyPair(
       algorithm: algorithm,
       comment: comment.trim(),
-      passphrase: normalizedPassphrase,
+      passphrase: _passphrase(passphrase),
     );
   }
 
@@ -154,11 +146,10 @@ class IdentityController extends DirectoryController<Identity> {
     if (key.isEmpty) {
       throw const SshEngineException('请导入或粘贴私钥');
     }
-    final normalizedPassphrase = passphrase == null || passphrase.isEmpty
-        ? null
-        : passphrase;
-    return generator.derivePublicKey(key, passphrase: normalizedPassphrase);
+    return generator.derivePublicKey(key, passphrase: _passphrase(passphrase));
   }
+
+  String? _passphrase(String? value) => value == '' ? null : value;
 
   /// 读取已保存的 SSH 私钥凭证并离线派生公钥摘要；不向调用方返回私钥内容。
   Future<SshPublicKeyInfo> derivePublicKeyOf(Identity identity) async {
@@ -198,36 +189,53 @@ class IdentityController extends DirectoryController<Identity> {
   }) async {
     final id = _newId();
     final secretRef = 'sec-$id';
-    await _secretStore.put(secretRef, secret);
-    final identity = Identity(
-      id: id,
-      name: name.trim(),
-      username: username,
-      authType: type,
-      secretRef: secretRef,
-      folderId: folderId,
-      serviceType: serviceType,
-      rdpDomain: _normalizeRdpDomain(serviceType, rdpDomain),
+    return _withSecret(
+      secretRef,
+      secret,
+      null,
+      () => _saveMetadata(
+        Identity(
+          id: id,
+          name: name.trim(),
+          username: username,
+          authType: type,
+          secretRef: secretRef,
+          folderId: folderId,
+          serviceType: serviceType,
+          rdpDomain: _normalizeRdpDomain(serviceType, rdpDomain),
+        ),
+      ),
     );
+  }
+
+  // 单个凭证只有密文写入成功、后续仓库操作失败时才回滚。
+  Future<T> _withSecret<T>(
+    String ref,
+    String? value,
+    String? previous,
+    Future<T> Function() commit,
+  ) async {
+    Future<void> write(String? next) =>
+        next == null ? _secretStore.delete(ref) : _secretStore.put(ref, next);
+    await write(value);
     try {
-      return await _saveMetadata(identity);
+      return await commit();
     } on Object {
-      await _restoreSecret(secretRef, null);
+      if (previous != null || value != null) {
+        try {
+          await write(previous);
+        } on Object {
+          throw value == null
+              ? const SecretStoreException('凭证删除失败，系统钥匙串恢复失败，请解锁后重新保存凭证')
+              : const SecretStoreException('凭证信息保存失败，系统钥匙串恢复失败，请解锁后重新保存凭证');
+        }
+      }
       rethrow;
     }
   }
 
-  Future<void> _restoreSecret(String ref, String? previous) async {
-    try {
-      if (previous == null) {
-        await _secretStore.delete(ref);
-      } else {
-        await _secretStore.put(ref, previous);
-      }
-    } on Object {
-      throw const SecretStoreException('凭证信息保存失败，系统钥匙串恢复失败，请解锁后重新保存凭证');
-    }
-  }
+  bool _shared(List<Identity> all, String id, String ref) =>
+      all.any((i) => i.id != id && i.secretRef == ref);
 
   /// 未提供新密文或域时保留原值；域传空字符串可清空。
   /// 认证方式不可更换，需新建对应类型的凭证。
@@ -275,36 +283,30 @@ class IdentityController extends DirectoryController<Identity> {
       default:
         throw const SshEngineException('暂不支持此认证方式');
     }
-    var secretRef = existing.secretRef;
-    String? previousSecret;
-    if (secret != null) {
-      final shared =
-          secretRef != null &&
-          (await _repository.getAll()).any(
-            (i) => i.id != id && i.secretRef == secretRef,
-          );
-      if (shared) {
-        secretRef = 'sec-$id-${DateTime.now().microsecondsSinceEpoch}';
-      }
-      secretRef ??= 'sec-$id';
-      previousSecret = await _secretStore.read(secretRef);
-      await _secretStore.put(secretRef, secret);
+    final ref = existing.secretRef;
+    Future<Identity> save(String? target) => _saveMetadata(
+      existing.copyWith(
+        name: name.trim(),
+        username: username,
+        secretRef: target,
+        rdpDomain: rdpDomain == null
+            ? existing.rdpDomain
+            : _normalizeRdpDomain(existing.serviceType, rdpDomain),
+      ),
+    );
+    if (secret == null) {
+      await save(ref);
+      return;
     }
-    try {
-      await _saveMetadata(
-        existing.copyWith(
-          name: name.trim(),
-          username: username,
-          secretRef: secretRef,
-          rdpDomain: rdpDomain == null
-              ? existing.rdpDomain
-              : _normalizeRdpDomain(existing.serviceType, rdpDomain),
-        ),
-      );
-    } on Object {
-      if (secret != null) await _restoreSecret(secretRef!, previousSecret);
-      rethrow;
-    }
+    final target = ref != null && _shared(await _repository.getAll(), id, ref)
+        ? 'sec-$id-${DateTime.now().microsecondsSinceEpoch}'
+        : ref ?? 'sec-$id';
+    await _withSecret(
+      target,
+      secret,
+      await _secretStore.read(target),
+      () => save(target),
+    );
   }
 
   /// 解出凭证对应的密码；凭证无密文引用或密文缺失时返回 null。
@@ -368,39 +370,27 @@ class IdentityController extends DirectoryController<Identity> {
         .where((identity) => folderIds.contains(identity.folderId))
         .toList();
     for (final identity in targets) {
-      if (await _repository.isReferenced(identity.id)) {
-        throw StateError('凭证正在被网关或服务使用，请先修改对应的凭证配置');
-      }
+      await _checkRemoval(identity.id);
     }
     for (final identity in targets) {
       await remove(identity.id);
     }
   }
 
-  /// 仅删除未被服务或网关引用的凭证及其密文。
-  Future<void> remove(String id) async {
+  Future<void> _checkRemoval(String id) async {
     if (await _repository.isReferenced(id)) {
       throw StateError('凭证正在被网关或服务使用，请先修改对应的凭证配置');
     }
+  }
+
+  /// 仅删除未被服务或网关引用的凭证及其密文。
+  Future<void> remove(String id) async {
+    await _checkRemoval(id);
     final all = await _repository.getAll();
-    final identity = all.firstWhereOrNull((identity) => identity.id == id);
-    final ref = identity?.secretRef;
-    final ownsSecret =
-        ref != null && !all.any((i) => i.id != id && i.secretRef == ref);
-    final secret = !ownsSecret ? null : await _secretStore.read(ref);
-    if (ownsSecret) await _secretStore.delete(ref);
-    try {
-      // 仓库会复查引用；检查后被绑定或删除失败时，恢复原密文。
-      await _repository.remove(id);
-    } on Object {
-      if (ownsSecret && secret != null) {
-        try {
-          await _secretStore.put(ref, secret);
-        } on Object {
-          throw const SecretStoreException('凭证删除失败，系统钥匙串恢复失败，请解锁后重新保存凭证');
-        }
-      }
-      rethrow;
-    }
+    final ref = all.firstWhereOrNull((item) => item.id == id)?.secretRef;
+    Future<void> commit() => _repository.remove(id);
+    if (ref == null || _shared(all, id, ref)) return commit();
+    // 仓库会复查引用；检查后被绑定或删除失败时，恢复原密文。
+    return _withSecret(ref, null, await _secretStore.read(ref), commit);
   }
 }

@@ -7,6 +7,7 @@ import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/presentation/components/app_icon_button.dart';
+import 'package:pagashell/presentation/shell/workspace_visibility.dart';
 import 'package:pagashell/presentation/terminal/docker_logs_panel.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 
@@ -50,6 +51,9 @@ void main() {
     logs.add('INFO started\n\x1b[31mERROR failed\x1b[0m\n');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 150));
+    final export = find.byKey(const ValueKey('docker-log-export'));
+    expect(tester.widget<AppIconButton>(export).onPressed, isNotNull);
+    expect(find.text('匹配 2 / 共 2 行'), findsOneWidget);
     final output = find.byKey(const ValueKey('docker-live-log-output'));
     expect(
       tester.widget<ColoredBox>(output).color,
@@ -78,9 +82,27 @@ void main() {
       'error',
     );
     await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('docker-log-export')));
+    expect(find.text('匹配 1 / 共 2 行'), findsOneWidget);
+    await tester.tap(export);
     await tester.pump();
     expect(saved, ('docker-0123456789ab.log', 'ERROR failed'));
+    await tester.enterText(
+      find.byKey(const ValueKey('docker-log-filter')),
+      'later',
+    );
+    await tester.pump();
+    expect(tester.widget<AppIconButton>(export).onPressed, isNull);
+    logs.add('LATER match');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(tester.widget<AppIconButton>(export).onPressed, isNotNull);
+    expect(find.text('匹配 1 / 共 3 行'), findsOneWidget);
+    logs.add(' continued\n${'unrelated\n' * 4100}');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(find.text('仅显示最近的日志内容'), findsOneWidget);
+    expect(find.text('匹配 0 / 共 4095 行'), findsOneWidget);
+    expect(tester.widget<AppIconButton>(export).onPressed, isNull);
     expect(tester.takeException(), isNull);
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
@@ -91,26 +113,31 @@ void main() {
     final logs = StreamController<String>();
     final stream = logs.stream;
     addTearDown(logs.close);
+    final visible = ValueNotifier(true);
+    addTearDown(visible.dispose);
     Widget buildPanel({required bool active}) => ShadcnTestApp(
       theme: AppTheme.shadcnLight,
-      home: Center(
-        child: SizedBox(
-          width: 320,
-          height: 300,
-          child: DockerLogsPanel(
-            session: const Session(
-              id: 'log-inactive',
-              host: Host(id: 'host', name: 'Host', hostname: 'host.test'),
-              kind: SessionKind.containerLogs,
-              phase: SessionPhase.ready,
-              dockerTarget: DockerTerminalTarget(
-                id: '0123456789abcde',
-                name: 'worker',
+      home: WorkspaceVisibility(
+        notifier: visible,
+        child: Center(
+          child: SizedBox(
+            width: 320,
+            height: 300,
+            child: DockerLogsPanel(
+              session: const Session(
+                id: 'log-inactive',
+                host: Host(id: 'host', name: 'Host', hostname: 'host.test'),
+                kind: SessionKind.containerLogs,
+                phase: SessionPhase.ready,
+                dockerTarget: DockerTerminalTarget(
+                  id: '0123456789abcde',
+                  name: 'worker',
+                ),
               ),
+              active: active,
+              output: stream,
+              onEnded: (_, _) {},
             ),
-            active: active,
-            output: stream,
-            onEnded: (_, _) {},
           ),
         ),
       ),
@@ -126,6 +153,15 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('INFO buffered-while-hidden'), findsOneWidget);
+
+    logs.add('last chunk before hide\n');
+    await tester.pump();
+    visible.value = false;
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(find.text('last chunk before hide'), findsNothing);
+    visible.value = true;
+    await tester.pump();
+    expect(find.text('last chunk before hide'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

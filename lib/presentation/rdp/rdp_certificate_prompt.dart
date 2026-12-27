@@ -7,27 +7,20 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
 import '../../domain/ssh/host_key.dart';
-import '../components/app_copy_button.dart';
 import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
+import '../components/host_key_details.dart';
 import '../navigation/app_navigation.dart';
-import '../theme/app_theme.dart';
 import 'rdp_password_dialog.dart';
 
 /// Serialize RDP certificate and password prompts across all session tabs.
 /// Closing/cancelling a session removes only its own modal route.
-class RdpCertificatePrompts extends StatefulWidget {
-  const RdpCertificatePrompts({
-    required this.sessions,
-    required this.controller,
-    required this.child,
-    super.key,
-  });
-
-  final List<Session> sessions;
-  final SessionController controller;
-  final Widget child;
-
+class const RdpCertificatePrompts({
+  required final List<Session> sessions,
+  required final SessionController controller,
+  required final Widget child,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<RdpCertificatePrompts> createState() => _RdpCertificatePromptsState();
 }
@@ -152,16 +145,11 @@ class _RdpCertificatePromptsState extends State<RdpCertificatePrompts> {
   Widget build(BuildContext context) => widget.child;
 }
 
-class RdpCertificateDialog extends StatefulWidget {
-  const RdpCertificateDialog({
-    required this.review,
-    required this.onDecision,
-    super.key,
-  });
-
-  final HostKeyReview review;
-  final ValueChanged<bool> onDecision;
-
+class const RdpCertificateDialog({
+  required final HostKeyReview review,
+  required final ValueChanged<bool> onDecision,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<RdpCertificateDialog> createState() => _RdpCertificateDialogState();
 }
@@ -216,32 +204,7 @@ class _RdpCertificateDialogState extends State<RdpCertificateDialog> {
           ),
           if (_details) ...[
             const SizedBox(height: 16),
-            _codeBox(
-              context,
-              '${key.hostname}:${key.port} · ${key.keyType}',
-              copyLabel: '复制主机信息'.tr,
-              copyKey: const ValueKey('rdp-cert-copy-host'),
-            ),
-            if (review.hasChanged) ...[
-              const SizedBox(height: 12),
-              Text('已保存指纹'.tr),
-              const SizedBox(height: 6),
-              _codeBox(
-                context,
-                review.trusted!.fingerprint,
-                copyLabel: '复制已保存指纹'.tr,
-                copyKey: const ValueKey('rdp-cert-copy-trusted'),
-              ),
-            ],
-            const SizedBox(height: 12),
-            Text('服务器指纹'.tr),
-            const SizedBox(height: 6),
-            _codeBox(
-              context,
-              key.fingerprint,
-              copyLabel: '复制服务器指纹'.tr,
-              copyKey: const ValueKey('rdp-cert-copy-fingerprint'),
-            ),
+            ...hostKeyDetails(context, review, rdp: true),
           ],
         ],
       ),
@@ -267,35 +230,4 @@ class _RdpCertificateDialogState extends State<RdpCertificateDialog> {
       ],
     );
   }
-
-  Widget _codeBox(
-    BuildContext context,
-    String text, {
-    required String copyLabel,
-    Key? copyKey,
-  }) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-    decoration: BoxDecoration(
-      color: AppTheme.surface(context),
-      border: Border.all(color: AppTheme.border(context)),
-      borderRadius: BorderRadius.circular(6),
-    ),
-    child: Row(
-      children: [
-        Expanded(
-          child: shadcn.SelectableText(
-            text,
-            style: const TextStyle(fontFamily: 'Cascadia Mono', fontSize: 12),
-          ),
-        ),
-        const SizedBox(width: 8),
-        AppCopyButton(
-          key: copyKey,
-          text: text,
-          size: 12,
-          semanticLabel: copyLabel,
-        ),
-      ],
-    ),
-  );
 }

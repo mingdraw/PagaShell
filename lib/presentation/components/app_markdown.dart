@@ -17,19 +17,13 @@ const _codeFallback = [
 ];
 
 /// 将 Markdown 语法树映射为原生组件；链接与图片保留可复制的文本。
-class AppMarkdown extends StatefulWidget {
-  const AppMarkdown(
-    this.text, {
-    this.streaming = false,
-    this.onInsertToTerminal,
-    this.defaultCodeLabel = '代码',
-    super.key,
-  });
-  final String text;
-  final bool streaming;
-  final ValueChanged<String>? onInsertToTerminal;
-  final String defaultCodeLabel;
-
+class const AppMarkdown(
+  final String text, {
+  final bool streaming = false,
+  final ValueChanged<String>? onInsertToTerminal,
+  final String defaultCodeLabel = '代码',
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AppMarkdown> createState() => _AppMarkdownState();
 }
@@ -202,15 +196,11 @@ class _AppMarkdownState extends State<AppMarkdown> {
   );
 }
 
-class _MarkdownRenderer {
-  _MarkdownRenderer(
-    this.context, {
-    this.onInsertToTerminal,
-    this.defaultCodeLabel = '代码',
-  });
-  final BuildContext context;
-  final ValueChanged<String>? onInsertToTerminal;
-  final String defaultCodeLabel;
+class _MarkdownRenderer(
+  final BuildContext context, {
+  final ValueChanged<String>? onInsertToTerminal,
+  final String defaultCodeLabel = '代码',
+}) {
   static const _bodyStyle = TextStyle(fontSize: 13, height: 1.65);
   static const _blockTags = {
     'p',
@@ -489,19 +479,13 @@ class _MarkdownRenderer {
   }
 }
 
-class AppMarkdownCodeBlock extends StatelessWidget {
-  const AppMarkdownCodeBlock({
-    required this.code,
-    this.language = '',
-    this.defaultLabel = '代码',
-    this.onInsertToTerminal,
-    super.key,
-  });
-  final String code;
-  final String language;
-  final String defaultLabel;
-  final ValueChanged<String>? onInsertToTerminal;
-
+class const AppMarkdownCodeBlock({
+  required final String code,
+  final String language = '',
+  final String defaultLabel = '代码',
+  final ValueChanged<String>? onInsertToTerminal,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final selection = SelectionContainer.maybeOf(context);

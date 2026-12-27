@@ -18,6 +18,7 @@ import 'package:pagashell/domain/entities/terminal_appearance.dart';
 import 'package:pagashell/domain/entities/workspace_preferences.dart';
 import 'package:pagashell/domain/rdp/rdp_preferences.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
+import 'package:pagashell/domain/terminal/terminal_recording.dart';
 import 'package:pagashell/domain/window/window_placement.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_host_repository.dart';
@@ -169,7 +170,38 @@ void main() {
     expect(await repo.readX11ServiceIds(), isEmpty);
   });
 
-  test('启动设置的快照不把同表的对话正文读入内存', () async {
+  test('损坏的全局配置允许迁移，代理设置和命令分组仍报告格式错误', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    for (final value in ['{', '42']) {
+      for (final key in [
+        'global_dynamic_proxy_config',
+        'global_port_forward_config',
+        'host_label_catalog',
+        'proxy_settings',
+        'custom_quick_commands',
+      ]) {
+        await db
+            .into(db.appSettings)
+            .insertOnConflictUpdate(
+              AppSettingsCompanion.insert(key: key, value: value),
+            );
+      }
+      final repo = DriftSettingsRepository(db);
+      await repo.runWithSnapshot((settings) async {
+        expect(await settings.readGlobalDynamicProxyConfig(), isNull);
+        expect(await settings.readGlobalPortForwardConfig(), isNull);
+        expect((await settings.readHostLabelCatalog()).tags, isEmpty);
+        await expectLater(settings.readProxySettings(), throwsFormatException);
+        await expectLater(
+          settings.readCustomQuickCommandGroups(),
+          throwsFormatException,
+        );
+      });
+    }
+  });
+
+  test('启动设置的快照不把同表的对话正文和录像清单读入内存', () async {
     final reads = _SettingsReads();
     final db = AppDatabase.forTesting(
       NativeDatabase.memory().interceptWith(reads),
@@ -178,6 +210,8 @@ void main() {
     final repo = DriftSettingsRepository(db);
     await repo.saveThemeMode(AppThemeMode.dark);
     await repo.saveLanguageCode('zh_TW');
+    await repo.saveRecordingDirectory('/before');
+    await repo.saveRecordings(const []);
     await db.batch((batch) {
       batch.insertAll(db.appSettings, [
         for (var i = 0; i < 128; i++)
@@ -194,6 +228,24 @@ void main() {
       expect(await snapshot.readSidebarState(), isA<SidebarState>());
     });
     expect(reads.rowCounts, [2]);
+  });
+
+  test('设置快照隔离偏好，同时仍能按需读取最新录像目录和清单', () async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final repo = DriftSettingsRepository(db);
+    await repo.saveRecordingDirectory('/before');
+    await repo.runWithSnapshot((snapshot) async {
+      final recordings = snapshot as RecordingRepository;
+      expect(await recordings.readRecordingDirectory(), '/before');
+      await repo.saveRecordingDirectory('/after');
+      final entry = (path: 'file.cast', added: DateTime(2026), external: true);
+      await repo.saveRecordings([entry]);
+      expect(await recordings.readRecordingDirectory(), '/after');
+      expect(await recordings.readRecordings(), [entry]);
+      await repo.saveRecordingDirectory(null);
+      expect(await recordings.readRecordingDirectory(), isNull);
+    });
   });
 
   test('设置快照读到同一版本，独立查询可看到并发保存', () async {

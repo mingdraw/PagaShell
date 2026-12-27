@@ -1,10 +1,7 @@
 import 'package:flutter/widgets.dart';
 
-class AppBrandIcon extends StatelessWidget {
-  const AppBrandIcon({required this.size, super.key});
-
-  final double size;
-
+class const AppBrandIcon({required final double size, super.key})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final pixels = size * MediaQuery.devicePixelRatioOf(context);

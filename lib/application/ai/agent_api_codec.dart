@@ -7,23 +7,16 @@ import 'ssh_tool_schema.dart';
 
 part 'agent_gemini_codec.dart';
 
-class AgentApiException implements Exception {
-  const AgentApiException(this.message);
-  final String message;
+class const AgentApiException(final String message) implements Exception {
   @override
   String toString() => message;
 }
 
-class AgentToolCall {
-  const AgentToolCall({
-    required this.id,
-    required this.name,
-    required this.arguments,
-  });
-  final String id;
-  final String name;
-  final Map<String, dynamic> arguments;
-}
+class const AgentToolCall({
+  required final String id,
+  required final String name,
+  required final Map<String, dynamic> arguments,
+});
 
 class AgentTurn {
   const AgentTurn(
@@ -93,12 +86,11 @@ class AgentTurn {
   );
 }
 
-class AgentReply {
-  const AgentReply(this.turn, {this.truncated = false, this.reasoning = ''});
-  final AgentTurn turn;
-  final bool truncated;
-  final String reasoning;
-}
+class const AgentReply(
+  final AgentTurn turn, {
+  final bool truncated = false,
+  final String reasoning = '',
+});
 
 List<Map<String, Object>> _toolList(Iterable<Map<String, Object>> values) =>
     List.unmodifiable(values.map(Map<String, Object>.unmodifiable));

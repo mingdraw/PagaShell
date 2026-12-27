@@ -37,30 +37,10 @@ enum AppShortcut {
   tab9.numbered('tab-9', 8),
   // Keep the original preference ID for existing custom shortcuts.
   closePaneOrTab('close-settings', '关闭当前窗格或标签', ShortcutGroup.tabs),
-  paneZoom(
-    'pane-zoom',
-    '最大化或还原终端窗格',
-    ShortcutGroup.tabs,
-    ShortcutScope.terminal,
-  ),
-  previousPane(
-    'previous-pane',
-    '切换到上一个终端窗格',
-    ShortcutGroup.tabs,
-    ShortcutScope.terminal,
-  ),
-  nextPane(
-    'next-pane',
-    '切换到下一个终端窗格',
-    ShortcutGroup.tabs,
-    ShortcutScope.terminal,
-  ),
-  terminalSearch(
-    'terminal-search',
-    '查找终端内容',
-    ShortcutGroup.terminal,
-    ShortcutScope.terminal,
-  ),
+  paneZoom._pane('pane-zoom', '最大化或还原终端窗格'),
+  previousPane._pane('previous-pane', '切换到上一个终端窗格'),
+  nextPane._pane('next-pane', '切换到下一个终端窗格'),
+  terminalSearch._terminal('terminal-search', '查找终端内容'),
   splitHorizontal.tool('terminal-split-horizontal', '左右分屏'),
   splitVertical.tool('terminal-split-vertical', '上下分屏'),
   inputSync.tool('terminal-input-sync', '切换同步输入'),
@@ -74,42 +54,12 @@ enum AppShortcut {
   firewall.tool('terminal-firewall', '防火墙'),
   crontab.tool('terminal-crontab', '定时任务'),
   serverStatus.tool('terminal-server-status', '服务状态'),
-  terminalCopy(
-    'terminal-copy',
-    '复制终端选区',
-    ShortcutGroup.terminal,
-    ShortcutScope.terminal,
-  ),
-  terminalPaste(
-    'terminal-paste',
-    '粘贴到终端',
-    ShortcutGroup.terminal,
-    ShortcutScope.terminal,
-  ),
-  terminalSelectAll(
-    'terminal-select-all',
-    '全选终端内容',
-    ShortcutGroup.terminal,
-    ShortcutScope.terminal,
-  ),
-  fontIncrease(
-    'terminal-font-increase',
-    '放大终端字号',
-    ShortcutGroup.terminal,
-    ShortcutScope.terminal,
-  ),
-  fontDecrease(
-    'terminal-font-decrease',
-    '缩小终端字号',
-    ShortcutGroup.terminal,
-    ShortcutScope.terminal,
-  ),
-  fontReset(
-    'terminal-font-reset',
-    '重置终端字号',
-    ShortcutGroup.terminal,
-    ShortcutScope.terminal,
-  ),
+  terminalCopy._terminal('terminal-copy', '复制终端选区'),
+  terminalPaste._terminal('terminal-paste', '粘贴到终端'),
+  terminalSelectAll._terminal('terminal-select-all', '全选终端内容'),
+  fontIncrease._terminal('terminal-font-increase', '放大终端字号'),
+  fontDecrease._terminal('terminal-font-decrease', '缩小终端字号'),
+  fontReset._terminal('terminal-font-reset', '重置终端字号'),
   filePath('sftp-path', '编辑文件路径', ShortcutGroup.files, ShortcutScope.files),
   fileSearch('sftp-search', '搜索当前目录', ShortcutGroup.files, ShortcutScope.files),
   desktopFullscreen(
@@ -130,6 +80,12 @@ enum AppShortcut {
     : label = '切换到第 @number 个标签',
       group = ShortcutGroup.tabs,
       scope = ShortcutScope.workspace;
+
+  const AppShortcut._pane(String id, String label)
+    : this(id, label, ShortcutGroup.tabs, ShortcutScope.terminal);
+
+  const AppShortcut._terminal(String id, String label)
+    : this(id, label, ShortcutGroup.terminal, ShortcutScope.terminal);
 
   const AppShortcut.tool(this.id, this.label)
     : group = ShortcutGroup.sshTools,
@@ -154,12 +110,10 @@ enum AppShortcut {
 
 enum ShortcutIssueKind { unsupported, reserved, conflict }
 
-class ShortcutIssue implements Exception {
-  const ShortcutIssue(this.kind, {this.conflict});
-
-  final ShortcutIssueKind kind;
-  final AppShortcut? conflict;
-}
+class const ShortcutIssue(
+  final ShortcutIssueKind kind, {
+  final AppShortcut? conflict,
+}) implements Exception;
 
 const _ctrl = ShortcutChord.control;
 const _alt = ShortcutChord.alt;
@@ -172,20 +126,20 @@ int keyboardShortcutModifiers(HardwareKeyboard keyboard) =>
     (keyboard.isShiftPressed ? _shift : 0) |
     (keyboard.isMetaPressed ? _meta : 0);
 
-bool isShortcutModifier(LogicalKeyboardKey key) => const [
-  LogicalKeyboardKey.control,
-  LogicalKeyboardKey.controlLeft,
-  LogicalKeyboardKey.controlRight,
-  LogicalKeyboardKey.alt,
-  LogicalKeyboardKey.altLeft,
-  LogicalKeyboardKey.altRight,
-  LogicalKeyboardKey.shift,
-  LogicalKeyboardKey.shiftLeft,
-  LogicalKeyboardKey.shiftRight,
-  LogicalKeyboardKey.meta,
-  LogicalKeyboardKey.metaLeft,
-  LogicalKeyboardKey.metaRight,
-  LogicalKeyboardKey.altGraph,
+bool isShortcutModifier(LogicalKeyboardKey key) => const <LogicalKeyboardKey>[
+  .control,
+  .controlLeft,
+  .controlRight,
+  .alt,
+  .altLeft,
+  .altRight,
+  .shift,
+  .shiftLeft,
+  .shiftRight,
+  .meta,
+  .metaLeft,
+  .metaRight,
+  .altGraph,
 ].contains(key);
 
 ShortcutChord _fromKey(
@@ -201,106 +155,68 @@ List<ShortcutChord> _defaults(AppShortcut command, TargetPlatform platform) {
       platform == TargetPlatform.windows || platform == TargetPlatform.linux;
   final primary = mac ? _meta : _ctrl;
   final action = primary | (mac ? 0 : _shift);
-  final tool = primary | _shift;
+  final shiftPrimary = primary | _shift;
   return switch (command) {
-    AppShortcut.palette => [_fromKey(LogicalKeyboardKey.keyK, action)],
-    AppShortcut.newService => [_fromKey(LogicalKeyboardKey.keyN, action)],
-    AppShortcut.localTerminal => [_fromKey(LogicalKeyboardKey.keyT, action)],
-    AppShortcut.settings => [_fromKey(LogicalKeyboardKey.comma, primary)],
-    AppShortcut.sidebarSearch => [
-      _fromKey(LogicalKeyboardKey.keyF, primary | (mac ? _shift : _alt)),
+    .palette => [_fromKey(.keyK, action)],
+    .newService => [_fromKey(.keyN, action)],
+    .localTerminal => [_fromKey(.keyT, action)],
+    .settings => [_fromKey(.comma, primary)],
+    .sidebarSearch => [_fromKey(.keyF, primary | (mac ? _shift : _alt))],
+    .nextTab => [_fromKey(.tab, _ctrl)],
+    .previousTab => [_fromKey(.tab, _ctrl | _shift)],
+    .closePaneOrTab => [_fromKey(.keyW, _meta)],
+    .paneZoom => [
+      _fromKey(.enter, shiftPrimary),
+      _fromKey(.numpadEnter, shiftPrimary),
     ],
-    AppShortcut.nextTab => [_fromKey(LogicalKeyboardKey.tab, _ctrl)],
-    AppShortcut.previousTab => [
-      _fromKey(LogicalKeyboardKey.tab, _ctrl | _shift),
+    .previousPane => [_fromKey(.bracketLeft, primary | _alt)],
+    .nextPane => [_fromKey(.bracketRight, primary | _alt)],
+    .terminalSearch => [_fromKey(.keyF, action)],
+    .terminalHistory => [_fromKey(.keyR, shiftPrimary)],
+    .splitHorizontal => [
+      mac ? _fromKey(.keyL, _meta | _alt) : _fromKey(.keyH, shiftPrimary),
     ],
-    AppShortcut.closePaneOrTab => [_fromKey(LogicalKeyboardKey.keyW, _meta)],
-    AppShortcut.paneZoom => [
-      _fromKey(LogicalKeyboardKey.enter, primary | _shift),
-      _fromKey(LogicalKeyboardKey.numpadEnter, primary | _shift),
-    ],
-    AppShortcut.previousPane => [
-      _fromKey(LogicalKeyboardKey.bracketLeft, primary | _alt),
-    ],
-    AppShortcut.nextPane => [
-      _fromKey(LogicalKeyboardKey.bracketRight, primary | _alt),
-    ],
-    AppShortcut.terminalSearch => [_fromKey(LogicalKeyboardKey.keyF, action)],
-    AppShortcut.terminalHistory => [_fromKey(LogicalKeyboardKey.keyR, tool)],
-    AppShortcut.splitHorizontal => [
-      mac
-          ? _fromKey(LogicalKeyboardKey.keyL, _meta | _alt)
-          : _fromKey(LogicalKeyboardKey.keyH, tool),
-    ],
-    AppShortcut.splitVertical => [
-      mac
-          ? _fromKey(LogicalKeyboardKey.keyT, _meta | _alt)
-          : _fromKey(LogicalKeyboardKey.keyJ, tool),
+    .splitVertical => [
+      mac ? _fromKey(.keyT, _meta | _alt) : _fromKey(.keyJ, shiftPrimary),
     ],
     // Broadcasting input is intentionally opt-in.
-    AppShortcut.inputSync => const [],
-    AppShortcut.recording => [_fromKey(LogicalKeyboardKey.keyM, tool)],
-    AppShortcut.fileTransfer => [_fromKey(LogicalKeyboardKey.keyO, tool)],
-    AppShortcut.quickCommands => [_fromKey(LogicalKeyboardKey.keyI, tool)],
-    AppShortcut.docker => [_fromKey(LogicalKeyboardKey.keyD, tool)],
-    AppShortcut.processes => [_fromKey(LogicalKeyboardKey.keyP, tool)],
-    AppShortcut.networkPorts => [_fromKey(LogicalKeyboardKey.keyL, tool)],
-    AppShortcut.firewall => [_fromKey(LogicalKeyboardKey.keyB, tool)],
-    AppShortcut.crontab => [_fromKey(LogicalKeyboardKey.keyY, tool)],
-    AppShortcut.serverStatus => [_fromKey(LogicalKeyboardKey.keyS, tool)],
-    AppShortcut.terminalCopy => [
-      _fromKey(LogicalKeyboardKey.keyC, action),
-      if (usesInsert) _fromKey(LogicalKeyboardKey.insert, _ctrl),
+    .inputSync => const [],
+    .recording => [_fromKey(.keyM, shiftPrimary)],
+    .fileTransfer => [_fromKey(.keyO, shiftPrimary)],
+    .quickCommands => [_fromKey(.keyI, shiftPrimary)],
+    .docker => [_fromKey(.keyD, shiftPrimary)],
+    .processes => [_fromKey(.keyP, shiftPrimary)],
+    .networkPorts => [_fromKey(.keyL, shiftPrimary)],
+    .firewall => [_fromKey(.keyB, shiftPrimary)],
+    .crontab => [_fromKey(.keyY, shiftPrimary)],
+    .serverStatus => [_fromKey(.keyS, shiftPrimary)],
+    .terminalCopy => [
+      _fromKey(.keyC, action),
+      if (usesInsert) _fromKey(.insert, _ctrl),
     ],
-    AppShortcut.terminalPaste => [
-      _fromKey(LogicalKeyboardKey.keyV, action),
-      if (usesInsert) _fromKey(LogicalKeyboardKey.insert, _shift),
+    .terminalPaste => [
+      _fromKey(.keyV, action),
+      if (usesInsert) _fromKey(.insert, _shift),
     ],
-    AppShortcut.terminalSelectAll => [
-      _fromKey(LogicalKeyboardKey.keyA, action),
+    .terminalSelectAll => [_fromKey(.keyA, action)],
+    .fontIncrease => [
+      for (final key in const <LogicalKeyboardKey>[.equal, .add, .numpadAdd])
+        for (final mods in [primary, shiftPrimary]) _fromKey(key, mods),
     ],
-    AppShortcut.fontIncrease => [
-      for (final key in [
-        LogicalKeyboardKey.equal,
-        LogicalKeyboardKey.add,
-        LogicalKeyboardKey.numpadAdd,
-      ])
-        for (final mods in [primary, primary | _shift]) _fromKey(key, mods),
+    .fontDecrease => [
+      for (final key in const <LogicalKeyboardKey>[.minus, .numpadSubtract])
+        _fromKey(key, action),
+      if (!mac) _fromKey(.underscore, action),
     ],
-    AppShortcut.fontDecrease => [
-      for (final key in [
-        LogicalKeyboardKey.minus,
-        LogicalKeyboardKey.numpadSubtract,
-      ])
-        _fromKey(key, primary | (mac ? 0 : _shift)),
-      if (!mac) _fromKey(LogicalKeyboardKey.underscore, primary | _shift),
+    .fontReset => [_fromKey(.digit0, primary), _fromKey(.numpad0, primary)],
+    .filePath => [
+      _fromKey(.keyL, primary),
+      if (mac) _fromKey(.keyL, _ctrl) else _fromKey(.keyD, _alt),
     ],
-    AppShortcut.fontReset => [
-      _fromKey(LogicalKeyboardKey.digit0, primary),
-      _fromKey(LogicalKeyboardKey.numpad0, primary),
-    ],
-    AppShortcut.filePath => [
-      _fromKey(LogicalKeyboardKey.keyL, primary),
-      if (mac)
-        _fromKey(LogicalKeyboardKey.keyL, _ctrl)
-      else
-        _fromKey(LogicalKeyboardKey.keyD, _alt),
-    ],
-    AppShortcut.fileSearch => [
-      _fromKey(LogicalKeyboardKey.keyF, primary),
-      if (mac) _fromKey(LogicalKeyboardKey.keyF, _ctrl),
-    ],
-    AppShortcut.desktopFullscreen => [
-      _fromKey(
-        LogicalKeyboardKey.enter,
-        _ctrl | _alt,
-        PhysicalKeyboardKey.enter,
-      ),
-      _fromKey(
-        LogicalKeyboardKey.numpadEnter,
-        _ctrl | _alt,
-        PhysicalKeyboardKey.numpadEnter,
-      ),
+    .fileSearch => [_fromKey(.keyF, primary), if (mac) _fromKey(.keyF, _ctrl)],
+    .desktopFullscreen => [
+      _fromKey(.enter, _ctrl | _alt, PhysicalKeyboardKey.enter),
+      _fromKey(.numpadEnter, _ctrl | _alt, PhysicalKeyboardKey.numpadEnter),
     ],
     _ => [
       ShortcutChord(
@@ -311,9 +227,10 @@ List<ShortcutChord> _defaults(AppShortcut command, TargetPlatform platform) {
   };
 }
 
-class AppShortcutBindings {
-  const AppShortcutBindings(this.platform, [this.overrides = const {}]);
-
+class const AppShortcutBindings(
+  final TargetPlatform platform, [
+  final Map<String, ShortcutChord> overrides = const {},
+]) {
   static final _platformDefaults = {
     for (final platform in TargetPlatform.values)
       platform: {
@@ -335,9 +252,6 @@ class AppShortcutBindings {
       },
   };
 
-  final TargetPlatform platform;
-  final Map<String, ShortcutChord> overrides;
-
   List<ShortcutChord> defaults(AppShortcut command) =>
       _platformDefaults[platform]![command]!;
 
@@ -356,11 +270,7 @@ class AppShortcutBindings {
     bool includeWorkspace = false,
     bool repeats = false,
   }) {
-    if (event.synthesized ||
-        (event is! KeyDownEvent && !(repeats && event is KeyRepeatEvent))) {
-      return null;
-    }
-    if (isAltGrText(event)) return null;
+    if (!_acceptsEvent(event, repeats)) return null;
     final key = event.logicalKey.keyId;
     final modifiers = keyboardShortcutModifiers(HardwareKeyboard.instance);
     if (modifiers == 0 && (overrides.isEmpty || !_functionKey(key))) {
@@ -395,12 +305,13 @@ class AppShortcutBindings {
         : null,
   );
 
+  bool _acceptsEvent(KeyEvent event, bool repeats) =>
+      !event.synthesized &&
+      (event is KeyDownEvent || (repeats && event is KeyRepeatEvent)) &&
+      !isAltGrText(event);
+
   bool accepts(AppShortcut command, KeyEvent event, {bool repeats = false}) {
-    if (event.synthesized ||
-        (event is! KeyDownEvent && !(repeats && event is KeyRepeatEvent))) {
-      return false;
-    }
-    if (isAltGrText(event)) return false;
+    if (!_acceptsEvent(event, repeats)) return false;
     final pressed = capture(command, event);
     return effective(command).any((chord) {
       if (chord.modifiers != pressed.modifiers) return false;
@@ -454,20 +365,20 @@ class AppShortcutBindings {
       final glyph =
           keyLabel ??
           switch (key) {
-            LogicalKeyboardKey.tab => '⇥',
-            LogicalKeyboardKey.enter => '↩',
-            LogicalKeyboardKey.numpadEnter => '⌤',
-            LogicalKeyboardKey.space => '␣',
-            LogicalKeyboardKey.backspace => '⌫',
-            LogicalKeyboardKey.delete => '⌦',
-            LogicalKeyboardKey.arrowLeft => '←',
-            LogicalKeyboardKey.arrowRight => '→',
-            LogicalKeyboardKey.arrowUp => '↑',
-            LogicalKeyboardKey.arrowDown => '↓',
-            LogicalKeyboardKey.home => '↖',
-            LogicalKeyboardKey.end => '↘',
-            LogicalKeyboardKey.pageUp => '⇞',
-            LogicalKeyboardKey.pageDown => '⇟',
+            .tab => '⇥',
+            .enter => '↩',
+            .numpadEnter => '⌤',
+            .space => '␣',
+            .backspace => '⌫',
+            .delete => '⌦',
+            .arrowLeft => '←',
+            .arrowRight => '→',
+            .arrowUp => '↑',
+            .arrowDown => '↓',
+            .home => '↖',
+            .end => '↘',
+            .pageUp => '⇞',
+            .pageDown => '⇟',
             _ => key.keyLabel,
           };
       return '${chord.has(_ctrl) ? '⌃' : ''}${chord.has(_alt) ? '⌥' : ''}'
@@ -476,9 +387,9 @@ class AppShortcutBindings {
     final label =
         keyLabel ??
         switch (key) {
-          LogicalKeyboardKey.enter => 'Enter',
-          LogicalKeyboardKey.numpadEnter => 'Num Enter',
-          LogicalKeyboardKey.space => 'Space',
+          .enter => 'Enter',
+          .numpadEnter => 'Num Enter',
+          .space => 'Space',
           _ => key.keyLabel,
         };
     return [
@@ -520,24 +431,28 @@ class AppShortcutBindings {
     // One invalid override can expose its default, which may conflict with
     // another override. Recheck after each removal; valid swaps are retained.
     final bindings = AppShortcutBindings(platform, valid);
+    recheck:
     while (true) {
-      final invalid = AppShortcut.values.where((command) {
+      for (final command in AppShortcut.values) {
         final chord = valid[command.id];
-        return chord != null && bindings.issueFor(command, chord) != null;
-      }).firstOrNull;
-      if (invalid == null) return Map.unmodifiable(valid);
-      final conflict = bindings.issueFor(invalid, valid[invalid.id])?.conflict;
-      // Keep existing bindings when a tool gains a new default. History's
-      // default changed only on macOS.
-      if (conflict != null &&
-          conflict.isTool &&
-          (conflict != AppShortcut.terminalHistory ||
-              platform == TargetPlatform.macOS) &&
-          !valid.containsKey(conflict.id)) {
-        valid[conflict.id] = ShortcutChord.unbound;
-      } else {
-        valid.remove(invalid.id);
+        if (chord == null) continue;
+        final issue = bindings.issueFor(command, chord);
+        if (issue == null) continue;
+        // Keep existing bindings when a tool gains a new default. History's
+        // default changed only on macOS.
+        final conflict = issue.conflict;
+        if (conflict != null &&
+            conflict.isTool &&
+            (conflict != AppShortcut.terminalHistory ||
+                platform == TargetPlatform.macOS) &&
+            !valid.containsKey(conflict.id)) {
+          valid[conflict.id] = ShortcutChord.unbound;
+        } else {
+          valid.remove(command.id);
+        }
+        continue recheck;
       }
+      return Map.unmodifiable(valid);
     }
   }
 
@@ -550,10 +465,10 @@ class AppShortcutBindings {
         key == null ||
         key == LogicalKeyboardKey.escape ||
         isShortcutModifier(key) ||
-        const [
-          LogicalKeyboardKey.capsLock,
-          LogicalKeyboardKey.numLock,
-          LogicalKeyboardKey.scrollLock,
+        const <LogicalKeyboardKey>[
+          .capsLock,
+          .numLock,
+          .scrollLock,
         ].contains(key)) {
       return false;
     }
@@ -615,55 +530,53 @@ class AppShortcutBindings {
       return true;
     }
     // OS menu equivalents and text editing / Agent submission take precedence.
-    if (mac &&
-        chord.has(_meta) &&
-        ((const [
-              LogicalKeyboardKey.keyQ,
-              LogicalKeyboardKey.keyH,
-              LogicalKeyboardKey.space,
-            ].contains(key)) ||
-            // Keep ⌘M for Minimize, but allow ⇧⌘M for recording.
-            (key == LogicalKeyboardKey.keyM && mods != (_meta | _shift)) ||
-            (mods == (_meta | _ctrl) && key == LogicalKeyboardKey.keyF) ||
-            ((mods == _meta || mods == (_meta | _shift)) &&
-                const [
-                  LogicalKeyboardKey.keyA,
-                  LogicalKeyboardKey.keyC,
-                  LogicalKeyboardKey.keyE,
-                  LogicalKeyboardKey.keyF,
-                  LogicalKeyboardKey.keyG,
-                  LogicalKeyboardKey.keyJ,
-                  LogicalKeyboardKey.keyV,
-                  LogicalKeyboardKey.keyX,
-                  LogicalKeyboardKey.keyZ,
-                  LogicalKeyboardKey.semicolon,
-                ].contains(key)))) {
-      return true;
+    if (mac && chord.has(_meta)) {
+      if (const <LogicalKeyboardKey>[.keyQ, .keyH, .space].contains(key)) {
+        return true;
+      }
+      // Keep ⌘M for Minimize, but allow ⇧⌘M for recording.
+      if (key == LogicalKeyboardKey.keyM && mods != (_meta | _shift)) {
+        return true;
+      }
+      if (mods == (_meta | _ctrl) && key == LogicalKeyboardKey.keyF) {
+        return true;
+      }
+      if ((mods == _meta || mods == (_meta | _shift)) &&
+          const <LogicalKeyboardKey>[
+            .keyA,
+            .keyC,
+            .keyE,
+            .keyF,
+            .keyG,
+            .keyJ,
+            .keyV,
+            .keyX,
+            .keyZ,
+            .semicolon,
+          ].contains(key)) {
+        return true;
+      }
     }
     if (mac &&
         mods == (_meta | _alt) &&
-        (key == LogicalKeyboardKey.keyF || key == LogicalKeyboardKey.keyV)) {
+        const <LogicalKeyboardKey>[.keyF, .keyV].contains(key)) {
       return true;
     }
     if (command.scope == ShortcutScope.workspace &&
         (((mods == _ctrl || (mac && mods == _meta)) && enter) ||
             (mods == _ctrl &&
-                const [
-                  LogicalKeyboardKey.keyA,
-                  LogicalKeyboardKey.keyC,
-                  LogicalKeyboardKey.keyV,
-                  LogicalKeyboardKey.keyX,
-                  LogicalKeyboardKey.keyY,
-                  LogicalKeyboardKey.keyZ,
+                const <LogicalKeyboardKey>[
+                  .keyA,
+                  .keyC,
+                  .keyV,
+                  .keyX,
+                  .keyY,
+                  .keyZ,
                 ].contains(key)))) {
       return true;
     }
     if (_overlap(command.scope, ShortcutScope.files) &&
-        (const [
-              LogicalKeyboardKey.f2,
-              LogicalKeyboardKey.f5,
-              LogicalKeyboardKey.delete,
-            ].contains(key) ||
+        (const <LogicalKeyboardKey>[.f2, .f5, .delete].contains(key) ||
             ((chord.has(_ctrl) || chord.has(_meta)) &&
                 (key == LogicalKeyboardKey.keyA ||
                     key == LogicalKeyboardKey.keyR)) ||

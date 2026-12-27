@@ -15,21 +15,13 @@ enum AppProxyProtocol {
 }
 
 /// 解析后的单跳代理连接目标，凭据仅存于内存。
-class AppProxyEndpoint {
-  const AppProxyEndpoint({
-    required this.protocol,
-    required this.host,
-    required this.port,
-    this.username = '',
-    this.password = '',
-  });
-
-  final AppProxyProtocol protocol;
-  final String host;
-  final int port;
-  final String username;
-  final String password;
-
+class const AppProxyEndpoint({
+  required final AppProxyProtocol protocol,
+  required final String host,
+  required final int port,
+  final String username = '',
+  final String password = '',
+}) {
   bool get hasCredentials => username.isNotEmpty || password.isNotEmpty;
 
   String get formattedHost => host.contains(':') ? '[$host]' : host;
@@ -53,23 +45,14 @@ class AppProxyEndpoint {
 }
 
 /// 应用全局代理设置；密码仅以 [passwordSecretRef] 引用系统凭据存储。
-class AppProxySettings {
-  const AppProxySettings({
-    this.mode = AppProxyMode.auto,
-    this.protocol = AppProxyProtocol.http,
-    this.address = '',
-    this.username = '',
-    this.passwordSecretRef = '',
-    this.pendingSecretDeletes = const [],
-  });
-
-  final AppProxyMode mode;
-  final AppProxyProtocol protocol;
-  final String address;
-  final String username;
-  final String passwordSecretRef;
-  final List<String> pendingSecretDeletes;
-
+class const AppProxySettings({
+  final AppProxyMode mode = AppProxyMode.auto,
+  final AppProxyProtocol protocol = AppProxyProtocol.http,
+  final String address = '',
+  final String username = '',
+  final String passwordSecretRef = '',
+  final List<String> pendingSecretDeletes = const [],
+}) {
   bool get hasSavedPassword => passwordSecretRef.isNotEmpty;
 
   AppProxySettings copyWith({

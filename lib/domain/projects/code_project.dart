@@ -11,27 +11,16 @@ enum ProjectAccess {
 }
 
 /// A saved target contains no credentials, live session IDs, grants or source.
-class CodeProject {
-  const CodeProject({
-    required this.id,
-    required this.name,
-    required this.hostId,
-    required this.address,
-    required this.selector,
-    this.access = ProjectAccess.status,
-    this.writable = false,
-    this.run = false,
-  });
-
-  final String id;
-  final String name;
-  final String hostId;
-  final String address;
-  final String selector;
-  final ProjectAccess access;
-  final bool writable;
-  final bool run;
-
+class const CodeProject({
+  required final String id,
+  required final String name,
+  required final String hostId,
+  required final String address,
+  required final String selector,
+  final ProjectAccess access = ProjectAccess.status,
+  final bool writable = false,
+  final bool run = false,
+}) {
   static String randomId([int bytes = 16]) {
     final random = Random.secure();
     return base64Url
@@ -110,9 +99,7 @@ abstract interface class PagaCodeChannel {
   Future<void> close();
 }
 
-class ProjectException implements Exception {
-  const ProjectException(this.code);
-  final String code;
+class const ProjectException(final String code) implements Exception {
   @override
   String toString() => 'PagaCode ($code)';
 }

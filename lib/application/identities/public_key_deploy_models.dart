@@ -7,13 +7,11 @@ import '../../domain/ssh/ssh_public_key.dart';
 enum PublicKeySourceMode { localIdentity, remoteHost }
 
 /// 打开「免密部署」页签时的预设定位参数（不可变）。
-class PublicKeyDeployPreset {
-  const PublicKeyDeployPreset({this.mode, this.identityId, this.sourceHostId});
-
-  final PublicKeySourceMode? mode;
-  final String? identityId;
-  final String? sourceHostId;
-
+class const PublicKeyDeployPreset({
+  final PublicKeySourceMode? mode,
+  final String? identityId,
+  final String? sourceHostId,
+}) {
   @override
   bool operator ==(Object other) =>
       other is PublicKeyDeployPreset &&
@@ -39,43 +37,23 @@ enum TargetDeployPhase {
 
   bool get isSuccess => this == deployed || this == alreadyPresent;
 
-  bool get isFinished =>
-      this == deployed ||
-      this == alreadyPresent ||
-      this == failed ||
-      this == cancelled;
+  bool get isFinished => isSuccess || this == failed || this == cancelled;
 
-  bool get isRunning =>
-      this == connecting ||
-      this == deploying ||
-      this == verifying ||
-      this == switchingIdentity;
+  bool get isRunning => this != pending && !isFinished;
 }
 
 /// 单个目标 SSH 服务的免密部署结果快照（不可变）。
-class TargetDeployResult {
-  const TargetDeployResult({
-    required this.host,
-    required this.phase,
-    this.deployStatus,
-    this.verificationPassed,
-    this.verificationError,
-    this.switchedToIdentity = false,
-    this.switchError,
-    this.errorMessage,
-    this.effectiveUsername,
-  });
-
-  final Host host;
-  final TargetDeployPhase phase;
-  final PublicKeyDeployStatus? deployStatus;
-  final bool? verificationPassed;
-  final String? verificationError;
-  final bool switchedToIdentity;
-  final String? switchError;
-  final String? errorMessage;
-  final String? effectiveUsername;
-
+class const TargetDeployResult({
+  required final Host host,
+  required final TargetDeployPhase phase,
+  final PublicKeyDeployStatus? deployStatus,
+  final bool? verificationPassed,
+  final String? verificationError,
+  final bool switchedToIdentity = false,
+  final String? switchError,
+  final String? errorMessage,
+  final String? effectiveUsername,
+}) {
   bool get isSuccess => phase.isSuccess;
 
   bool get isFinished => phase.isFinished;

@@ -21,29 +21,21 @@ typedef SavedHostConnectionPlan = ({
   String? error,
 });
 
-class OpenSavedHostOutcome {
-  const OpenSavedHostOutcome({
-    this.session,
-    this.host,
-    this.reused = false,
-    this.pendingHostKey = false,
-    this.hostKeyRejected = false,
-    this.denied = false,
-    this.error,
-    this.note = '',
-  });
-
-  final Session? session;
-  final Host? host;
-  final bool reused;
-  final bool pendingHostKey;
-  final bool hostKeyRejected;
-  final bool denied;
-  final String? error;
-  final String note;
-
+class const OpenSavedHostOutcome({
+  final Session? session,
+  final Host? host,
+  final bool reused = false,
+  final bool pendingHostKey = false,
+  final bool hostKeyRejected = false,
+  final bool denied = false,
+  final String? error,
+  final String note = '',
+}) {
   bool get ok => error == null && session != null;
 }
+
+const _vaultError =
+    'Unable to read saved credentials from PagaShell vault. Unlock or re-save the credential in PagaShell.';
 
 /// Resolve saved credentials (bound identity or host-owned) and optional
 /// multi-hop SSH/Page gateway chain without exposing secret contents.
@@ -53,70 +45,54 @@ Future<SavedHostConnectionPlan> prepareSavedHostConnection({
   required GatewayController gateways,
   required IdentityController identities,
 }) async {
+  SavedHostConnectionPlan failed(String error) =>
+      (credentials: null, gateway: null, error: error);
+
   final credentials = await _resolveSavedCredentials(host, hosts, identities);
-  if (credentials.error != null) {
-    return (credentials: null, gateway: null, error: credentials.error);
-  }
+  if (credentials.error case final error?) return failed(error);
 
   SshGateway? gateway;
   if (host.gatewayId case final gatewayId?) {
     final nodes = await gateways.loadChainNodes(gatewayId);
     if (!nodes.containsKey(gatewayId)) {
-      return (
-        credentials: null,
-        gateway: null,
-        error: 'Configured gateway no longer exists in PagaShell.',
-      );
+      return failed('Configured gateway no longer exists in PagaShell.');
     }
     final List<Host> chain;
     try {
       chain = resolveGatewayChainById(gatewayId, nodes);
     } on SshEngineException catch (error) {
-      return (credentials: null, gateway: null, error: error.message);
+      return failed(error.message);
     }
-    SshGateway? current;
     for (final hop in chain) {
       if (hop.gatewayType == GatewayType.page) {
         final String? token;
         try {
           token = await gateways.passwordOf(hop.id);
         } on SecretStoreException {
-          return (
-            credentials: null,
-            gateway: null,
-            error: 'Unable to read saved credentials from PagaShell vault. Unlock or re-save the credential in PagaShell.',
-          );
+          return failed(_vaultError);
         }
         if (token == null || token.isEmpty) {
-          return (
-            credentials: null,
-            gateway: null,
-            error: 'Gateway Page access token is not saved in PagaShell.',
-          );
+          return failed('Gateway Page access token is not saved in PagaShell.');
         }
-        current = SshGateway.page(host: hop, token: token);
+        gateway = SshGateway.page(host: hop, token: token);
       } else {
         final gatewayCreds = await _resolveSavedCredentials(
           hop,
           gateways,
           identities,
         );
-        if (gatewayCreds.error != null) {
-          return (
-            credentials: null,
-            gateway: null,
-            error:
-                'Gateway has no saved credentials in PagaShell: ${gatewayCreds.error}',
+        if (gatewayCreds.error case final error?) {
+          return failed(
+            'Gateway has no saved credentials in PagaShell: $error',
           );
         }
-        current = SshGateway(
+        gateway = SshGateway(
           host: hop,
           credentials: gatewayCreds.value!,
-          gateway: current,
+          gateway: gateway,
         );
       }
     }
-    gateway = current;
   }
 
   return (credentials: credentials.value, gateway: gateway, error: null);
@@ -147,10 +123,7 @@ Future<({SshCredentials? value, String? error})> _resolveSavedCredentials(
           'No saved credentials found for "${host.name}". Set up authentication in PagaShell first.',
     );
   } on SecretStoreException {
-    return (
-      value: null,
-      error: 'Unable to read saved credentials from PagaShell vault. Unlock or re-save the credential in PagaShell.',
-    );
+    return (value: null, error: _vaultError);
   }
 }
 
@@ -280,13 +253,25 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
   }
 
   final host = sessions.connectionHost(saved);
+  OpenSavedHostOutcome failure(
+    String message,
+    String note, {
+    bool denied = false,
+    bool keyRejected = false,
+  }) => OpenSavedHostOutcome(
+    host: host,
+    error: message,
+    note: note,
+    denied: denied || keyRejected,
+    hostKeyRejected: keyRejected,
+  );
+
   if (sshOnly && !host.supportsSshChannels) {
-    return OpenSavedHostOutcome(
-      host: host,
-      error: host.moshEnabled
+    return failure(
+      host.moshEnabled
           ? 'MCP SSH tools require a regular SSH connection. Mosh is enabled for this service.'
           : 'RDP and VNC desktop services are not supported by MCP SSH tools.',
-      note: host.moshEnabled ? 'Mosh enabled' : 'unsupported desktop protocol',
+      host.moshEnabled ? 'Mosh enabled' : 'unsupported desktop protocol',
       denied: true,
     );
   }
@@ -306,20 +291,18 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
   final SessionKind targetKind;
   if (host.isDesktop) {
     if (requestedKind == SessionKind.fileTransfer) {
-      return OpenSavedHostOutcome(
-        host: host,
-        error: SshEngineException.unsupportedChannels(host).message,
-        note: 'unsupported desktop channel',
+      return failure(
+        SshEngineException.unsupportedChannels(host).message,
+        'unsupported desktop channel',
         denied: true,
       );
     }
     targetKind = SessionKind.remoteDesktop;
   } else if (host.serviceType.usesTerminalLogin) {
     if (requestedKind != null && requestedKind != SessionKind.terminal) {
-      return OpenSavedHostOutcome(
-        host: host,
-        error: 'Terminal login services only support terminal sessions.',
-        note: 'unsupported terminal service kind',
+      return failure(
+        'Terminal login services only support terminal sessions.',
+        'unsupported terminal service kind',
         denied: true,
       );
     }
@@ -327,20 +310,18 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
   } else if (host.moshEnabled) {
     if (requestedKind == SessionKind.fileTransfer ||
         requestedKind == SessionKind.remoteDesktop) {
-      return OpenSavedHostOutcome(
-        host: host,
-        error: SshEngineException.moshChannelsMessage,
-        note: 'Mosh channel unsupported',
+      return failure(
+        SshEngineException.moshChannelsMessage,
+        'Mosh channel unsupported',
         denied: true,
       );
     }
     targetKind = SessionKind.terminal;
   } else {
     if (requestedKind == SessionKind.remoteDesktop) {
-      return OpenSavedHostOutcome(
-        host: host,
-        error: 'SSH hosts do not support remoteDesktop sessions.',
-        note: 'unsupported ssh kind',
+      return failure(
+        'SSH hosts do not support remoteDesktop sessions.',
+        'unsupported ssh kind',
         denied: true,
       );
     }
@@ -353,6 +334,34 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
       (session.kind != SessionKind.terminal ||
           session.host.moshEnabled == host.moshEnabled);
 
+  OpenSavedHostOutcome connected(Session session, {bool reused = false}) =>
+      OpenSavedHostOutcome(
+        session: session,
+        host: host,
+        reused: reused,
+        note: reused ? 'reused ${session.id}' : 'connected ${session.id}',
+      );
+
+  bool changedKey(Session session) =>
+      session.host.isSsh && session.hostKeyReview?.hasChanged == true;
+
+  OpenSavedHostOutcome rejectedKey() => failure(
+    'Host key changed; connection rejected.',
+    'host key rejected',
+    keyRejected: true,
+  );
+
+  OpenSavedHostOutcome pendingKey(Session session, {required bool reused}) {
+    sessions.activate(session.id);
+    return OpenSavedHostOutcome(
+      session: session,
+      host: host,
+      reused: reused,
+      pendingHostKey: true,
+      note: 'host key pending ${session.id}',
+    );
+  }
+
   if (reuseExisting) {
     final ready = sessions.sessions.firstWhereOrNull(
       (session) =>
@@ -363,12 +372,7 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
     );
     if (ready != null) {
       if (!sshOnly) sessions.activate(ready.id);
-      return OpenSavedHostOutcome(
-        session: ready,
-        host: host,
-        reused: true,
-        note: 'reused ${ready.id}',
-      );
+      return connected(ready, reused: true);
     }
     if (!requireTrustedHostKey) {
       final pending = sessions.sessions.firstWhereOrNull(
@@ -377,58 +381,35 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
             session.phase == SessionPhase.hostKeyPending,
       );
       if (pending != null) {
-        if (pending.host.isSsh && pending.hostKeyReview?.hasChanged == true) {
-          return OpenSavedHostOutcome(
-            host: host,
-            error: 'Host key changed; connection rejected.',
-            hostKeyRejected: true,
-            denied: true,
-            note: 'host key rejected',
-          );
-        }
-        sessions.activate(pending.id);
-        return OpenSavedHostOutcome(
-          session: pending,
-          host: host,
-          reused: true,
-          pendingHostKey: true,
-          note: 'host key pending ${pending.id}',
-        );
+        return changedKey(pending)
+            ? rejectedKey()
+            : pendingKey(pending, reused: true);
       }
     }
   }
+
+  OpenSavedHostOutcome timedOut({bool ssh = false}) => failure(
+    '${ssh ? 'SSH connection' : 'Connection'} timed out after ${timeout.inSeconds} seconds.',
+    'connection timeout',
+  );
 
   if (host.serviceType.usesTerminalLogin) {
     final String? openedId;
     try {
       openedId = await sessions.openTerminalService(host).timeout(timeout);
     } on TimeoutException {
-      return OpenSavedHostOutcome(
-        host: host,
-        error: 'Connection timed out after ${timeout.inSeconds} seconds.',
-        note: 'connection timeout',
-      );
+      return timedOut();
     } on SshEngineException catch (error) {
-      return OpenSavedHostOutcome(
-        host: host,
-        error: error.message,
-        note: error.message,
-      );
+      return failure(error.message, error.message);
     }
     final session = openedId == null ? null : sessions.sessionById(openedId);
     if (session == null || session.phase != SessionPhase.ready) {
-      return OpenSavedHostOutcome(
-        host: host,
-        error: session?.error ?? 'Failed to open terminal service.',
-        note: 'connection failed',
+      return failure(
+        session?.error ?? 'Failed to open terminal service.',
+        'connection failed',
       );
     }
-    return OpenSavedHostOutcome(
-      session: session,
-      host: host,
-      reused: false,
-      note: 'connected ${session.id}',
-    );
+    return connected(session);
   }
 
   final prepared = await prepareSavedHostConnection(
@@ -437,13 +418,8 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
     gateways: gateways,
     identities: identities,
   );
-  if (prepared.error != null) {
-    return OpenSavedHostOutcome(
-      host: host,
-      error: prepared.error,
-      denied: true,
-      note: 'missing saved credentials',
-    );
+  if (prepared.error case final error?) {
+    return failure(error, 'missing saved credentials', denied: true);
   }
 
   final existingIds = sessions.sessions.map((s) => s.id).toSet();
@@ -455,7 +431,8 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
     requireTrustedHostKey: requireTrustedHostKey,
   );
 
-  String openedId;
+  Future<Object> opening = openFuture;
+  Worker? worker;
   if (!requireTrustedHostKey) {
     final pendingCompleter = Completer<Session>();
     void checkPending() {
@@ -469,78 +446,37 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
       if (pending != null) pendingCompleter.complete(pending);
     }
 
-    final worker = ever(sessions.sessions, (_) => checkPending());
+    worker = ever(sessions.sessions, (_) => checkPending());
     checkPending();
-    unawaited(openFuture.then<void>((_) {}, onError: (Object _) {}));
-    try {
-      final result = await Future.any<Object>([
-        openFuture,
-        pendingCompleter.future,
-      ]).timeout(timeout);
-      if (result is Session) {
-        if (result.host.isSsh && result.hostKeyReview?.hasChanged == true) {
-          await sessions.close(result.id);
-          return OpenSavedHostOutcome(
-            host: host,
-            error: 'Host key changed; connection rejected.',
-            hostKeyRejected: true,
-            denied: true,
-            note: 'host key rejected',
-          );
-        }
-        sessions.activate(result.id);
-        return OpenSavedHostOutcome(
-          session: result,
-          host: host,
-          reused: false,
-          pendingHostKey: true,
-          note: 'host key pending ${result.id}',
-        );
+    // Future.any also observes a late failure after the pending tab wins.
+    opening = Future.any<Object>([openFuture, pendingCompleter.future]);
+  }
+
+  final String openedId;
+  try {
+    final result = await opening.timeout(timeout);
+    if (result is Session) {
+      if (changedKey(result)) {
+        await sessions.close(result.id);
+        return rejectedKey();
       }
-      openedId = result as String;
-    } on TimeoutException {
-      final created = sessions.sessions.firstWhereOrNull(
-        (s) => s.host.id == host.id && !existingIds.contains(s.id),
-      );
-      if (created != null && created.phase != SessionPhase.hostKeyPending) {
-        await sessions.close(created.id);
-      }
-      return OpenSavedHostOutcome(
-        host: host,
-        error: 'Connection timed out after ${timeout.inSeconds} seconds.',
-        note: 'connection timeout',
-      );
-    } on SshEngineException catch (error) {
-      return OpenSavedHostOutcome(
-        host: host,
-        error: error.message,
-        note: error.message,
-      );
-    } finally {
-      worker.dispose();
+      return pendingKey(result, reused: false);
     }
-  } else {
-    try {
-      openedId = await openFuture.timeout(timeout);
-    } on TimeoutException {
-      final created = sessions.sessions.firstWhereOrNull(
-        (s) => s.host.id == host.id && !existingIds.contains(s.id),
-      );
-      if (created != null) {
-        await sessions.close(created.id);
-      }
-      return OpenSavedHostOutcome(
-        host: host,
-        error: 'SSH connection timed out after ${timeout.inSeconds} seconds.',
-        note: 'connection timeout',
-      );
-    } on SshEngineException catch (error) {
-      return OpenSavedHostOutcome(
-        host: host,
-        error: error.message,
-        note: error.message,
-      );
+    openedId = result as String;
+  } on TimeoutException {
+    final created = sessions.sessions.firstWhereOrNull(
+      (s) => s.host.id == host.id && !existingIds.contains(s.id),
+    );
+    if (created != null &&
+        (requireTrustedHostKey ||
+            created.phase != SessionPhase.hostKeyPending)) {
+      await sessions.close(created.id);
     }
+    return timedOut(ssh: requireTrustedHostKey);
+  } on SshEngineException catch (error) {
+    return failure(error.message, error.message);
+  } finally {
+    worker?.dispose();
   }
 
   final session = sessions.sessionById(openedId);
@@ -553,19 +489,12 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
     if (session != null && session.phase != SessionPhase.hostKeyPending) {
       await sessions.close(session.id);
     }
-    return OpenSavedHostOutcome(
-      host: host,
-      error: errorMessage,
-      hostKeyRejected: hostKeyRejected,
-      denied: hostKeyRejected,
-      note: hostKeyRejected ? 'host key rejected' : 'connection failed',
+    return failure(
+      errorMessage,
+      hostKeyRejected ? 'host key rejected' : 'connection failed',
+      keyRejected: hostKeyRejected,
     );
   }
 
-  return OpenSavedHostOutcome(
-    session: session,
-    host: host,
-    reused: false,
-    note: 'connected ${session.id}',
-  );
+  return connected(session);
 }

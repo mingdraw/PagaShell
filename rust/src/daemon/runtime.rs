@@ -8,10 +8,9 @@ use tokio::{
 };
 
 use super::{
-    ipc_client::IpcClient,
+    ipc_client::activate_existing,
     ipc_server::{start_listener, DaemonHub},
     paths::{DaemonLock, DaemonPaths, LockError},
-    protocol::ClientRole,
 };
 
 static SERVICES: Mutex<Option<Services>> = Mutex::const_new(None);
@@ -50,17 +49,6 @@ impl Services {
             _lock: lock,
         })
     }
-}
-
-/// A second launch may only focus the owner. Never route UI requests or
-/// credentials into another process, including a previously installed build.
-async fn activate_existing(paths: &DaemonPaths) -> Result<u32> {
-    let token = paths.read_auth_token()?;
-    let (client, _) = IpcClient::connect_with(&paths.endpoint, &token, ClientRole::Ui).await?;
-    if !client.hello_ok.ui_already_attached {
-        bail!("请先从托盘退出旧版 PagaShell");
-    }
-    Ok(client.hello_ok.pid)
 }
 
 pub(crate) async fn ensure_started() -> Result<u32> {
@@ -127,10 +115,8 @@ mod tests {
         for _ in 0..2 {
             let lock = paths.acquire_lock().unwrap();
             let mut services = Services::start(paths.clone(), lock).await.unwrap();
-            let (client, mut events) = IpcClient::connect_local(&services.hub, ClientRole::Ui)
-                .await
-                .unwrap();
-            assert_eq!(client.hello_ok.pid, std::process::id());
+            let (client, mut events, hello) = services.hub.open_local_ui_session().await;
+            assert!(matches!(hello, IpcMessage::HelloOk { pid, .. } if pid == std::process::id()));
             client.request("ui.attach", json!({})).await.unwrap();
             client
                 .request("ui.set_visible", json!({"visible":false}))
@@ -142,7 +128,7 @@ mod tests {
             };
             assert_eq!(event, "ui.command");
             assert_eq!(data["action"], "window.show");
-            assert!(services.hub.state.read().await.ui_attached);
+            assert!(services.hub.state.read().await.ui.is_some());
             let (a, b) = tokio::join!(
                 client.request("daemon.shutdown", json!({})),
                 client.request("daemon.shutdown", json!({}))

@@ -537,16 +537,11 @@ class McpToolExecutor implements McpServerDelegate {
           );
 
         case 'open_service':
-          final outcome = await _openService(arguments);
-          targetLabel = outcome.target;
-          return finish(
-            outcome.result,
-            overrideStatus: outcome.denied ? McpAuditStatus.denied : null,
-            note: outcome.note,
-          );
-
         case 'connect_host':
-          final outcome = await _connectHost(arguments);
+          final outcome = await _openService(
+            arguments,
+            sshOnly: name == 'connect_host',
+          );
           targetLabel = outcome.target;
           return finish(
             outcome.result,
@@ -737,34 +732,31 @@ class McpToolExecutor implements McpServerDelegate {
 
   List<Map<String, Object?>> _sessionSummaries() {
     final activeId = sessions.activeSessionId.value;
-    return [
-      for (final session in sessions.sessions)
-        {
-          'session_id': session.id,
-          'host_id': session.host.id,
-          'name': session.host.name,
-          'hostname': session.host.hostname,
-          'port': session.host.port,
-          'username': session.loginUsername,
-          'protocol': session.host.serviceType.name,
-          'tab': session.kind.name,
-          'phase': session.phase.name,
-          'viaGateway': session.host.gatewayId != null,
-          'active': session.id == activeId,
-          'supportsOps': isReadySshSession(session),
-          if (remoteCode?.enabled.value == true)
-            'supportsRemoteCode':
-                isReadySshSession(session) &&
-                session.engineSession is RemoteCodeQuerySource &&
-                session.engineSession is RemoteFileOpsSource,
-          'supportsExec':
-              isReadySshSession(session) &&
-              session.engineSession is SshExecSource,
-          'supportsFileOps':
-              isReadySshSession(session) &&
-              session.engineSession is RemoteFileOpsSource,
-        },
-    ];
+    final summaries = <Map<String, Object?>>[];
+    for (final session in sessions.sessions) {
+      final ready = isReadySshSession(session);
+      final engine = session.engineSession;
+      final fileOps = ready && engine is RemoteFileOpsSource;
+      summaries.add({
+        'session_id': session.id,
+        'host_id': session.host.id,
+        'name': session.host.name,
+        'hostname': session.host.hostname,
+        'port': session.host.port,
+        'username': session.loginUsername,
+        'protocol': session.host.serviceType.name,
+        'tab': session.kind.name,
+        'phase': session.phase.name,
+        'viaGateway': session.host.gatewayId != null,
+        'active': session.id == activeId,
+        'supportsOps': ready,
+        if (remoteCode?.enabled.value == true)
+          'supportsRemoteCode': fileOps && engine is RemoteCodeQuerySource,
+        'supportsExec': ready && engine is SshExecSource,
+        'supportsFileOps': fileOps,
+      });
+    }
+    return summaries;
   }
 
   Future<List<Map<String, Object?>>> _hostSummaries({
@@ -779,21 +771,20 @@ class McpToolExecutor implements McpServerDelegate {
   );
 
   Future<({McpToolResult result, String? target, String note, bool denied})>
-  _openService(Map<String, dynamic> arguments) async {
+  _openService(Map<String, dynamic> arguments, {required bool sshOnly}) async {
+    const invalidKind = (
+      result: McpToolResult(
+        text: 'Invalid kind. Use terminal, fileTransfer, or remoteDesktop.',
+        isError: true,
+      ),
+      target: null,
+      note: 'invalid kind',
+      denied: false,
+    );
+    final rawKind = sshOnly ? null : arguments['kind'];
+    if (rawKind != null && rawKind is! String) return invalidKind;
     final rawHostId = arguments['host_id'];
     final rawName = arguments['name'];
-    final rawKind = arguments['kind'];
-    if (rawKind != null && rawKind is! String) {
-      return (
-        result: const McpToolResult(
-          text: 'Invalid kind. Use terminal, fileTransfer, or remoteDesktop.',
-          isError: true,
-        ),
-        target: null,
-        note: 'invalid kind',
-        denied: false,
-      );
-    }
     final hostId = rawHostId is String ? rawHostId.trim() : '';
     final name = rawName is String ? rawName.trim() : '';
     final OpenSavedHostOutcome outcome;
@@ -807,60 +798,32 @@ class McpToolExecutor implements McpServerDelegate {
         name: name,
         kindName: rawKind as String?,
         reuseExisting: arguments['reuse_existing'] != false,
-        sshOnly: false,
-        requireTrustedHostKey: false,
+        sshOnly: sshOnly,
+        requireTrustedHostKey: sshOnly,
       );
     } on ArgumentError {
-      return (
-        result: const McpToolResult(
-          text: 'Invalid kind. Use terminal, fileTransfer, or remoteDesktop.',
-          isError: true,
-        ),
-        target: null,
-        note: 'invalid kind',
-        denied: false,
-      );
+      if (sshOnly) rethrow;
+      return invalidKind;
     }
     final host = outcome.host;
     final target = host == null
         ? (hostId.isNotEmpty ? hostId : (name.isNotEmpty ? name : null))
         : '${host.name} · ${host.address}';
-    if (outcome.pendingHostKey && outcome.session != null && host != null) {
-      final session = outcome.session!;
-      return (
-        result: McpToolResult(
-          text: jsonEncode({
-            'opened': true,
-            'ready': false,
-            'session_id': session.id,
-            'host_id': host.id,
-            'name': host.name,
-            'hostname': host.hostname,
-            'port': host.port,
-            'protocol': host.serviceType.name,
-            'kind': session.kind.name,
-            'phase': session.phase.name,
-            'reused': outcome.reused,
-            'note': 'Session tab opened in PagaShell and is waiting for the user to confirm the host key fingerprint.',
-          }),
-        ),
-        target: target,
-        note: outcome.note,
-        denied: false,
-      );
-    }
     if (!outcome.ok) {
+      final fallback = sshOnly
+          ? 'SSH connection failed.'
+          : 'Failed to open service.';
       return (
         result: McpToolResult(
           text: outcome.hostKeyRejected
               ? jsonEncode({
-                  'opened': false,
+                  if (!sshOnly) 'opened': false,
                   'connected': false,
                   if (host != null) 'host_id': host.id,
                   'error': outcome.error,
                   'code': 'host_key_verification_failed',
                 })
-              : (outcome.error ?? 'Failed to open service.'),
+              : outcome.error ?? fallback,
           isError: true,
         ),
         target: target,
@@ -868,87 +831,34 @@ class McpToolExecutor implements McpServerDelegate {
         denied: outcome.denied,
       );
     }
-    final session = outcome.session!;
-    final connectedHost = host!;
-    return (
-      result: McpToolResult(
-        text: jsonEncode({
-          'opened': true,
-          'ready': true,
-          'session_id': session.id,
-          'host_id': connectedHost.id,
-          'name': connectedHost.name,
-          'hostname': connectedHost.hostname,
-          'port': connectedHost.port,
-          'username': session.loginUsername,
-          'protocol': connectedHost.serviceType.name,
-          if (connectedHost.moshEnabled) 'moshEnabled': true,
-          'kind': session.kind.name,
-          'phase': session.phase.name,
-          'reused': outcome.reused,
-          'supportsOps': isReadySshSession(session),
-        }),
-      ),
-      target: target,
-      note: outcome.note,
-      denied: false,
-    );
-  }
 
-  Future<({McpToolResult result, String? target, String note, bool denied})>
-  _connectHost(Map<String, dynamic> arguments) async {
-    final rawHostId = arguments['host_id'];
-    final rawName = arguments['name'];
-    final hostId = rawHostId is String ? rawHostId.trim() : '';
-    final name = rawName is String ? rawName.trim() : '';
-    final outcome = await openSavedHostSession(
-      sessions: sessions,
-      hosts: hosts,
-      gateways: gateways,
-      identities: identities,
-      hostId: hostId,
-      name: name,
-      reuseExisting: arguments['reuse_existing'] != false,
-      sshOnly: true,
-      requireTrustedHostKey: true,
-    );
-    final host = outcome.host;
-    final target = host == null
-        ? (hostId.isNotEmpty ? hostId : (name.isNotEmpty ? name : null))
-        : '${host.name} · ${host.address}';
-    if (!outcome.ok) {
-      return (
-        result: McpToolResult(
-          text: outcome.hostKeyRejected
-              ? jsonEncode({
-                  'connected': false,
-                  if (host != null) 'host_id': host.id,
-                  'error': outcome.error,
-                  'code': 'host_key_verification_failed',
-                })
-              : (outcome.error ?? 'SSH connection failed.'),
-          isError: true,
-        ),
-        target: target,
-        note: outcome.note,
-        denied: outcome.denied,
-      );
-    }
     final session = outcome.session!;
-    final connectedHost = host!;
+    final pending = !sshOnly && outcome.pendingHostKey;
+    final data = {
+      if (!sshOnly) ...{'opened': true, 'ready': !pending},
+      'session_id': session.id,
+      'host_id': host!.id,
+      'name': host.name,
+      'hostname': host.hostname,
+      'port': host.port,
+      if (!pending) 'username': session.loginUsername,
+      if (sshOnly) ...{
+        'reused': outcome.reused,
+        'phase': session.phase.name,
+      } else ...{
+        'protocol': host.serviceType.name,
+        if (!pending && host.moshEnabled) 'moshEnabled': true,
+        'kind': session.kind.name,
+        'phase': session.phase.name,
+        'reused': outcome.reused,
+        if (pending)
+          'note': 'Session tab opened in PagaShell and is waiting for the user to confirm the host key fingerprint.'
+        else
+          'supportsOps': isReadySshSession(session),
+      },
+    };
     return (
-      result: McpToolResult(
-        text: jsonEncode({
-          'session_id': session.id,
-          'host_id': connectedHost.id,
-          'name': connectedHost.name,
-          'hostname': connectedHost.hostname,
-          'port': connectedHost.port,
-          'username': session.loginUsername,
-          'reused': outcome.reused,
-          'phase': session.phase.name,
-        }),
-      ),
+      result: McpToolResult(text: jsonEncode(data)),
       target: target,
       note: outcome.note,
       denied: false,
@@ -999,37 +909,26 @@ class McpToolExecutor implements McpServerDelegate {
     if (command is! String ||
         !isValidAgentCommand(command) ||
         (purpose != null && (purpose is! String || purpose.length > 2000))) {
-      return (
-        result: const McpToolResult(
-          text: 'Invalid command or purpose (empty, too long, control characters, or embedded credentials/secrets are rejected). Nothing executed.',
-          isError: true,
-        ),
-        note: 'invalid command',
+      return _toolError(
+        'Invalid command or purpose (empty, too long, control characters, or embedded credentials/secrets are rejected). Nothing executed.',
+        'invalid command',
         denied: true,
       );
     }
     final risk = classifyShellCommand(command);
     if (accessMode() == McpAccessMode.readOnly &&
         risk != AgentCommandRisk.readOnly) {
-      return (
-        result: const McpToolResult(
-          text: 'MCP server is in read-only mode; only allowlisted read-only commands are permitted. Nothing executed.',
-          isError: true,
-        ),
-        note:
-            'blocked (${risk.name}): ${truncateToolOutput(command, maxChars: 80)}',
+      return _toolError(
+        'MCP server is in read-only mode; only allowlisted read-only commands are permitted. Nothing executed.',
+        'blocked (${risk.name}): ${truncateToolOutput(command, maxChars: 80)}',
         denied: true,
       );
     }
     final source = _liveSession(target)?.engineSession;
     if (source is! SshExecSource) {
-      return (
-        result: const McpToolResult(
-          text: 'The selected session does not support background SSH exec.',
-          isError: true,
-        ),
-        note: 'exec unsupported',
-        denied: false,
+      return _toolError(
+        'The selected session does not support background SSH exec.',
+        'exec unsupported',
       );
     }
     final timeoutSecs = boundedInt(arguments['timeout_secs'], 60, 1, 600);

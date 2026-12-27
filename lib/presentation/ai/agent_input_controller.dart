@@ -3,12 +3,10 @@ import 'package:flutter/widgets.dart';
 import '../../application/session/session.dart';
 import '../theme/app_theme.dart';
 
-class AgentSessionMention {
-  const AgentSessionMention({required this.range, required this.session});
-
-  final TextRange range;
-  final Session session;
-}
+class const AgentSessionMention({
+  required final TextRange range,
+  required final Session session,
+});
 
 /// 引用保留真实文本和会话身份；只有从候选中选择才建立关联。
 class AgentInputController extends TextEditingController {

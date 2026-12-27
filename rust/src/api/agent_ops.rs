@@ -891,7 +891,7 @@ fn file_command(script: AgentFileScript, arguments: &[&str], sudo: bool) -> Stri
     format_file_command(escaped_file_script(script, sudo), arguments, sudo)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn file_command_raw(script: &str, arguments: &[&str], sudo: bool) -> String {
     format_file_command(&build_escaped_file_script(script, sudo), arguments, sudo)
 }

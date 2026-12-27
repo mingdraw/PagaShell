@@ -17,20 +17,13 @@ class AgentMessageBody extends AppMarkdown {
 typedef AgentCodeBlock = AppMarkdownCodeBlock;
 
 /// 思考摘要始终为纯文本，保留同一个编辑控制器以免追加文字时丢失选区。
-class AgentStreamingText extends StatefulWidget {
-  const AgentStreamingText({
-    required this.text,
-    required this.streaming,
-    required this.style,
-    required this.buildFinal,
-    super.key,
-  });
-
-  final String text;
-  final bool streaming;
-  final TextStyle style;
-  final Widget Function(String) buildFinal;
-
+class const AgentStreamingText({
+  required final String text,
+  required final bool streaming,
+  required final TextStyle style,
+  required final Widget Function(String) buildFinal,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AgentStreamingText> createState() => _AgentStreamingTextState();
 }

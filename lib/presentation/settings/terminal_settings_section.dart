@@ -290,10 +290,8 @@ class _TerminalSettingsSectionState extends State<TerminalSettingsSection> {
   }
 }
 
-class _RecordingDirectory extends StatefulWidget {
-  const _RecordingDirectory({required this.library});
-  final RecordingLibrary library;
-
+class const _RecordingDirectory({required final RecordingLibrary library})
+    extends StatefulWidget {
   @override
   State<_RecordingDirectory> createState() => _RecordingDirectoryState();
 }
@@ -359,11 +357,7 @@ class _RecordingDirectoryState extends State<_RecordingDirectory> {
   );
 }
 
-class _FontGroupHeader extends StatelessWidget {
-  const _FontGroupHeader(this.label);
-
-  final String label;
-
+class const _FontGroupHeader(final String label) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;

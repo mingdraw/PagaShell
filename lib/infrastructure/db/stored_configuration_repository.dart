@@ -14,28 +14,18 @@ import '../../domain/repositories/host_repository.dart';
 import '../../domain/repositories/identity_folder_repository.dart';
 import '../../domain/repositories/identity_repository.dart';
 import '../../domain/vault/secret_store.dart';
+import '../../domain/vault/src/secret_changes.dart';
 
 /// 元数据在同一事务中提交；凭据写入失败或事务回滚时恢复原值。
-abstract class StoredConfigurationRepository
-    implements ConfigurationRepository {
-  StoredConfigurationRepository({
-    required this.serviceFolders,
-    required this.services,
-    required this.gatewayFolders,
-    required this.gateways,
-    required this.identityFolders,
-    required this.identities,
-    required this.secretStore,
-  });
-
-  final FolderRepository serviceFolders;
-  final HostRepository services;
-  final FolderRepository gatewayFolders;
-  final HostRepository gateways;
-  final IdentityFolderRepository identityFolders;
-  final IdentityRepository identities;
-  final SecretStore secretStore;
-
+abstract class StoredConfigurationRepository({
+  required final FolderRepository serviceFolders,
+  required final HostRepository services,
+  required final FolderRepository gatewayFolders,
+  required final HostRepository gateways,
+  required final IdentityFolderRepository identityFolders,
+  required final IdentityRepository identities,
+  required final SecretStore secretStore,
+}) implements ConfigurationRepository {
   Future<T> transaction<T>(Future<T> Function() action);
 
   Future<void> validateImportNamespace(
@@ -120,10 +110,7 @@ abstract class StoredConfigurationRepository
   @override
   Future<void> merge(ConnectionConfiguration incoming) async {
     incoming.validate();
-    final store = secretStore;
-    final batch = store is BatchSecretStore ? store : null;
-    final previousSecrets = <String, String?>{};
-    final written = <String>[];
+    final secrets = SecretChanges(secretStore);
     try {
       await transaction(() async {
         await validateImportNamespace(incoming);
@@ -239,22 +226,7 @@ abstract class StoredConfigurationRepository
           ...hostWrites,
         };
         // 引用键来自本机记录、随机新键或固定服务前缀，不接受文件提供的键名。
-        if (batch != null) {
-          previousSecrets.addAll(await batch.replaceMany(writes));
-          written.addAll(writes.keys);
-        } else {
-          for (final ref in writes.keys) {
-            previousSecrets[ref] = await store.read(ref);
-          }
-          for (final entry in writes.entries) {
-            written.add(entry.key);
-            if (entry.value case final value?) {
-              await store.put(entry.key, value);
-            } else {
-              await store.delete(entry.key);
-            }
-          }
-        }
+        await secrets.apply(writes);
         // 反转父子关系前先断开变更的旧上级，再按上级优先顺序写入。
         final oldGateways = {
           for (final item in current.gateways) item.id: item,
@@ -268,28 +240,7 @@ abstract class StoredConfigurationRepository
         ]);
       });
     } on Object {
-      var restored = true;
-      if (batch != null && written.isNotEmpty) {
-        try {
-          await batch.replaceMany(previousSecrets);
-        } on Object {
-          restored = false;
-        }
-      } else {
-        for (final ref in written.reversed) {
-          try {
-            final previous = previousSecrets[ref];
-            if (previous == null) {
-              await store.delete(ref);
-            } else {
-              await store.put(ref, previous);
-            }
-          } on Object {
-            restored = false;
-          }
-        }
-      }
-      if (!restored) {
+      if (!await secrets.restore()) {
         throw const ConfigurationException('配置导入失败，凭据恢复失败，请解锁钥匙串后重试');
       }
       throw const ConfigurationException('配置导入失败，请检查文件或解锁钥匙串后重试');

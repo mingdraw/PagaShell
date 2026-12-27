@@ -245,24 +245,13 @@ class TerminalController with ChangeNotifier {
   }
 }
 
-class TerminalHighlight with Disposable {
-  final TerminalController owner;
-
-  final CellAnchor p1;
-
-  final CellAnchor p2;
-
-  final Color color;
-  final bool underline;
-
-  TerminalHighlight(
-    this.owner, {
-    required this.p1,
-    required this.p2,
-    required this.color,
-    this.underline = false,
-  });
-
+class TerminalHighlight(
+  final TerminalController owner, {
+  required final CellAnchor p1,
+  required final CellAnchor p2,
+  required final Color color,
+  final bool underline = false,
+}) with Disposable {
   /// Returns the range of the highlight. May be null if the anchors that
   /// define the highlight are not attached to the terminal.
   BufferRange? get range {

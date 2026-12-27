@@ -11,31 +11,15 @@ import 'package:pagashell/terminal/src/core/state.dart';
 ///
 /// See also:
 /// - [TerminalInputHandler]
-class TerminalKeyboardEvent {
-  final TerminalKey key;
-
-  final bool shift;
-
-  final bool ctrl;
-
-  final bool alt;
-
-  final TerminalState state;
-
-  final bool altBuffer;
-
-  final TerminalTargetPlatform platform;
-
-  TerminalKeyboardEvent({
-    required this.key,
-    required this.shift,
-    required this.ctrl,
-    required this.alt,
-    required this.state,
-    required this.altBuffer,
-    required this.platform,
-  });
-
+class TerminalKeyboardEvent({
+  required final TerminalKey key,
+  required final bool shift,
+  required final bool ctrl,
+  required final bool alt,
+  required final TerminalState state,
+  required final bool altBuffer,
+  required final TerminalTargetPlatform platform,
+}) {
   TerminalKeyboardEvent copyWith({
     TerminalKey? key,
     bool? shift,
@@ -73,11 +57,8 @@ abstract class TerminalInputHandler {
 /// A [TerminalInputHandler] that chains multiple handlers together. If any
 /// handler returns a non-null value, it is returned. Otherwise, null is
 /// returned.
-class CascadeInputHandler implements TerminalInputHandler {
-  final List<TerminalInputHandler> _handlers;
-
-  const CascadeInputHandler(this._handlers);
-
+class const CascadeInputHandler(final List<TerminalInputHandler> _handlers)
+    implements TerminalInputHandler {
   @override
   String? call(TerminalKeyboardEvent event) {
     for (var handler in _handlers) {
@@ -107,11 +88,8 @@ const defaultInputHandler = CascadeInputHandler([
 
 /// A [TerminalInputHandler] that translates key events according to a keytab
 /// file. If no keytab is provided, [Keytab.defaultKeytab] is used.
-class KeytabInputHandler implements TerminalInputHandler {
-  const KeytabInputHandler([this.keytab]);
-
-  final Keytab? keytab;
-
+class const KeytabInputHandler([final Keytab? keytab])
+    implements TerminalInputHandler {
   @override
   String? call(TerminalKeyboardEvent event) {
     final keytab = this.keytab ?? Keytab.defaultKeytab;
@@ -132,35 +110,14 @@ class KeytabInputHandler implements TerminalInputHandler {
       return null;
     }
 
-    var result = record.action.unescapedValue();
-    result = insertModifiers(event, result);
-    return result;
+    return insertModifiers(event, record.action.unescapedValue());
   }
 
   String insertModifiers(TerminalKeyboardEvent event, String action) {
-    String? code;
-
-    if (event.shift && event.alt && event.ctrl) {
-      code = '8';
-    } else if (event.ctrl && event.alt) {
-      code = '7';
-    } else if (event.shift && event.ctrl) {
-      code = '6';
-    } else if (event.ctrl) {
-      code = '5';
-    } else if (event.shift && event.alt) {
-      code = '4';
-    } else if (event.alt) {
-      code = '3';
-    } else if (event.shift) {
-      code = '2';
-    }
-
-    if (code != null) {
-      return action.replaceAll('*', code);
-    }
-
-    return action;
+    // xterm 的修饰码从 1 开始，Shift、Alt、Ctrl 分别占一个位。
+    final mask =
+        (event.shift ? 1 : 0) | (event.alt ? 2 : 0) | (event.ctrl ? 4 : 0);
+    return mask == 0 ? action : action.replaceAll('*', '${mask + 1}');
   }
 }
 
@@ -171,43 +128,27 @@ class CtrlInputHandler implements TerminalInputHandler {
 
   @override
   String? call(TerminalKeyboardEvent event) {
-    if (!event.ctrl || event.alt) {
-      return null;
-    }
-
+    if (!event.ctrl || event.alt) return null;
     final key = event.key;
-    if (!event.shift) {
-      if (key == TerminalKey.minus ||
-          key == TerminalKey.numpadSubtract ||
-          key == TerminalKey.slash) {
-        return '\x1f'; // Ctrl+_ / Ctrl+/ (readline undo).
-      }
-
-      if (key == TerminalKey.bracketLeft) {
-        return '\x1b';
-      }
-
-      if (key == TerminalKey.backslash) {
-        return '\x1c';
-      }
-
-      if (key == TerminalKey.bracketRight) {
-        return '\x1d';
-      }
-
-      if (key.index >= TerminalKey.keyA.index &&
-          key.index <= TerminalKey.keyZ.index) {
-        final input = key.index - TerminalKey.keyA.index + 1;
-        return String.fromCharCode(input);
-      }
-
-      return null;
+    if (event.shift) {
+      return switch (key) {
+        TerminalKey.digit2 => '\x00', // Ctrl+@
+        TerminalKey.digit6 => '\x1e', // Ctrl+^
+        TerminalKey.minus => '\x1f', // Ctrl+_
+        _ => null,
+      };
     }
-
+    if (key.index >= TerminalKey.keyA.index &&
+        key.index <= TerminalKey.keyZ.index) {
+      return String.fromCharCode(key.index - TerminalKey.keyA.index + 1);
+    }
     return switch (key) {
-      TerminalKey.digit2 => '\x00', // Ctrl+@
-      TerminalKey.digit6 => '\x1e', // Ctrl+^
-      TerminalKey.minus => '\x1f', // Ctrl+_
+      TerminalKey.bracketLeft => '\x1b',
+      TerminalKey.backslash => '\x1c',
+      TerminalKey.bracketRight => '\x1d',
+      TerminalKey.minus ||
+      TerminalKey.numpadSubtract ||
+      TerminalKey.slash => '\x1f',
       _ => null,
     };
   }
@@ -220,37 +161,30 @@ class AltInputHandler implements TerminalInputHandler {
 
   @override
   String? call(TerminalKeyboardEvent event) {
-    if (!event.alt || event.ctrl) {
+    if (!event.alt ||
+        event.ctrl ||
+        event.platform == TerminalTargetPlatform.macos) {
       return null;
     }
-
-    if (event.platform == TerminalTargetPlatform.macos) {
-      return null;
-    }
-
     final key = event.key;
-
     if (key.index >= TerminalKey.keyA.index &&
         key.index <= TerminalKey.keyZ.index) {
       final base = event.shift ? 65 : 97;
-      final charCode = key.index - TerminalKey.keyA.index + base;
-      return String.fromCharCodes([0x1b, charCode]);
+      return String.fromCharCodes([
+        0x1b,
+        base + key.index - TerminalKey.keyA.index,
+      ]);
     }
-
-    if (!event.shift) {
-      if (key == TerminalKey.digit0) {
-        return '\x1b0';
-      }
-      if (key.index >= TerminalKey.digit1.index &&
-          key.index <= TerminalKey.digit9.index) {
-        final charCode = key.index - TerminalKey.digit1.index + 0x31;
-        return String.fromCharCodes([0x1b, charCode]);
-      }
-      if (key == TerminalKey.period) {
-        return '\x1b.';
-      }
+    if (event.shift) return null;
+    if (key == TerminalKey.period) return '\x1b.';
+    if (key == TerminalKey.digit0) return '\x1b0';
+    if (key.index >= TerminalKey.digit1.index &&
+        key.index <= TerminalKey.digit9.index) {
+      return String.fromCharCodes([
+        0x1b,
+        0x31 + key.index - TerminalKey.digit1.index,
+      ]);
     }
-
     return null;
   }
 }

@@ -3,13 +3,11 @@ import 'dart:async';
 import 'package:get/get.dart';
 
 import '../../domain/ssh/ssh_engine.dart';
+import 'src/refresh_cycle.dart';
 
 /// 同一次采样的计数、列表和操作反馈共享结果，只保留最近一组条件。
 class PanelFilter<T> {
-  List<T>? _source;
-  Object? _options;
-  String _term = '';
-  List<T> _result = const [];
+  ({List<T> source, Object? options, String term, List<T> result})? _last;
 
   List<T> select(
     List<T> rows,
@@ -19,82 +17,75 @@ class PanelFilter<T> {
     Comparator<T>? compare,
     bool incremental = true,
   }) {
-    final same = identical(rows, _source) && options == _options;
-    if (same && term == _term) return _result;
+    final last = _last;
+    final same =
+        last != null && identical(rows, last.source) && options == last.options;
+    if (same && term == last.term) return last.result;
     // 子串搜索追加字符只会缩小结果，已有的排序也仍然有效。
-    final refine = same && incremental && term.startsWith(_term);
-    final candidates = refine ? _result : rows;
+    final refine = same && incremental && term.startsWith(last.term);
+    final candidates = refine ? last.result : rows;
     final found = matches == null ? candidates : candidates.where(matches);
-    if (compare != null && !refine) {
-      _result = List.unmodifiable(found.toList()..sort(compare));
-    } else {
-      _result = List.unmodifiable(found);
-    }
-    _source = rows;
-    _options = options;
-    _term = term;
-    return _result;
+    final result = List<T>.unmodifiable(
+      compare != null && !refine ? (found.toList()..sort(compare)) : found,
+    );
+    _last = (source: rows, options: options, term: term, result: result);
+    return result;
   }
 
-  void clear() {
-    _source = null;
-    _result = const [];
-  }
+  void clear() => _last = null;
 }
 
 /// 只保留最后一次筛选。晚到的结果不能覆盖新查询、刷新后的采样或已关闭面板。
 class PanelSearch<T> {
-  final _rows = Rxn<List<T>>();
-  final _pending = false.obs;
-  int _generation = 0;
+  // null 只表示搜索中，空结果和未筛选均为已完成。
+  final _rows = Rxn<List<T>>(const []);
   Future<void>? _running;
-  Future<void> Function()? _queued;
+  Future<void> Function()? _latest;
 
   Future<void> get ready => _running ?? Future<void>.value();
-  bool get pending => _pending.value;
+  bool get pending => _rows.value == null;
   List<T> get rows => _rows.value ?? const [];
 
   void update(
     Future<List<T>> Function()? search,
     void Function(Object) onError,
   ) {
-    final generation = ++_generation;
-    _rows.value = null;
-    _pending.value = search != null;
     if (search == null) {
-      _queued = null;
+      _latest = null;
+      _rows.value = const [];
       return;
     }
-    // 一次在途、一次候选。快速输入或采样替换不会让旧的原生表排队等待释放。
-    _queued = () async {
+    // 一次在途、一次候选。每次提交有独立身份，即使传入相同的回调。
+    late final Future<void> Function() request;
+    request = () async {
       try {
         final rows = await search();
-        if (generation == _generation) _rows.value = rows;
+        if (identical(_latest, request)) _rows.value = rows;
       } on Object catch (error) {
-        if (generation == _generation) onError(error);
+        if (identical(_latest, request)) onError(error);
       } finally {
-        if (generation == _generation) _pending.value = false;
+        if (identical(_latest, request)) {
+          _latest = null;
+          _rows.value ??= const [];
+        }
       }
     };
+    _latest = request;
+    _rows.value = null;
     _running ??= Future<void>.microtask(_drain);
   }
 
   Future<void> _drain() async {
     try {
-      while (_queued != null) {
-        final next = _queued!;
-        _queued = null;
-        await next();
+      while (_latest != null) {
+        await _latest!();
       }
     } finally {
       _running = null;
     }
   }
 
-  void dispose() {
-    _generation++;
-    _queued = null;
-  }
+  void dispose() => _latest = null;
 }
 
 class PanelRows<T> extends RxList<T> {
@@ -137,26 +128,20 @@ abstract class AutoRefreshController extends OperationsController {
 }
 
 /// 每个可见面板最多有一次采样在途。隐藏后再次显示时丢弃旧响应和差分基线。
-abstract class PollingController<T> extends AutoRefreshController {
-  PollingController({this.interval = const Duration(seconds: 3)});
-
-  final Duration interval;
+abstract class PollingController<T>({
+  final Duration interval = const Duration(seconds: 3),
+}) extends AutoRefreshController {
   @override
   final loading = false.obs;
   @override
   final updatedAt = Rxn<DateTime>();
   final error = RxnString();
-  Timer? _timer;
+  final _refresh = RefreshCycle();
   T? _previous;
-  bool _enabled = false;
-  bool _disposed = false;
-  bool _inFlight = false;
-  bool _manualQueued = false;
-  int _generation = 0;
 
-  bool get disposed => _disposed;
-  bool get enabled => _enabled && !_disposed;
-  int get refreshGeneration => _generation;
+  bool get disposed => _refresh.disposed;
+  bool get enabled => _refresh.enabled;
+  int get refreshGeneration => _refresh.generation;
   T? get previousSample => _previous;
 
   Future<T> readSample();
@@ -168,20 +153,17 @@ abstract class PollingController<T> extends AutoRefreshController {
 
   @override
   void setEnabled(bool enabled) {
-    if (_disposed || enabled == _enabled) return;
-    _enabled = enabled;
-    _generation++;
+    if (!_refresh.setEnabled(enabled)) return;
     _previous = null;
-    _timer?.cancel();
     loading.value = false;
-    if (enabled) unawaited(refreshPanel(automatic: !_manualQueued));
+    if (enabled) unawaited(refreshPanel(automatic: !_refresh.manual));
   }
 
   @override
   void setAutoRefreshPaused(bool paused) {
-    if (_disposed || autoRefreshPaused.value == paused) return;
+    if (disposed || autoRefreshPaused.value == paused) return;
     autoRefreshPaused.value = paused;
-    _timer?.cancel();
+    _refresh.timer?.cancel();
     if (!paused) unawaited(refreshPanel(automatic: true));
   }
 
@@ -189,26 +171,22 @@ abstract class PollingController<T> extends AutoRefreshController {
     if (enabled) {
       await refreshPanel();
     } else if (!disposed) {
-      _manualQueued = true;
+      _refresh.next = RefreshRequest.manual;
     }
   }
 
   @override
   Future<void> refreshPanel({bool automatic = false}) async {
     if (!enabled || (automatic && autoRefreshPaused.value)) return;
-    if (_inFlight) {
-      if (!automatic && queueManual) _manualQueued = true;
-      return;
-    }
-    _timer?.cancel();
-    _inFlight = true;
-    _manualQueued = false;
+    final request = _refresh.begin(
+      !automatic && _refresh.running && queueManual
+          ? RefreshRequest.manual
+          : null,
+    );
+    if (request == null) return;
     final elapsed = Stopwatch()..start();
-    final request = _generation;
     bool current() =>
-        enabled &&
-        request == _generation &&
-        !(automatic && autoRefreshPaused.value);
+        _refresh.current(request) && !(automatic && autoRefreshPaused.value);
     loading.value = true;
     try {
       final sample = await readSample();
@@ -222,13 +200,13 @@ abstract class PollingController<T> extends AutoRefreshController {
       error.value = e is SshEngineException ? e.message : failureMessage(e);
       _previous = null;
     } finally {
-      _inFlight = false;
+      _refresh.running = false;
       if (enabled) {
         loading.value = false;
-        final manual = _manualQueued;
+        final manual = _refresh.manual;
         if (manual || (!autoRefreshPaused.value && canRetry)) {
-          _timer = Timer(
-            manual || request != _generation
+          _refresh.timer = Timer(
+            manual || request != refreshGeneration
                 ? Duration.zero
                 : nextDelay(elapsed.elapsed),
             () => unawaited(refreshPanel(automatic: !manual)),
@@ -240,10 +218,8 @@ abstract class PollingController<T> extends AutoRefreshController {
 
   @override
   void onClose() {
-    _disposed = true;
-    _generation++;
+    _refresh.dispose();
     _previous = null;
-    _timer?.cancel();
     super.onClose();
   }
 }

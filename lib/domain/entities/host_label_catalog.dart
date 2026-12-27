@@ -1,3 +1,5 @@
+import 'package:collection/collection.dart' show ListEquality;
+
 /// Built-in default host icon / label palette (opaque ARGB values).
 const List<int> defaultHostColorValues = <int>[
   0xFFDC2626,
@@ -26,12 +28,7 @@ String formatHexColor(int argb) =>
 ///
 /// The optional [colorValue] is strictly a soft pill tint for rendering the
 /// tag itself and never affects any host's icon color.
-class HostTagMeta {
-  const HostTagMeta({required this.name, this.colorValue});
-
-  final String name;
-  final int? colorValue;
-
+class const HostTagMeta({required final String name, final int? colorValue}) {
   static const _unset = Object();
 
   HostTagMeta copyWith({String? name, Object? colorValue = _unset}) =>
@@ -234,20 +231,11 @@ class HostLabelCatalog {
     );
   }
 
-  static bool _listsEqual<T>(List<T> a, List<T> b) {
-    if (identical(a, b)) return true;
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i] != b[i]) return false;
-    }
-    return true;
-  }
-
   @override
   bool operator ==(Object other) =>
       other is HostLabelCatalog &&
-      _listsEqual(other.customColors, customColors) &&
-      _listsEqual(other.tags, tags);
+      const ListEquality<int>().equals(other.customColors, customColors) &&
+      const ListEquality<HostTagMeta>().equals(other.tags, tags);
 
   @override
   int get hashCode =>

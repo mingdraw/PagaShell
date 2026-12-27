@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::terminal::TerminalFrame;
 use crate::frb_generated::StreamSink;
-use crate::terminal::stream::{FrameAcks, FrameEmitter, FramePacer, ShellOutput};
+use crate::terminal::stream::{FrameAcks, FramePacer, Renderer};
 use crate::terminal::TerminalCore;
 
 #[path = "local_terminal/mosh_session.rs"]
@@ -51,15 +51,17 @@ struct LocalTerminal {
     stopped: watch::Receiver<bool>,
 }
 
-struct Renderer {
-    scrollback: u32,
-    emit: FrameEmitter,
+impl LocalTerminal {
+    async fn wait_renderer(&self, renderer: oneshot::Receiver<Renderer>) -> Option<Renderer> {
+        tokio::select! {
+            _ = self.cancel.cancelled() => None,
+            result = tokio::time::timeout(Duration::from_secs(15), renderer) => result.ok()?.ok(),
+        }
+    }
 }
 
 static LOCAL_TERMINALS: LazyLock<Mutex<HashMap<u32, Arc<LocalTerminal>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static LOCAL_ACKS: LazyLock<RwLock<HashMap<u32, Arc<FrameAcks>>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
 static NEXT_LOCAL_ID: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,8 +110,14 @@ pub(super) async fn open_mosh(
     cancelled: CancellationToken,
 ) -> Result<u32> {
     let initial = mosh_session::size(cols, rows);
-    let client = mosh_session::Client::connect(bootstrap, initial, cancelled).await?;
-    register(initial, Backend::Mosh(Box::new(client))).await
+    let session = crate::mosh::Session::connect(
+        bootstrap,
+        initial.cols,
+        initial.rows,
+        cancelled.cancelled_owned(),
+    )
+    .await?;
+    register(initial, Backend::Mosh(Box::new(session))).await
 }
 
 /// Loss of reachability is temporary. Keep this out of the VT/recording stream.
@@ -142,7 +150,7 @@ async fn open_terminal(initial_size: TerminalSize, command: Option<ShellCommand>
 enum Backend {
     Pty(PtyProcess),
     Telnet(tokio::net::TcpStream),
-    Mosh(Box<mosh_session::Client>),
+    Mosh(Box<crate::mosh::Session>),
 }
 
 async fn register(initial_size: TerminalSize, backend: Backend) -> Result<u32> {
@@ -168,10 +176,6 @@ async fn register(initial_size: TerminalSize, backend: Backend) -> Result<u32> {
         .lock()
         .await
         .insert(terminal_id, local.clone());
-    LOCAL_ACKS
-        .write()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(terminal_id, local.acks.clone());
     tokio::spawn(async move {
         match backend {
             Backend::Pty(process) => {
@@ -180,13 +184,11 @@ async fn register(initial_size: TerminalSize, backend: Backend) -> Result<u32> {
             Backend::Telnet(socket) => {
                 telnet_session::run(socket, &local, input_rx, size_rx, renderer_rx).await
             }
-            Backend::Mosh(client) => client.run(&local, input_rx, size_rx, renderer_rx).await,
+            Backend::Mosh(mut session) => {
+                mosh_session::run(&mut session, &local, input_rx, size_rx, renderer_rx).await
+            }
         }
         let _ = local.recorder.stop().await;
-        LOCAL_ACKS
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&terminal_id);
         LOCAL_TERMINALS.lock().await.remove(&terminal_id);
         let _ = stopped_tx.send(true);
     });
@@ -242,13 +244,8 @@ pub async fn local_terminal_resize(terminal_id: u32, cols: u32, rows: u32) {
 }
 
 pub async fn local_terminal_ack(terminal_id: u32, frame_id: u32) {
-    let acks = LOCAL_ACKS
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&terminal_id)
-        .cloned();
-    if let Some(acks) = acks {
-        acks.ack(frame_id);
+    if let Ok(local) = terminal(terminal_id).await {
+        local.acks.ack(frame_id);
     }
 }
 
@@ -258,6 +255,9 @@ pub async fn local_terminal_close(terminal_id: u32) {
         let _ = local.stopped.clone().wait_for(|done| *done).await;
     }
 }
+
+#[cfg(unix)]
+type SharedMaster = Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>;
 
 #[cfg(unix)]
 struct PtyProcess {
@@ -335,7 +335,7 @@ async fn run_terminal(
         output_tx,
         &local.cancel,
     );
-    let (exited_tx, mut exited) = watch::channel(false);
+    let (exited_tx, exited) = watch::channel(false);
     #[cfg(unix)]
     let master = Arc::new(std::sync::Mutex::new(process.master));
     #[cfg(unix)]
@@ -350,23 +350,15 @@ async fn run_terminal(
     let monitor = process
         .child
         .monitor(sizes.clone(), local.cancel.clone(), exited_tx);
-    let renderer = tokio::select! {
-        _ = local.cancel.cancelled() => None,
-        value = tokio::time::timeout(Duration::from_secs(15), renderer) => value.ok().and_then(Result::ok),
-    };
-    if let Some(renderer) = renderer {
-        run_frames(
-            local,
-            renderer,
-            &mut output,
-            sizes,
-            &mut exited,
+    if let Some(renderer) = local.wait_renderer(renderer).await {
+        let pty = PtyState {
+            exited,
             #[cfg(unix)]
-            Some(master),
+            master,
             #[cfg(unix)]
             opened_size,
-        )
-        .await;
+        };
+        run_frames(local, renderer, &mut output, sizes, Some(pty)).await;
     }
     local.cancel.cancel();
     // Unblock a reader sending to an unacknowledged frame. On Windows the
@@ -379,7 +371,7 @@ async fn run_terminal(
 }
 
 #[cfg(unix)]
-fn resize_pty(master: &Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>, next: TerminalSize) {
+fn resize_pty(master: &SharedMaster, next: TerminalSize) {
     if let Ok(master) = master.lock() {
         let _ = master.resize(next.into());
     }
@@ -387,7 +379,7 @@ fn resize_pty(master: &Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>, next: T
 
 fn drain_before_resize(
     local: &LocalTerminal,
-    screen: &mut ShellOutput,
+    screen: &mut TerminalCore,
     output: &mut mpsc::Receiver<Vec<u8>>,
     pending: &mut Option<(Vec<u8>, usize)>,
     parsed: &mut usize,
@@ -427,44 +419,51 @@ fn drain_before_resize(
     }
 }
 
+// Network sessions end on EOF or cancellation, without a child to monitor.
+struct PtyState {
+    exited: watch::Receiver<bool>,
+    #[cfg(unix)]
+    master: SharedMaster,
+    #[cfg(unix)]
+    opened_size: TerminalSize,
+}
+
 async fn run_frames(
     local: &LocalTerminal,
     renderer: Renderer,
     output: &mut mpsc::Receiver<Vec<u8>>,
     mut sizes: watch::Receiver<TerminalSize>,
-    exited: &mut watch::Receiver<bool>,
-    #[cfg(unix)] master: Option<Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>>,
-    #[cfg(unix)] opened_size: TerminalSize,
+    mut pty: Option<PtyState>,
 ) {
     let initial = *sizes.borrow_and_update();
     #[cfg(unix)]
-    if let Some(master) = master.as_ref().filter(|_| initial != opened_size) {
-        resize_pty(master, initial);
+    if let Some(pty) = pty.as_ref().filter(|pty| pty.opened_size != initial) {
+        resize_pty(&pty.master, initial);
     }
-    let mut screen = ShellOutput {
-        core: Box::new(TerminalCore::new(
-            initial.cols.into(),
-            initial.rows.into(),
-            renderer.scrollback,
-        )),
-        emit: renderer.emit,
-    };
-    screen.core.recorder = Some(local.recorder.clone());
+    let mut screen = Box::new(TerminalCore::new(
+        initial.cols.into(),
+        initial.rows.into(),
+        renderer.scrollback,
+    ));
+    screen.recorder = Some(local.recorder.clone());
     let mut pace = FramePacer::new(local.acks.clone());
     let mut pending: Option<(Vec<u8>, usize)> = None;
     let mut parsed = 0usize;
     let mut eof = false;
-    let mut child_exited = *exited.borrow();
+    let mut child_exited = pty.as_ref().is_some_and(|pty| *pty.exited.borrow());
     loop {
         if eof && !screen.pending() {
             break;
         }
         let can_read = !eof && screen.accepts_input(parsed);
+        let sync = screen.sync_deadline();
         tokio::select! {
             _ = local.cancel.cancelled() => break,
             // A forked background child can keep the slave open after the
             // shell exits. Drain available bytes, then stop waiting for more.
-            _ = exited.changed(), if !child_exited => child_exited = true,
+            _ = async {
+                if let Some(pty) = &mut pty { let _ = pty.exited.changed().await; }
+            }, if pty.is_some() && !child_exited => child_exited = true,
             _ = tokio::time::sleep(Duration::from_millis(250)), if child_exited && can_read && pending.is_none() => {
                 eof = true;
                 screen.finish();
@@ -500,17 +499,15 @@ async fn run_frames(
                 let size = *sizes.borrow_and_update();
                 screen.resize(size.cols.into(), size.rows.into());
                 #[cfg(unix)]
-                if let Some(master) = &master { resize_pty(master, size); }
+                if let Some(pty) = &pty { resize_pty(&pty.master, size); }
             },
-            _ = tokio::time::sleep(screen.sync_remaining().unwrap_or(Duration::ZERO)), if screen.synchronizing() => {
+            _ = pace.due(sync), if sync.is_some() || screen.pending() => {
                 let reply = screen.expire_sync();
                 if !eof && !reply.is_empty() { let _ = local.input.try_send(reply); }
-            },
-            _ = pace.due(), if screen.pending() && !screen.synchronizing() => {
-                let reply = screen.expire_sync();
-                if !eof && !reply.is_empty() { let _ = local.input.try_send(reply); }
-                if !screen.flush(&mut pace) { break; }
-                if !screen.pending() { parsed = 0; }
+                if sync.is_none() {
+                    if !pace.flush(&mut screen, &renderer.emit) { break; }
+                    if !screen.pending() { parsed = 0; }
+                }
             },
         }
     }
@@ -518,7 +515,7 @@ async fn run_frames(
 
 #[cfg(unix)]
 fn monitor_child(
-    master: Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
+    master: SharedMaster,
     mut child: Box<dyn Child + Send + Sync>,
     cancel: CancellationToken,
     exited: watch::Sender<bool>,
@@ -734,6 +731,47 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(terminal(id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn telnet_flushes_the_last_frame_and_can_close_before_attachment() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let open = || telnet_open("127.0.0.1".into(), port, 80, 24);
+        let id = open().await.unwrap();
+        let local = terminal(id).await.unwrap();
+        let _cancel = local.cancel.clone().drop_guard();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        peer.write_all(b"TELNET_LAST").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let (tx, mut frames) = mpsc::unbounded_channel();
+        attach(
+            &local,
+            Renderer {
+                scrollback: 100,
+                emit: Box::new(move |frame| tx.send(frame).is_ok()),
+            },
+        )
+        .await
+        .unwrap();
+        next_matching(id, &mut frames, |frame| contains(frame, "TELNET_LAST")).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            local.stopped.clone().wait_for(|done| *done),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(terminal(id).await.is_err());
+
+        let unopened = open().await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), local_terminal_close(unopened))
+            .await
+            .unwrap();
+        assert!(terminal(unopened).await.is_err());
     }
 
     #[tokio::test]

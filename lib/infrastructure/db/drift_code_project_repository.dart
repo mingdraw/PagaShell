@@ -3,10 +3,8 @@ import 'dart:convert';
 import '../../domain/projects/code_project.dart';
 import 'app_database.dart';
 
-class DriftCodeProjectRepository implements CodeProjectRepository {
-  DriftCodeProjectRepository(this._db);
-
-  final AppDatabase _db;
+class DriftCodeProjectRepository(final AppDatabase _db)
+    implements CodeProjectRepository {
   static const key = 'pagacode_projects_v1';
 
   @override

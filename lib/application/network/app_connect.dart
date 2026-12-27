@@ -11,14 +11,11 @@ import 'app_proxy_resolver.dart';
 import 'proxy_http_bridge.dart';
 
 /// 全局 HTTP 配置与生命周期；请求和响应直接使用 GetConnect 原生 API。
-class AppConnect extends GetConnect {
-  AppConnect({
-    super.timeout = const Duration(seconds: 15),
-    super.followRedirects = false,
-    this._proxyResolver,
-  });
-
-  final AppProxyResolver? _proxyResolver;
+class AppConnect({
+  super.timeout = const Duration(seconds: 15),
+  super.followRedirects = false,
+  final AppProxyResolver? _proxyResolver,
+}) extends GetConnect {
   _FastBodyGetHttpClient? _client;
 
   @override
@@ -333,12 +330,10 @@ class _FastBodyGetHttpClient extends GetHttpClient {
   );
 }
 
-class _ProxySlot {
-  _ProxySlot(this.client, this.bridge);
-
-  final _FastBodyGetHttpClient client;
-  final ProxyHttpBridge? bridge;
-
+class _ProxySlot(
+  final _FastBodyGetHttpClient client,
+  final ProxyHttpBridge? bridge,
+) {
   void close() {
     client.close();
     if (bridge != null) {

@@ -3,23 +3,13 @@ import 'package:flutter/widgets.dart';
 import 'package:pagashell/terminal/src/terminal.dart';
 import 'package:pagashell/terminal/src/ui/controller.dart';
 
-class TerminalActions extends StatelessWidget {
-  const TerminalActions({
-    super.key,
-    required this.terminal,
-    required this.controller,
-    required this.child,
-    this.onPaste,
-  });
-
-  final Terminal terminal;
-
-  final TerminalController controller;
-
-  final Widget child;
-
-  final Future<bool> Function(String text)? onPaste;
-
+class const TerminalActions({
+  super.key,
+  required final Terminal terminal,
+  required final TerminalController controller,
+  required final Widget child,
+  final Future<bool> Function(String text)? onPaste,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Actions(

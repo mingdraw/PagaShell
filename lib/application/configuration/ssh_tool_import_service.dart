@@ -48,26 +48,18 @@ class SshImportIndex {
   }
 }
 
-class SshToolImportService {
-  const SshToolImportService({
-    required this.hosts,
-    required this.folders,
-    required this.gateways,
-    required this.identities,
-    required this.home,
-  });
-
+class const SshToolImportService({
+  required final HostController hosts,
+  required final FolderController folders,
+  required final GatewayController gateways,
+  required final IdentityController identities,
+  required final String? home,
+}) {
   static const int maxFileBytes = 4 * 1024 * 1024;
   static const int maxArchiveBytes = 16 * 1024 * 1024;
   static const int maxKeyBytes = 1024 * 1024;
   static const int maxDirectoryFiles = 2048;
   static const int maxDirectoryDepth = 16;
-
-  final HostController hosts;
-  final FolderController folders;
-  final GatewayController gateways;
-  final IdentityController identities;
-  final String? home;
 
   static Future<List<ImportedConfigFile>> readFiles(
     Iterable<String> paths,
@@ -695,20 +687,11 @@ extension on SshImportSource {
   };
 }
 
-class SshToolImportResult {
-  const SshToolImportResult({
-    required this.imported,
-    required this.skipped,
-    required this.failed,
-    required this.failedKeys,
-    required this.failedPasswords,
-    required this.createdFolders,
-  });
-
-  final int imported;
-  final int skipped;
-  final int failed;
-  final int failedKeys;
-  final int failedPasswords;
-  final int createdFolders;
-}
+class const SshToolImportResult({
+  required final int imported,
+  required final int skipped,
+  required final int failed,
+  required final int failedKeys,
+  required final int failedPasswords,
+  required final int createdFolders,
+});

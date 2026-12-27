@@ -64,21 +64,13 @@ AppIcons? _menuIcon(Object? action) => switch (action) {
 };
 
 /// 保留 shadcn 的菜单键盘导航；样式只跟随当前项的悬停或焦点。
-class _AppMenuItem extends StatelessWidget implements shadcn.MenuItem {
-  const _AppMenuItem({
-    required this.label,
-    required this.icon,
-    required this.destructive,
-    required this.onPressed,
-    required this.enabled,
-  });
-
-  final String label;
-  final AppIcons? icon;
-  final bool destructive;
-  final VoidCallback onPressed;
-  final bool enabled;
-
+class const _AppMenuItem({
+  required final String label,
+  required final AppIcons? icon,
+  required final bool destructive,
+  required final VoidCallback onPressed,
+  required final bool enabled,
+}) extends StatelessWidget implements shadcn.MenuItem {
   @override
   bool get hasLeading => icon != null;
 
@@ -132,39 +124,23 @@ class _AppMenuItem extends StatelessWidget implements shadcn.MenuItem {
   }
 }
 
-class AppMenuButton<T> extends StatelessWidget {
-  const AppMenuButton({
-    required this.items,
-    required this.onSelected,
-    this.actions = const [],
-    this.emptyLabel,
-    this.semanticLabel = '',
-    this.selectedValue,
-    this.disabledValues = const {},
-    this.destructiveValues = const {},
-    this.icons = const {},
-    this.enabled = true,
-    this.onMenuVisibilityChanged,
-    this.tooltip,
-    this.density = shadcn.ButtonDensity.icon,
-    this.icon = const AppIcon(AppIcons.ellipsis, size: 16),
-    super.key,
-  });
-  final List<(T, String)> items;
-  final List<(T, String)> actions;
-  final String? emptyLabel;
-  final ValueChanged<T> onSelected;
-  final T? selectedValue;
-  final Set<T> disabledValues;
-  final Set<T> destructiveValues;
-  final Map<T, AppIcons> icons;
-  final bool enabled;
-  final ValueChanged<bool>? onMenuVisibilityChanged;
-  final String? tooltip;
-  final shadcn.ButtonDensity density;
-  final String semanticLabel;
-  final Widget icon;
-
+class const AppMenuButton<T>({
+  required final List<(T, String)> items,
+  required final ValueChanged<T> onSelected,
+  final List<(T, String)> actions = const [],
+  final String? emptyLabel,
+  final String semanticLabel = '',
+  final T? selectedValue,
+  final Set<T> disabledValues = const {},
+  final Set<T> destructiveValues = const {},
+  final Map<T, AppIcons> icons = const {},
+  final bool enabled = true,
+  final ValueChanged<bool>? onMenuVisibilityChanged,
+  final String? tooltip,
+  final shadcn.ButtonDensity density = shadcn.ButtonDensity.icon,
+  final Widget icon = const AppIcon(AppIcons.ellipsis, size: 16),
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Builder(
     builder: (anchorContext) => AppIconButton(

@@ -99,6 +99,28 @@ fn pages_are_bounded_sorted_and_searchable() {
 }
 
 #[test]
+fn search_matches_unicode_names_and_decimal_substrings_without_padding() {
+    let rows = format!("2147483647 Üser 1 10 0:10 {START} 工作Ê程");
+    let t = decode_processes(table("1", &rows), None).unwrap().table;
+    for (query, count) in [
+        (" ", 1),
+        (" 作ê ", 1),
+        ("üSE", 1),
+        ("4748", 1),
+        ("2147483647", 1),
+        ("02147483647", 0),
+        ("2147483648", 0),
+        ("user", 0),
+    ] {
+        assert_eq!(
+            process_matches(t.clone(), false, query.into()).count,
+            count,
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn details_validate_identity_framing_and_scrub_controls() {
     let data = |path: &str| {
         format!("PAGA_PROCESS_DETAILS_V1\n42 12 rocky 125.5 9.8 102400 2097152 S+ -5 1-02:03:04 3:02.57 {START} worker\nPAGA_PROCESS_PATH\0{path}\0\nPAGA_PROCESS_DETAILS_END\n")

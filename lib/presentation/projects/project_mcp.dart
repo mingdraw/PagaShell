@@ -1,11 +1,9 @@
 part of 'project_center.dart';
 
-class _ProjectMcp extends StatelessWidget {
-  const _ProjectMcp(this.project, {required this.onBack});
-
-  final CodeProject project;
-  final VoidCallback onBack;
-
+class const _ProjectMcp(
+  final CodeProject project, {
+  required final VoidCallback onBack,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => _ProjectPage(
     title: '${'项目 MCP'.tr}  ·  ${project.name}',

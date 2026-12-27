@@ -17,6 +17,7 @@ import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
+import 'package:pagashell/domain/ai/agent_conversation.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
@@ -27,6 +28,7 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/ai/agent_action_cards.dart';
 import 'package:pagashell/presentation/ai/agent_input_controller.dart';
 import 'package:pagashell/presentation/ai/agent_message_body.dart';
+import 'package:pagashell/presentation/ai/agent_panel.dart';
 import 'package:pagashell/presentation/ai/agent_session_input.dart';
 import 'package:pagashell/presentation/ai/agent_workspace.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
@@ -39,14 +41,27 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import 'support/agent_ssh_fixture.dart';
 import 'support/fake_ai_connect.dart';
 import 'support/fixture_terminal.dart';
+import 'support/in_memory_agent_conversation_repository.dart';
 import 'support/in_memory_binding.dart';
 import 'support/settings_page_driver.dart';
 import 'support/shadcn_test_app.dart';
 import 'support/widget_capture.dart';
 
+class _DelayedAgentHistory extends InMemoryAgentConversationRepository {
+  final reads = <String, Completer<AgentConversation?>>{};
+
+  @override
+  Future<AgentConversation?> read(String id) =>
+      (reads[id] = Completer<AgentConversation?>()).future;
+}
+
 class _Binding extends InMemoryBinding {
-  _Binding(this.connect, {SshEngine? sshEngine, super.createAgentTurnTimer})
-    : super(sshEngine: sshEngine ?? const _StubEngine());
+  _Binding(
+    this.connect, {
+    SshEngine? sshEngine,
+    super.createAgentTurnTimer,
+    super.agentHistory,
+  }) : super(sshEngine: sshEngine ?? const _StubEngine());
   final GetConnect connect;
   @override
   void dependencies() {
@@ -145,6 +160,8 @@ class _DragSshSession extends Fake
 }
 
 class _DragSshEngine implements SshEngine {
+  final delays = <String, Completer<void>>{};
+
   @override
   Future<SshEngineSession> connect(
     Host host,
@@ -152,7 +169,10 @@ class _DragSshEngine implements SshEngine {
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
     SshGateway? gateway,
-  }) async => _DragSshSession();
+  }) async {
+    if (delays[host.id] case final delay?) await delay.future;
+    return _DragSshSession();
+  }
 }
 
 class _SshSession extends Fake implements SshEngineSession {
@@ -245,6 +265,7 @@ void main() {
   Future<GlobalKey> pump(
     WidgetTester tester, {
     Size size = const Size(1280, 800),
+    InMemoryAgentConversationRepository? history,
     GetConnect? connect,
     SshEngine? sshEngine,
     Stopwatch Function()? createTurnTimer,
@@ -261,6 +282,7 @@ void main() {
         child: PagaShellApp(
           binding: _Binding(
             connect ?? FakeAiConnect((_) => openAiReply('Hello')),
+            agentHistory: history,
             sshEngine: sshEngine,
             createAgentTurnTimer: createTurnTimer,
           ),
@@ -1246,6 +1268,52 @@ ss -lntp
       lessThanOrEqualTo(4),
     );
     expect(narrowModel.width, lessThan(180));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('历史打开乱序完成时只切换到最后一次选择，返回后忽略迟到的读取', (tester) async {
+    final history = _DelayedAgentHistory();
+    for (final id in ['first', 'second']) {
+      history.items[id] = AgentConversation(
+        id: id,
+        title: id,
+        createdAt: DateTime(2026),
+        updatedAt: DateTime(2026),
+        model: 'test-model',
+        messages: const [],
+        turns: const [],
+      );
+    }
+    await pump(tester, history: history);
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')).first);
+    await tester.pumpAndSettle();
+    final agent = Get.find<AgentController>();
+    Future<void> open(String key) async {
+      await tester.tap(find.byKey(ValueKey('agent-history-open-$key')));
+      await tester.pump();
+    }
+
+    final historyButton = find.byKey(const ValueKey('agent-history'));
+    await tester.tap(historyButton);
+    await tester.pumpAndSettle();
+    await open('first');
+    await open('second');
+    expect(history.reads.keys, ['first', 'second']);
+    history.reads['second']!.complete(history.items['second']);
+    await tester.pumpAndSettle();
+    history.reads['first']!.completeError(StateError('stale'));
+    await tester.pumpAndSettle();
+    expect(agent.currentConversationId.value, 'second');
+    expect(agent.historyError.value, isNull);
+    await tester.tap(historyButton);
+    await tester.pumpAndSettle();
+    await open('first');
+    await tester.tap(find.byKey(const ValueKey('agent-history-back')));
+    await tester.pumpAndSettle();
+    history.reads['first']!.complete(history.items['first']);
+    await tester.pumpAndSettle();
+    expect(agent.currentConversationId.value, 'second');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -2976,6 +3044,22 @@ ss -lntp
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  test('拖入同名会话优先引用同一对象，找不到时使用首个同 ID 会话或原标题', () {
+    Session session(String id) => Session(
+      id: id,
+      host: Host(id: id, name: '同名服务', hostname: 'same.test'),
+      phase: SessionPhase.ready,
+    );
+    final first = session('same');
+    final second = session('same');
+    final selectable = [first, session('middle'), second];
+    String label(Session target) =>
+        AgentSessionInput.referenceForSession(target, selectable);
+    expect(label(second), endsWith(' · 3'));
+    expect(label(session('same')), endsWith(' · 1'));
+    expect(label(session('missing')), '同名服务');
+  });
+
   testWidgets('同名会话引用的类型和序号随消息传给模型，逆序选择仍准确对应', (tester) async {
     final connect = FakeAiConnect((_) => openAiReply('已读取。'));
     await pump(tester, connect: connect);
@@ -4069,6 +4153,68 @@ ss -lntp
     await tester.pumpAndSettle();
     expect(find.text('steered reply'), findsOneWidget);
     expect(agent.busy.value, isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('拖入另一服务、复用连接或重置草稿后，旧连接结果不能覆盖当前引用', (tester) async {
+    final engine = _DragSshEngine();
+    await pump(tester, sshEngine: engine);
+    await configure(tester);
+    final hosts = Get.find<HostController>();
+    final services = [
+      for (final id in ['alpha', 'beta', 'gamma'])
+        Host(id: id, name: id, hostname: '$id.test', username: 'ops'),
+    ];
+    for (final host in services) {
+      await hosts.save(host);
+      await hosts.savePassword(host.id, 'fixture');
+      engine.delays[host.id] = Completer<void>();
+    }
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    final panel = tester.state<AgentPanelState>(find.byType(AgentPanel));
+    final input =
+        tester
+                .widget<AppTextFormField>(
+                  find.byKey(const ValueKey('agent-input')),
+                )
+                .controller
+            as AgentInputController;
+    final first = panel.openAndAttachHost(services.first);
+    await tester.pump();
+    expect(panel.attachingHost('alpha'), isTrue);
+    final second = panel.openAndAttachHost(services[1]);
+    await tester.pump();
+    engine.delays['alpha']!.complete();
+    await tester.pump();
+    await first;
+    expect(panel.attachingHost('beta'), isTrue);
+    expect(panel.canRestoreConversation, isFalse);
+    expect(input.mentions, isEmpty);
+
+    // 再次拖入正在打开的服务，改由会话监听接管，原 Future 不应重复关联。
+    await panel.openAndAttachHost(services[1]);
+    expect(panel.attachingHost('beta'), isFalse);
+    expect(panel.canRestoreConversation, isFalse);
+    engine.delays['beta']!.complete();
+    await tester.pump();
+    await second;
+    await tester.pumpAndSettle();
+    expect(input.sessions.single.host.id, 'beta');
+    expect(input.text, '@beta ');
+
+    final third = panel.openAndAttachHost(services.last);
+    await tester.pump();
+    panel.resetDraft();
+    engine.delays['gamma']!.complete();
+    await tester.pump();
+    await third;
+    await tester.pumpAndSettle();
+    expect(input.mentions, isEmpty);
+    expect(panel.canRestoreConversation, isTrue);
+    expect(find.byKey(const ValueKey('agent-opening-host')), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });

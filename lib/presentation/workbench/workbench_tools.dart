@@ -26,18 +26,12 @@ class _StatusRail extends StatelessWidget {
   );
 }
 
-class _RailSection extends StatelessWidget {
-  const _RailSection({
-    required this.title,
-    required this.child,
-    this.count,
-    super.key,
-  });
-
-  final String title;
-  final int? count;
-  final Widget child;
-
+class const _RailSection({
+  required final String title,
+  required final Widget child,
+  final int? count,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scale = math.max(
@@ -162,24 +156,15 @@ class _ToolsCard extends StatelessWidget {
   }
 }
 
-class _Tool extends StatelessWidget {
-  const _Tool({
-    required this.title,
-    required this.icon,
-    required this.onTap,
-    this.iconColor,
-    this.detail,
-    this.status,
-    super.key,
-  });
-
-  final String title;
-  final AppIcons icon;
-  final Color? iconColor;
-  final VoidCallback onTap;
-  final String? detail;
-  final Color? status;
-
+class const _Tool({
+  required final String title,
+  required final AppIcons icon,
+  required final VoidCallback onTap,
+  final Color? iconColor,
+  final String? detail,
+  final Color? status,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final secondary = AppTheme.workbenchSecondary(context);
@@ -397,12 +382,10 @@ class _EmptyTransfers extends StatelessWidget {
   }
 }
 
-class _TransferRow extends StatelessWidget {
-  const _TransferRow({required this.session, required this.summary});
-
-  final Session session;
-  final TransferSummary summary;
-
+class const _TransferRow({
+  required final Session session,
+  required final TransferSummary summary,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);

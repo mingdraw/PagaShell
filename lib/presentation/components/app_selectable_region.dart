@@ -4,16 +4,11 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 /// Shared text selection for a sequence of separately rendered blocks.
-class AppSelectableRegion extends StatelessWidget {
-  const AppSelectableRegion({
-    required this.child,
-    this.preserveSelectionOnUpdate = false,
-    super.key,
-  });
-
-  final Widget child;
-  final bool preserveSelectionOnUpdate;
-
+class const AppSelectableRegion({
+  required final Widget child,
+  final bool preserveSelectionOnUpdate = false,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => SelectableRegion(
     selectionControls: shadcn.shadcnTextSelectionHandleControls,
@@ -40,16 +35,11 @@ class AppSelectableRegion extends StatelessWidget {
 }
 
 /// Use inside a scrollable's selection handler to preserve block boundaries.
-class AppBlockSelection extends StatefulWidget {
-  const AppBlockSelection({
-    required this.child,
-    this.preserveSelectionOnUpdate = false,
-    super.key,
-  });
-
-  final Widget child;
-  final bool preserveSelectionOnUpdate;
-
+class const AppBlockSelection({
+  required final Widget child,
+  final bool preserveSelectionOnUpdate = false,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AppBlockSelection> createState() => _AppBlockSelectionState();
 }

@@ -52,47 +52,29 @@ enum FirewallAddressFamily { any, ipv4, ipv6 }
 
 enum FirewallServiceAction { enable, disable, reload }
 
-class FirewallUsedProcess {
-  const FirewallUsedProcess({required this.port, required this.name, this.pid});
-
-  final int port;
-  final String name;
-  final int? pid;
-
+class const FirewallUsedProcess({
+  required final int port,
+  required final String name,
+  final int? pid,
+}) {
   String get label => name.isEmpty ? '$port' : '$name ($port)';
 }
 
-class FirewallRule {
-  const FirewallRule({
-    required this.id,
-    required this.backend,
-    required this.action,
-    required this.protocol,
-    required this.port,
-    required this.source,
-    required this.family,
-    this.priority,
-    this.comment = '',
-    this.zone = '',
-    this.chain = '',
-    this.rawRule = '',
-    this.usedProcesses = const [],
-  });
-
-  final String id;
-  final FirewallBackend backend;
-  final FirewallAction action;
-  final FirewallProtocol protocol;
-  final String port;
-  final String source;
-  final FirewallAddressFamily family;
-  final int? priority;
-  final String comment;
-  final String zone;
-  final String chain;
-  final String rawRule;
-  final List<FirewallUsedProcess> usedProcesses;
-
+class const FirewallRule({
+  required final String id,
+  required final FirewallBackend backend,
+  required final FirewallAction action,
+  required final FirewallProtocol protocol,
+  required final String port,
+  required final String source,
+  required final FirewallAddressFamily family,
+  final int? priority,
+  final String comment = '',
+  final String zone = '',
+  final String chain = '',
+  final String rawRule = '',
+  final List<FirewallUsedProcess> usedProcesses = const [],
+}) {
   bool get isAnySource =>
       source.isEmpty ||
       source == '0.0.0.0/0' ||
@@ -141,23 +123,14 @@ class FirewallRule {
   }
 }
 
-class FirewallRuleInput {
-  const FirewallRuleInput({
-    required this.action,
-    required this.protocol,
-    required this.port,
-    this.source = '',
-    this.priority,
-    this.comment = '',
-  });
-
-  final FirewallAction action;
-  final FirewallProtocol protocol;
-  final String port;
-  final String source;
-  final int? priority;
-  final String comment;
-
+class const FirewallRuleInput({
+  required final FirewallAction action,
+  required final FirewallProtocol protocol,
+  required final String port,
+  final String source = '',
+  final int? priority,
+  final String comment = '',
+}) {
   static final _forbiddenCommentChars = RegExp(
     r'''[\x00-\x1f\x7f'"\\`$;|&<>]''',
   );
@@ -259,24 +232,14 @@ class FirewallRuleInput {
   }
 }
 
-class FirewallSnapshot {
-  const FirewallSnapshot({
-    required this.backend,
-    required this.state,
-    this.version = '',
-    this.zone = '',
-    this.policy = '',
-    this.serviceActions = const {},
-    this.rules = const [],
-  });
-
-  final FirewallBackend backend;
-  final FirewallServiceState state;
-  final String version;
-  final String zone;
-  final String policy;
-  final Set<FirewallServiceAction> serviceActions;
-  final List<FirewallRule> rules;
-
+class const FirewallSnapshot({
+  required final FirewallBackend backend,
+  required final FirewallServiceState state,
+  final String version = '',
+  final String zone = '',
+  final String policy = '',
+  final Set<FirewallServiceAction> serviceActions = const {},
+  final List<FirewallRule> rules = const [],
+}) {
   bool get isActive => state == FirewallServiceState.active;
 }

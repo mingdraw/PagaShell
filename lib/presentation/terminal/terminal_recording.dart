@@ -14,10 +14,10 @@ import '../../application/session/recording_library.dart';
 import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
 import '../../domain/terminal/terminal_recording.dart';
-import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
+import '../components/src/confirmation_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/workspace_visibility.dart';
@@ -37,8 +37,8 @@ Future<void> toggleRecording(SessionController sessions, Session target) async {
     await library.load();
     if (sessions.boundSession(target) == null) return;
     final accepted = await AppNavigation.dialog<bool>(
-      AppDialog(
-        title: Text('录制当前窗格'.tr),
+      confirmationDialog(
+        title: '录制当前窗格'.tr,
         scrollable: true,
         content: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -52,16 +52,8 @@ Future<void> toggleRecording(SessionController sessions, Session target) async {
             Text(library.directory.value),
           ],
         ),
-        actions: [
-          shadcn.OutlineButton(
-            onPressed: () => AppNavigation.closeDialog<bool>(),
-            child: Text('取消'.tr),
-          ),
-          shadcn.PrimaryButton(
-            onPressed: () => AppNavigation.closeDialog(result: true),
-            child: Text('开始录制'.tr),
-          ),
-        ],
+        action: '开始录制'.tr,
+        cancelResult: null,
       ),
     );
     if (accepted != true || sessions.boundSession(target) == null) return;
@@ -152,20 +144,13 @@ class _RecordingPageState extends State<RecordingPage> {
     if (_busy) return;
     if (deleteFile) {
       final confirmed = await AppNavigation.dialog<bool>(
-        AppDialog(
-          title: Text('永久删除录制文件？'.tr),
+        confirmationDialog(
+          title: '永久删除录制文件？'.tr,
           scrollable: true,
           content: Text(entry.path),
-          actions: [
-            shadcn.OutlineButton(
-              onPressed: () => AppNavigation.closeDialog<bool>(),
-              child: Text('取消'.tr),
-            ),
-            shadcn.DestructiveButton(
-              onPressed: () => AppNavigation.closeDialog(result: true),
-              child: Text('删除文件'.tr),
-            ),
-          ],
+          action: '删除文件'.tr,
+          cancelResult: null,
+          destructive: true,
         ),
       );
       if (confirmed != true || !mounted) return;
@@ -393,9 +378,7 @@ class _PlaybackViewState extends State<PlaybackView>
   final _display = Terminal(inputHandler: null, mouseHandler: null);
   final _watch = Stopwatch();
   Timer? _timer;
-  double _time = 0;
-  final _timeNotifier = ValueNotifier<double>(0);
-  double _base = 0;
+  final _time = ValueNotifier<double>(0);
   double _rendered = -1;
   double _speed = 1;
   bool _busy = false;
@@ -434,19 +417,18 @@ class _PlaybackViewState extends State<PlaybackView>
   }
 
   void _play() {
-    if (_time >= _duration) _time = 0;
-    _base = _time;
+    if (_time.value >= _duration) _time.value = 0;
+    final base = _time.value;
     _watch
       ..reset()
       ..start();
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(milliseconds: 32), (_) {
-      _time = (_base + _speed * _watch.elapsedMicroseconds / 1e6).clamp(
+      _time.value = (base + _speed * _watch.elapsedMicroseconds / 1e6).clamp(
         0.0,
         _duration,
       );
-      _timeNotifier.value = _time;
-      if (_time >= _duration) setState(_pause);
+      if (_time.value >= _duration) setState(_pause);
       unawaited(_render());
     });
     unawaited(_render());
@@ -462,8 +444,8 @@ class _PlaybackViewState extends State<PlaybackView>
     _busy = true;
     try {
       // Coalesce slider moves and timer ticks. Never apply deltas out of order.
-      while (mounted && _rendered != _time) {
-        final target = _time;
+      while (mounted && _rendered != _time.value) {
+        final target = _time.value;
         final frame = await widget.player.render(
           target,
           restart: target < _rendered,
@@ -483,7 +465,7 @@ class _PlaybackViewState extends State<PlaybackView>
   @override
   void dispose() {
     _pause();
-    _timeNotifier.dispose();
+    _time.dispose();
     _display.dispose();
     _metrics.dispose();
     super.dispose();
@@ -532,20 +514,20 @@ class _PlaybackViewState extends State<PlaybackView>
                   child: Text(
                     (_watch.isRunning
                             ? '暂停回放'
-                            : _time >= _duration
+                            : _time.value >= _duration
                             ? '重新播放'
                             : '继续播放')
                         .tr,
                   ),
                 ),
                 ValueListenableBuilder<double>(
-                  valueListenable: _timeNotifier,
+                  valueListenable: _time,
                   builder: (_, time, _) =>
                       Text('${_timestamp(time)} / ${_timestamp(_duration)}'),
                 ),
                 Expanded(
                   child: ValueListenableBuilder<double>(
-                    valueListenable: _timeNotifier,
+                    valueListenable: _time,
                     builder: (_, time, _) => shadcn.Slider(
                       value: shadcn.SliderValue.single(
                         _duration > 0 ? time / _duration : 0,
@@ -553,8 +535,7 @@ class _PlaybackViewState extends State<PlaybackView>
                       onChanged: (value) {
                         final wasRunning = _watch.isRunning;
                         _pause();
-                        _time = value.value * _duration;
-                        _timeNotifier.value = _time;
+                        _time.value = value.value * _duration;
                         if (wasRunning) setState(() {});
                         unawaited(_render());
                       },

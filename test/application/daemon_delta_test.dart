@@ -166,6 +166,53 @@ void main() {
   );
 
   test(
+    'explicit sync shares queued work, preserves order and supersedes timers',
+    () async {
+      final blocked = Completer<void>();
+      final entered = Completer<void>();
+      var hold = false;
+      final daemon = await _connected(
+        request: (method, params) async {
+          if (hold && method == 'sync.snapshot' && !entered.isCompleted) {
+            entered.complete();
+            await blocked.future;
+          }
+          return {'ok': true};
+        },
+      );
+      InMemoryBinding(daemon: daemon).dependencies();
+      final sync = Get.find<DaemonSyncService>();
+      await sync.markUiReady();
+      await _settle();
+      daemon.requests.clear();
+      hold = true;
+      final initial = sync.syncSnapshotNow();
+      await entered.future.timeout(const Duration(seconds: 2));
+      Get.find<SettingsController>().languageCode.value = 'en_US';
+      Get.find<SessionController>().activeSessionId.value = 'latest';
+      final sessions = sync.syncUiSessionsNow();
+      final snapshot = sync.syncSnapshotNow();
+      expect(sync.syncUiSessionsNow(), same(sessions));
+      expect(sync.syncSnapshotNow(), same(snapshot));
+      expect(snapshot, isNot(same(initial)));
+      await _settle();
+      expect(daemon.requests.map((r) => r.method), ['sync.snapshot']);
+      blocked.complete();
+      await Future.wait([initial, sessions, snapshot]);
+      await _settle();
+      expect(daemon.requests.map((r) => r.method), [
+        'sync.snapshot',
+        'sync.ui_sessions',
+        'sync.snapshot',
+      ]);
+      expect(
+        (daemon.requests.last.params['settings'] as Map)['languageCode'],
+        'en_US',
+      );
+    },
+  );
+
+  test(
     'older daemon without the capability receives complete v1 updates',
     () async {
       final daemon = await _connected();

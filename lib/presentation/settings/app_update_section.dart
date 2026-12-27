@@ -138,11 +138,10 @@ Future<void> showAppUpdateDialog(
   }
 }
 
-class _AppUpdateDialog extends StatefulWidget {
-  const _AppUpdateDialog({required this.updates, required this.release});
-  final AppUpdateController updates;
-  final AppRelease release;
-
+class const _AppUpdateDialog({
+  required final AppUpdateController updates,
+  required final AppRelease release,
+}) extends StatefulWidget {
   @override
   State<_AppUpdateDialog> createState() => _AppUpdateDialogState();
 }

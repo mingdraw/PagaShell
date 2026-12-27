@@ -88,11 +88,41 @@ X11Status _x11Status(rust.SshX11Status status) => switch (status) {
   rust.SshX11Status.interrupted => X11Status.interrupted,
 };
 
+/// Cancellation interrupts resources already acquired. The final cleanup also
+/// catches handles returned by a native call after cancellation.
+class _Opening {
+  _Opening(Future<void>? cancel, this._release) {
+    unawaited(
+      cancel?.then((_) async {
+        final release = _release;
+        if (release == null) return;
+        cancelled = true;
+        await release();
+      }),
+    );
+  }
+
+  Future<void> Function()? _release;
+  bool cancelled = false;
+
+  void check() {
+    if (cancelled) throw const SshEngineException('连接已取消');
+  }
+
+  void handOver() => _release = null;
+
+  Future<void>? finish() {
+    final release = _release;
+    _release = null;
+    return release?.call();
+  }
+}
+
 /// Rust 引擎（russh）的 [SshEngine] 适配器。
 ///
 /// 桥接层职责：域模型 ↔ FFI 参数转换、字节流 → UTF-8 解码（容忍分片的
 /// 多字节字符）、异常语义转换。协议逻辑全部在 Rust 侧。
-class RustSshEngine
+class const RustSshEngine({final Future<String?> Function()? readAgentEndpoint})
     implements
         SshEngine,
         MoshEngine,
@@ -102,10 +132,6 @@ class RustSshEngine
         SshKeyGenerator,
         DynamicProxyEngine,
         GlobalDynamicProxyEngine {
-  const RustSshEngine({this.readAgentEndpoint});
-
-  final Future<String?> Function()? readAgentEndpoint;
-
   @override
   Future<X11Status> probeX11() async => _x11Status(await rust.sshProbeX11());
 
@@ -150,7 +176,7 @@ class RustSshEngine
       verifyHostKey: verifyHostKey,
       cancelled: cancelled,
       directAddresses: directAddresses,
-    ) as _RustEngineSession;
+    );
     return _RustProxyGatewaySession(session);
   }
 
@@ -163,22 +189,16 @@ class RustSshEngine
     Map<String, List<String>> tunControlAddresses = const {},
   }) async {
     config.validate(forStart: true);
-    final tunLocalAddresses = await _readTunLocalAddresses(tunActive);
-    final bindings = _buildGatewayBindings(gateways);
+    final (json, bindings) = await _proxyRoutes(
+      config,
+      gateways,
+      upstream,
+      tunActive,
+      tunControlAddresses,
+    );
     try {
       final id = await proxy.proxyStartMulti(
-        configJson: jsonEncode(
-          config.toMultiEngineJson(
-            gateways: [
-              for (final gateway in gateways)
-                (id: gateway.gatewayId, rules: gateway.rules),
-            ],
-            upstream: upstream,
-            tunActive: tunActive,
-            tunControlAddresses: tunControlAddresses,
-            tunLocalAddresses: tunLocalAddresses,
-          ),
-        ),
+        configJson: json,
         gateways: bindings,
       );
       return _RustGlobalProxySession(id);
@@ -199,32 +219,15 @@ class RustSshEngine
     config.validate(forStart: true);
     _RustEngineSession? sshGateway;
     int? id;
-    var wasCancelled = false;
-    var finished = false;
-    var success = false;
-    Future<void> cleanup() async {
+    final opening = _Opening(cancelled, () async {
       try {
         if (id != null) await proxy.proxyStop(proxyId: id);
       } finally {
         await sshGateway?.close();
       }
-    }
-
-    void checkCancelled() {
-      if (wasCancelled) throw const SshEngineException('连接已取消');
-    }
-
-    if (cancelled != null) {
-      unawaited(
-        cancelled.then((_) async {
-          if (finished) return;
-          wasCancelled = true;
-          await cleanup();
-        }),
-      );
-    }
+    });
     try {
-      checkCancelled();
+      opening.check();
       if (gateway == null) throw const SshEngineException('所选网关不可用');
       final chain = gateway.chain;
       if (gateway.host.gatewayType == GatewayType.ssh) {
@@ -239,21 +242,13 @@ class RustSshEngine
           directAddresses: outermost.host.gatewayType == GatewayType.ssh
               ? (tunControlAddresses[hostname] ?? const [])
               : const [],
-        ) as _RustEngineSession;
+        );
       }
-      checkCancelled();
-      final interfaces = config.usesTun && tunControlAddresses.isNotEmpty
-          ? await NetworkInterface.list(
-              includeLoopback: true,
-              includeLinkLocal: true,
-            )
-          : const <NetworkInterface>[];
-      final tunLocalAddresses = {
-        for (final interface in interfaces)
-          for (final address in interface.addresses)
-            InternetAddress.fromRawAddress(address.rawAddress).address,
-      }.toList();
-      checkCancelled();
+      opening.check();
+      final tunLocalAddresses = config.usesTun && tunControlAddresses.isNotEmpty
+          ? await _readTunLocalAddresses(true)
+          : const <String>[];
+      opening.check();
       id = await proxy.proxyStart(
         configJson: jsonEncode(
           config.toEngineJson(
@@ -267,14 +262,13 @@ class RustSshEngine
             ? _pageSettings(gateway)
             : null,
       );
-      checkCancelled();
-      success = true;
+      opening.check();
+      opening.handOver();
       return _RustProxySession(id, sshGateway);
     } on AnyhowException catch (e) {
       throw SshEngineException(e.message.split('\n').first, e);
     } finally {
-      finished = true;
-      if (!success) await cleanup();
+      if (opening.finish() case final closing?) await closing;
     }
   }
 
@@ -357,7 +351,7 @@ class RustSshEngine
     gateway: gateway,
   );
 
-  Future<SshEngineSession> _connect(
+  Future<_RustEngineSession> _connect(
     Host host,
     SshCredentials credentials, {
     HostKeyVerifier? verifyHostKey,
@@ -418,19 +412,11 @@ class RustSshEngine
       }
     }
     final ownedIds = <int>{};
-    var wasCancelled = false;
-    var finished = false;
-    if (cancelled != null) {
-      unawaited(
-        cancelled.then((_) async {
-          if (finished) return;
-          wasCancelled = true;
-          for (final id in ownedIds.toList().reversed) {
-            await rust.sshDisconnect(sessionId: id).catchError((Object _) {});
-          }
-        }),
-      );
-    }
+    final opening = _Opening(cancelled, () async {
+      for (final id in ownedIds.toList().reversed) {
+        await rust.sshDisconnect(sessionId: id).catchError((Object _) {});
+      }
+    });
     try {
       if (host.gatewayId != null && gateway?.host.id != host.gatewayId) {
         throw const SshEngineException('所选网关不可用，请检查服务的网关配置');
@@ -451,15 +437,11 @@ class RustSshEngine
             : [endpoint.hostname];
         AnyhowException? lastError;
         for (final address in addresses) {
-          if (wasCancelled) throw const SshEngineException('连接已取消');
+          opening.check();
           try {
-            if (moshSize != null) {
-              return await rust.moshHandshake(
-                host: address,
-                port: endpoint.port,
-              );
-            }
-            return await rust.sshHandshake(host: address, port: endpoint.port);
+            return await (moshSize == null
+                ? rust.sshHandshake
+                : rust.moshHandshake)(host: address, port: endpoint.port);
           } on AnyhowException catch (error) {
             lastError = error;
           }
@@ -473,7 +455,7 @@ class RustSshEngine
         int? gatewayId,
         page.PageGateway? pageGateway,
       }) async {
-        if (wasCancelled) throw const SshEngineException('连接已取消');
+        opening.check();
         final handshake = pageGateway != null
             ? await rust.sshHandshakeViaPage(
                 host: endpoint.hostname,
@@ -488,7 +470,7 @@ class RustSshEngine
                 gatewayId: gatewayId,
               );
         ownedIds.add(handshake.sessionId);
-        if (wasCancelled) throw const SshEngineException('连接已取消');
+        opening.check();
         final accepted = await verifyHostKey(
           SshHostKey(
             hostname: endpoint.hostname,
@@ -497,14 +479,14 @@ class RustSshEngine
             fingerprint: handshake.fingerprint,
           ),
         );
-        if (!accepted || wasCancelled) {
+        if (!accepted || opening.cancelled) {
           throw const SshEngineException('主机密钥未获信任，已取消连接');
         }
         final username = login.username ?? endpoint.username;
         final agentEndpoint = login.authType == AuthType.agent
             ? await _agentEndpoint()
             : null;
-        if (wasCancelled) throw const SshEngineException('连接已取消');
+        opening.check();
         final sessionId = switch (login.authType) {
           AuthType.password => await rust.sshAuthenticate(
             sessionId: handshake.sessionId,
@@ -528,7 +510,7 @@ class RustSshEngine
           ),
           _ => throw const SshEngineException('暂不支持此认证方式'),
         };
-        if (wasCancelled) throw const SshEngineException('连接已取消');
+        opening.check();
         return sessionId;
       }
 
@@ -563,7 +545,7 @@ class RustSshEngine
         );
       }
       // Rust 目标会话接管网关链路的生命周期，关闭目标时沿上级递归关闭全部跳板。
-      ownedIds.clear();
+      opening.handOver();
       return sessionId;
     } on SshEngineException {
       rethrow;
@@ -572,10 +554,7 @@ class RustSshEngine
     } on Object catch (e) {
       throw SshEngineException(e.toString(), e);
     } finally {
-      finished = true;
-      for (final id in ownedIds.toList().reversed) {
-        await rust.sshDisconnect(sessionId: id).catchError((Object _) {});
-      }
+      if (opening.finish() case final closing?) await closing;
     }
   }
 }
@@ -594,17 +573,11 @@ bool get _startupHardwareAccelerationEnabled =>
 
 bool _allowsDesktopFeature(String? value) => value != '0' && value != 'false';
 
-class RustRdpEngine implements RdpEngine {
-  const RustRdpEngine({
-    this.preferences,
-    this.bitmapCache,
-    this.readAgentEndpoint,
-  });
-
-  final Future<RdpPreferences> Function()? preferences;
-  final RdpBitmapCache? bitmapCache;
-  final Future<String?> Function()? readAgentEndpoint;
-
+class const RustRdpEngine({
+  final Future<RdpPreferences> Function()? preferences,
+  final RdpBitmapCache? bitmapCache,
+  final Future<String?> Function()? readAgentEndpoint,
+}) implements RdpEngine {
   static RdpPreferences get startupPreferences => RdpPreferences(
     performanceMode: const bool.fromEnvironment('PAGASHELL_RDP_PERFORMANCE'),
     hardwareAcceleration: _startupHardwareAccelerationEnabled,
@@ -618,171 +591,24 @@ class RustRdpEngine implements RdpEngine {
     Future<void>? cancelled,
     SshGateway? gateway,
     bool? audioPlaybackOverride,
-  }) async {
-    if (credentials.authType != AuthType.password) {
-      throw const SshEngineException('RDP 仅支持密码认证，请修改所选凭证');
-    }
-    if (host.gatewayId != null && gateway?.host.id != host.gatewayId) {
-      throw const SshEngineException('所选网关不可用，请检查服务的网关配置');
-    }
-    final hops = gateway?.chain ?? const <SshGateway>[];
-    for (var i = 0; i < hops.length; i++) {
-      final hop = hops[i];
-      if (!hop.host.supportsSshChannels) {
-        throw const SshEngineException('网关支持 SSH 或 Page 类型');
-      }
-      final expectedParentId = hop.host.gatewayId;
-      if (expectedParentId != null &&
-          (i == 0 || hops[i - 1].host.id != expectedParentId)) {
-        throw const SshEngineException('网关链路中的上级网关已不存在，请检查网关配置');
-      }
-    }
-    _RustEngineSession? sshGateway;
-    int? id;
-    var textureAttached = false;
-    var wasCancelled = false;
-    var finished = false;
-    Future<void> cleanup() async {
-      final sessionId = id;
-      if (sessionId != null) {
-        if (textureAttached) {
-          textureAttached = false;
-          await _RustDesktopSession.detachTextureForSession(sessionId);
-        }
-        await desktop
-            .desktopDisconnect(sessionId: sessionId)
-            .catchError((Object _) {});
-      }
-      await sshGateway?.close();
-    }
-
-    void checkCancelled() {
-      if (wasCancelled) throw const SshEngineException('连接已取消');
-    }
-
-    if (cancelled != null) {
-      unawaited(
-        cancelled.then((_) async {
-          if (finished) return;
-          wasCancelled = true;
-          await cleanup();
-        }),
-      );
-    }
-    var success = false;
-    try {
-      checkCancelled();
-      if (gateway != null && gateway.host.gatewayType == GatewayType.ssh) {
-        sshGateway =
-            await RustSshEngine(readAgentEndpoint: readAgentEndpoint).connect(
-              gateway.host,
-              gateway.credentials,
-              gateway: gateway.gateway,
-              verifyHostKey: verifyHostKey,
-              cancelled: cancelled,
-            ) as _RustEngineSession;
-      }
-      checkCancelled();
-      final desktop.DesktopHandshake prepared;
-      // Register a cancellable worker before starting network I/O on any OS.
-      final worker = await desktop.desktopWorkerOpen();
-      id = worker.sessionId;
-      checkCancelled();
-      if (gateway?.host.gatewayType == GatewayType.page) {
-        prepared = await desktop.desktopWorkerHandshakeViaPage(
-          sessionId: id,
-          host: host.hostname,
-          port: host.port,
-          gateway: _pageSettings(gateway!),
-        );
-      } else if (sshGateway != null) {
-        prepared = await desktop.desktopWorkerHandshakeViaSsh(
-          sessionId: id,
-          host: host.hostname,
-          port: host.port,
-          sshGatewayId: sshGateway._sessionId,
-        );
-      } else {
-        prepared = await desktop.desktopWorkerHandshake(
-          sessionId: id,
-          host: host.hostname,
-          port: host.port,
-        );
-      }
-      id = prepared.sessionId;
-      checkCancelled();
-      if (!await verifyHostKey(
-        SshHostKey(
-          hostname: host.hostname,
-          port: host.port,
-          keyType: 'X.509 SHA-256',
-          fingerprint: prepared.fingerprint,
-          protocol: ServerIdentityProtocol.rdp,
-          certificateError: prepared.certificateError,
-        ),
-      )) {
-        throw const SshEngineException('RDP 证书未获信任，已取消连接');
-      }
-      checkCancelled();
-      final keyboardState = await _windowsRdpKeyboardState();
-      final options = await preferences?.call() ?? startupPreferences;
-      final audioPlayback = audioPlaybackOverride ?? options.audioPlayback;
-      final useGpuCompositing =
-          options.hardwareAcceleration &&
-          _allowsDesktopFeature(Platform.environment['PAGASHELL_RDP_GPU']);
-      final useH264HardwareDecoding =
-          options.hardwareAcceleration &&
-          _allowsDesktopFeature(Platform.environment['PAGASHELL_RDP_HWDEC']);
-      checkCancelled();
-      if (_desktopTextureEnabled) {
-        textureAttached = await _RustDesktopSession.attachTextureForSession(id);
-      }
-      final cache = await bitmapCache?.config();
-      checkCancelled();
-      await desktop.desktopAuthenticate(
-        sessionId: id,
-        expectedFingerprint: prepared.fingerprint,
-        username: credentials.username ?? host.username,
-        password: credentials.password!,
-        domain: credentials.rdpDomain ?? host.rdpDomain,
-        keyboardLayout: keyboardState?['layout'],
-        performanceMode: options.performanceMode,
-        audioPlayback: audioPlayback,
-        gpuCompositing: textureAttached && useGpuCompositing,
-        h264HardwareDecoding: useH264HardwareDecoding,
-        bitmapCache: cache,
-        rdpDriveMappings: [
-          for (final mapping in host.rdpDriveMappings)
-            desktop.DesktopDriveMapping(
-              name: mapping.name,
-              localPath: mapping.localPath,
-            ),
-        ],
-      );
-      checkCancelled();
-      success = true;
-      return _RustRdpDesktopSession(
-        id,
-        sshGateway,
-        audioPlayback: audioPlayback,
-        preAttachedTexture: textureAttached,
-      );
-    } on AnyhowException catch (e) {
-      checkCancelled();
-      throw rdpConnectionError(e.message, cause: e);
-    } finally {
-      finished = true;
-      if (!success) await cleanup();
-    }
-  }
+  }) => _connectDesktop(
+    host,
+    credentials,
+    isVnc: false,
+    verifyHostKey: verifyHostKey,
+    cancelled: cancelled,
+    gateway: gateway,
+    audioPlaybackOverride: audioPlaybackOverride,
+    preferences: preferences,
+    readAgentEndpoint: readAgentEndpoint,
+    bitmapCache: bitmapCache,
+  );
 }
 
-class RustVncEngine implements VncEngine {
-  const RustVncEngine({this.preferences, this.readAgentEndpoint});
-
-  final Future<RdpPreferences> Function()? preferences;
-  final Future<String?> Function()? readAgentEndpoint;
-
+class const RustVncEngine({
+  final Future<RdpPreferences> Function()? preferences,
+  final Future<String?> Function()? readAgentEndpoint,
+}) implements VncEngine {
   @override
   Future<RdpEngineSession> connectDesktop(
     Host host,
@@ -791,79 +617,93 @@ class RustVncEngine implements VncEngine {
     Future<void>? cancelled,
     SshGateway? gateway,
     bool? audioPlaybackOverride,
-  }) async {
-    if (credentials.authType != AuthType.password) {
-      throw const SshEngineException('VNC 仅支持密码认证，请修改所选凭证');
-    }
-    if (host.gatewayId != null && gateway?.host.id != host.gatewayId) {
-      throw const SshEngineException('所选网关不可用，请检查服务的网关配置');
-    }
-    final hops = gateway?.chain ?? const <SshGateway>[];
-    for (var i = 0; i < hops.length; i++) {
-      final hop = hops[i];
-      if (!hop.host.supportsSshChannels) {
-        throw const SshEngineException('网关支持 SSH 或 Page 类型');
-      }
-      final expectedParentId = hop.host.gatewayId;
-      if (expectedParentId != null &&
-          (i == 0 || hops[i - 1].host.id != expectedParentId)) {
-        throw const SshEngineException('网关链路中的上级网关已不存在，请检查网关配置');
-      }
-    }
-    _RustEngineSession? sshGateway;
-    int? id;
-    var textureAttached = false;
-    var wasCancelled = false;
-    var finished = false;
-    var success = false;
-    Future<void> cleanup() async {
-      final sessionId = id;
-      if (sessionId != null) {
-        if (textureAttached) {
-          textureAttached = false;
-          await _RustDesktopSession.detachTextureForSession(sessionId);
-        }
-        await vnc.vncDisconnect(sessionId: sessionId).catchError((Object _) {});
-      }
-      await sshGateway?.close();
-    }
+  }) => _connectDesktop(
+    host,
+    credentials,
+    isVnc: true,
+    verifyHostKey: verifyHostKey,
+    cancelled: cancelled,
+    gateway: gateway,
+    audioPlaybackOverride: audioPlaybackOverride,
+    preferences: preferences,
+    readAgentEndpoint: readAgentEndpoint,
+  );
+}
 
-    void checkCancelled() {
-      if (wasCancelled) throw const SshEngineException('连接已取消');
+/// RDP 和 VNC 共享网关和取消生命周期。两种协议都在发起网络操作前
+/// 注册可中断的 worker，证书、认证和纹理挂载顺序按协议保留。
+Future<RdpEngineSession> _connectDesktop(
+  Host host,
+  SshCredentials credentials, {
+  required bool isVnc,
+  required HostKeyVerifier verifyHostKey,
+  required Future<void>? cancelled,
+  required SshGateway? gateway,
+  required bool? audioPlaybackOverride,
+  required Future<RdpPreferences> Function()? preferences,
+  required Future<String?> Function()? readAgentEndpoint,
+  RdpBitmapCache? bitmapCache,
+}) async {
+  if (credentials.authType != AuthType.password) {
+    throw isVnc
+        ? const SshEngineException('VNC 仅支持密码认证，请修改所选凭证')
+        : const SshEngineException('RDP 仅支持密码认证，请修改所选凭证');
+  }
+  if (host.gatewayId != null && gateway?.host.id != host.gatewayId) {
+    throw const SshEngineException('所选网关不可用，请检查服务的网关配置');
+  }
+  final hops = gateway?.chain ?? const <SshGateway>[];
+  for (var i = 0; i < hops.length; i++) {
+    final hop = hops[i];
+    if (!hop.host.supportsSshChannels) {
+      throw const SshEngineException('网关支持 SSH 或 Page 类型');
     }
-
-    if (cancelled != null) {
-      unawaited(
-        cancelled.then((_) async {
-          if (finished) return;
-          wasCancelled = true;
-          await cleanup();
-        }),
-      );
+    final expectedParentId = hop.host.gatewayId;
+    if (expectedParentId != null &&
+        (i == 0 || hops[i - 1].host.id != expectedParentId)) {
+      throw const SshEngineException('网关链路中的上级网关已不存在，请检查网关配置');
     }
-    try {
-      checkCancelled();
-      if (gateway != null && gateway.host.gatewayType == GatewayType.ssh) {
-        sshGateway =
-            await RustSshEngine(readAgentEndpoint: readAgentEndpoint).connect(
-              gateway.host,
-              gateway.credentials,
-              gateway: gateway.gateway,
-              verifyHostKey: verifyHostKey,
-              cancelled: cancelled,
-            ) as _RustEngineSession;
+  }
+  _RustEngineSession? sshGateway;
+  int? id;
+  var textureAttached = false;
+  final opening = _Opening(cancelled, () async {
+    final sessionId = id;
+    if (sessionId != null) {
+      if (textureAttached) {
+        textureAttached = false;
+        await _RustDesktopSession.detachTextureForSession(sessionId);
       }
-      checkCancelled();
+      await (isVnc ? vnc.vncDisconnect : desktop.desktopDisconnect)(
+        sessionId: sessionId,
+      ).catchError((Object _) {});
+    }
+    await sshGateway?.close();
+  });
+  try {
+    opening.check();
+    if (gateway != null && gateway.host.gatewayType == GatewayType.ssh) {
+      sshGateway = await RustSshEngine(readAgentEndpoint: readAgentEndpoint)
+          ._connect(
+            gateway.host,
+            gateway.credentials,
+            gateway: gateway.gateway,
+            verifyHostKey: verifyHostKey,
+            cancelled: cancelled,
+          );
+    }
+    opening.check();
+    if (isVnc) {
       final username = (credentials.username ?? host.username).trim();
       final pageGateway = gateway?.host.gatewayType == GatewayType.page
           ? _pageSettings(gateway!)
           : null;
       final options = await preferences?.call() ?? const RdpPreferences();
       final audioPlayback = audioPlaybackOverride ?? options.audioPlayback;
-      checkCancelled();
+      opening.check();
       final worker = await vnc.vncWorkerOpen();
       id = worker.sessionId;
-      checkCancelled();
+      opening.check();
       await vnc.vncWorkerConnect(
         sessionId: id,
         host: host.hostname,
@@ -874,42 +714,128 @@ class RustVncEngine implements VncEngine {
         sshGatewayId: sshGateway?._sessionId,
         pageGateway: pageGateway,
       );
-      checkCancelled();
+      opening.check();
       if (_desktopTextureEnabled) {
         textureAttached = await _RustDesktopSession.attachTextureForSession(id);
       }
-      checkCancelled();
-      success = true;
+      opening.check();
+      opening.handOver();
       return _RustVncDesktopSession(
         id,
         sshGateway,
         audioPlayback: audioPlayback,
         preAttachedTexture: textureAttached,
       );
-    } on AnyhowException catch (e) {
-      checkCancelled();
-      if (e.message.contains('VNC_ARD_USERNAME_REQUIRED')) {
-        throw VncAuthenticationException(
-          'macOS 屏幕共享需要使用系统用户名和密码登录。',
-          requiresUsername: true,
-          cause: e,
-        );
-      }
-      if (e.message.contains('VNC_ARD_AUTH_FAILED')) {
-        throw VncAuthenticationException(
-          'macOS 用户名或密码无效，或该用户无屏幕共享/远程管理权限，请核对后重试。',
-          requiresUsername: true,
-          cause: e,
-        );
-      }
-      if (e.message.contains('VNC_AUTH_FAILED')) {
-        throw VncAuthenticationException('VNC 服务器未接受密码，请重新输入。', cause: e);
-      }
-      throw SshEngineException(e.message.split('\n').first, e);
-    } finally {
-      finished = true;
-      if (!success) await cleanup();
     }
+
+    final desktop.DesktopHandshake prepared;
+    // Register a cancellable worker before starting network I/O on any OS.
+    final worker = await desktop.desktopWorkerOpen();
+    id = worker.sessionId;
+    opening.check();
+    if (gateway?.host.gatewayType == GatewayType.page) {
+      prepared = await desktop.desktopWorkerHandshakeViaPage(
+        sessionId: id,
+        host: host.hostname,
+        port: host.port,
+        gateway: _pageSettings(gateway!),
+      );
+    } else if (sshGateway != null) {
+      prepared = await desktop.desktopWorkerHandshakeViaSsh(
+        sessionId: id,
+        host: host.hostname,
+        port: host.port,
+        sshGatewayId: sshGateway._sessionId,
+      );
+    } else {
+      prepared = await desktop.desktopWorkerHandshake(
+        sessionId: id,
+        host: host.hostname,
+        port: host.port,
+      );
+    }
+    id = prepared.sessionId;
+    opening.check();
+    if (!await verifyHostKey(
+      SshHostKey(
+        hostname: host.hostname,
+        port: host.port,
+        keyType: 'X.509 SHA-256',
+        fingerprint: prepared.fingerprint,
+        protocol: ServerIdentityProtocol.rdp,
+        certificateError: prepared.certificateError,
+      ),
+    )) {
+      throw const SshEngineException('RDP 证书未获信任，已取消连接');
+    }
+    opening.check();
+    final keyboardState = await _windowsRdpKeyboardState();
+    final options =
+        await preferences?.call() ?? RustRdpEngine.startupPreferences;
+    final audioPlayback = audioPlaybackOverride ?? options.audioPlayback;
+    final useGpuCompositing =
+        options.hardwareAcceleration &&
+        _allowsDesktopFeature(Platform.environment['PAGASHELL_RDP_GPU']);
+    final useH264HardwareDecoding =
+        options.hardwareAcceleration &&
+        _allowsDesktopFeature(Platform.environment['PAGASHELL_RDP_HWDEC']);
+    opening.check();
+    if (_desktopTextureEnabled) {
+      textureAttached = await _RustDesktopSession.attachTextureForSession(id);
+    }
+    final cache = await bitmapCache?.config();
+    opening.check();
+    await desktop.desktopAuthenticate(
+      sessionId: id,
+      expectedFingerprint: prepared.fingerprint,
+      username: credentials.username ?? host.username,
+      password: credentials.password!,
+      domain: credentials.rdpDomain ?? host.rdpDomain,
+      keyboardLayout: keyboardState?['layout'],
+      performanceMode: options.performanceMode,
+      audioPlayback: audioPlayback,
+      gpuCompositing: textureAttached && useGpuCompositing,
+      h264HardwareDecoding: useH264HardwareDecoding,
+      bitmapCache: cache,
+      rdpDriveMappings: [
+        for (final mapping in host.rdpDriveMappings)
+          desktop.DesktopDriveMapping(
+            name: mapping.name,
+            localPath: mapping.localPath,
+          ),
+      ],
+    );
+    opening.check();
+    opening.handOver();
+    return _RustRdpDesktopSession(
+      id,
+      sshGateway,
+      audioPlayback: audioPlayback,
+      preAttachedTexture: textureAttached,
+    );
+  } on AnyhowException catch (e) {
+    opening.check();
+    if (!isVnc) throw rdpConnectionError(e.message, cause: e);
+    if (e.message.contains('VNC_ARD_USERNAME_REQUIRED')) {
+      throw VncAuthenticationException(
+        'macOS 屏幕共享需要使用系统用户名和密码登录。',
+        requiresUsername: true,
+        cause: e,
+      );
+    }
+    if (e.message.contains('VNC_ARD_AUTH_FAILED')) {
+      throw VncAuthenticationException(
+        'macOS 用户名或密码无效，或该用户无屏幕共享/远程管理权限，请核对后重试。',
+        requiresUsername: true,
+        cause: e,
+      );
+    }
+    if (e.message.contains('VNC_AUTH_FAILED')) {
+      throw VncAuthenticationException('VNC 服务器未接受密码，请重新输入。', cause: e);
+    }
+    throw SshEngineException(e.message.split('\n').first, e);
+  } finally {
+    if (opening.finish() case final closing?) await closing;
   }
 }
 
@@ -926,7 +852,7 @@ Future<Map<String, int>?> _windowsRdpKeyboardState() async {
 }
 
 class _RustRdpDesktopSession extends _RustDesktopSession
-    implements RdpBatchInputSession, RdpKeyboardSyncSession {
+    implements RdpKeyboardSyncSession {
   _RustRdpDesktopSession(
     super.id,
     super.gateway, {
@@ -939,87 +865,27 @@ class _RustRdpDesktopSession extends _RustDesktopSession
     final state = await _windowsRdpKeyboardState();
     await _input(kind: 3, flags: state?['toggleFlags'] ?? toggleFlags);
   }
-
-  @override
-  Future<void> inputBatch(List<RdpInputEvent> events) async {
-    if (_closed) return;
-    try {
-      await desktop.desktopInputBatch(
-        sessionId: id,
-        events: [
-          for (final event in events)
-            switch (event) {
-              RdpKeyInput() => desktop.DesktopInputEvent(
-                pointer: false,
-                code: event.scanCode,
-                flags: (event.down ? 0 : 1) | (event.extended ? 2 : 0),
-                x: 0,
-                y: 0,
-              ),
-              RdpPointerInput() => desktop.DesktopInputEvent(
-                pointer: true,
-                code: event.wheel,
-                flags: event.flags,
-                x: event.x,
-                y: event.y,
-              ),
-            },
-        ],
-      );
-    } on AnyhowException catch (error) {
-      throw _runtimeError(error);
-    }
-  }
 }
 
 class _RustVncDesktopSession extends _RustDesktopSession
-    implements VncEngineSession, RdpBatchInputSession {
+    implements VncEngineSession {
   _RustVncDesktopSession(
     super.id,
     super.gateway, {
     required super.audioPlayback,
     super.preAttachedTexture = false,
-  }) : super(isVnc: true);
+  });
 
   @override
   Future<void> keySymbol(int keysym, {required bool down}) =>
       _input(code: keysym, flags: down ? 0 : 1);
-
-  @override
-  Future<void> inputBatch(List<RdpInputEvent> events) async {
-    if (_closed) return;
-    try {
-      await vnc.vncInputBatch(
-        sessionId: id,
-        events: [
-          for (final event in events)
-            switch (event) {
-              RdpKeyInput() => vnc.VncInputEvent(
-                pointer: false,
-                code: event.scanCode,
-                flags: event.down ? 0 : 1,
-                x: 0,
-                y: 0,
-              ),
-              RdpPointerInput() => vnc.VncInputEvent(
-                pointer: true,
-                code: event.wheel,
-                flags: event.flags,
-                x: event.x,
-                y: event.y,
-              ),
-            },
-        ],
-      );
-    } on AnyhowException catch (error) {
-      throw SshEngineException(error.message.split('\n').first, error);
-    }
-  }
 }
 
-class _RustDesktopSession
+enum _Texture { disabled, attached, suspended }
+
+abstract class _RustDesktopSession
     implements
-        RdpEngineSession,
+        RdpBatchInputSession,
         RdpNetworkSession,
         RdpAudioSession,
         RdpClipboardSession,
@@ -1029,16 +895,11 @@ class _RustDesktopSession
     this.id,
     this.gateway, {
     required bool audioPlayback,
-    this.isVnc = false,
     bool preAttachedTexture = false,
   }) : _audioMode = audioPlayback
            ? DesktopAudioMode.playing
-           : DesktopAudioMode.disabled {
-    _textureWanted = preAttachedTexture;
-    if (preAttachedTexture) {
-      _textureRegistration = Future<bool>.value(true);
-    }
-  }
+           : DesktopAudioMode.disabled,
+       _texture = preAttachedTexture ? _Texture.attached : _Texture.disabled;
   static const _textureChannel = MethodChannel('pagashell/rdpTexture');
 
   static Future<bool> attachTextureForSession(int sessionId) async {
@@ -1064,11 +925,10 @@ class _RustDesktopSession
 
   final int id;
   final _RustEngineSession? gateway;
-  final bool isVnc;
-  bool _textureWanted = false;
+  bool get isVnc => this is VncEngineSession;
+  _Texture _texture;
   bool _closed = false;
   Future<void>? _closing;
-  Future<bool>? _textureRegistration;
   _RdpPresentationIntervals? _presentationTimings;
   int? _frameStreamToken;
   void Function()? _resumeFrames;
@@ -1093,16 +953,18 @@ class _RustDesktopSession
   @override
   Future<void> suspendPresentation() async {
     if (_closed) return;
-    _networkTimer?.cancel();
-    _networkTimer = null;
+    _stopNetworkPolling(force: true);
     await _detachTexture(preserveIntent: true);
   }
 
   @override
   Future<void> resumePresentation() async {
-    if (_closed || !_textureWanted || _textureRegistration != null) return;
-    if (await attachTextureForSession(id)) {
-      _textureRegistration = Future<bool>.value(true);
+    if (_closed || _texture != _Texture.suspended) return;
+    if (!await attachTextureForSession(id)) return;
+    if (_closed || _texture == _Texture.disabled) {
+      await detachTextureForSession(id);
+    } else {
+      _texture = _Texture.attached;
     }
   }
 
@@ -1128,13 +990,11 @@ class _RustDesktopSession
   RdpNetworkStats? get latestNetworkStats => _latestNetworkStats;
 
   @override
-  Stream<RdpNetworkStats> get networkStats {
-    _networkController ??= StreamController<RdpNetworkStats>.broadcast(
-      onListen: _startNetworkPolling,
-      onCancel: _stopNetworkPolling,
-    );
-    return _networkController!.stream;
-  }
+  Stream<RdpNetworkStats> get networkStats =>
+      (_networkController ??= StreamController<RdpNetworkStats>.broadcast(
+        onListen: _startNetworkPolling,
+        onCancel: _stopNetworkPolling,
+      )).stream;
 
   void _startNetworkPolling() {
     if (_closed || _networkTimer != null) return;
@@ -1145,8 +1005,8 @@ class _RustDesktopSession
     );
   }
 
-  void _stopNetworkPolling() {
-    if (_networkController?.hasListener ?? false) return;
+  void _stopNetworkPolling({bool force = false}) {
+    if (!force && (_networkController?.hasListener ?? false)) return;
     _networkTimer?.cancel();
     _networkTimer = null;
   }
@@ -1216,12 +1076,13 @@ class _RustDesktopSession
   }
 
   Future<void> _detachTexture({bool preserveIntent = false}) async {
-    final registration = _textureRegistration;
-    if (!preserveIntent) _textureWanted = false;
-    if (registration == null) return;
-    _textureRegistration = preserveIntent ? null : Future<bool>.value(false);
-    if (!await registration) return;
-    await detachTextureForSession(id);
+    final attached = _texture == _Texture.attached;
+    if (!preserveIntent) {
+      _texture = _Texture.disabled;
+    } else if (attached) {
+      _texture = _Texture.suspended;
+    }
+    if (attached) await detachTextureForSession(id);
   }
 
   SshEngineException _runtimeError(AnyhowException error) => isVnc
@@ -1229,9 +1090,7 @@ class _RustDesktopSession
       : rdpSessionError(error.message, cause: error);
 
   @override
-  Stream<RdpFrame> get frames => _desktopFrames();
-
-  Stream<RdpFrame> _desktopFrames() {
+  Stream<RdpFrame> get frames {
     int? token;
     int? consumed;
     StreamSubscription<desktop.DesktopFrame>? source;
@@ -1359,6 +1218,55 @@ class _RustDesktopSession
     if (frame.textureId == null) {
       // Native upload already failed and Rust sent a fresh CPU frame.
       unawaited(_detachTexture());
+    }
+  }
+
+  @override
+  Future<void> inputBatch(List<RdpInputEvent> events) async {
+    if (_closed) return;
+    List<T> encode<T>(
+      T Function({
+        required bool pointer,
+        required int code,
+        required int flags,
+        required int x,
+        required int y,
+      })
+      create,
+    ) => [
+      for (final event in events)
+        switch (event) {
+          RdpKeyInput() => create(
+            pointer: false,
+            code: event.scanCode,
+            flags: (event.down ? 0 : 1) | (!isVnc && event.extended ? 2 : 0),
+            x: 0,
+            y: 0,
+          ),
+          RdpPointerInput() => create(
+            pointer: true,
+            code: event.wheel,
+            flags: event.flags,
+            x: event.x,
+            y: event.y,
+          ),
+        },
+    ];
+
+    try {
+      if (isVnc) {
+        await vnc.vncInputBatch(
+          sessionId: id,
+          events: encode(vnc.VncInputEvent.new),
+        );
+      } else {
+        await desktop.desktopInputBatch(
+          sessionId: id,
+          events: encode(desktop.DesktopInputEvent.new),
+        );
+      }
+    } on AnyhowException catch (error) {
+      throw _runtimeError(error);
     }
   }
 
@@ -1506,22 +1414,16 @@ class _RustDesktopSession
   @override
   Future<void> cancelClipboardTransfer() async {
     if (_closed) return;
-    if (isVnc) {
-      await vnc.vncClipboardCancel(sessionId: id);
-    } else {
-      await desktop.desktopClipboardCancel(sessionId: id);
-    }
+    await (isVnc ? vnc.vncClipboardCancel : desktop.desktopClipboardCancel)(
+      sessionId: id,
+    );
   }
 
   @override
   Future<void> close() => _closing ??= () async {
     _closed = true;
-    _textureWanted = false;
-    _networkTimer?.cancel();
-    _networkTimer = null;
-    if (_networkController != null && !_networkController!.isClosed) {
-      unawaited(_networkController!.close());
-    }
+    _stopNetworkPolling(force: true);
+    unawaited(_networkController?.close());
     _networkController = null;
     try {
       await (isVnc ? vnc.vncDisconnect : desktop.desktopDisconnect)(
@@ -1537,10 +1439,7 @@ class _RustDesktopSession
   }();
 }
 
-class _RdpPresentationIntervals {
-  _RdpPresentationIntervals(this.protocol);
-
-  final String protocol;
+class _RdpPresentationIntervals(final String protocol) {
   final _clock = Stopwatch()..start();
   final _samples = <int>[];
   int? _last;
@@ -1659,11 +1558,8 @@ class _RustSshExecHandle implements SshExecHandle {
   }();
 }
 
-class _RustPagaCodeChannel implements PagaCodeChannel {
-  _RustPagaCodeChannel(this._session, this._connection);
-  final int _session;
-  final int _connection;
-
+class _RustPagaCodeChannel(final int _session, final int _connection)
+    implements PagaCodeChannel {
   @override
   Future<String> exchange(String frame) => paga_code.pagaCodeRequest(
     sessionId: _session,
@@ -1739,34 +1635,29 @@ class _RustEngineSession
   }
 
   @override
-  SshExecHandle startExec(String command, {required int timeoutSecs}) {
-    if (_closed) throw const SshEngineException('终端已关闭');
-    _nextExecId = (_nextExecId + 1) & 0xffffffff;
-    return _RustSshExecHandle(
-      _sessionId,
-      _nextExecId,
-      agent.sshExecStream(
-        sessionId: _sessionId,
-        execId: _nextExecId,
-        command: command,
-        timeoutSecs: timeoutSecs,
-      ),
-    );
-  }
+  SshExecHandle startExec(String command, {required int timeoutSecs}) =>
+      _startExec(
+        (id) => agent.sshExecStream(
+          sessionId: _sessionId,
+          execId: id,
+          command: command,
+          timeoutSecs: timeoutSecs,
+        ),
+      );
 
   @override
-  SshExecHandle startCodeQuery(String query) {
+  SshExecHandle startCodeQuery(String query) => _startExec(
+    (id) => agent.sshCodeQueryStream(
+      sessionId: _sessionId,
+      execId: id,
+      query: query,
+    ),
+  );
+
+  SshExecHandle _startExec(Stream<agent.SshExecEvent> Function(int) open) {
     if (_closed) throw const SshEngineException('终端已关闭');
     _nextExecId = (_nextExecId + 1) & 0xffffffff;
-    return _RustSshExecHandle(
-      _sessionId,
-      _nextExecId,
-      agent.sshCodeQueryStream(
-        sessionId: _sessionId,
-        execId: _nextExecId,
-        query: query,
-      ),
-    );
+    return _RustSshExecHandle(_sessionId, _nextExecId, open(_nextExecId));
   }
 
   @override
@@ -2420,51 +2311,34 @@ class _RustEngineSession
 
   @override
   Stream<SftpTransferProgress> download(String remotePath, String localPath) =>
-      _download(remotePath, localPath, resume: false);
+      _transfer(localPath, remotePath, upload: false, resume: false);
 
   @override
   Stream<SftpTransferProgress> downloadResuming(
     String remotePath,
     String localPath,
-  ) => _download(remotePath, localPath, resume: true);
-
-  Stream<SftpTransferProgress> _download(
-    String remotePath,
-    String localPath, {
-    required bool resume,
-  }) {
-    final transferId = _nextTransferId++;
-    return _wrapTransfer(
-      transferId,
-      rust.sftpDownload(
-        sessionId: _sessionId,
-        transferId: transferId,
-        remotePath: remotePath,
-        localPath: localPath,
-        resume: resume,
-      ),
-    );
-  }
+  ) => _transfer(localPath, remotePath, upload: false, resume: true);
 
   @override
   Stream<SftpTransferProgress> upload(String localPath, String remotePath) =>
-      _upload(localPath, remotePath, resume: false);
+      _transfer(localPath, remotePath, upload: true, resume: false);
 
   @override
   Stream<SftpTransferProgress> uploadResuming(
     String localPath,
     String remotePath,
-  ) => _upload(localPath, remotePath, resume: true);
+  ) => _transfer(localPath, remotePath, upload: true, resume: true);
 
-  Stream<SftpTransferProgress> _upload(
+  Stream<SftpTransferProgress> _transfer(
     String localPath,
     String remotePath, {
+    required bool upload,
     required bool resume,
   }) {
     final transferId = _nextTransferId++;
     return _wrapTransfer(
       transferId,
-      rust.sftpUpload(
+      (upload ? rust.sftpUpload : rust.sftpDownload)(
         sessionId: _sessionId,
         transferId: transferId,
         localPath: localPath,
@@ -2589,17 +2463,7 @@ class _RustEngineSession
     final entries = await ssh_keys.sshListRemotePublicKeys(
       sessionId: _sessionId,
     );
-    return [
-      for (final entry in entries)
-        RemotePublicKeyEntry(
-          fileName: entry.fileName,
-          remotePath: entry.remotePath,
-          publicKeyOpenSsh: entry.publicKeyOpenssh,
-          fingerprintSha256: entry.fingerprintSha256,
-          algorithm: entry.algorithm,
-          comment: entry.comment,
-        ),
-    ];
+    return entries.map(_publicKey).toList();
   });
 
   @override
@@ -2615,15 +2479,19 @@ class _RustEngineSession
       fileName: fileName,
       comment: comment,
     );
-    return RemotePublicKeyEntry(
-      fileName: entry.fileName,
-      remotePath: entry.remotePath,
-      publicKeyOpenSsh: entry.publicKeyOpenssh,
-      fingerprintSha256: entry.fingerprintSha256,
-      algorithm: entry.algorithm,
-      comment: entry.comment,
-    );
+    return _publicKey(entry);
   });
+
+  static RemotePublicKeyEntry _publicKey(
+    ssh_keys.RustRemotePublicKeyEntry entry,
+  ) => RemotePublicKeyEntry(
+    fileName: entry.fileName,
+    remotePath: entry.remotePath,
+    publicKeyOpenSsh: entry.publicKeyOpenssh,
+    fingerprintSha256: entry.fingerprintSha256,
+    algorithm: entry.algorithm,
+    comment: entry.comment,
+  );
 
   /// 把 Rust 进度流包装为 domain 流：
   /// 监听方取消订阅（且传输未结束）时向 Rust 发取消指令，
@@ -2662,10 +2530,7 @@ class _RustEngineSession
   }
 }
 
-class _RustDockerLogSession implements DockerLogSession {
-  _RustDockerLogSession(this.id);
-
-  final int id;
+class _RustDockerLogSession(final int id) implements DockerLogSession {
   Future<void>? _closing;
 
   Stream<List<int>> _chunks() async* {
@@ -2684,20 +2549,20 @@ class _RustDockerLogSession implements DockerLogSession {
   Future<void> close() => _closing ??= docker.sshCloseDockerLogs(logId: id);
 }
 
+Future<void> _proxyDone(int id) => proxy.proxyWait(proxyId: id).then((error) {
+  if (error != null) throw SshEngineException(error);
+});
+
 class _RustProxySession
     implements
         DynamicProxySession,
         DynamicProxyTrafficSource,
         DynamicProxyHotReload {
-  _RustProxySession(this.id, this.gateway) {
-    done = proxy.proxyWait(proxyId: id).then((error) {
-      if (error != null) throw SshEngineException(error);
-    });
-  }
+  _RustProxySession(this.id, this.gateway) : done = _proxyDone(id);
   final int id;
   final _RustEngineSession? gateway;
   @override
-  late final Future<void> done;
+  final Future<void> done;
   Future<void>? _closing;
 
   @override
@@ -2767,9 +2632,14 @@ class _RustProxyGatewaySession implements ProxyGatewaySession {
   Future<void> close() => _session.close();
 }
 
-List<proxy.ProxyGatewayBinding> _buildGatewayBindings(
+Future<(String, List<proxy.ProxyGatewayBinding>)> _proxyRoutes(
+  GlobalDynamicProxyConfig config,
   List<ProxyGatewayRoute> gateways,
-) {
+  UpstreamProxyConfig? upstream,
+  bool tunActive,
+  Map<String, List<String>> tunControlAddresses,
+) async {
+  final tunLocalAddresses = await _readTunLocalAddresses(tunActive);
   final bindings = <proxy.ProxyGatewayBinding>[];
   for (final route in gateways) {
     final ssh = route.sshSession;
@@ -2788,19 +2658,26 @@ List<proxy.ProxyGatewayBinding> _buildGatewayBindings(
       ),
     );
   }
-  return bindings;
+  final json = jsonEncode(
+    config.toMultiEngineJson(
+      gateways: [
+        for (final gateway in gateways)
+          (id: gateway.gatewayId, rules: gateway.rules),
+      ],
+      upstream: upstream,
+      tunActive: tunActive,
+      tunControlAddresses: tunControlAddresses,
+      tunLocalAddresses: tunLocalAddresses,
+    ),
+  );
+  return (json, bindings);
 }
 
 class _RustGlobalProxySession implements GlobalDynamicProxySession {
-  _RustGlobalProxySession(this.id) {
-    done = proxy.proxyWait(proxyId: id).then((error) {
-      if (error != null) throw SshEngineException(error);
-    });
-  }
-
+  _RustGlobalProxySession(this.id) : done = _proxyDone(id);
   final int id;
   @override
-  late final Future<void> done;
+  final Future<void> done;
   Future<void>? _closing;
 
   @override
@@ -2830,23 +2707,17 @@ class _RustGlobalProxySession implements GlobalDynamicProxySession {
     Map<String, List<String>> tunControlAddresses = const {},
   }) async {
     config.validate();
-    final tunLocalAddresses = await _readTunLocalAddresses(tunActive);
-    final bindings = _buildGatewayBindings(gateways);
+    final (json, bindings) = await _proxyRoutes(
+      config,
+      gateways,
+      upstream,
+      tunActive,
+      tunControlAddresses,
+    );
     try {
       await proxy.proxyUpdateRoutes(
         proxyId: id,
-        configJson: jsonEncode(
-          config.toMultiEngineJson(
-            gateways: [
-              for (final gateway in gateways)
-                (id: gateway.gatewayId, rules: gateway.rules),
-            ],
-            upstream: upstream,
-            tunActive: tunActive,
-            tunControlAddresses: tunControlAddresses,
-            tunLocalAddresses: tunLocalAddresses,
-          ),
-        ),
+        configJson: json,
         gateways: bindings,
       );
     } on AnyhowException catch (e) {

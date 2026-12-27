@@ -6,14 +6,16 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/settings/settings_controller.dart';
 import '../../domain/terminal/quick_command.dart';
-import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
-import '../components/app_text_form_field.dart';
+import '../components/quick_command_fields.dart';
+import '../components/src/confirmation_dialog.dart';
+import '../components/src/name_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
 import 'settings_page_layout.dart';
+import 'src/load_failure.dart';
 
 const _monoCommandStyle = TextStyle(
   fontFamily: 'Cascadia Mono',
@@ -24,18 +26,14 @@ const _monoCommandStyle = TextStyle(
 
 const _dragFeedbackAnchor = Offset(16, 16);
 
-class _QuickGroupDrag {
-  const _QuickGroupDrag(this.groupId);
+typedef _CommandDraft = ({String command, String summary});
 
-  final String groupId;
-}
+class const _QuickGroupDrag(final String groupId);
 
-class _QuickCommandDrag {
-  const _QuickCommandDrag({required this.groupId, required this.commandId});
-
-  final String groupId;
-  final String commandId;
-}
+class const _QuickCommandDrag({
+  required final String groupId,
+  required final String commandId,
+});
 
 /// 设置标签中的「常用指令」管理页：按分组展开，支持增删改及拖拽排序。
 class QuickCommandsSettingsSection extends StatefulWidget {
@@ -107,13 +105,23 @@ class _QuickCommandsSettingsSectionState
   }
 
   Future<void> _editGroup([QuickCommandCategory? group]) async {
+    final initial = group?.title ?? '';
+    final existing = [
+      for (final item in _settings.customQuickCommandGroups)
+        if (item.id != group?.id) item.title,
+    ];
     final title = await _openDialog<String>(
-      _GroupEditDialog(
-        initialTitle: group?.title ?? '',
-        existingTitles: [
-          for (final item in _settings.customQuickCommandGroups)
-            if (item.id != group?.id) item.title,
-        ],
+      NameDialog(
+        title: initial.isEmpty ? '新建分组' : '重命名分组',
+        initial: initial,
+        saveKey: const ValueKey('settings-quick-group-save'),
+        field: (controller, submit, _) => quickCommandGroupField(
+          key: const ValueKey('settings-quick-group-name-input'),
+          controller: controller,
+          autofocus: true,
+          existingTitles: existing,
+          onFieldSubmitted: submit,
+        ),
       ),
     );
     if (title == null || !mounted) return;
@@ -128,7 +136,7 @@ class _QuickCommandsSettingsSectionState
     QuickCommandCategory group, [
     QuickCommand? command,
   ]) async {
-    final draft = await _openDialog<({String command, String summary})>(
+    final draft = await _openDialog<_CommandDraft>(
       _CommandEditDialog(
         initialCommand: command?.command ?? '',
         initialSummary: command?.summary ?? '',
@@ -159,12 +167,10 @@ class _QuickCommandsSettingsSectionState
     final kind = command == null ? 'group' : 'cmd';
     final confirmed =
         await _openDialog<bool>(
-          AppDialog(
-            title: Text(
-              command == null
-                  ? '删除分组「@name」？'.trParams({'name': group.title})
-                  : '删除指令？'.tr,
-            ),
+          confirmationDialog(
+            title: command == null
+                ? '删除分组「@name」？'.trParams({'name': group.title})
+                : '删除指令？'.tr,
             content: command == null
                 ? Text(
                     group.commands.isEmpty
@@ -197,17 +203,9 @@ class _QuickCommandsSettingsSectionState
                       Text('删除后无法恢复。'.tr),
                     ],
                   ),
-            actions: [
-              shadcn.OutlineButton(
-                onPressed: () => AppNavigation.closeDialog(result: false),
-                child: Text('取消'.tr),
-              ),
-              shadcn.DestructiveButton(
-                key: ValueKey('settings-quick-$kind-confirm-delete'),
-                onPressed: () => AppNavigation.closeDialog(result: true),
-                child: Text('删除'.tr),
-              ),
-            ],
+            action: '删除'.tr,
+            actionKey: ValueKey('settings-quick-$kind-confirm-delete'),
+            destructive: true,
           ),
         ) ==
         true;
@@ -350,27 +348,10 @@ class _QuickCommandsSettingsSectionState
         return SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 20),
-            child: Column(
-              children: [
-                Text('常用指令读取失败，请重试'.tr),
-                if (_settings.quickCommandsLoadError.value
-                    case final failure?) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    failure.key.trParams(failure.params),
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: colors.mutedForeground,
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 12),
-                shadcn.OutlineButton(
-                  onPressed: () =>
-                      _save(_settings.reloadCustomQuickCommandGroups()),
-                  child: Text('重试'.tr),
-                ),
-              ],
+            child: SettingsLoadFailure(
+              message: '常用指令读取失败，请重试',
+              failure: _settings.quickCommandsLoadError.value,
+              onRetry: () => _save(_settings.reloadCustomQuickCommandGroups()),
             ),
           ),
         );
@@ -465,6 +446,38 @@ class _QuickCommandsSettingsSectionState
     });
   }
 
+  List<Widget> _editActions(
+    QuickCommandCategory group,
+    bool busy,
+    Color dangerColor, [
+    QuickCommand? command,
+  ]) {
+    final (kind, id, action, edit, delete) = command == null
+        ? ('group', group.id, 'rename', '重命名分组'.tr, '删除分组'.tr)
+        : ('cmd', command.id, 'edit', '编辑指令'.tr, '删除指令'.tr);
+    Future<void> open() =>
+        command == null ? _editGroup(group) : _editCommand(group, command);
+    return [
+      AppIconButton(
+        key: ValueKey('settings-quick-$kind-$action-$id'),
+        semanticLabel: edit,
+        tooltip: edit,
+        density: shadcn.ButtonDensity.compact,
+        onPressed: busy ? null : () => unawaited(open()),
+        icon: const AppIcon(AppIcons.pencil, size: 14),
+      ),
+      const SizedBox(width: 2),
+      AppIconButton(
+        key: ValueKey('settings-quick-$kind-delete-$id'),
+        semanticLabel: delete,
+        tooltip: delete,
+        density: shadcn.ButtonDensity.compact,
+        onPressed: busy ? null : () => unawaited(_delete(group, command)),
+        icon: AppIcon(AppIcons.trash2, size: 14, color: dangerColor),
+      ),
+    ];
+  }
+
   Widget _buildGroupTreeItem(
     BuildContext context,
     QuickCommandCategory group, {
@@ -550,27 +563,7 @@ class _QuickCommandsSettingsSectionState
                     child: Text('添加指令'.tr),
                   ),
                   const SizedBox(width: 6),
-                  AppIconButton(
-                    key: ValueKey('settings-quick-group-rename-${group.id}'),
-                    semanticLabel: '重命名分组'.tr,
-                    tooltip: '重命名分组'.tr,
-                    density: shadcn.ButtonDensity.compact,
-                    onPressed: busy ? null : () => unawaited(_editGroup(group)),
-                    icon: const AppIcon(AppIcons.pencil, size: 14),
-                  ),
-                  const SizedBox(width: 2),
-                  AppIconButton(
-                    key: ValueKey('settings-quick-group-delete-${group.id}'),
-                    semanticLabel: '删除分组'.tr,
-                    tooltip: '删除分组'.tr,
-                    density: shadcn.ButtonDensity.compact,
-                    onPressed: busy ? null : () => unawaited(_delete(group)),
-                    icon: AppIcon(
-                      AppIcons.trash2,
-                      size: 14,
-                      color: dangerColor,
-                    ),
-                  ),
+                  ..._editActions(group, busy, dangerColor),
                 ],
               ),
               child: Align(
@@ -591,7 +584,12 @@ class _QuickCommandsSettingsSectionState
     required bool busy,
   }) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    final dangerColor = AppTheme.menuDanger(context);
+    Widget commandLabel(int maxLines) => Text(
+      command.displayCommand,
+      maxLines: maxLines,
+      overflow: TextOverflow.ellipsis,
+      style: _monoCommandStyle.copyWith(color: colors.foreground),
+    );
     return _SortableDropSlot<_QuickCommandDrag>(
       key: ValueKey('settings-quick-cmd-slot-${command.id}'),
       canAccept: (drag) =>
@@ -620,14 +618,7 @@ class _QuickCommandsSettingsSectionState
                     _QuickCommandDrag(groupId: group.id, commandId: command.id),
                     id: command.id,
                     busy: busy,
-                    feedback: Text(
-                      command.displayCommand,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: _monoCommandStyle.copyWith(
-                        color: colors.foreground,
-                      ),
-                    ),
+                    feedback: commandLabel(1),
                   ),
                   const SizedBox(width: 4),
                   Expanded(
@@ -645,43 +636,17 @@ class _QuickCommandsSettingsSectionState
                             horizontal: 8,
                             vertical: 4,
                           ),
-                          child: Text(
-                            command.displayCommand,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: _monoCommandStyle.copyWith(
-                              color: colors.foreground,
-                            ),
-                          ),
+                          child: commandLabel(2),
                         ),
                       ),
                     ),
                   ),
                   const SizedBox(width: 8),
-                  AppIconButton(
-                    key: ValueKey('settings-quick-cmd-edit-${command.id}'),
-                    semanticLabel: '编辑指令'.tr,
-                    tooltip: '编辑指令'.tr,
-                    density: shadcn.ButtonDensity.compact,
-                    onPressed: busy
-                        ? null
-                        : () => unawaited(_editCommand(group, command)),
-                    icon: const AppIcon(AppIcons.pencil, size: 14),
-                  ),
-                  const SizedBox(width: 2),
-                  AppIconButton(
-                    key: ValueKey('settings-quick-cmd-delete-${command.id}'),
-                    semanticLabel: '删除指令'.tr,
-                    tooltip: '删除指令'.tr,
-                    density: shadcn.ButtonDensity.compact,
-                    onPressed: busy
-                        ? null
-                        : () => unawaited(_delete(group, command)),
-                    icon: AppIcon(
-                      AppIcons.trash2,
-                      size: 14,
-                      color: dangerColor,
-                    ),
+                  ..._editActions(
+                    group,
+                    busy,
+                    AppTheme.menuDanger(context),
+                    command,
                   ),
                 ],
               ),
@@ -834,24 +799,15 @@ class _QuickCommandsSettingsSectionState
 }
 
 /// 阻止 shadcn.TreeItem 将自身焦点/悬停状态透传给内部按钮和徽章，避免出现重叠的焦点外框。
-class _IsolatedTreeItem extends StatefulWidget {
-  const _IsolatedTreeItem({
-    required this.child,
-    this.leading,
-    this.trailing,
-    this.onPressed,
-    this.onExpand,
-    this.expandable,
-    super.key,
-  });
-
-  final Widget child;
-  final Widget? leading;
-  final Widget? trailing;
-  final VoidCallback? onPressed;
-  final ValueChanged<bool>? onExpand;
-  final bool? expandable;
-
+class const _IsolatedTreeItem({
+  required final Widget child,
+  final Widget? leading,
+  final Widget? trailing,
+  final VoidCallback? onPressed,
+  final ValueChanged<bool>? onExpand,
+  final bool? expandable,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<_IsolatedTreeItem> createState() => _IsolatedTreeItemState();
 }
@@ -893,18 +849,12 @@ class _IsolatedTreeItemState extends State<_IsolatedTreeItem> {
   }
 }
 
-class _SortableDropSlot<T extends Object> extends StatefulWidget {
-  const _SortableDropSlot({
-    required this.canAccept,
-    required this.onDrop,
-    required this.child,
-    super.key,
-  });
-
-  final bool Function(T data) canAccept;
-  final void Function(T data, bool after) onDrop;
-  final Widget child;
-
+class const _SortableDropSlot<T extends Object>({
+  required final bool Function(T data) canAccept,
+  required final void Function(T data, bool after) onDrop,
+  required final Widget child,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<_SortableDropSlot<T>> createState() => _SortableDropSlotState<T>();
 }
@@ -973,81 +923,10 @@ class _SortableDropSlotState<T extends Object>
   }
 }
 
-class _GroupEditDialog extends StatefulWidget {
-  const _GroupEditDialog({
-    required this.existingTitles,
-    this.initialTitle = '',
-  });
-
-  final List<String> existingTitles;
-  final String initialTitle;
-
-  @override
-  State<_GroupEditDialog> createState() => _GroupEditDialogState();
-}
-
-class _GroupEditDialogState extends State<_GroupEditDialog> {
-  final _form = GlobalKey<FormState>();
-  late final _title = TextEditingController(text: widget.initialTitle);
-
-  bool get _editing => widget.initialTitle.isNotEmpty;
-
-  @override
-  void dispose() {
-    _title.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    if (!(_form.currentState?.validate() ?? false)) return;
-    AppNavigation.closeDialog(result: _title.text.trim());
-  }
-
-  @override
-  Widget build(BuildContext context) => AppDialog(
-    maxWidth: 400,
-    title: Text((_editing ? '重命名分组' : '新建分组').tr),
-    scrollable: true,
-    content: Form(
-      key: _form,
-      child: AppTextFormField(
-        key: const ValueKey('settings-quick-group-name-input'),
-        controller: _title,
-        autofocus: true,
-        decoration: AppInputDecoration(
-          labelText: '分组名称'.tr,
-          hintText: '例如：Kubernetes、项目发布'.tr,
-        ),
-        validator: (value) => QuickCommandCategory.validateTitle(
-          value,
-          existingTitles: widget.existingTitles,
-        )?.tr,
-        onFieldSubmitted: (_) => _submit(),
-      ),
-    ),
-    actions: [
-      shadcn.OutlineButton(
-        onPressed: () => AppNavigation.closeDialog<String>(),
-        child: Text('取消'.tr),
-      ),
-      shadcn.PrimaryButton(
-        key: const ValueKey('settings-quick-group-save'),
-        onPressed: _submit,
-        child: Text('保存'.tr),
-      ),
-    ],
-  );
-}
-
-class _CommandEditDialog extends StatefulWidget {
-  const _CommandEditDialog({
-    this.initialCommand = '',
-    this.initialSummary = '',
-  });
-
-  final String initialCommand;
-  final String initialSummary;
-
+class const _CommandEditDialog({
+  final String initialCommand = '',
+  final String initialSummary = '',
+}) extends StatefulWidget {
   @override
   State<_CommandEditDialog> createState() => _CommandEditDialogState();
 }
@@ -1068,7 +947,7 @@ class _CommandEditDialogState extends State<_CommandEditDialog> {
 
   void _submit() {
     if (!(_form.currentState?.validate() ?? false)) return;
-    AppNavigation.closeDialog<({String command, String summary})>(
+    AppNavigation.closeDialog<_CommandDraft>(
       result: (
         command: QuickCommand.normalizeCommand(_command.text),
         summary: _summary.text.trim(),
@@ -1077,55 +956,11 @@ class _CommandEditDialogState extends State<_CommandEditDialog> {
   }
 
   @override
-  Widget build(BuildContext context) => AppDialog(
-    maxWidth: 460,
-    title: Text((_editing ? '编辑指令' : '添加指令').tr),
-    scrollable: true,
-    content: Form(
-      key: _form,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          AppTextFormField(
-            key: const ValueKey('settings-quick-cmd-input'),
-            controller: _command,
-            autofocus: true,
-            smartPunctuation: false,
-            autocorrect: false,
-            enableSuggestions: false,
-            decoration: AppInputDecoration(
-              labelText: '指令内容'.tr,
-              hintText: '例如：kubectl get pods -A'.tr,
-              helperText: '支持保留末尾空格，点击后将填入当前聚焦终端且不会自动执行'.tr,
-            ),
-            validator: (value) => QuickCommand.validateCommand(value)?.tr,
-          ),
-          const SizedBox(height: 14),
-          AppTextFormField(
-            key: const ValueKey('settings-quick-cmd-summary-input'),
-            controller: _summary,
-            decoration: AppInputDecoration(
-              labelText: '用途说明'.tr,
-              hintText: '悬停时显示的功能介绍（选填）'.tr,
-            ),
-            validator: (value) => QuickCommand.validateSummary(value)?.tr,
-            onFieldSubmitted: (_) => _submit(),
-          ),
-        ],
-      ),
-    ),
-    actions: [
-      shadcn.OutlineButton(
-        onPressed: () =>
-            AppNavigation.closeDialog<({String command, String summary})>(),
-        child: Text('取消'.tr),
-      ),
-      shadcn.PrimaryButton(
-        key: const ValueKey('settings-quick-cmd-save'),
-        onPressed: _submit,
-        child: Text('保存'.tr),
-      ),
-    ],
+  Widget build(BuildContext context) => quickCommandDialog<_CommandDraft>(
+    title: (_editing ? '编辑指令' : '添加指令').tr,
+    form: _form,
+    command: _command,
+    summary: _summary,
+    onSave: _submit,
   );
 }

@@ -1,7 +1,7 @@
 //! Local explicit proxies, with a lifecycle independent of terminal/forward sessions.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result};
 use tokio::sync::Mutex;
@@ -87,9 +87,9 @@ pub async fn proxy_wait(proxy_id: u32) -> Result<Option<String>> {
 
 /// Cumulative bytes carried by this listener instance.
 pub async fn proxy_traffic(proxy_id: u32) -> Option<ProxyTraffic> {
-    PROXIES.lock().await.get(&proxy_id).map(|running| {
-        let (sent, received, gateways) = running.traffic_detail();
-        ProxyTraffic {
+    traffic_detail(proxy_id)
+        .await
+        .map(|(sent, received, gateways)| ProxyTraffic {
             sent,
             received,
             gateways: gateways
@@ -100,18 +100,29 @@ pub async fn proxy_traffic(proxy_id: u32) -> Option<ProxyTraffic> {
                     received,
                 })
                 .collect(),
-        }
-    })
+        })
 }
 
-/// Hot-reloads routing mode and rules for a running single-gateway proxy without touching listeners.
-pub async fn proxy_update_rules(proxy_id: u32, config_json: String) -> Result<()> {
-    let router = PROXIES
+pub(crate) async fn traffic_detail(proxy_id: u32) -> Option<proxy::TrafficDetail> {
+    PROXIES
+        .lock()
+        .await
+        .get(&proxy_id)
+        .map(RunningProxy::traffic_detail)
+}
+
+async fn proxy_router(proxy_id: u32) -> Result<Arc<proxy::Router>> {
+    PROXIES
         .lock()
         .await
         .get(&proxy_id)
         .map(|running| running.router.clone())
-        .context("动态代理未运行")?;
+        .context("动态代理未运行")
+}
+
+/// Hot-reloads routing mode and rules for a running single-gateway proxy without touching listeners.
+pub async fn proxy_update_rules(proxy_id: u32, config_json: String) -> Result<()> {
+    let router = proxy_router(proxy_id).await?;
     proxy::update_routing(&router, &config_json)
 }
 
@@ -121,12 +132,7 @@ pub async fn proxy_update_routes(
     config_json: String,
     gateways: Vec<ProxyGatewayBinding>,
 ) -> Result<()> {
-    let router = PROXIES
-        .lock()
-        .await
-        .get(&proxy_id)
-        .map(|running| running.router.clone())
-        .context("动态代理未运行")?;
+    let router = proxy_router(proxy_id).await?;
     proxy::update_routes(&router, &config_json, gateways).await
 }
 

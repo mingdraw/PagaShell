@@ -1,44 +1,26 @@
 /// 进程内服务的连接握手信息。
-class DaemonConnectInfo {
-  const DaemonConnectInfo({
-    required this.pid,
-    required this.protocolVersion,
-    required this.uiAlreadyAttached,
-  });
-
-  final int pid;
-  final int protocolVersion;
-  final bool uiAlreadyAttached;
-}
+class const DaemonConnectInfo({
+  required final int pid,
+  required final int protocolVersion,
+  required final bool uiAlreadyAttached,
+});
 
 /// 本地服务向 UI 推送的异步事件。
-class DaemonEvent {
-  const DaemonEvent({required this.event, required this.data});
-
-  final String event;
-  final Map<String, dynamic> data;
-}
+class const DaemonEvent({
+  required final String event,
+  required final Map<String, dynamic> data,
+});
 
 /// 本地服务在需要 UI 审批或交互时发起的反向回调请求。
-class DaemonCallback {
-  const DaemonCallback({
-    required this.id,
-    required this.method,
-    required this.params,
-  });
-
-  final int id;
-  final String method;
-  final Map<String, dynamic> params;
-}
+class const DaemonCallback({
+  required final int id,
+  required final String method,
+  required final Map<String, dynamic> params,
+});
 
 /// 本地服务调用失败错误（保留错误码便于业务映射）。
-class DaemonException implements Exception {
-  const DaemonException(this.code, this.message);
-
-  final String code;
-  final String message;
-
+class const DaemonException(final String code, final String message)
+    implements Exception {
   static final _codePattern = RegExp(r'^([a-z_0-9]+):(.*)$');
 
   factory DaemonException.fromErrorMessage(String raw) {

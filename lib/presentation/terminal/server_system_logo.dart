@@ -3,18 +3,12 @@ import 'package:flutter/widgets.dart';
 import 'package:iconify_flutter/iconify_flutter.dart';
 
 /// 根据远端系统选择 SVG Logos 的独立图形，保持原色和正方形占位。
-class ServerSystemLogo extends StatelessWidget {
-  const ServerSystemLogo({
-    required this.system,
-    this.systemRelease,
-    this.size = 15,
-    super.key,
-  });
-
-  final String system;
-  final String? systemRelease;
-  final double size;
-
+class const ServerSystemLogo({
+  required final String system,
+  final String? systemRelease,
+  final double size = 15,
+  super.key,
+}) extends StatelessWidget {
   String get _svg {
     final kernel = system.trim().toLowerCase();
     if (kernel == 'darwin' || kernel == 'macos') return Logos.macosx;

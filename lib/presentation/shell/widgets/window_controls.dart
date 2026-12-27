@@ -18,16 +18,11 @@ import '../../theme/app_theme.dart';
 import '../agent_sidebar_scope.dart';
 
 /// 左右侧栏使用同一组 Fluent 图标，收起时填充对应的一边。
-class SidebarToggleIcon extends StatelessWidget {
-  const SidebarToggleIcon({
-    required this.visible,
-    this.right = false,
-    super.key,
-  });
-
-  final bool visible;
-  final bool right;
-
+class const SidebarToggleIcon({
+  required final bool visible,
+  final bool right = false,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final icon = SizedBox.square(
@@ -87,11 +82,8 @@ class SidebarToggleButton extends StatelessWidget {
 }
 
 /// 顶部图标使用统一的点击尺寸，与平台窗口按钮垂直对齐。
-class WindowHeaderButton extends StatelessWidget {
-  const WindowHeaderButton({required this.child, super.key});
-
-  final Widget child;
-
+class const WindowHeaderButton({required final Widget child, super.key})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => SizedBox.square(
     dimension: AppTheme.windowToolbarButtonSize,
@@ -130,16 +122,11 @@ class WindowDragArea extends StatelessWidget {
 }
 
 /// Tab Pane 的空白区域支持拖窗及双击缩放，交互控件在手势竞争前被排除。
-class WindowDragRegion extends StatelessWidget {
-  const WindowDragRegion({
-    required this.height,
-    required this.child,
-    super.key,
-  });
-
-  final double height;
-  final Widget child;
-
+class const WindowDragRegion({
+  required final double height,
+  required final Widget child,
+  super.key,
+}) extends StatelessWidget {
   bool _acceptsPointer(BuildContext context, PointerDownEvent event) {
     final box = context.findRenderObject();
     if (box is! RenderBox) return false;
@@ -211,11 +198,8 @@ class WindowDragRegion extends StatelessWidget {
 
 enum _WindowDragHitTest { blocked }
 
-class WindowDragBlocker extends StatelessWidget {
-  const WindowDragBlocker({required this.child, super.key});
-
-  final Widget child;
-
+class const WindowDragBlocker({required final Widget child, super.key})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MetaData(
     metaData: _WindowDragHitTest.blocked,
@@ -314,19 +298,12 @@ class WindowButtons extends StatelessWidget {
   }
 }
 
-class _CaptionButton extends StatelessWidget {
-  const _CaptionButton({
-    required this.icon,
-    required this.semanticLabel,
-    required this.onPressed,
-    this.hoverColor,
-  });
-
-  final AppIcons icon;
-  final String semanticLabel;
-  final Future<void> Function() onPressed;
-  final Color? hoverColor;
-
+class const _CaptionButton({
+  required final AppIcons icon,
+  required final String semanticLabel,
+  required final Future<void> Function() onPressed,
+  final Color? hoverColor,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Semantics(
     label: semanticLabel,
@@ -346,11 +323,8 @@ class _CaptionButton extends StatelessWidget {
 
 enum _CaptionGlyph { minimize, maximize, restore, close }
 
-class _WindowsWindowButtons extends StatefulWidget {
-  const _WindowsWindowButtons({required this.window});
-
-  final AppWindow window;
-
+class const _WindowsWindowButtons({required final AppWindow window})
+    extends StatefulWidget {
   @override
   State<_WindowsWindowButtons> createState() => _WindowsWindowButtonsState();
 }
@@ -441,19 +415,12 @@ class _WindowsWindowButtonsState extends State<_WindowsWindowButtons>
   );
 }
 
-class _WindowsCaptionButton extends StatelessWidget {
-  const _WindowsCaptionButton({
-    required this.glyph,
-    required this.focused,
-    required this.label,
-    required this.onPressed,
-  });
-
-  final _CaptionGlyph glyph;
-  final bool focused;
-  final String label;
-  final VoidCallback onPressed;
-
+class const _WindowsCaptionButton({
+  required final _CaptionGlyph glyph,
+  required final bool focused,
+  required final String label,
+  required final VoidCallback onPressed,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -513,19 +480,12 @@ class _WindowsCaptionButton extends StatelessWidget {
   }
 }
 
-class _CaptionGlyphPainter extends CustomPainter {
-  const _CaptionGlyphPainter({
-    required this.glyph,
-    required this.color,
-    required this.dpr,
-    required this.origin,
-  });
-
-  final _CaptionGlyph glyph;
-  final Color color;
-  final double dpr;
-  final Offset Function() origin;
-
+class const _CaptionGlyphPainter({
+  required final _CaptionGlyph glyph,
+  required final Color color,
+  required final double dpr,
+  required final Offset Function() origin,
+}) extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final position = origin();
@@ -611,11 +571,10 @@ class _CaptionGlyphPainter extends CustomPainter {
       oldDelegate.dpr != dpr;
 }
 
-class _MaximizeButtonArea extends SingleChildRenderObjectWidget {
-  const _MaximizeButtonArea({required this.window, required super.child});
-
-  final AppWindow window;
-
+class const _MaximizeButtonArea({
+  required final AppWindow window,
+  required super.child,
+}) extends SingleChildRenderObjectWidget {
   @override
   _RenderMaximizeButtonArea createRenderObject(BuildContext context) =>
       _RenderMaximizeButtonArea(window);

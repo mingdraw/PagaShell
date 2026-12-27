@@ -123,6 +123,70 @@ Future<void> _press(
 void main() {
   tearDown(Get.reset);
 
+  testWidgets('切回原连接复用在途历史读取，过期结果只进入自己的缓存，同频按原顺序', (tester) async {
+    final focus = FocusNode();
+    addTearDown(focus.dispose);
+    final first = Completer<TerminalHistorySnapshot>();
+    final second = Completer<TerminalHistorySnapshot>();
+    var reads = 0;
+    final a = _StubHistorySource(() {
+      reads++;
+      return first.future;
+    });
+    final b = _StubHistorySource(() => second.future);
+    final source = ValueNotifier((a, true));
+    addTearDown(source.dispose);
+    await tester.pumpWidget(
+      ShadcnTestApp(
+        home: shadcn.Scaffold(
+          child: ValueListenableBuilder(
+            valueListenable: source,
+            builder: (_, value, _) => TerminalHistoryPanel(
+              source: value.$1,
+              active: value.$2,
+              inputSyncEnabled: false,
+              searchFocusNode: focus,
+              onSelectCommand: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    source.value = (b, true);
+    await tester.pump();
+    source.value = (a, true);
+    await tester.pump();
+    expect(reads, 1);
+    first.complete(
+      const TerminalHistorySnapshot(
+        entries: [
+          TerminalHistoryEntry(command: 'first', count: 2),
+          TerminalHistoryEntry(command: 'middle', count: 4),
+          TerminalHistoryEntry(command: 'last', count: 2),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    second.complete(
+      const TerminalHistorySnapshot(
+        entries: [TerminalHistoryEntry(command: 'other source')],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('other source'), findsNothing);
+    await tester.tap(
+      find.byKey(const ValueKey('terminal-history-sort-frequent')),
+    );
+    await tester.pumpAndSettle();
+    double top(String text) => tester.getTopLeft(find.text(text)).dy;
+    expect(top('middle'), lessThan(top('first')));
+    expect(top('first'), lessThan(top('last')));
+    source.value = (b, false);
+    await tester.pumpAndSettle();
+    expect(find.text('other source'), findsOneWidget);
+    expect(find.text('first'), findsNothing);
+  });
+
   testWidgets('多词搜索高亮、清除按钮与双 Esc 交互', (tester) async {
     final searchFocus = FocusNode(debugLabel: 'history-search');
     addTearDown(searchFocus.dispose);
@@ -480,10 +544,13 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('terminal-history-save-0')));
     await tester.pumpAndSettle();
     expect(find.text('添加到常用指令'), findsOneWidget);
-    await tester.enterText(
-      find.byKey(const ValueKey('history-save-summary-input')),
-      '查看 Nginx 状态',
+    final summary = find.byKey(const ValueKey('history-save-summary-input'));
+    final editor = find.descendant(
+      of: summary,
+      matching: find.byType(EditableText),
     );
+    expect(tester.widget<EditableText>(editor).focusNode.hasFocus, isTrue);
+    await tester.enterText(summary, '查看 Nginx 状态');
     await tester.tap(find.byKey(const ValueKey('history-save-confirm')));
     await tester.pumpAndSettle();
     expect(settings.customQuickCommandGroups, hasLength(1));

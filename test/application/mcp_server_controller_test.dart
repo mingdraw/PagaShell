@@ -8,6 +8,7 @@ import 'package:get/get.dart' show RxBool;
 import 'package:pagashell/application/ai/remote_code_tools.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
+import 'package:pagashell/application/hosts/saved_host_connection.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/mcp/mcp_tool_executor.dart';
 import 'package:pagashell/application/session/session.dart';
@@ -128,6 +129,7 @@ class _ScriptedSshEngine implements SshEngine {
   final _McpSshSession Function(Host host, SshCredentials creds) sessionFactory;
   int connectCalls = 0;
   SshGateway? lastGateway;
+  bool waitForCancel = false;
 
   @override
   Future<SshEngineSession> connect(
@@ -139,6 +141,10 @@ class _ScriptedSshEngine implements SshEngine {
   }) async {
     connectCalls++;
     lastGateway = gateway;
+    if (waitForCancel) {
+      await cancelled!;
+      throw const SshEngineException('已取消');
+    }
     for (final hop in gateway?.chain ?? const <SshGateway>[]) {
       final hopKey = hostKeys[hop.host.id];
       if (hopKey != null && verifyHostKey != null) {
@@ -579,6 +585,63 @@ void main() {
       expect(single['connectedSessionIds'], ['first']);
       expect(single['hostKeyTrusted'], isFalse);
       expect(result.text, isNot(contains('TOP-SECRET-NOTE')));
+    });
+
+    test('按需连接超时只关闭本次创建的会话，保留原有标签和两种超时文案', () async {
+      await executor.callTool('connect_host', {'host_id': 'h-prod'});
+      final existing = sessions.sessions.single.id;
+      sshEngine.waitForCancel = true;
+      for (final trusted in [false, true]) {
+        final outcome = await openSavedHostSession(
+          sessions: sessions,
+          hosts: hosts,
+          gateways: gateways,
+          identities: identities,
+          hostId: 'h-prod',
+          reuseExisting: false,
+          requireTrustedHostKey: trusted,
+          timeout: Duration.zero,
+        );
+        expect(outcome.note, 'connection timeout');
+        expect(
+          outcome.error,
+          trusted
+              ? 'SSH connection timed out after 0 seconds.'
+              : 'Connection timed out after 0 seconds.',
+        );
+        expect(sessions.sessions.single.id, existing);
+        expect(sessions.sessions.single.phase, SessionPhase.ready);
+      }
+    });
+
+    test('只有交互式打开校验 kind，后台连接保持 SSH 字段和单条审计', () async {
+      for (final kind in [42, 'unknown']) {
+        final result = await executor.callTool('open_service', {
+          'host_id': 'h-prod',
+          'kind': kind,
+        });
+        expect(result.isError, isTrue);
+        expect(auditLogs.first.summary, 'invalid kind');
+        expect(auditLogs.first.target, isNull);
+      }
+      expect(sshEngine.connectCalls, 0);
+      final result = await executor.callTool('connect_host', {
+        'host_id': '  h-prod ',
+        'kind': 42,
+      });
+      expect(result.isError, isFalse);
+      expect(_asMap(jsonDecode(result.text)).keys, [
+        'session_id',
+        'host_id',
+        'name',
+        'hostname',
+        'port',
+        'username',
+        'reused',
+        'phase',
+      ]);
+      expect(auditLogs, hasLength(3));
+      expect(auditLogs.first.status, McpAuditStatus.success);
     });
 
     test('按需连接已信任主机、拒绝未信任/已变更指纹和无凭据/RDP主机、且绝不泄漏敏感信息', () async {
@@ -1079,6 +1142,25 @@ void main() {
       expect(pendingJson['opened'], isTrue);
       expect(pendingJson['ready'], isFalse);
       expect(pendingJson['phase'], 'hostKeyPending');
+      expect(pendingJson.keys, [
+        'opened',
+        'ready',
+        'session_id',
+        'host_id',
+        'name',
+        'hostname',
+        'port',
+        'protocol',
+        'kind',
+        'phase',
+        'reused',
+        'note',
+      ]);
+      final reusedPending = await executor.callTool('open_service', {
+        'host_id': 'h-new',
+      });
+      final reuse = _asMap(jsonDecode(reusedPending.text));
+      expect(reuse, {...pendingJson, 'reused': true});
 
       final changed = await executor.callTool('open_service', {
         'host_id': 'h-changed',

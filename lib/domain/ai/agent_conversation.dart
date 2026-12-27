@@ -158,19 +158,12 @@ class AgentArchivedFileChange {
       );
 }
 
-class AgentToolSummary {
-  const AgentToolSummary(
-    this.target, {
-    this.elapsedMs,
-    this.outputLength,
-    this.cancelled = false,
-  });
-
-  final String? target;
-  final int? elapsedMs;
-  final int? outputLength;
-  final bool cancelled;
-
+class const AgentToolSummary(
+  final String? target, {
+  final int? elapsedMs,
+  final int? outputLength,
+  final bool cancelled = false,
+}) {
   Map<String, dynamic> toJson() => {
     'target': target,
     'elapsedMs': elapsedMs,
@@ -188,29 +181,17 @@ class AgentToolSummary {
       );
 }
 
-class AgentMessage {
-  const AgentMessage(
-    this.kind,
-    this.text, {
-    this.command,
-    this.fileChange,
-    this.requestState,
-    this.requestError,
-    this.turnElapsedMs,
-    this.toolSummary,
-    this.hadSessionReferences = false,
-  });
-
-  final AgentEntryKind kind;
-  final String text;
-  final AgentArchivedCommand? command;
-  final AgentArchivedFileChange? fileChange;
-  final AgentRequestState? requestState;
-  final String? requestError;
-  final int? turnElapsedMs;
-  final AgentToolSummary? toolSummary;
-  final bool hadSessionReferences;
-
+class const AgentMessage(
+  final AgentEntryKind kind,
+  final String text, {
+  final AgentArchivedCommand? command,
+  final AgentArchivedFileChange? fileChange,
+  final AgentRequestState? requestState,
+  final String? requestError,
+  final int? turnElapsedMs,
+  final AgentToolSummary? toolSummary,
+  final bool hadSessionReferences = false,
+}) {
   Map<String, dynamic> toJson() => {
     'kind': kind.name,
     'text': text,

@@ -7,19 +7,13 @@ import '../components/app_icon_button.dart';
 import '../theme/app_theme.dart';
 
 /// Each retained host/tool pair owns its own search focus.
-class TerminalToolScope extends InheritedWidget {
-  const TerminalToolScope({
-    required this.searchFocus,
-    required this.onFocusTerminal,
-    required this.onClose,
-    required super.child,
-    super.key,
-  });
-
-  final FocusNode searchFocus;
-  final VoidCallback onFocusTerminal;
-  final VoidCallback onClose;
-
+class const TerminalToolScope({
+  required final FocusNode searchFocus,
+  required final VoidCallback onFocusTerminal,
+  required final VoidCallback onClose,
+  required super.child,
+  super.key,
+}) extends InheritedWidget {
   static TerminalToolScope? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<TerminalToolScope>();
 
@@ -30,26 +24,16 @@ class TerminalToolScope extends InheritedWidget {
       onClose != oldWidget.onClose;
 }
 
-class TerminalToolHeader extends StatelessWidget {
-  const TerminalToolHeader({
-    required this.id,
-    required this.icon,
-    required this.heading,
-    required this.actions,
-    this.onClose,
-    this.closeLabel,
-    this.divider = false,
-    super.key,
-  });
-
-  final String id;
-  final AppIcons icon;
-  final Widget heading;
-  final List<Widget> actions;
-  final VoidCallback? onClose;
-  final String? closeLabel;
-  final bool divider;
-
+class const TerminalToolHeader({
+  required final String id,
+  required final AppIcons icon,
+  required final Widget heading,
+  required final List<Widget> actions,
+  final VoidCallback? onClose,
+  final String? closeLabel,
+  final bool divider = false,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final close = onClose ?? TerminalToolScope.maybeOf(context)?.onClose;

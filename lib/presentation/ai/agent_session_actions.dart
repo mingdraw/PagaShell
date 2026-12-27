@@ -11,18 +11,12 @@ import '../theme/app_theme.dart';
 import '../workbench/workbench_controls.dart';
 
 /// 只提供用户在这条请求里明确引用的连接，不跟随当前活动标签。
-class AgentSessionActions extends StatelessWidget {
-  const AgentSessionActions({
-    required this.links,
-    required this.onShowStatus,
-    required this.onMention,
-    super.key,
-  });
-
-  final List<AgentSessionLink> links;
-  final ValueChanged<Session>? onShowStatus;
-  final VoidCallback onMention;
-
+class const AgentSessionActions({
+  required final List<AgentSessionLink> links,
+  required final ValueChanged<Session>? onShowStatus,
+  required final VoidCallback onMention,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final sessions = Get.find<SessionController>();

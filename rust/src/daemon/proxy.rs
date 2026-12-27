@@ -8,7 +8,6 @@ use std::{
 
 use anyhow::Result;
 use futures_util::future::BoxFuture;
-use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
@@ -18,30 +17,31 @@ use crate::{
     api::{
         page::PageGateway,
         proxy::{
-            proxy_start_multi, proxy_stop, proxy_traffic, proxy_update_routes, proxy_wait,
-            proxy_wait_ssh_gateway, ProxyGatewayBinding, ProxyTraffic,
+            proxy_start_multi, proxy_stop, proxy_update_routes, proxy_wait, proxy_wait_ssh_gateway,
+            traffic_detail, ProxyGatewayBinding,
         },
         ssh::ssh_disconnect,
     },
     daemon::proxy_os::UpstreamProxyConfig,
+    proxy::TrafficDetail,
 };
 
 use super::{
-    forward::{HostKeyFailurePayload, HostKeyRecordPayload},
+    forward::HostKeyReviewPayload,
     ipc_server::DaemonHub,
+    protocol::IpcError,
     proxy_os::{
         DesktopSystemProxyBackend, ProxyPortSpec, SystemProxyBackend, SystemProxyLeaseHandle,
     },
     proxy_tun::{
         local_interface_addresses, normalize_control_hostname, DesktopProxyTunBackend,
         ProxyTunBackend, ProxyTunLeaseHandle, TunGatewayRules, TunInstallation,
-        TunInstallationAction, TunRoutingSpec, TunRule, TunRuleType,
+        TunInstallationAction, TunRoutingSpec,
     },
     ssh_connect::{
-        build_gateway_connect_target_from_override, build_gateway_connect_target_from_state,
-        connect_chain, resolve_gateway_control_hostname, ConnectChainRequest, ConnectError,
-        ConnectedChain, GatewayConnectTarget, HostKeyConfirmFn, HostKeyPolicy,
-        OverrideConnectChain,
+        build_gateway_connect_target, connect_chain, resolve_gateway_control_hostname,
+        ConnectChainRequest, ConnectError, ConnectedChain, GatewayConnectTarget, HostKeyConfirmFn,
+        HostKeyPolicy, OverrideConnectChain,
     },
     state::{DaemonState, ProxyGatewayTrayEntry, SyncedHost},
 };
@@ -50,94 +50,11 @@ const MAX_TRAY_GATEWAYS: usize = 10;
 const HOST_KEY_REVIEW_TIMEOUT: Duration = Duration::from_secs(120);
 const CREDENTIAL_RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn default_mode() -> String {
-    "rule".into()
-}
-
 fn default_true() -> bool {
     true
 }
 
-fn default_http_port() -> u16 {
-    18080
-}
-
-fn default_socks_port() -> u16 {
-    1080
-}
-
-fn default_schema_version() -> u32 {
-    3
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct SyncedProxyRule {
-    #[serde(rename = "type")]
-    pub kind: TunRuleType,
-    pub value: String,
-}
-
-impl SyncedProxyRule {
-    fn to_tun_rule(&self) -> TunRule {
-        TunRule {
-            kind: self.kind,
-            value: self.value.trim().to_owned(),
-        }
-    }
-
-    fn validate(&self) -> Result<(), String> {
-        let text = self.value.trim();
-        match self.kind {
-            TunRuleType::Ip => {
-                if let Some((addr_part, prefix_part)) = text.split_once('/') {
-                    let ip: IpAddr = addr_part
-                        .parse()
-                        .map_err(|_| "请填写有效的 IP 或 CIDR".to_owned())?;
-                    if prefix_part.is_empty()
-                        || prefix_part.len() > 3
-                        || !prefix_part.bytes().all(|b| b.is_ascii_digit())
-                    {
-                        return Err("请填写有效的 IP 或 CIDR".into());
-                    }
-                    let bits: u8 = prefix_part
-                        .parse()
-                        .map_err(|_| "请填写有效的 IP 或 CIDR".to_owned())?;
-                    let max = if ip.is_ipv4() { 32 } else { 128 };
-                    if bits > max {
-                        return Err("请填写有效的 IP 或 CIDR".into());
-                    }
-                    let _ =
-                        IpNet::new(ip, bits).map_err(|_| "请填写有效的 IP 或 CIDR".to_owned())?;
-                } else {
-                    let _: IpAddr = text
-                        .parse()
-                        .map_err(|_| "请填写有效的 IP 或 CIDR".to_owned())?;
-                }
-            }
-            TunRuleType::DomainExact | TunRuleType::DomainPrefix | TunRuleType::DomainSuffix => {
-                let domain = text.trim_end_matches('.');
-                if domain.is_empty()
-                    || domain.parse::<IpAddr>().is_ok()
-                    || domain
-                        .chars()
-                        .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '*' | '?'))
-                {
-                    return Err("请填写有效的域名".into());
-                }
-                if self.kind != TunRuleType::DomainPrefix {
-                    if domain.len() > 253 {
-                        return Err("请填写有效的域名".into());
-                    }
-                    if domain.split('.').any(|l| l.is_empty() || l.len() > 63) {
-                        return Err("请填写有效的域名".into());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
+pub(crate) use super::proxy_tun::SyncedProxyRule;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,42 +67,32 @@ pub(crate) struct SyncedProxyGatewayEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct SyncedGlobalDynamicProxyConfig {
-    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    #[serde(default = "default_mode")]
     pub mode: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub global_gateway_id: Option<String>,
-    #[serde(default = "default_true")]
     pub http_enabled: bool,
-    #[serde(default = "default_http_port")]
     pub http_port: u16,
-    #[serde(default)]
     pub socks5_enabled: bool,
-    #[serde(default = "default_socks_port")]
     pub socks5_port: u16,
-    #[serde(default)]
     pub auto_system_proxy: bool,
-    #[serde(default = "default_true")]
     pub chain_system_proxy: bool,
-    #[serde(default)]
     pub tun_enabled: bool,
-    #[serde(default)]
     pub gateways: Vec<SyncedProxyGatewayEntry>,
 }
 
 impl Default for SyncedGlobalDynamicProxyConfig {
     fn default() -> Self {
         Self {
-            schema_version: default_schema_version(),
-            mode: default_mode(),
+            schema_version: 3,
+            mode: "rule".into(),
             global_gateway_id: None,
             http_enabled: true,
-            http_port: default_http_port(),
+            http_port: 18080,
             socks5_enabled: false,
-            socks5_port: default_socks_port(),
+            socks5_port: 1080,
             auto_system_proxy: false,
             chain_system_proxy: true,
             tun_enabled: false,
@@ -242,6 +149,17 @@ impl SyncedGlobalDynamicProxyConfig {
         self.gateways.iter().any(|e| e.gateway_id == gateway_id)
     }
 
+    fn gateway_selected(&self, id: &str) -> bool {
+        if self.mode == "global" {
+            self.global_gateway_id.as_deref() == Some(id)
+        } else {
+            self.gateways
+                .iter()
+                .find(|e| e.gateway_id == id)
+                .is_some_and(|e| e.enabled)
+        }
+    }
+
     pub(crate) fn rules_for(&self, gateway_id: &str) -> &[SyncedProxyRule] {
         self.gateways
             .iter()
@@ -263,8 +181,10 @@ impl SyncedGlobalDynamicProxyConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum GlobalProxyPhase {
+    #[default]
     Stopped,
     Starting,
     Running,
@@ -272,18 +192,15 @@ pub(crate) enum GlobalProxyPhase {
 }
 
 impl GlobalProxyPhase {
-    pub(crate) fn as_wire(self) -> &'static str {
-        match self {
-            Self::Stopped => "stopped",
-            Self::Starting => "starting",
-            Self::Running => "running",
-            Self::Stopping => "stopping",
-        }
+    pub(super) fn is_busy(self) -> bool {
+        matches!(self, Self::Starting | Self::Stopping)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum TakeoverPhase {
+    #[default]
     Off,
     Enabling,
     Active,
@@ -292,22 +209,13 @@ pub(crate) enum TakeoverPhase {
 }
 
 impl TakeoverPhase {
-    pub(crate) fn as_wire(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Enabling => "enabling",
-            Self::Active => "active",
-            Self::Disabling => "disabling",
-            Self::RestoreFailed => "restoreFailed",
-        }
-    }
-
-    fn is_busy(self) -> bool {
+    pub(super) fn is_busy(self) -> bool {
         matches!(self, Self::Enabling | Self::Disabling)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum ProxyGatewayPhase {
     Connecting,
     HostKeyPending,
@@ -317,16 +225,6 @@ pub(crate) enum ProxyGatewayPhase {
 }
 
 impl ProxyGatewayPhase {
-    pub(crate) fn as_wire(self) -> &'static str {
-        match self {
-            Self::Connecting => "connecting",
-            Self::HostKeyPending => "hostKeyPending",
-            Self::Authenticating => "authenticating",
-            Self::Connected => "connected",
-            Self::Failed => "failed",
-        }
-    }
-
     fn is_busy(self) -> bool {
         matches!(
             self,
@@ -335,20 +233,16 @@ impl ProxyGatewayPhase {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct HostKeyReviewPayload {
-    pub presented: HostKeyRecordPayload,
-    pub trusted: Option<HostKeyRecordPayload>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct GatewayRuntimeState {
+struct GatewayRuntimeState {
+    #[serde(skip)]
+    live: Option<LiveGateway>,
     pub gateway_id: String,
     pub phase: ProxyGatewayPhase,
     pub error: Option<String>,
     pub host_key_review: Option<HostKeyReviewPayload>,
-    pub host_key_failure: Option<HostKeyFailurePayload>,
+    pub host_key_failure: Option<HostKeyReviewPayload>,
     pub sent_bytes: u64,
     pub received_bytes: u64,
 }
@@ -356,6 +250,7 @@ pub(crate) struct GatewayRuntimeState {
 impl GatewayRuntimeState {
     fn new(gateway_id: impl Into<String>, phase: ProxyGatewayPhase) -> Self {
         Self {
+            live: None,
             gateway_id: gateway_id.into(),
             phase,
             error: None,
@@ -366,16 +261,18 @@ impl GatewayRuntimeState {
         }
     }
 
-    fn to_json(&self) -> Value {
-        json!({
-            "gatewayId": self.gateway_id,
-            "phase": self.phase.as_wire(),
-            "error": self.error,
-            "hostKeyReview": self.host_key_review,
-            "hostKeyFailure": self.host_key_failure,
-            "sentBytes": self.sent_bytes,
-            "receivedBytes": self.received_bytes,
-        })
+    fn failed(id: &str, message: impl Into<String>) -> Self {
+        Self {
+            error: Some(message.into()),
+            ..Self::new(id, ProxyGatewayPhase::Failed)
+        }
+    }
+
+    fn ssh_id(&self) -> Option<u32> {
+        match &self.live {
+            Some(LiveGateway::Ssh { session_id, .. }) => Some(*session_id),
+            _ => None,
+        }
     }
 }
 
@@ -408,18 +305,9 @@ struct EngineConfigPayload<'a> {
     tun_local_addresses: Vec<IpAddr>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct DaemonProxyError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl DaemonProxyError {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
+impl From<super::proxy_os::SystemProxyError> for IpcError {
+    fn from(error: super::proxy_os::SystemProxyError) -> Self {
+        Self::new(error.code, error.message)
     }
 }
 
@@ -448,7 +336,7 @@ pub(crate) trait ProxyEngineBackend: Send + Sync {
         gateways: Vec<ProxyGatewayBinding>,
     ) -> BoxFuture<'static, Result<(), String>>;
 
-    fn read_traffic(&self, proxy_id: u32) -> BoxFuture<'static, Option<ProxyTraffic>>;
+    fn read_traffic(&self, proxy_id: u32) -> BoxFuture<'static, Option<TrafficDetail>>;
 
     fn wait_proxy_exit(&self, proxy_id: u32) -> BoxFuture<'static, Result<Option<String>, String>>;
 
@@ -506,8 +394,8 @@ impl ProxyEngineBackend for RustProxyEngineBackend {
         })
     }
 
-    fn read_traffic(&self, proxy_id: u32) -> BoxFuture<'static, Option<ProxyTraffic>> {
-        Box::pin(async move { proxy_traffic(proxy_id).await })
+    fn read_traffic(&self, proxy_id: u32) -> BoxFuture<'static, Option<TrafficDetail>> {
+        Box::pin(traffic_detail(proxy_id))
     }
 
     fn wait_proxy_exit(&self, proxy_id: u32) -> BoxFuture<'static, Result<Option<String>, String>> {
@@ -525,25 +413,49 @@ impl ProxyEngineBackend for RustProxyEngineBackend {
     }
 }
 
-struct LiveSshGateway {
-    session_id: u32,
-    control_hostname: String,
-    monitor_task: tokio::task::JoinHandle<()>,
-}
-
-struct LivePageGateway {
-    gateway: PageGateway,
-    control_hostname: String,
-    host_snapshot: SyncedHost,
+enum LiveGateway {
+    Ssh {
+        session_id: u32,
+        control_hostname: String,
+        monitor_task: tokio::task::JoinHandle<()>,
+    },
+    Page {
+        gateway: PageGateway,
+        host_snapshot: Box<SyncedHost>,
+    },
 }
 
 #[derive(Default)]
 struct CancelRegistry {
     start_cancel: Option<CancellationToken>,
     route_update_cancel: Option<CancellationToken>,
-    gateway_cancels: HashMap<String, CancellationToken>,
+    stopping: Option<watch::Receiver<()>>,
 }
 
+impl CancelRegistry {
+    // op_lock serializes starts, live gateway connects and TUN activation.
+    fn begin_start(&mut self) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.start_cancel = Some(token.clone());
+        token
+    }
+}
+
+enum SystemProxyChange {
+    Enable { mark_config_changed: bool },
+    ReplaceChain,
+}
+
+#[derive(Default, PartialEq)]
+struct TrafficSample {
+    sent: u64,
+    received: u64,
+    send_bytes_per_second: u64,
+    receive_bytes_per_second: u64,
+    gateways: Vec<(String, u64, u64)>,
+}
+
+#[derive(Default)]
 struct ProxyInner {
     config: SyncedGlobalDynamicProxyConfig,
     has_explicit_config: bool,
@@ -563,76 +475,111 @@ struct ProxyInner {
     system_proxy_lease: Option<Arc<dyn SystemProxyLeaseHandle>>,
     tun_lease: Option<Arc<dyn ProxyTunLeaseHandle>>,
     tun_control_addresses: HashMap<String, Vec<IpAddr>>,
-    ssh_gateways: HashMap<String, LiveSshGateway>,
-    page_gateways: HashMap<String, LivePageGateway>,
     runtimes: HashMap<String, GatewayRuntimeState>,
-    total_sent_bytes: u64,
-    total_received_bytes: u64,
-    send_bps: u64,
-    receive_bps: u64,
-}
-
-impl Default for ProxyInner {
-    fn default() -> Self {
-        Self {
-            config: SyncedGlobalDynamicProxyConfig::default(),
-            has_explicit_config: false,
-            phase: GlobalProxyPhase::Stopped,
-            error: None,
-            system_proxy_phase: TakeoverPhase::Off,
-            system_proxy_error: None,
-            chained_upstream: None,
-            tun_phase: TakeoverPhase::Off,
-            tun_error: None,
-            tun_installation: TunInstallation::Unavailable,
-            tun_installation_action: None,
-            proxy_id: None,
-            proxy_watch_task: None,
-            traffic_task: None,
-            tun_watch_task: None,
-            system_proxy_lease: None,
-            tun_lease: None,
-            tun_control_addresses: HashMap::new(),
-            ssh_gateways: HashMap::new(),
-            page_gateways: HashMap::new(),
-            runtimes: HashMap::new(),
-            total_sent_bytes: 0,
-            total_received_bytes: 0,
-            send_bps: 0,
-            receive_bps: 0,
-        }
-    }
-}
-
-struct ProxyTrayInput {
-    config: SyncedGlobalDynamicProxyConfig,
-    phase: GlobalProxyPhase,
-    system_proxy_phase: TakeoverPhase,
-    tun_phase: TakeoverPhase,
-    tun_installation: TunInstallation,
-    needs_restore: bool,
-    runtime_phases: HashMap<String, ProxyGatewayPhase>,
-}
-
-impl ProxyTrayInput {
-    fn from_inner(inner: &ProxyInner) -> Self {
-        Self {
-            config: inner.config.clone(),
-            phase: inner.phase,
-            system_proxy_phase: inner.system_proxy_phase,
-            tun_phase: inner.tun_phase,
-            tun_installation: inner.tun_installation,
-            needs_restore: inner.needs_restore_cleanup(),
-            runtime_phases: inner
-                .runtimes
-                .iter()
-                .map(|(k, v)| (k.clone(), v.phase))
-                .collect(),
-        }
-    }
+    traffic: TrafficSample,
 }
 
 impl ProxyInner {
+    fn running(&self) -> bool {
+        self.phase == GlobalProxyPhase::Running && self.proxy_id.is_some()
+    }
+
+    fn ssh_controls(&self) -> impl Iterator<Item = &str> {
+        self.runtimes.values().filter_map(|rt| match &rt.live {
+            Some(LiveGateway::Ssh {
+                control_hostname, ..
+            }) => Some(control_hostname.as_str()),
+            _ => None,
+        })
+    }
+
+    fn gateway_error(&self, id: &str) -> IpcError {
+        let reason = self
+            .runtimes
+            .get(id)
+            .and_then(|r| r.error.as_deref())
+            .unwrap_or("无法连接所选网关");
+        IpcError::new("proxy_gateway_failed", reason)
+    }
+
+    fn sample_traffic(
+        &mut self,
+        (sent, received, gateways): TrafficDetail,
+        elapsed_ms: u64,
+        first: bool,
+    ) -> Option<Value> {
+        let rate = |current: u64, previous| {
+            current
+                .saturating_sub(previous)
+                .saturating_mul(1000)
+                .checked_div(elapsed_ms)
+                .unwrap_or(0)
+        };
+        let next = TrafficSample {
+            sent,
+            received,
+            send_bytes_per_second: rate(sent, self.traffic.sent),
+            receive_bytes_per_second: rate(received, self.traffic.received),
+            gateways,
+        };
+        // A gateway may have reconnected since an identical traffic event.
+        for (id, sent, received) in &next.gateways {
+            if let Some(rt) = self.runtimes.get_mut(id) {
+                rt.sent_bytes = *sent;
+                rt.received_bytes = *received;
+            }
+        }
+        if !first && self.traffic == next {
+            return None;
+        }
+        self.traffic = next;
+        Some(json!({
+            "totalSentBytes": sent,
+            "totalReceivedBytes": received,
+            "sendBytesPerSecond": self.traffic.send_bytes_per_second,
+            "receiveBytesPerSecond": self.traffic.receive_bytes_per_second,
+            "gateways": self.traffic.gateways.iter().map(|(id,sent,received)| json!({
+                "gatewayId": id, "sentBytes": sent, "receivedBytes": received,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn abort_watchers(&mut self) {
+        for task in [
+            &mut self.traffic_task,
+            &mut self.proxy_watch_task,
+            &mut self.tun_watch_task,
+        ] {
+            if let Some(handle) = task.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    fn sync_phase_with_proxy(&mut self) {
+        self.phase = if self.proxy_id.is_some() {
+            GlobalProxyPhase::Running
+        } else {
+            GlobalProxyPhase::Stopped
+        };
+    }
+
+    fn clear_tun_lease(&mut self) {
+        self.tun_lease = None;
+        self.tun_control_addresses.clear();
+        self.tun_phase = TakeoverPhase::Off;
+    }
+
+    fn clear_system_proxy_lease(&mut self) {
+        self.system_proxy_lease = None;
+        self.chained_upstream = None;
+        self.system_proxy_phase = TakeoverPhase::Off;
+    }
+
+    fn tun_active(&self) -> bool {
+        self.tun_phase == TakeoverPhase::Active && self.tun_lease.is_some()
+    }
+
     fn needs_restore_cleanup(&self) -> bool {
         self.system_proxy_phase == TakeoverPhase::RestoreFailed
             || self.tun_phase == TakeoverPhase::RestoreFailed
@@ -666,7 +613,6 @@ pub(crate) struct DynamicProxyManager {
     inner: Mutex<ProxyInner>,
     op_lock: Mutex<()>,
     cancels: StdMutex<CancelRegistry>,
-    stop_notify: Mutex<Option<watch::Receiver<bool>>>,
 }
 
 impl DynamicProxyManager {
@@ -694,7 +640,6 @@ impl DynamicProxyManager {
             inner: Mutex::new(ProxyInner::default()),
             op_lock: Mutex::new(()),
             cancels: StdMutex::new(CancelRegistry::default()),
-            stop_notify: Mutex::new(None),
         })
     }
 
@@ -704,140 +649,99 @@ impl DynamicProxyManager {
     }
 
     fn build_snapshot_from(&self, inner: &ProxyInner, config_changed: bool) -> Value {
-        let runtimes: serde_json::Map<String, Value> = inner
-            .runtimes
-            .iter()
-            .map(|(k, v)| (k.clone(), v.to_json()))
-            .collect();
         json!({
-            "phase": inner.phase.as_wire(),
+            "phase": inner.phase,
             "error": inner.error,
-            "systemProxyPhase": inner.system_proxy_phase.as_wire(),
+            "systemProxyPhase": inner.system_proxy_phase,
             "systemProxyError": inner.system_proxy_error,
             "chainedUpstream": inner.chained_upstream,
-            "tunPhase": inner.tun_phase.as_wire(),
+            "tunPhase": inner.tun_phase,
             "tunError": inner.tun_error,
-            "tunInstallation": inner.tun_installation.as_wire(),
-            "tunInstallationAction": inner.tun_installation_action.map(|a| a.as_wire()),
+            "tunInstallation": inner.tun_installation,
+            "tunInstallationAction": inner.tun_installation_action,
             "systemProxySupported": self.system_proxy.is_supported(),
             "tunSupported": self.proxy_tun.is_supported(),
             "sharedNetworkHelper": self.system_proxy.shares_network_helper(),
-            "totalSentBytes": inner.total_sent_bytes,
-            "totalReceivedBytes": inner.total_received_bytes,
-            "sendBytesPerSecond": inner.send_bps,
-            "receiveBytesPerSecond": inner.receive_bps,
-            "runtimes": runtimes,
+            "totalSentBytes": inner.traffic.sent,
+            "totalReceivedBytes": inner.traffic.received,
+            "sendBytesPerSecond": inner.traffic.send_bytes_per_second,
+            "receiveBytesPerSecond": inner.traffic.receive_bytes_per_second,
+            "runtimes": inner.runtimes,
             "config": inner.config,
             "configChanged": config_changed,
         })
     }
 
+    async fn publish_status(&self, config_changed: bool) -> Result<Value, IpcError> {
+        self.emit_state(config_changed).await;
+        // The reply reflects changes during notification, and never carries
+        // the event-only configChanged flag.
+        Ok(self.status_snapshot().await)
+    }
+
     async fn emit_state(&self, config_changed: bool) {
-        let (snap, tray_input) = {
-            let guard = self.inner.lock().await;
-            (
-                self.build_snapshot_from(&guard, config_changed),
-                ProxyTrayInput::from_inner(&guard),
-            )
-        };
         if let Some(hub) = self.hub.upgrade() {
-            {
-                let mut state = hub.state.write().await;
-                Self::write_tray_summary(
-                    &mut state,
-                    &tray_input,
-                    &*self.system_proxy,
-                    &*self.proxy_tun,
-                );
-            }
-            hub.refresh_tray().await;
-            hub.send_event_to_ui("proxy.state", snap).await;
+            self.publish(&hub, config_changed, true).await;
         }
     }
 
-    async fn sync_tray_only(&self) {
-        if let Some(hub) = self.hub.upgrade() {
-            self.update_tray_summary(&hub).await;
+    async fn publish(&self, hub: &DaemonHub, config_changed: bool, refresh_tray: bool) {
+        // Always acquire hub state before proxy state. Drop both before I/O.
+        let snap = {
+            let mut state = hub.state.write().await;
+            let inner = self.inner.lock().await;
+            self.write_tray_summary(&mut state, &inner);
+            drop(state);
+            self.build_snapshot_from(&inner, config_changed)
+        };
+        if refresh_tray {
             hub.refresh_tray().await;
         }
+        hub.send_event_to_ui("proxy.state", snap).await;
     }
 
     pub(crate) async fn update_tray_summary(&self, hub: &DaemonHub) {
-        let tray_input = {
-            let inner = self.inner.lock().await;
-            ProxyTrayInput::from_inner(&inner)
-        };
         let mut state = hub.state.write().await;
-        Self::write_tray_summary(
-            &mut state,
-            &tray_input,
-            &*self.system_proxy,
-            &*self.proxy_tun,
-        );
+        let inner = self.inner.lock().await;
+        self.write_tray_summary(&mut state, &inner);
     }
 
-    fn write_tray_summary(
-        state: &mut DaemonState,
-        inner: &ProxyTrayInput,
-        sp: &dyn SystemProxyBackend,
-        tun: &dyn ProxyTunBackend,
-    ) {
+    fn write_tray_summary(&self, state: &mut DaemonState, inner: &ProxyInner) {
         let cfg = &inner.config;
-        let lang = &state.settings.language_code;
-        let targets = targets_for_config(cfg, &state.gateways);
-
-        let mut connected = 0usize;
-        let mut failed = 0usize;
-        for gw in &targets {
-            if let Some(&phase) = inner.runtime_phases.get(&gw.id) {
-                if phase == ProxyGatewayPhase::Connected {
-                    connected += 1;
-                } else if phase == ProxyGatewayPhase::Failed {
-                    failed += 1;
-                }
+        let lang = super::tray_menu::Lang::from_code(&state.settings.language_code);
+        let mut connected = 0;
+        let mut failed = 0;
+        for gw in targets_for_config(cfg, &state.gateways) {
+            match inner.runtimes.get(&gw.id).map(|r| r.phase) {
+                Some(ProxyGatewayPhase::Connected) => connected += 1,
+                Some(ProxyGatewayPhase::Failed) => failed += 1,
+                _ => {}
             }
         }
 
-        let ordered: Vec<&SyncedHost> = cfg
+        let mut ordered = cfg
             .gateways
             .iter()
-            .filter_map(|e| state.gateways.get(&e.gateway_id))
-            .collect();
+            .filter_map(|e| state.gateways.get(&e.gateway_id));
         let running = inner.phase == GlobalProxyPhase::Running;
-        let busy = matches!(
-            inner.phase,
-            GlobalProxyPhase::Starting | GlobalProxyPhase::Stopping
-        );
-        let overflow = ordered.len().saturating_sub(MAX_TRAY_GATEWAYS);
-
-        let tray_entries: Vec<ProxyGatewayTrayEntry> = ordered
-            .into_iter()
+        let busy = inner.phase.is_busy();
+        let tray_entries = ordered
+            .by_ref()
             .take(MAX_TRAY_GATEWAYS)
             .map(|gw| {
-                let checked = if cfg.mode == "global" {
-                    cfg.global_gateway_id.as_deref() == Some(gw.id.as_str())
-                } else {
-                    cfg.gateways
-                        .iter()
-                        .find(|e| e.gateway_id == gw.id)
-                        .is_some_and(|e| e.enabled)
-                };
-                let gw_phase = inner.runtime_phases.get(&gw.id).copied();
+                let checked = cfg.gateway_selected(&gw.id);
+                let gw_phase = inner.runtimes.get(&gw.id).map(|r| r.phase);
                 let gw_busy = gw_phase.is_some_and(ProxyGatewayPhase::is_busy);
                 let status = if !running || !checked {
                     None
                 } else {
                     gw_phase.map(|p| match p {
-                        ProxyGatewayPhase::Connected => {
-                            tr_lang(lang, "已连接", "已連線", "Connected")
-                        }
-                        ProxyGatewayPhase::Failed => {
-                            tr_lang(lang, "已断开", "已中斷", "Disconnected")
-                        }
+                        ProxyGatewayPhase::Connected => lang.tr("已连接", "已連線", "Connected"),
+                        ProxyGatewayPhase::Failed => lang.tr("已断开", "已中斷", "Disconnected"),
                         ProxyGatewayPhase::Connecting
                         | ProxyGatewayPhase::HostKeyPending
                         | ProxyGatewayPhase::Authenticating => {
-                            tr_lang(lang, "连接中", "連線中", "Connecting")
+                            lang.tr("连接中", "連線中", "Connecting")
                         }
                     })
                 };
@@ -853,23 +757,20 @@ impl DynamicProxyManager {
                 }
             })
             .collect();
+        let overflow = ordered.count();
 
         let svc = &mut state.services;
         svc.proxy_configured = !cfg.gateways.is_empty()
             || inner.phase != GlobalProxyPhase::Stopped
-            || inner.needs_restore;
-        svc.proxy_phase = inner.phase.as_wire().to_owned();
-        svc.proxy_needs_restore = inner.needs_restore;
-        svc.proxy_system_supported = sp.is_supported();
-        svc.proxy_system_phase = inner.system_proxy_phase.as_wire().to_owned();
+            || inner.needs_restore_cleanup();
+        svc.proxy_phase = Some(inner.phase);
+        svc.proxy_system_supported = self.system_proxy.is_supported();
+        svc.proxy_system_phase = Some(inner.system_proxy_phase);
         svc.proxy_system_enabled = cfg.auto_system_proxy;
-        svc.proxy_system_busy = inner.system_proxy_phase.is_busy();
-        svc.proxy_tun_supported = tun.is_supported();
+        svc.proxy_tun_supported = self.proxy_tun.is_supported();
         svc.proxy_tun_installed = inner.tun_installation == TunInstallation::Installed;
-        svc.proxy_tun_phase = inner.tun_phase.as_wire().to_owned();
+        svc.proxy_tun_phase = Some(inner.tun_phase);
         svc.proxy_tun_enabled = cfg.tun_enabled;
-        svc.proxy_tun_busy = inner.tun_phase.is_busy();
-        svc.proxy_busy = busy;
         svc.proxy_mode = cfg.mode.clone();
         svc.proxy_http_port = cfg.http_enabled.then_some(cfg.http_port);
         svc.proxy_socks_port = cfg.socks5_enabled.then_some(cfg.socks5_port);
@@ -879,17 +780,13 @@ impl DynamicProxyManager {
         svc.proxy_gateways_overflow = overflow;
     }
 
-    pub(crate) async fn inspect_tun_installation(&self) -> Result<Value, DaemonProxyError> {
+    pub(crate) async fn inspect_tun_installation(&self) -> Result<Value, IpcError> {
         let state = self.proxy_tun.inspect_installation().await;
         self.inner.lock().await.tun_installation = state;
-        self.emit_state(false).await;
-        Ok(self.status_snapshot().await)
+        self.publish_status(false).await
     }
 
-    pub(crate) async fn change_tun_installation(
-        &self,
-        install: bool,
-    ) -> Result<Value, DaemonProxyError> {
+    pub(crate) async fn change_tun_installation(&self, install: bool) -> Result<Value, IpcError> {
         let _op = self.op_lock.lock().await;
         {
             let mut guard = self.inner.lock().await;
@@ -897,7 +794,7 @@ impl DynamicProxyManager {
                 return Ok(self.build_snapshot_from(&guard, false));
             }
             if guard.tun_phase != TakeoverPhase::Off || guard.tun_lease.is_some() {
-                return Err(DaemonProxyError::new(
+                return Err(IpcError::new(
                     "tun_in_use",
                     "请先关闭虚拟网卡模式后再修改组件",
                 ));
@@ -905,7 +802,7 @@ impl DynamicProxyManager {
             if self.system_proxy.shares_network_helper()
                 && guard.system_proxy_phase != TakeoverPhase::Off
             {
-                return Err(DaemonProxyError::new(
+                return Err(IpcError::new(
                     "network_helper_in_use",
                     "请先关闭系统代理和虚拟网卡后再修改网络助手",
                 ));
@@ -940,185 +837,117 @@ impl DynamicProxyManager {
         }
         self.emit_state(config_changed).await;
 
-        if let Err(err) = res {
-            return Err(DaemonProxyError::new(err.code, err.message));
-        }
+        res?;
         Ok(self.status_snapshot().await)
     }
 
-    pub(crate) async fn on_snapshot_updated(&self) {
-        let Some(hub) = self.hub.upgrade() else {
-            return;
-        };
-        self.on_snapshot_updated_inner(&hub, true).await;
-    }
-
-    pub(crate) async fn on_snapshot_updated_for_snapshot(&self, hub: &DaemonHub) {
-        self.on_snapshot_updated_inner(hub, false).await;
-    }
-
-    async fn on_snapshot_updated_inner(&self, hub: &DaemonHub, refresh_tray: bool) {
-        let page_ids: Vec<String> = {
-            let inner = self.inner.lock().await;
-            if inner.phase == GlobalProxyPhase::Running && inner.proxy_id.is_some() {
-                inner.page_gateways.keys().cloned().collect()
-            } else {
-                Vec::new()
-            }
-        };
-        let (snapshot_cfg, snapshot_gateways) = {
-            let state = hub.state.read().await;
-            let needed = page_ids
-                .iter()
-                .filter_map(|id| state.gateways.get(id).cloned().map(|gw| (id.clone(), gw)))
-                .collect::<HashMap<_, _>>();
-            (state.settings.dynamic_proxy_config.clone(), needed)
-        };
+    pub(crate) async fn on_snapshot_updated(&self, hub: &DaemonHub, refresh_tray: bool) {
         let mut reconfigured_needed = false;
         {
+            let state = hub.state.read().await;
             let mut inner = self.inner.lock().await;
             if !inner.has_explicit_config && inner.phase == GlobalProxyPhase::Stopped {
-                if let Some(raw) = snapshot_cfg {
-                    if let Ok(parsed) =
-                        serde_json::from_value::<SyncedGlobalDynamicProxyConfig>(raw)
-                    {
-                        inner.config = parsed.normalized();
-                    }
+                if let Some(parsed) = state
+                    .settings
+                    .dynamic_proxy_config
+                    .as_ref()
+                    .and_then(|raw| SyncedGlobalDynamicProxyConfig::deserialize(raw).ok())
+                {
+                    inner.config = parsed.normalized();
                 }
             }
-            if inner.phase == GlobalProxyPhase::Running && inner.proxy_id.is_some() {
-                let ids: Vec<String> = inner.page_gateways.keys().cloned().collect();
-                for id in ids {
-                    match snapshot_gateways.get(&id) {
-                        None => {
-                            inner.page_gateways.remove(&id);
-                            reconfigured_needed = true;
-                        }
+            if inner.running() {
+                for (id, rt) in &mut inner.runtimes {
+                    let Some(LiveGateway::Page {
+                        gateway,
+                        host_snapshot,
+                    }) = &mut rt.live
+                    else {
+                        continue;
+                    };
+                    match state.gateways.get(id) {
+                        Some(gw) if gw == host_snapshot.as_ref() => continue,
                         Some(gw) => {
-                            if let Some(live) = inner.page_gateways.get_mut(&id) {
-                                if live.host_snapshot != *gw {
-                                    live.gateway.server_host = gw.hostname.clone();
-                                    live.gateway.server_port = gw.port;
-                                    live.gateway.client_id = gw.page_client_id.clone();
-                                    live.gateway.server_fingerprint =
-                                        gw.page_server_fingerprint.clone();
-                                    live.control_hostname = gw.hostname.clone();
-                                    live.host_snapshot = gw.clone();
-                                    reconfigured_needed = true;
-                                }
-                            }
+                            *gateway = gw.page_gateway(std::mem::take(&mut gateway.token));
+                            (**host_snapshot).clone_from(gw);
                         }
+                        None => rt.live = None,
                     }
+                    reconfigured_needed = true;
                 }
             }
         }
 
         if reconfigured_needed {
             let _op = self.op_lock.lock().await;
-            if let Err(err) = self.reconfigure_running_locked(false).await {
+            if let Err(err) = self.reconfigure_running_locked().await {
                 self.inner.lock().await.error = Some(err.message);
             }
-            if refresh_tray {
-                self.emit_state(false).await;
-            } else {
-                let (snap, tray_input) = {
-                    let guard = self.inner.lock().await;
-                    (
-                        self.build_snapshot_from(&guard, false),
-                        ProxyTrayInput::from_inner(&guard),
-                    )
-                };
-                {
-                    let mut state = hub.state.write().await;
-                    Self::write_tray_summary(
-                        &mut state,
-                        &tray_input,
-                        &*self.system_proxy,
-                        &*self.proxy_tun,
-                    );
-                }
-                hub.send_event_to_ui("proxy.state", snap).await;
-            }
-        } else if refresh_tray {
-            self.sync_tray_only().await;
+            self.publish(hub, false, refresh_tray).await;
         } else {
             self.update_tray_summary(hub).await;
+            if refresh_tray {
+                hub.refresh_tray().await;
+            }
         }
     }
 
     pub(crate) async fn sync_config(
         &self,
         raw_config: SyncedGlobalDynamicProxyConfig,
-    ) -> Result<Value, DaemonProxyError> {
+    ) -> Result<Value, IpcError> {
         let next = raw_config.normalized();
         if let Err(msg) = next.validate(false) {
-            return Err(DaemonProxyError::new("proxy_invalid_config", msg));
+            return Err(IpcError::new("proxy_invalid_config", msg));
         }
         for entry in &next.gateways {
             for rule in &entry.rules {
                 if let Err(msg) = rule.validate() {
-                    return Err(DaemonProxyError::new("proxy_invalid_config", msg));
+                    return Err(IpcError::new("proxy_invalid_config", msg));
                 }
             }
         }
 
         let _op = self.op_lock.lock().await;
-        let (prev, is_running, has_proxy) = {
-            let inner = self.inner.lock().await;
-            (
-                inner.config.clone(),
-                inner.phase == GlobalProxyPhase::Running,
-                inner.proxy_id.is_some(),
-            )
-        };
-        if !is_running || !has_proxy {
+        let prev = {
             let mut inner = self.inner.lock().await;
-            inner.config = next;
-            inner.has_explicit_config = true;
-            inner.error = None;
-            drop(inner);
-            self.emit_state(false).await;
-            return Ok(self.status_snapshot().await);
-        }
+            if !inner.running() {
+                inner.config = next;
+                inner.has_explicit_config = true;
+                inner.error = None;
+                drop(inner);
+                return self.publish_status(false).await;
+            }
+            inner.config.clone()
+        };
 
         if next.mode == "rule" {
-            for entry in &next.gateways {
-                let in_use = entry.enabled;
-                if in_use {
-                    if let Some(old) = prev
-                        .gateways
-                        .iter()
-                        .find(|e| e.gateway_id == entry.gateway_id)
-                    {
-                        if let Err(msg) = check_rule_removal(&old.rules, &entry.rules) {
-                            return Err(DaemonProxyError::new("proxy_rule_in_use", msg));
-                        }
-                    }
+            for entry in next.gateways.iter().filter(|e| e.enabled) {
+                if entry.rules.len() < prev.rules_for(&entry.gateway_id).len() {
+                    return Err(IpcError::new(
+                        "proxy_rule_in_use",
+                        "请先停用网关或停止代理再移除规则",
+                    ));
                 }
             }
         }
 
-        let tun_active = {
-            let inner = self.inner.lock().await;
-            inner.tun_phase == TakeoverPhase::Active && inner.tun_lease.is_some()
-        };
+        let tun_active = self.inner.lock().await.tun_active();
         let reuse = tun_active && self.controls_are_pinned(&next).await;
         let mut published_tun = false;
         let mut published_listener = false;
-        let result: Result<(), DaemonProxyError> = async {
+        let result: Result<(), IpcError> = async {
             // A changed first hop requires new pins before binding the
             // listener. Pure edits can bind first and skip DNS resolution.
             if tun_active && !reuse {
-                self.reconfigure_tun_locked(Some(next.clone()), None, false, &[], false)
-                    .await?;
+                self.reconfigure_tun_locked(Some(&next), &[], false).await?;
                 published_tun = true;
             }
-            self.sync_rust_routes_locked(Some(next.clone()), None, false, None)
+            self.sync_rust_routes_locked(Some(&next), None, None)
                 .await?;
             published_listener = true;
             if reuse {
-                self.reconfigure_tun_locked(Some(next.clone()), None, false, &[], true)
-                    .await?;
+                self.reconfigure_tun_locked(Some(&next), &[], true).await?;
             }
             Ok(())
         }
@@ -1128,7 +957,7 @@ impl DynamicProxyManager {
                 self.restore_tun_routes_locked(&prev, true).await;
             }
             if published_listener || published_tun {
-                if let Err(rollback) = self.sync_rust_routes_locked(None, None, false, None).await {
+                if let Err(rollback) = self.sync_rust_routes_locked(None, None, None).await {
                     self.inner.lock().await.error = Some(rollback.message);
                 }
             }
@@ -1140,8 +969,7 @@ impl DynamicProxyManager {
             inner.config = next;
             inner.has_explicit_config = true;
         }
-        self.emit_state(false).await;
-        Ok(self.status_snapshot().await)
+        self.publish_status(false).await
     }
 
     pub(crate) async fn start(
@@ -1150,20 +978,15 @@ impl DynamicProxyManager {
         allow_prompt: bool,
         mut override_chains: HashMap<String, OverrideConnectChain>,
         failed_gateways: HashSet<String>,
-    ) -> Result<Value, DaemonProxyError> {
+    ) -> Result<Value, IpcError> {
         let _op = self.op_lock.lock().await;
         {
             let mut inner = self.inner.lock().await;
             if inner.phase != GlobalProxyPhase::Stopped {
                 return Ok(self.build_snapshot_from(&inner, false));
             }
-            if inner.needs_restore_cleanup() {
-                return Err(DaemonProxyError::new(
-                    "proxy_restore_required",
-                    inner
-                        .restore_error()
-                        .unwrap_or_else(|| "请先完成系统代理或虚拟网卡恢复".into()),
-                ));
+            if let Some(message) = inner.restore_error() {
+                return Err(IpcError::new("proxy_restore_required", message));
             }
             if let Some(cfg) = config_override {
                 inner.config = cfg.normalized();
@@ -1173,15 +996,15 @@ impl DynamicProxyManager {
                 inner.error = Some(msg.clone());
                 drop(inner);
                 self.emit_state(false).await;
-                return Err(DaemonProxyError::new("proxy_invalid_config", msg));
+                return Err(IpcError::new("proxy_invalid_config", msg));
             }
         }
 
         let Some(hub) = self.hub.upgrade() else {
-            return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
+            return Err(IpcError::new("daemon_stopped", "本地服务已停止"));
         };
         if hub.is_shutting_down() {
-            return Err(DaemonProxyError::new("daemon_stopped", "本地服务正在退出"));
+            return Err(IpcError::new("daemon_stopped", "本地服务正在退出"));
         }
         let all_gateways = hub.state.read().await.gateways.clone();
         let (cfg, targets) = {
@@ -1191,7 +1014,7 @@ impl DynamicProxyManager {
                 drop(inner);
                 self.inner.lock().await.error = Some("全局模式所选网关不存在".into());
                 self.emit_state(false).await;
-                return Err(DaemonProxyError::new(
+                return Err(IpcError::new(
                     "proxy_invalid_config",
                     "全局模式所选网关不存在",
                 ));
@@ -1199,21 +1022,14 @@ impl DynamicProxyManager {
             (inner.config.clone(), targets)
         };
 
-        let start_cancel = CancellationToken::new();
-        {
-            let mut reg = self.cancels.lock().unwrap();
-            reg.start_cancel = Some(start_cancel.clone());
-        }
+        let start_cancel = self.cancels.lock().unwrap().begin_start();
         {
             let mut inner = self.inner.lock().await;
             inner.phase = GlobalProxyPhase::Starting;
             inner.error = None;
             inner.system_proxy_error = None;
             inner.tun_error = None;
-            inner.total_sent_bytes = 0;
-            inner.total_received_bytes = 0;
-            inner.send_bps = 0;
-            inner.receive_bps = 0;
+            inner.traffic = TrafficSample::default();
             inner.runtimes.clear();
         }
         self.emit_state(false).await;
@@ -1221,33 +1037,21 @@ impl DynamicProxyManager {
         let res = self
             .start_inner(
                 cfg,
-                targets,
-                all_gateways,
+                &targets,
+                &all_gateways,
                 allow_prompt,
                 &mut override_chains,
                 &failed_gateways,
-                start_cancel.clone(),
+                start_cancel,
             )
             .await;
 
-        {
-            let mut reg = self.cancels.lock().unwrap();
-            if reg
-                .start_cancel
-                .as_ref()
-                .is_some_and(|c| c.is_cancelled() == start_cancel.is_cancelled())
-            {
-                reg.start_cancel = None;
-            }
-        }
+        self.cancels.lock().unwrap().start_cancel = None;
 
         match res {
-            Ok(()) => {
-                self.emit_state(false).await;
-                Ok(self.status_snapshot().await)
-            }
+            Ok(()) => self.publish_status(false).await,
             Err(err) => {
-                self.rollback_start_locked().await;
+                let _ = self.release_listener(true).await;
                 self.inner.lock().await.error = Some(err.message.clone());
                 self.emit_state(false).await;
                 Err(err)
@@ -1259,18 +1063,18 @@ impl DynamicProxyManager {
     async fn start_inner(
         &self,
         cfg: SyncedGlobalDynamicProxyConfig,
-        targets: Vec<SyncedHost>,
-        all_gateways: HashMap<String, SyncedHost>,
+        targets: &[&SyncedHost],
+        all_gateways: &HashMap<String, SyncedHost>,
         allow_prompt: bool,
         override_chains: &mut HashMap<String, OverrideConnectChain>,
         failed_gateways: &HashSet<String>,
         cancel: CancellationToken,
-    ) -> Result<(), DaemonProxyError> {
+    ) -> Result<(), IpcError> {
         let mut prepared_sp: Option<Arc<dyn SystemProxyLeaseHandle>> = None;
         let mut preview_upstream: Option<UpstreamProxyConfig> = None;
         if cfg.auto_system_proxy {
             if !self.system_proxy.is_supported() {
-                return Err(DaemonProxyError::new(
+                return Err(IpcError::new(
                     "proxy_unsupported",
                     "当前平台不支持自动设置系统代理",
                 ));
@@ -1280,8 +1084,7 @@ impl DynamicProxyManager {
             let lease = self
                 .system_proxy
                 .prepare(cfg.to_port_spec(), cfg.tun_enabled)
-                .await
-                .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
+                .await?;
             preview_upstream = lease.chained_upstream();
             prepared_sp = Some(lease.clone());
             let mut inner = self.inner.lock().await;
@@ -1290,40 +1093,38 @@ impl DynamicProxyManager {
         }
         check_cancelled(&cancel)?;
 
+        let prepare_hosts =
+            async |lease: &dyn ProxyTunLeaseHandle, upstream: Option<&UpstreamProxyConfig>| {
+                let hosts = collect_control_hosts(
+                    targets,
+                    all_gateways,
+                    upstream,
+                    &[],
+                    self.inner.lock().await.ssh_controls(),
+                );
+                lease.prepare_control_hosts(&hosts).await
+            };
+
         let mut prepared_tun: Option<Arc<dyn ProxyTunLeaseHandle>> = None;
         if cfg.tun_enabled {
             if !self.proxy_tun.is_supported() {
-                return Err(DaemonProxyError::new(
+                return Err(IpcError::new(
                     "tun_unsupported",
                     "当前平台暂不支持虚拟网卡模式",
                 ));
             }
             if self.inner.lock().await.tun_installation_action.is_some() {
-                return Err(DaemonProxyError::new(
+                return Err(IpcError::new(
                     "tun_busy",
                     "正在变更虚拟网卡组件，请稍后再试",
                 ));
             }
             self.inner.lock().await.tun_phase = TakeoverPhase::Enabling;
             self.emit_state(false).await;
-            let spec = build_tun_spec(&cfg, &targets, false);
+            let spec = build_tun_spec(&cfg, targets, false);
             let lang = self.language_code().await;
-            let lease = self
-                .proxy_tun
-                .prepare_global(&spec, lang)
-                .await
-                .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
-            let control_hosts = collect_control_hosts(
-                &targets,
-                &all_gateways,
-                preview_upstream.as_ref(),
-                &[],
-                &self.inner.lock().await.ssh_gateways,
-            );
-            let pinned = lease
-                .prepare_control_hosts(&control_hosts)
-                .await
-                .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
+            let lease = self.proxy_tun.prepare_global(&spec, lang).await?;
+            let pinned = prepare_hosts(lease.as_ref(), preview_upstream.as_ref()).await?;
             prepared_tun = Some(lease.clone());
             let mut inner = self.inner.lock().await;
             inner.tun_lease = Some(lease);
@@ -1331,15 +1132,15 @@ impl DynamicProxyManager {
         }
         check_cancelled(&cancel)?;
 
-        for host in &targets {
+        for &host in targets {
             check_cancelled(&cancel)?;
             if failed_gateways.contains(&host.id) {
-                let mut inner = self.inner.lock().await;
-                let mut rt = GatewayRuntimeState::new(&host.id, ProxyGatewayPhase::Failed);
-                rt.error = Some("未完成网关认证或凭据缺失".into());
-                inner.runtimes.insert(host.id.clone(), rt);
+                self.inner.lock().await.runtimes.insert(
+                    host.id.clone(),
+                    GatewayRuntimeState::failed(&host.id, "未完成网关认证或凭据缺失"),
+                );
                 if cfg.mode == "global" {
-                    return Err(DaemonProxyError::new(
+                    return Err(IpcError::new(
                         "ssh_credentials_unavailable",
                         "未完成网关认证或凭据缺失",
                     ));
@@ -1348,18 +1149,10 @@ impl DynamicProxyManager {
             }
             let override_chain = override_chains.remove(&host.id);
             let ok = self
-                .connect_gateway_locked(host, allow_prompt, override_chain, cancel.clone(), None)
+                .connect_gateway_locked(host, allow_prompt, override_chain, Some(&cancel), None)
                 .await?;
             if !ok && cfg.mode == "global" {
-                let reason = self
-                    .inner
-                    .lock()
-                    .await
-                    .runtimes
-                    .get(&host.id)
-                    .and_then(|r| r.error.clone())
-                    .unwrap_or_else(|| "无法连接所选网关".into());
-                return Err(DaemonProxyError::new("proxy_gateway_failed", reason));
+                return Err(self.inner.lock().await.gateway_error(&host.id));
             }
         }
         check_cancelled(&cancel)?;
@@ -1368,57 +1161,35 @@ impl DynamicProxyManager {
         if let Some(tun_lease) = &prepared_tun {
             let needs_repin = {
                 let inner = self.inner.lock().await;
-                inner.ssh_gateways.values().any(|conn| {
+                let mut controls = inner.ssh_controls();
+                controls.any(|host| {
                     !inner
                         .tun_control_addresses
-                        .contains_key(&normalize_control_hostname(&conn.control_hostname))
+                        .contains_key(&normalize_control_hostname(host))
                 })
             };
             if needs_repin {
-                let hosts = {
-                    let inner = self.inner.lock().await;
-                    collect_control_hosts(
-                        &targets,
-                        &all_gateways,
-                        preview_upstream.as_ref(),
-                        &[],
-                        &inner.ssh_gateways,
-                    )
-                };
-                let pinned = tun_lease
-                    .prepare_control_hosts(&hosts)
-                    .await
-                    .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
+                let pinned = prepare_hosts(tun_lease.as_ref(), preview_upstream.as_ref()).await?;
                 self.inner.lock().await.tun_control_addresses = pinned;
                 check_cancelled(&cancel)?;
             }
         }
 
-        let (engine_json, bindings) = {
+        let engine_payload = async |upstream: Option<&UpstreamProxyConfig>| {
             let inner = self.inner.lock().await;
-            build_engine_payload(
-                &cfg,
-                &targets,
-                &inner.ssh_gateways,
-                &inner.page_gateways,
-                preview_upstream.as_ref(),
-                prepared_tun.is_some(),
-                &inner.tun_control_addresses,
-            )
+            build_engine_payload(&cfg, targets, &inner, upstream, prepared_tun.is_some())
         };
+        let (engine_json, bindings) = engine_payload(preview_upstream.as_ref()).await;
         let proxy_id = self
             .engine
             .start_multi(engine_json, bindings)
             .await
-            .map_err(|msg| DaemonProxyError::new("proxy_start_failed", msg))?;
+            .map_err(|msg| IpcError::new("proxy_start_failed", msg))?;
         self.inner.lock().await.proxy_id = Some(proxy_id);
         check_cancelled(&cancel)?;
 
         if let Some(tun_lease) = &prepared_tun {
-            tun_lease
-                .enable(cancel.clone())
-                .await
-                .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
+            tun_lease.enable(cancel.clone()).await?;
             check_cancelled(&cancel)?;
             {
                 let mut inner = self.inner.lock().await;
@@ -1428,44 +1199,18 @@ impl DynamicProxyManager {
         }
 
         if let Some(sp_lease) = &prepared_sp {
-            let applied_upstream = sp_lease
-                .apply()
-                .await
-                .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
+            let applied_upstream = sp_lease.apply().await?;
             if applied_upstream != preview_upstream {
                 if let Some(tun_lease) = &prepared_tun {
-                    let hosts = {
-                        let inner = self.inner.lock().await;
-                        collect_control_hosts(
-                            &targets,
-                            &all_gateways,
-                            applied_upstream.as_ref(),
-                            &[],
-                            &inner.ssh_gateways,
-                        )
-                    };
-                    let pinned = tun_lease
-                        .prepare_control_hosts(&hosts)
-                        .await
-                        .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
+                    let pinned =
+                        prepare_hosts(tun_lease.as_ref(), applied_upstream.as_ref()).await?;
                     self.inner.lock().await.tun_control_addresses = pinned;
                 }
-                let (next_json, next_bindings) = {
-                    let inner = self.inner.lock().await;
-                    build_engine_payload(
-                        &cfg,
-                        &targets,
-                        &inner.ssh_gateways,
-                        &inner.page_gateways,
-                        applied_upstream.as_ref(),
-                        prepared_tun.is_some(),
-                        &inner.tun_control_addresses,
-                    )
-                };
+                let (next_json, next_bindings) = engine_payload(applied_upstream.as_ref()).await;
                 self.engine
                     .update_routes(proxy_id, next_json, next_bindings)
                     .await
-                    .map_err(|msg| DaemonProxyError::new("proxy_update_failed", msg))?;
+                    .map_err(|msg| IpcError::new("proxy_update_failed", msg))?;
             }
             let mut inner = self.inner.lock().await;
             inner.chained_upstream = applied_upstream;
@@ -1479,200 +1224,180 @@ impl DynamicProxyManager {
         Ok(())
     }
 
-    pub(crate) async fn cancel_start(&self) {
-        let reg = self.cancels.lock().unwrap();
-        if let Some(c) = &reg.start_cancel {
-            c.cancel();
-        }
-        for c in reg.gateway_cancels.values() {
-            c.cancel();
+    pub(crate) fn cancel_start(&self) {
+        if let Some(token) = &self.cancels.lock().unwrap().start_cancel {
+            token.cancel();
         }
     }
 
-    pub(crate) async fn stop(&self) -> Result<Value, DaemonProxyError> {
-        self.cancel_start().await;
-        {
+    pub(crate) async fn stop(&self) -> Result<Value, IpcError> {
+        self.cancel_start();
+        let stopping = {
             let reg = self.cancels.lock().unwrap();
-            if let Some(c) = &reg.route_update_cancel {
-                c.cancel();
+            if let Some(token) = &reg.route_update_cancel {
+                token.cancel();
             }
-        }
-
-        // Wait if a stop is already in progress.
-        let existing_rx = self.stop_notify.lock().await.clone();
-        if let Some(mut rx) = existing_rx {
-            while !*rx.borrow_and_update() {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
+            reg.stopping
+                .as_ref()
+                .filter(|rx| rx.has_changed().is_ok())
+                .cloned()
+        };
+        // An active stop owns the only sender. Its drop wakes all followers.
+        if let Some(mut done) = stopping {
+            let _ = done.changed().await;
             return Ok(self.status_snapshot().await);
         }
-
         let _op = self.op_lock.lock().await;
-        let (tx, rx) = watch::channel(false);
-        *self.stop_notify.lock().await = Some(rx);
+        let (tx, rx) = watch::channel(());
+        self.cancels.lock().unwrap().stopping = Some(rx);
         let res = self.stop_locked().await;
-        let _ = tx.send(true);
-        *self.stop_notify.lock().await = None;
+        self.cancels.lock().unwrap().stopping = None;
+        drop(tx);
 
-        match res {
-            Ok(()) => Ok(self.status_snapshot().await),
-            Err(err) => Err(err),
-        }
+        res?;
+        Ok(self.status_snapshot().await)
     }
 
-    async fn stop_locked(&self) -> Result<(), DaemonProxyError> {
+    async fn stop_locked(&self) -> Result<(), IpcError> {
         {
             let mut inner = self.inner.lock().await;
             if inner.phase == GlobalProxyPhase::Stopped && !inner.needs_restore_cleanup() {
                 return Ok(());
             }
             inner.phase = GlobalProxyPhase::Stopping;
-            if let Some(h) = inner.traffic_task.take() {
-                h.abort();
-            }
-            if let Some(h) = inner.proxy_watch_task.take() {
-                h.abort();
-            }
-            if let Some(h) = inner.tun_watch_task.take() {
-                h.abort();
-            }
+            inner.abort_watchers();
         }
         self.emit_state(false).await;
-
-        let tun_lease = self.inner.lock().await.tun_lease.clone();
-        if let Some(lease) = tun_lease {
-            self.inner.lock().await.tun_phase = TakeoverPhase::Disabling;
-            self.emit_state(false).await;
-            if let Err(err) = lease.restore().await {
-                let mut inner = self.inner.lock().await;
-                inner.tun_phase = TakeoverPhase::RestoreFailed;
-                inner.tun_error = Some(err.message.clone());
-                inner.phase = if inner.proxy_id.is_some() {
-                    GlobalProxyPhase::Running
-                } else {
-                    GlobalProxyPhase::Stopped
-                };
-                drop(inner);
-                self.emit_state(false).await;
-                return Err(DaemonProxyError::new("proxy_restore_failed", err.message));
-            }
-            let mut inner = self.inner.lock().await;
-            inner.tun_lease = None;
-            inner.tun_control_addresses.clear();
-            inner.tun_phase = TakeoverPhase::Off;
-            inner.tun_error = None;
-        }
-
-        let sp_lease = self.inner.lock().await.system_proxy_lease.clone();
-        if let Some(lease) = sp_lease {
-            self.inner.lock().await.system_proxy_phase = TakeoverPhase::Disabling;
-            self.emit_state(false).await;
-            if let Err(err) = lease.restore().await {
-                let mut inner = self.inner.lock().await;
-                inner.system_proxy_phase = TakeoverPhase::RestoreFailed;
-                inner.system_proxy_error = Some(err.message.clone());
-                inner.phase = if inner.proxy_id.is_some() {
-                    GlobalProxyPhase::Running
-                } else {
-                    GlobalProxyPhase::Stopped
-                };
-                drop(inner);
-                self.emit_state(false).await;
-                return Err(DaemonProxyError::new("proxy_restore_failed", err.message));
-            }
-            let mut inner = self.inner.lock().await;
-            inner.system_proxy_lease = None;
-            inner.chained_upstream = None;
-            inner.system_proxy_phase = TakeoverPhase::Off;
-            inner.system_proxy_error = None;
-        }
-
-        let proxy_id = self.inner.lock().await.proxy_id.take();
-        if let Some(id) = proxy_id {
-            self.engine.stop_proxy(id).await;
-        }
-        self.close_all_gateways_locked().await;
+        self.release_listener(false).await?;
         {
             let mut inner = self.inner.lock().await;
             inner.runtimes.clear();
-            inner.send_bps = 0;
-            inner.receive_bps = 0;
             inner.phase = GlobalProxyPhase::Stopped;
+            inner.traffic.send_bytes_per_second = 0;
+            inner.traffic.receive_bytes_per_second = 0;
+            inner.traffic.gateways = Vec::new();
             inner.error = None;
         }
         self.emit_state(false).await;
         Ok(())
     }
 
-    async fn rollback_start_locked(&self) {
-        let mut keep_proxy_alive = false;
-        let tun_lease = self.inner.lock().await.tun_lease.clone();
-        if let Some(lease) = tun_lease {
-            if let Err(err) = lease.restore().await {
-                let mut inner = self.inner.lock().await;
-                inner.tun_phase = TakeoverPhase::RestoreFailed;
-                inner.tun_error = Some(err.message);
-                keep_proxy_alive = true;
-            } else {
-                let mut inner = self.inner.lock().await;
-                inner.tun_lease = None;
-                inner.tun_control_addresses.clear();
-                inner.tun_phase = TakeoverPhase::Off;
+    // A normal stop publishes each step and stops at the first failure.
+    // Startup rollback attempts both restorations and preserves the cause.
+    async fn release_listener(&self, rollback: bool) -> Result<(), IpcError> {
+        let (tun, system) = {
+            let inner = self.inner.lock().await;
+            (inner.tun_lease.clone(), inner.system_proxy_lease.clone())
+        };
+        if let Some(lease) = tun {
+            if !rollback {
+                self.inner.lock().await.tun_phase = TakeoverPhase::Disabling;
+                self.emit_state(false).await;
             }
-        } else {
-            let mut inner = self.inner.lock().await;
-            inner.tun_phase = TakeoverPhase::Off;
-            inner.tun_control_addresses.clear();
+            match self.restore_tun(lease).await {
+                Ok(()) => {
+                    let mut inner = self.inner.lock().await;
+                    inner.clear_tun_lease();
+                    if !rollback {
+                        inner.tun_error = None;
+                    }
+                }
+                Err(err) if !rollback => return Err(err),
+                Err(_) => {}
+            }
+        } else if rollback {
+            self.inner.lock().await.clear_tun_lease();
+        }
+        if let Some(lease) = system {
+            if !rollback {
+                self.inner.lock().await.system_proxy_phase = TakeoverPhase::Disabling;
+                self.emit_state(false).await;
+            }
+            match self.restore_system_proxy(lease).await {
+                Ok(()) => {
+                    let mut inner = self.inner.lock().await;
+                    inner.clear_system_proxy_lease();
+                    if !rollback {
+                        inner.system_proxy_error = None;
+                    }
+                }
+                Err(err) if !rollback => return Err(err),
+                Err(_) => {}
+            }
+        } else if rollback {
+            self.inner.lock().await.clear_system_proxy_lease();
         }
 
-        let sp_lease = self.inner.lock().await.system_proxy_lease.clone();
-        if let Some(lease) = sp_lease {
-            if let Err(err) = lease.restore().await {
-                let mut inner = self.inner.lock().await;
-                inner.system_proxy_phase = TakeoverPhase::RestoreFailed;
-                inner.system_proxy_error = Some(err.message);
-                keep_proxy_alive = true;
-            } else {
-                let mut inner = self.inner.lock().await;
-                inner.system_proxy_lease = None;
-                inner.chained_upstream = None;
-                inner.system_proxy_phase = TakeoverPhase::Off;
-            }
-        } else {
+        let proxy_id = {
             let mut inner = self.inner.lock().await;
-            inner.system_proxy_phase = TakeoverPhase::Off;
-            inner.chained_upstream = None;
-        }
-
-        if !keep_proxy_alive {
-            let proxy_id = {
-                let mut inner = self.inner.lock().await;
-                if let Some(h) = inner.traffic_task.take() {
-                    h.abort();
+            if rollback {
+                if inner.needs_restore_cleanup() {
+                    inner.sync_phase_with_proxy();
+                    return Ok(());
                 }
-                if let Some(h) = inner.proxy_watch_task.take() {
-                    h.abort();
-                }
-                if let Some(h) = inner.tun_watch_task.take() {
-                    h.abort();
-                }
-                inner.proxy_id.take()
-            };
-            if let Some(id) = proxy_id {
-                self.engine.stop_proxy(id).await;
+                inner.abort_watchers();
             }
-            self.close_all_gateways_locked().await;
+            inner.proxy_id.take()
+        };
+        if let Some(id) = proxy_id {
+            self.engine.stop_proxy(id).await;
+        }
+        let connections: Vec<_> = self
+            .inner
+            .lock()
+            .await
+            .runtimes
+            .values_mut()
+            .filter_map(|rt| rt.live.take())
+            .collect();
+        for conn in connections {
+            self.disconnect(conn).await;
+        }
+        if rollback {
             self.inner.lock().await.phase = GlobalProxyPhase::Stopped;
-        } else {
-            let mut inner = self.inner.lock().await;
-            inner.phase = if inner.proxy_id.is_some() {
-                GlobalProxyPhase::Running
-            } else {
-                GlobalProxyPhase::Stopped
-            };
         }
+        Ok(())
+    }
+
+    async fn restore_tun(&self, lease: Arc<dyn ProxyTunLeaseHandle>) -> Result<(), IpcError> {
+        if let Err(err) = lease.restore().await {
+            let mut inner = self.inner.lock().await;
+            inner.tun_lease = Some(lease);
+            inner.tun_phase = TakeoverPhase::RestoreFailed;
+            inner.tun_error = Some(err.message.clone());
+            return self.restore_failed(inner, err.message).await;
+        }
+        Ok(())
+    }
+
+    async fn restore_system_proxy(
+        &self,
+        lease: Arc<dyn SystemProxyLeaseHandle>,
+    ) -> Result<(), IpcError> {
+        if let Err(err) = lease.restore().await {
+            let mut inner = self.inner.lock().await;
+            inner.system_proxy_lease = Some(lease);
+            inner.system_proxy_phase = TakeoverPhase::RestoreFailed;
+            inner.system_proxy_error = Some(err.message.clone());
+            return self.restore_failed(inner, err.message).await;
+        }
+        Ok(())
+    }
+
+    async fn restore_failed(
+        &self,
+        mut inner: tokio::sync::MutexGuard<'_, ProxyInner>,
+        message: String,
+    ) -> Result<(), IpcError> {
+        if inner.phase == GlobalProxyPhase::Stopping {
+            inner.sync_phase_with_proxy();
+        }
+        let rolling_back = inner.phase == GlobalProxyPhase::Starting;
+        drop(inner);
+        if !rolling_back {
+            self.emit_state(false).await;
+        }
+        Err(IpcError::new("proxy_restore_failed", message))
     }
 
     pub(crate) async fn set_routing_mode(
@@ -1681,18 +1406,18 @@ impl DynamicProxyManager {
         global_gateway_id: Option<String>,
         allow_prompt: bool,
         mut override_chains: HashMap<String, OverrideConnectChain>,
-    ) -> Result<Value, DaemonProxyError> {
+    ) -> Result<Value, IpcError> {
         let _op = self.op_lock.lock().await;
         let normalized_mode = if mode == "global" { "global" } else { "rule" };
-        let (prev, next) = {
-            let inner = self.inner.lock().await;
-            let prev = inner.config.clone();
+        let (prev, next, tun_active) = {
+            let mut inner = self.inner.lock().await;
+            let prev = &inner.config;
             let chosen = global_gateway_id
                 .and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_owned()))
                 .or_else(|| prev.global_gateway_id.clone())
                 .or_else(|| prev.gateways.first().map(|g| g.gateway_id.clone()));
             if normalized_mode == "global" && chosen.as_deref().is_none_or(str::is_empty) {
-                return Err(DaemonProxyError::new(
+                return Err(IpcError::new(
                     "proxy_invalid_config",
                     "请先添加至少一个网关",
                 ));
@@ -1700,43 +1425,28 @@ impl DynamicProxyManager {
             let mut next = prev.clone();
             next.mode = normalized_mode.to_owned();
             next.global_gateway_id = chosen;
-            (prev, next)
-        };
-
-        let (is_running, has_proxy) = {
-            let mut inner = self.inner.lock().await;
-            if inner.phase != GlobalProxyPhase::Running || inner.proxy_id.is_none() {
-                inner.config = next.clone();
-            }
             inner.has_explicit_config = true;
             inner.error = None;
-            (
-                inner.phase == GlobalProxyPhase::Running,
-                inner.proxy_id.is_some(),
-            )
+            if !inner.running() {
+                inner.config = next;
+                drop(inner);
+                return self.publish_status(false).await;
+            }
+            (inner.config.clone(), next, inner.tun_active())
         };
-        if !is_running || !has_proxy {
-            self.emit_state(false).await;
-            return Ok(self.status_snapshot().await);
-        }
 
         let Some(hub) = self.hub.upgrade() else {
-            return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
+            return Err(IpcError::new("daemon_stopped", "本地服务已停止"));
         };
-        let all_gateways = hub.state.read().await.gateways.clone();
-        let target_hosts = targets_for_config(&next, &all_gateways);
-        let tun_active = {
-            let inner = self.inner.lock().await;
-            inner.tun_phase == TakeoverPhase::Active && inner.tun_lease.is_some()
-        };
+        let target_hosts: Vec<_> = targets_for_config(&next, &hub.state.read().await.gateways)
+            .into_iter()
+            .cloned()
+            .collect();
         let mut attempted = Vec::new();
         let mut published_tun = false;
-        let result: Result<(), DaemonProxyError> = async {
+        let result: Result<(), IpcError> = async {
             if tun_active && next.mode == "global" && target_hosts.is_empty() {
-                return Err(DaemonProxyError::new(
-                    "ssh_gateway_unavailable",
-                    "所选网关已不存在",
-                ));
+                return Err(IpcError::new("ssh_gateway_unavailable", "所选网关已不存在"));
             }
             for host in &target_hosts {
                 let connected = self
@@ -1757,35 +1467,22 @@ impl DynamicProxyManager {
                         host,
                         allow_prompt,
                         override_chains.remove(&host.id),
-                        CancellationToken::new(),
-                        tun_active.then(|| prev.clone()),
+                        None,
+                        tun_active.then_some(&prev),
                     )
                     .await?;
-                let inner = self.inner.lock().await;
-                if inner.phase != GlobalProxyPhase::Running {
-                    return Ok(());
-                }
                 if !ready && tun_active && next.mode == "global" {
-                    let reason = inner
-                        .runtimes
-                        .get(&host.id)
-                        .and_then(|rt| rt.error.clone())
-                        .unwrap_or_else(|| "无法连接所选网关".into());
-                    return Err(DaemonProxyError::new("proxy_gateway_failed", reason));
+                    return Err(self.inner.lock().await.gateway_error(&host.id));
                 }
             }
             if tun_active {
                 let reuse = self.controls_are_pinned(&next).await;
-                self.reconfigure_tun_locked(Some(next.clone()), None, false, &[], reuse)
-                    .await?;
+                self.reconfigure_tun_locked(Some(&next), &[], reuse).await?;
                 published_tun = true;
             }
-            self.sync_rust_routes_locked(Some(next.clone()), None, false, None)
+            self.sync_rust_routes_locked(Some(&next), None, None)
                 .await?;
             let mut inner = self.inner.lock().await;
-            if inner.phase != GlobalProxyPhase::Running {
-                return Ok(());
-            }
             inner.config = next;
             if tun_active {
                 for id in &attempted {
@@ -1805,8 +1502,7 @@ impl DynamicProxyManager {
             self.emit_state(false).await;
             return Err(err);
         }
-        self.emit_state(false).await;
-        Ok(self.status_snapshot().await)
+        self.publish_status(false).await
     }
 
     pub(crate) async fn add_gateway(
@@ -1817,27 +1513,30 @@ impl DynamicProxyManager {
         rules: Vec<SyncedProxyRule>,
         allow_prompt: bool,
         override_chain: Option<OverrideConnectChain>,
-    ) -> Result<Value, DaemonProxyError> {
+    ) -> Result<Value, IpcError> {
         for rule in &rules {
             if let Err(msg) = rule.validate() {
-                return Err(DaemonProxyError::new("proxy_invalid_config", msg));
+                return Err(IpcError::new("proxy_invalid_config", msg));
             }
         }
         let Some(hub) = self.hub.upgrade() else {
-            return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
+            return Err(IpcError::new("daemon_stopped", "本地服务已停止"));
         };
         let host = {
             let state = hub.state.read().await;
-            state.gateways.get(gateway_id).cloned().ok_or_else(|| {
-                DaemonProxyError::new("ssh_gateway_unavailable", "所选网关已不存在")
-            })?
+            state
+                .gateways
+                .get(gateway_id)
+                .cloned()
+                .ok_or_else(|| IpcError::new("ssh_gateway_unavailable", "所选网关已不存在"))?
         };
 
         let _op = self.op_lock.lock().await;
-        let (prev, next, added_new, is_running, has_proxy) = {
+        let (prev, added_new, running, activate) = {
             let mut inner = self.inner.lock().await;
             let prev = inner.config.clone();
-            let mut entries = prev.gateways.clone();
+            let next = &mut inner.config;
+            let entries = &mut next.gateways;
             let existing_idx = entries.iter().position(|e| e.gateway_id == gateway_id);
             if let Some(idx) = existing_idx {
                 if let Some(pos) = insert_at {
@@ -1847,17 +1546,6 @@ impl DynamicProxyManager {
                         entries.insert(target, moved);
                     }
                 }
-                let mut next = prev.clone();
-                next.gateways = entries;
-                inner.config = next.clone();
-                inner.has_explicit_config = true;
-                (
-                    prev,
-                    next,
-                    false,
-                    inner.phase == GlobalProxyPhase::Running,
-                    inner.proxy_id.is_some(),
-                )
             } else {
                 let target = insert_at.map_or(entries.len(), |p| p.min(entries.len()));
                 entries.insert(
@@ -1868,104 +1556,69 @@ impl DynamicProxyManager {
                         rules,
                     },
                 );
-                let mut next = prev.clone();
-                next.gateways = entries;
                 if next.global_gateway_id.is_none() {
                     next.global_gateway_id = Some(gateway_id.to_owned());
                 }
-                inner.config = next.clone();
-                inner.has_explicit_config = true;
-                (
-                    prev,
-                    next,
-                    true,
-                    inner.phase == GlobalProxyPhase::Running,
-                    inner.proxy_id.is_some(),
-                )
             }
-        };
-
-        if !added_new {
-            if is_running && has_proxy {
-                self.sync_rust_routes_locked(Some(next), None, false, None)
-                    .await?;
-            }
-            self.emit_state(false).await;
-            return Ok(self.status_snapshot().await);
-        }
-
-        if is_running && has_proxy && enabled && next.mode == "rule" {
-            self.activate_gateway_locked(&host, prev, allow_prompt, override_chain)
-                .await?;
-        }
-        self.emit_state(false).await;
-        Ok(self.status_snapshot().await)
-    }
-
-    pub(crate) async fn remove_gateway(&self, gateway_id: &str) -> Result<Value, DaemonProxyError> {
-        let _op = self.op_lock.lock().await;
-        let (is_active_or_cleanup, cfg) = {
-            let inner = self.inner.lock().await;
+            inner.has_explicit_config = true;
             (
-                inner.phase != GlobalProxyPhase::Stopped || inner.needs_restore_cleanup(),
-                inner.config.clone(),
+                prev,
+                existing_idx.is_none(),
+                inner.running(),
+                enabled && inner.config.mode == "rule",
             )
         };
-        let in_use = is_active_or_cleanup
-            && if cfg.mode == "global" {
-                cfg.global_gateway_id.as_deref() == Some(gateway_id)
-            } else {
-                cfg.gateways
-                    .iter()
-                    .find(|e| e.gateway_id == gateway_id)
-                    .is_some_and(|e| e.enabled)
-            };
-        if in_use {
-            return Err(DaemonProxyError::new(
-                "proxy_gateway_in_use",
-                "网关正在用于动态代理，请先停用该网关或停止代理",
-            ));
+
+        if running {
+            if !added_new {
+                self.sync_rust_routes_locked(None, None, None).await?;
+            } else if activate {
+                self.activate_gateway_locked(&host, prev, allow_prompt, override_chain)
+                    .await?;
+            }
         }
+        self.publish_status(false).await
+    }
 
-        let remaining: Vec<SyncedProxyGatewayEntry> = cfg
-            .gateways
-            .into_iter()
-            .filter(|e| e.gateway_id != gateway_id)
-            .collect();
-        let next_global = if cfg.global_gateway_id.as_deref() == Some(gateway_id) {
-            remaining.first().map(|e| e.gateway_id.clone())
-        } else {
-            cfg.global_gateway_id
-        };
-        let mut next = self.inner.lock().await.config.clone();
-        next.gateways = remaining;
-        next.global_gateway_id = next_global;
-
-        let had_connection = {
+    pub(crate) async fn remove_gateway(&self, gateway_id: &str) -> Result<Value, IpcError> {
+        let _op = self.op_lock.lock().await;
+        let (running, had_connection) = {
             let inner = self.inner.lock().await;
-            inner.ssh_gateways.contains_key(gateway_id)
-                || inner.page_gateways.contains_key(gateway_id)
+            let active = inner.phase != GlobalProxyPhase::Stopped || inner.needs_restore_cleanup();
+            if active && inner.config.gateway_selected(gateway_id) {
+                return Err(IpcError::new(
+                    "proxy_gateway_in_use",
+                    "网关正在用于动态代理，请先停用该网关或停止代理",
+                ));
+            }
+            (
+                inner.phase == GlobalProxyPhase::Running,
+                inner
+                    .runtimes
+                    .get(gateway_id)
+                    .is_some_and(|rt| rt.live.is_some()),
+            )
         };
-        if self.inner.lock().await.phase == GlobalProxyPhase::Running {
+        if running {
             self.disconnect_gateway_locked(gateway_id).await;
-            self.inner.lock().await.runtimes.remove(gateway_id);
         }
-        self.inner.lock().await.config = next.clone();
-        self.inner.lock().await.has_explicit_config = true;
-        let tun_active = {
-            let inner = self.inner.lock().await;
-            inner.phase == GlobalProxyPhase::Running
-                && inner.tun_phase == TakeoverPhase::Active
-                && inner.tun_lease.is_some()
+        let refresh = {
+            let mut inner = self.inner.lock().await;
+            if running {
+                inner.runtimes.remove(gateway_id);
+            }
+            let cfg = &mut inner.config;
+            cfg.gateways.retain(|entry| entry.gateway_id != gateway_id);
+            if cfg.global_gateway_id.as_deref() == Some(gateway_id) {
+                cfg.global_gateway_id = cfg.gateways.first().map(|e| e.gateway_id.clone());
+            }
+            inner.has_explicit_config = true;
+            running && had_connection && inner.tun_active()
         };
-        if had_connection && tun_active {
-            self.reconfigure_tun_locked(Some(next.clone()), None, false, &[], false)
-                .await?;
-            self.sync_rust_routes_locked(Some(next), None, false, None)
-                .await?;
+        if refresh {
+            self.reconfigure_running_locked().await?;
         }
-        self.emit_state(false).await;
-        Ok(self.status_snapshot().await)
+        self.publish_status(false).await
     }
 
     pub(crate) async fn set_gateway_enabled(
@@ -1974,73 +1627,57 @@ impl DynamicProxyManager {
         enabled: bool,
         allow_prompt: bool,
         override_chain: Option<OverrideConnectChain>,
-    ) -> Result<Value, DaemonProxyError> {
+    ) -> Result<Value, IpcError> {
         let _op = self.op_lock.lock().await;
-        let (prev, next, changed, is_running, has_proxy) = {
+        let (prev, affects_listener) = {
             let mut inner = self.inner.lock().await;
-            let prev = inner.config.clone();
-            let Some(idx) = prev
+            let Some(idx) = inner
+                .config
                 .gateways
                 .iter()
                 .position(|e| e.gateway_id == gateway_id)
+                .filter(|&idx| inner.config.gateways[idx].enabled != enabled)
             else {
                 return Ok(self.build_snapshot_from(&inner, false));
             };
-            if prev.gateways[idx].enabled == enabled {
-                return Ok(self.build_snapshot_from(&inner, false));
-            }
-            let mut next = prev.clone();
-            next.gateways[idx].enabled = enabled;
-            inner.config = next.clone();
+            let prev = inner.config.clone();
+            inner.config.gateways[idx].enabled = enabled;
             inner.has_explicit_config = true;
-            (
-                prev,
-                next,
-                true,
-                inner.phase == GlobalProxyPhase::Running,
-                inner.proxy_id.is_some(),
-            )
+            let affects_listener = inner.running()
+                && (prev.mode != "global" || prev.global_gateway_id.as_deref() == Some(gateway_id));
+            (prev, affects_listener)
         };
-        if !changed || !is_running || !has_proxy {
-            self.emit_state(false).await;
-            return Ok(self.status_snapshot().await);
-        }
-        if next.mode == "global" && next.global_gateway_id.as_deref() != Some(gateway_id) {
-            self.emit_state(false).await;
-            return Ok(self.status_snapshot().await);
+        if !affects_listener {
+            return self.publish_status(false).await;
         }
 
         if enabled {
             let host = {
                 let Some(hub) = self.hub.upgrade() else {
-                    return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
+                    return Err(IpcError::new("daemon_stopped", "本地服务已停止"));
                 };
                 let state = hub.state.read().await;
                 state.gateways.get(gateway_id).cloned()
             };
             let Some(host) = host else {
-                self.emit_state(false).await;
-                return Ok(self.status_snapshot().await);
+                return self.publish_status(false).await;
             };
             self.activate_gateway_locked(&host, prev, allow_prompt, override_chain)
                 .await?;
         } else {
             self.disconnect_gateway_locked(gateway_id).await;
-            self.inner.lock().await.runtimes.remove(gateway_id);
             let tun_active = {
-                let inner = self.inner.lock().await;
-                inner.tun_phase == TakeoverPhase::Active && inner.tun_lease.is_some()
+                let mut inner = self.inner.lock().await;
+                inner.runtimes.remove(gateway_id);
+                inner.tun_active()
             };
-            let step_res: Result<(), DaemonProxyError> = async {
+            let step_res: Result<(), IpcError> = async {
                 if tun_active {
                     // Fail closed before DNS/routes withdraw.
-                    self.sync_rust_routes_locked(Some(prev.clone()), None, false, None)
-                        .await?;
-                    self.reconfigure_tun_locked(Some(next.clone()), None, false, &[], false)
+                    self.sync_rust_routes_locked(Some(&prev), None, None)
                         .await?;
                 }
-                self.sync_rust_routes_locked(Some(next), None, false, None)
-                    .await
+                self.reconfigure_running_locked().await
             }
             .await;
             if let Err(err) = step_res {
@@ -2050,8 +1687,7 @@ impl DynamicProxyManager {
                 return Err(err);
             }
         }
-        self.emit_state(false).await;
-        Ok(self.status_snapshot().await)
+        self.publish_status(false).await
     }
 
     pub(crate) async fn reconnect_gateway(
@@ -2059,42 +1695,32 @@ impl DynamicProxyManager {
         gateway_id: &str,
         allow_prompt: bool,
         override_chain: Option<OverrideConnectChain>,
-    ) -> Result<Value, DaemonProxyError> {
+    ) -> Result<Value, IpcError> {
         let _op = self.op_lock.lock().await;
         let Some(hub) = self.hub.upgrade() else {
-            return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
+            return Err(IpcError::new("daemon_stopped", "本地服务已停止"));
         };
-        let all_gateways = hub.state.read().await.gateways.clone();
-        let (is_running, has_proxy, prev, host) = {
+        let (prev, host) = {
+            let state = hub.state.read().await;
             let inner = self.inner.lock().await;
-            let is_target = targets_for_config(&inner.config, &all_gateways)
-                .iter()
-                .any(|h| h.id == gateway_id);
-            let host = if is_target {
-                all_gateways.get(gateway_id).cloned()
-            } else {
-                None
-            };
-            (
-                inner.phase == GlobalProxyPhase::Running,
-                inner.proxy_id.is_some(),
-                inner.config.clone(),
-                host,
-            )
+            if !inner.running() {
+                return Ok(self.build_snapshot_from(&inner, false));
+            }
+            let host = targets_for_config(&inner.config, &state.gateways)
+                .into_iter()
+                .find(|h| h.id == gateway_id)
+                .cloned();
+            (inner.config.clone(), host)
         };
-        if !is_running || !has_proxy {
-            return Ok(self.status_snapshot().await);
-        }
         let Some(host) = host else {
             return Ok(self.status_snapshot().await);
         };
         self.activate_gateway_locked(&host, prev, allow_prompt, override_chain)
             .await?;
-        self.emit_state(false).await;
-        Ok(self.status_snapshot().await)
+        self.publish_status(false).await
     }
 
-    pub(crate) async fn set_system_proxy(&self, enabled: bool) -> Result<Value, DaemonProxyError> {
+    pub(crate) async fn set_system_proxy(&self, enabled: bool) -> Result<Value, IpcError> {
         let _op = self.op_lock.lock().await;
         self.set_system_proxy_locked(enabled, false).await
     }
@@ -2103,26 +1729,18 @@ impl DynamicProxyManager {
         &self,
         enabled: bool,
         mark_config_changed: bool,
-    ) -> Result<Value, DaemonProxyError> {
-        let (current, is_running, has_proxy, sp_active) = {
-            let inner = self.inner.lock().await;
-            (
-                inner.config.clone(),
-                inner.phase == GlobalProxyPhase::Running,
-                inner.proxy_id.is_some(),
-                inner.system_proxy_phase == TakeoverPhase::Active,
-            )
-        };
-        if !is_running || !has_proxy {
-            let mut inner = self.inner.lock().await;
+    ) -> Result<Value, IpcError> {
+        let mut inner = self.inner.lock().await;
+        if !inner.running() {
             inner.config.auto_system_proxy = enabled;
             inner.has_explicit_config = true;
             inner.system_proxy_error = None;
             drop(inner);
-            self.emit_state(mark_config_changed).await;
-            return Ok(self.status_snapshot().await);
+            return self.publish_status(mark_config_changed).await;
         }
-
+        let current = inner.config.clone();
+        let sp_active = inner.system_proxy_phase == TakeoverPhase::Active;
+        drop(inner);
         if enabled {
             if sp_active {
                 return Ok(self.status_snapshot().await);
@@ -2132,13 +1750,11 @@ impl DynamicProxyManager {
                 inner.system_proxy_error = Some("当前平台不支持自动设置系统代理".into());
                 drop(inner);
                 self.emit_state(false).await;
-                return Err(DaemonProxyError::new(
+                return Err(IpcError::new(
                     "proxy_unsupported",
                     "当前平台不支持自动设置系统代理",
                 ));
             }
-            let mut next = current.clone();
-            next.auto_system_proxy = true;
             {
                 let mut inner = self.inner.lock().await;
                 inner.system_proxy_phase = TakeoverPhase::Enabling;
@@ -2146,77 +1762,13 @@ impl DynamicProxyManager {
             }
             self.emit_state(false).await;
 
-            let mut created_lease: Option<Arc<dyn SystemProxyLeaseHandle>> = None;
-            let res: Result<(), DaemonProxyError> = async {
-                let tun_active = {
-                    let inner = self.inner.lock().await;
-                    inner.tun_phase == TakeoverPhase::Active && inner.tun_lease.is_some()
-                };
-                if tun_active && current.mode == "rule" {
-                    self.reconfigure_tun_locked(Some(next.clone()), None, false, &[], true)
-                        .await?;
-                    if self.inner.lock().await.phase != GlobalProxyPhase::Running {
-                        return Ok(());
-                    }
-                }
-                let lease = self
-                    .system_proxy
-                    .prepare(next.to_port_spec(), tun_active)
-                    .await
-                    .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
-                let preview = lease.chained_upstream();
-                created_lease = Some(lease.clone());
-                if preview.is_some() {
-                    self.sync_rust_routes_locked(Some(next.clone()), preview.clone(), false, None)
-                        .await?;
-                }
-                if self.inner.lock().await.phase != GlobalProxyPhase::Running {
-                    return Ok(());
-                }
-                let applied = lease
-                    .apply()
-                    .await
-                    .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
-                {
-                    let mut inner = self.inner.lock().await;
-                    inner.system_proxy_lease = Some(lease);
-                    inner.chained_upstream = applied.clone();
-                    inner.config = next.clone();
-                    inner.has_explicit_config = true;
-                }
-                if tun_active {
-                    self.reconfigure_tun_locked(
-                        Some(next.clone()),
-                        applied.clone(),
-                        applied.is_none(),
-                        &[],
-                        false,
-                    )
-                    .await?;
-                }
-                self.sync_rust_routes_locked(Some(next), applied.clone(), applied.is_none(), None)
-                    .await?;
-                self.inner.lock().await.system_proxy_phase = TakeoverPhase::Active;
-                Ok(())
-            }
-            .await;
-
-            match res {
-                Ok(()) => {
-                    self.emit_state(mark_config_changed).await;
-                    Ok(self.status_snapshot().await)
-                }
-                Err(err) => {
-                    self.resume_without_system_proxy(
-                        created_lease,
-                        current,
-                        Some(err.message.clone()),
-                        mark_config_changed,
-                    )
-                    .await?;
-                    Err(err)
-                }
-            }
+            self.apply_system_proxy_locked(
+                current,
+                SystemProxyChange::Enable {
+                    mark_config_changed,
+                },
+            )
+            .await
         } else {
             let mut next = current;
             next.auto_system_proxy = false;
@@ -2233,91 +1785,119 @@ impl DynamicProxyManager {
         }
     }
 
+    async fn apply_system_proxy_locked(
+        &self,
+        mut current: SyncedGlobalDynamicProxyConfig,
+        change: SystemProxyChange,
+    ) -> Result<Value, IpcError> {
+        let (replacing, notify) = match change {
+            SystemProxyChange::Enable {
+                mark_config_changed,
+            } => (false, mark_config_changed),
+            SystemProxyChange::ReplaceChain => (true, false),
+        };
+        let mut next = current.clone();
+        if !replacing {
+            next.auto_system_proxy = true;
+        }
+        let mut created_lease = None;
+        let result: Result<(), IpcError> = async {
+            let tun_active = self.inner.lock().await.tun_active();
+            // A replacement already has an active capture scope. Only the first
+            // activation needs to prepare rule-mode TUN before acquiring a lease.
+            if !replacing && tun_active && next.mode == "rule" {
+                self.reconfigure_tun_locked(Some(&next), &[], true).await?;
+            }
+            let lease = self
+                .system_proxy
+                .prepare(next.to_port_spec(), tun_active)
+                .await?;
+            let preview = lease.chained_upstream();
+            created_lease = Some(lease.clone());
+            if replacing || preview.is_some() {
+                self.sync_rust_routes_locked(Some(&next), Some(preview.as_ref()), None)
+                    .await?;
+            }
+            let applied = lease.apply().await?;
+            {
+                let mut inner = self.inner.lock().await;
+                inner.system_proxy_lease = Some(lease);
+                inner.chained_upstream = applied;
+                if !replacing {
+                    inner.config = next;
+                    inner.has_explicit_config = true;
+                }
+            }
+            self.reconfigure_running_locked().await?;
+            let mut inner = self.inner.lock().await;
+            inner.system_proxy_phase = TakeoverPhase::Active;
+            if replacing {
+                inner.system_proxy_error = None;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = result {
+            if replacing {
+                current.auto_system_proxy = false;
+            }
+            self.resume_without_system_proxy(
+                created_lease,
+                current,
+                Some(err.message.clone()),
+                replacing || notify,
+            )
+            .await?;
+            return Err(err);
+        }
+        self.publish_status(notify).await
+    }
+
     async fn resume_without_system_proxy(
         &self,
         lease: Option<Arc<dyn SystemProxyLeaseHandle>>,
         next: SyncedGlobalDynamicProxyConfig,
         error: Option<String>,
         mark_config_changed: bool,
-    ) -> Result<(), DaemonProxyError> {
-        if let Some(l) = lease {
-            if let Err(restore_err) = l.restore().await {
-                let mut inner = self.inner.lock().await;
-                inner.system_proxy_lease = Some(l);
-                inner.system_proxy_phase = TakeoverPhase::RestoreFailed;
-                inner.system_proxy_error = Some(restore_err.message.clone());
-                drop(inner);
-                self.emit_state(false).await;
-                return Err(DaemonProxyError::new(
-                    "proxy_restore_failed",
-                    restore_err.message,
-                ));
-            }
+    ) -> Result<(), IpcError> {
+        if let Some(lease) = lease {
+            self.restore_system_proxy(lease).await?;
         }
         {
             let mut inner = self.inner.lock().await;
-            inner.system_proxy_lease = None;
-            inner.chained_upstream = None;
-            inner.system_proxy_phase = TakeoverPhase::Off;
+            inner.clear_system_proxy_lease();
             inner.system_proxy_error = error;
-            inner.config = next.clone();
+            inner.config = next;
             inner.has_explicit_config = true;
         }
-        let tun_active = {
-            let inner = self.inner.lock().await;
-            inner.tun_phase == TakeoverPhase::Active && inner.tun_lease.is_some()
-        };
-        let tun_res = if tun_active {
-            self.reconfigure_tun_locked(Some(next.clone()), None, true, &[], false)
-                .await
-        } else {
-            Ok(())
-        };
-        let route_res = self
-            .sync_rust_routes_locked(Some(next), None, true, None)
-            .await;
-        if let Err(err) = tun_res {
+        // Refresh the listener even if restoring the TUN route failed.
+        let tun_res = self.reconfigure_tun_locked(None, &[], false).await;
+        let route_res = self.sync_rust_routes_locked(None, None, None).await;
+        if let Err(err) = &tun_res {
             self.inner.lock().await.tun_error = Some(err.message.clone());
-            self.emit_state(mark_config_changed).await;
-            return Err(err);
         }
         self.emit_state(mark_config_changed).await;
-        route_res
+        tun_res.and(route_res)
     }
 
-    pub(crate) async fn set_chain_system_proxy(
-        &self,
-        chain: bool,
-    ) -> Result<Value, DaemonProxyError> {
+    pub(crate) async fn set_chain_system_proxy(&self, chain: bool) -> Result<Value, IpcError> {
         let _op = self.op_lock.lock().await;
-        let (next, is_running, sp_active, sp_lease) = {
-            let mut inner = self.inner.lock().await;
-            let mut next = inner.config.clone();
-            next.chain_system_proxy = chain;
-            inner.config = next.clone();
-            inner.has_explicit_config = true;
-            (
-                next,
-                inner.phase == GlobalProxyPhase::Running,
-                inner.system_proxy_phase == TakeoverPhase::Active,
-                inner.system_proxy_lease.clone(),
-            )
-        };
-        if !is_running || !sp_active || sp_lease.is_none() || !self.system_proxy.is_supported() {
-            self.emit_state(false).await;
-            return Ok(self.status_snapshot().await);
-        }
-
-        self.inner.lock().await.system_proxy_phase = TakeoverPhase::Disabling;
-        self.emit_state(false).await;
-        if let Err(err) = sp_lease.unwrap().restore().await {
-            let mut inner = self.inner.lock().await;
-            inner.system_proxy_phase = TakeoverPhase::RestoreFailed;
-            inner.system_proxy_error = Some(err.message.clone());
+        let mut inner = self.inner.lock().await;
+        inner.config.chain_system_proxy = chain;
+        inner.has_explicit_config = true;
+        let Some(lease) = inner.system_proxy_lease.clone().filter(|_| {
+            inner.phase == GlobalProxyPhase::Running
+                && inner.system_proxy_phase == TakeoverPhase::Active
+                && self.system_proxy.is_supported()
+        }) else {
             drop(inner);
-            self.emit_state(false).await;
-            return Err(DaemonProxyError::new("proxy_restore_failed", err.message));
-        }
+            return self.publish_status(false).await;
+        };
+        let next = inner.config.clone();
+        inner.system_proxy_phase = TakeoverPhase::Disabling;
+        drop(inner);
+        self.emit_state(false).await;
+        self.restore_system_proxy(lease).await?;
         {
             let mut inner = self.inner.lock().await;
             inner.system_proxy_lease = None;
@@ -2326,83 +1906,11 @@ impl DynamicProxyManager {
         }
         self.emit_state(false).await;
 
-        let mut new_lease: Option<Arc<dyn SystemProxyLeaseHandle>> = None;
-        let res: Result<(), DaemonProxyError> = async {
-            let tun_active = {
-                let inner = self.inner.lock().await;
-                inner.tun_phase == TakeoverPhase::Active && inner.tun_lease.is_some()
-            };
-            let lease = self
-                .system_proxy
-                .prepare(next.to_port_spec(), tun_active)
-                .await
-                .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
-            let preview = lease.chained_upstream();
-            new_lease = Some(lease.clone());
-            self.sync_rust_routes_locked(
-                Some(next.clone()),
-                preview.clone(),
-                preview.is_none(),
-                None,
-            )
-            .await?;
-            if self.inner.lock().await.phase != GlobalProxyPhase::Running {
-                return Ok(());
-            }
-            let applied = lease
-                .apply()
-                .await
-                .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
-            {
-                let mut inner = self.inner.lock().await;
-                inner.system_proxy_lease = Some(lease);
-                inner.chained_upstream = applied.clone();
-            }
-            if tun_active {
-                self.reconfigure_tun_locked(
-                    Some(next.clone()),
-                    applied.clone(),
-                    applied.is_none(),
-                    &[],
-                    false,
-                )
-                .await?;
-            }
-            self.sync_rust_routes_locked(
-                Some(next.clone()),
-                applied.clone(),
-                applied.is_none(),
-                None,
-            )
-            .await?;
-            let mut inner = self.inner.lock().await;
-            inner.system_proxy_phase = TakeoverPhase::Active;
-            inner.system_proxy_error = None;
-            Ok(())
-        }
-        .await;
-
-        match res {
-            Ok(()) => {
-                self.emit_state(false).await;
-                Ok(self.status_snapshot().await)
-            }
-            Err(err) => {
-                let mut reverted = next;
-                reverted.auto_system_proxy = false;
-                self.resume_without_system_proxy(
-                    new_lease,
-                    reverted,
-                    Some(err.message.clone()),
-                    true,
-                )
-                .await?;
-                Err(err)
-            }
-        }
+        self.apply_system_proxy_locked(next, SystemProxyChange::ReplaceChain)
+            .await
     }
 
-    pub(crate) async fn set_tun_enabled(&self, enabled: bool) -> Result<Value, DaemonProxyError> {
+    pub(crate) async fn set_tun_enabled(&self, enabled: bool) -> Result<Value, IpcError> {
         let _op = self.op_lock.lock().await;
         self.set_tun_enabled_locked(enabled, false).await
     }
@@ -2411,35 +1919,29 @@ impl DynamicProxyManager {
         &self,
         enabled: bool,
         mark_config_changed: bool,
-    ) -> Result<Value, DaemonProxyError> {
-        let (current, is_running, has_proxy, tun_active, tun_lease) = {
-            let inner = self.inner.lock().await;
-            (
-                inner.config.clone(),
-                inner.phase == GlobalProxyPhase::Running,
-                inner.proxy_id.is_some(),
-                inner.tun_phase == TakeoverPhase::Active,
-                inner.tun_lease.clone(),
-            )
-        };
-        if enabled && !current.http_enabled {
-            self.inner.lock().await.tun_error = Some("虚拟网卡模式需要启用 HTTP(S)".into());
+    ) -> Result<Value, IpcError> {
+        let mut inner = self.inner.lock().await;
+        if enabled && !inner.config.http_enabled {
+            inner.tun_error = Some("虚拟网卡模式需要启用 HTTP(S)".into());
+            drop(inner);
             self.emit_state(false).await;
-            return Err(DaemonProxyError::new(
+            return Err(IpcError::new(
                 "tun_invalid_config",
                 "虚拟网卡模式需要启用 HTTP(S)",
             ));
         }
-        if !is_running || !has_proxy {
-            let mut inner = self.inner.lock().await;
+        if !inner.running() {
             inner.config.tun_enabled = enabled;
             inner.has_explicit_config = true;
             inner.tun_error = None;
             drop(inner);
-            self.emit_state(mark_config_changed).await;
-            return Ok(self.status_snapshot().await);
+            return self.publish_status(mark_config_changed).await;
         }
-
+        let mut next = inner.config.clone();
+        next.tun_enabled = enabled;
+        let tun_active = inner.tun_phase == TakeoverPhase::Active;
+        let tun_lease = inner.tun_lease.clone();
+        drop(inner);
         if enabled {
             if tun_active {
                 return Ok(self.status_snapshot().await);
@@ -2447,7 +1949,7 @@ impl DynamicProxyManager {
             if !self.proxy_tun.is_supported() {
                 self.inner.lock().await.tun_error = Some("当前平台暂不支持虚拟网卡模式".into());
                 self.emit_state(false).await;
-                return Err(DaemonProxyError::new(
+                return Err(IpcError::new(
                     "tun_unsupported",
                     "当前平台暂不支持虚拟网卡模式",
                 ));
@@ -2455,60 +1957,44 @@ impl DynamicProxyManager {
             if self.inner.lock().await.tun_installation_action.is_some() {
                 self.inner.lock().await.tun_error = Some("正在变更虚拟网卡组件，请稍后再试".into());
                 self.emit_state(false).await;
-                return Err(DaemonProxyError::new(
+                return Err(IpcError::new(
                     "tun_busy",
                     "正在变更虚拟网卡组件，请稍后再试",
                 ));
             }
             let Some(hub) = self.hub.upgrade() else {
-                return Err(DaemonProxyError::new("daemon_stopped", "本地服务已停止"));
+                return Err(IpcError::new("daemon_stopped", "本地服务已停止"));
             };
-            let all_gateways = hub.state.read().await.gateways.clone();
-            let targets = targets_for_config(&current, &all_gateways);
-            let mut next = current.clone();
-            next.tun_enabled = true;
-            {
+            let (spec, hosts) = {
+                let state = hub.state.read().await;
+                let targets = targets_for_config(&next, &state.gateways);
                 let mut inner = self.inner.lock().await;
+                let hosts = collect_control_hosts(
+                    &targets,
+                    &state.gateways,
+                    inner.chained_upstream.as_ref(),
+                    &[],
+                    inner.ssh_controls(),
+                );
                 inner.tun_phase = TakeoverPhase::Enabling;
                 inner.tun_error = None;
-            }
+                (build_tun_spec(&next, &targets, false), hosts)
+            };
             self.emit_state(false).await;
 
-            let cancel = CancellationToken::new();
-            self.cancels.lock().unwrap().start_cancel = Some(cancel.clone());
+            let cancel = self.cancels.lock().unwrap().begin_start();
 
             let mut prepared: Option<Arc<dyn ProxyTunLeaseHandle>> = None;
-            let res: Result<(), DaemonProxyError> = async {
-                let spec = build_tun_spec(&next, &targets, false);
+            let res: Result<(), IpcError> = async {
                 let lang = self.language_code().await;
-                let lease = self
-                    .proxy_tun
-                    .prepare_global(&spec, lang)
-                    .await
-                    .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
+                let lease = self.proxy_tun.prepare_global(&spec, lang).await?;
                 prepared = Some(lease.clone());
-                let hosts = {
-                    let inner = self.inner.lock().await;
-                    collect_control_hosts(
-                        &targets,
-                        &all_gateways,
-                        inner.chained_upstream.as_ref(),
-                        &[],
-                        &inner.ssh_gateways,
-                    )
-                };
-                let pinned = lease
-                    .prepare_control_hosts(&hosts)
-                    .await
-                    .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
+                let pinned = lease.prepare_control_hosts(&hosts).await?;
                 self.inner.lock().await.tun_control_addresses = pinned;
-                self.sync_rust_routes_locked(Some(next.clone()), None, false, Some(true))
+                self.sync_rust_routes_locked(Some(&next), None, Some(true))
                     .await?;
                 check_cancelled(&cancel)?;
-                lease
-                    .enable(cancel.clone())
-                    .await
-                    .map_err(|e| DaemonProxyError::new(e.code, e.message))?;
+                lease.enable(cancel.clone()).await?;
                 check_cancelled(&cancel)?;
                 {
                     let mut inner = self.inner.lock().await;
@@ -2524,19 +2010,10 @@ impl DynamicProxyManager {
             self.cancels.lock().unwrap().start_cancel = None;
 
             match res {
-                Ok(()) => {
-                    self.emit_state(mark_config_changed).await;
-                    Ok(self.status_snapshot().await)
-                }
+                Ok(()) => self.publish_status(mark_config_changed).await,
                 Err(err) => {
                     if let Some(lease) = prepared {
-                        if let Err(restore_err) = lease.restore().await {
-                            let mut inner = self.inner.lock().await;
-                            inner.tun_lease = Some(lease);
-                            inner.tun_phase = TakeoverPhase::RestoreFailed;
-                            inner.tun_error = Some(restore_err.message);
-                            drop(inner);
-                            self.emit_state(false).await;
+                        if self.restore_tun(lease).await.is_err() {
                             return Err(err);
                         }
                     }
@@ -2546,56 +2023,36 @@ impl DynamicProxyManager {
                         inner.tun_phase = TakeoverPhase::Off;
                         inner.tun_error = Some(err.message.clone());
                     }
-                    let _ = self
-                        .sync_rust_routes_locked(None, None, false, Some(false))
-                        .await;
+                    let _ = self.sync_rust_routes_locked(None, None, Some(false)).await;
                     self.emit_state(false).await;
                     Err(err)
                 }
             }
         } else {
-            let mut next = current;
-            next.tun_enabled = false;
-            let Some(lease) = tun_lease else {
-                let mut inner = self.inner.lock().await;
-                inner.config = next;
-                inner.has_explicit_config = true;
-                inner.tun_phase = TakeoverPhase::Off;
-                inner.tun_error = None;
-                inner.tun_control_addresses.clear();
-                drop(inner);
-                self.emit_state(mark_config_changed).await;
-                return Ok(self.status_snapshot().await);
-            };
-            {
-                let mut inner = self.inner.lock().await;
-                inner.tun_phase = TakeoverPhase::Disabling;
-                inner.tun_error = None;
-            }
-            self.emit_state(false).await;
-            if let Err(err) = lease.restore().await {
-                let mut inner = self.inner.lock().await;
-                inner.tun_phase = TakeoverPhase::RestoreFailed;
-                inner.tun_error = Some(err.message.clone());
-                drop(inner);
+            if let Some(lease) = &tun_lease {
+                {
+                    let mut inner = self.inner.lock().await;
+                    inner.tun_phase = TakeoverPhase::Disabling;
+                    inner.tun_error = None;
+                }
                 self.emit_state(false).await;
-                return Err(DaemonProxyError::new("proxy_restore_failed", err.message));
+                self.restore_tun(lease.clone()).await?;
             }
             {
                 let mut inner = self.inner.lock().await;
                 if let Some(h) = inner.tun_watch_task.take() {
                     h.abort();
                 }
-                inner.tun_lease = None;
-                inner.tun_control_addresses.clear();
-                inner.tun_phase = TakeoverPhase::Off;
-                inner.config = next.clone();
+                inner.clear_tun_lease();
+                inner.tun_error = None;
+                inner.config = next;
                 inner.has_explicit_config = true;
             }
-            self.sync_rust_routes_locked(Some(next), None, false, Some(false))
-                .await?;
-            self.emit_state(mark_config_changed).await;
-            Ok(self.status_snapshot().await)
+            if tun_lease.is_some() {
+                self.sync_rust_routes_locked(None, None, Some(false))
+                    .await?;
+            }
+            self.publish_status(mark_config_changed).await
         }
     }
 
@@ -2604,51 +2061,27 @@ impl DynamicProxyManager {
             let inner = self.inner.lock().await;
             (inner.phase, inner.needs_restore_cleanup())
         };
-        if needs_restore || phase == GlobalProxyPhase::Running {
-            if let Err(err) = self.stop().await {
-                self.emit_tray_notice("proxy_error", &err.message).await;
-                return false;
-            }
+        let result = if needs_restore || phase == GlobalProxyPhase::Running {
+            self.stop().await
+        } else if phase == GlobalProxyPhase::Starting {
+            self.cancel_start();
             return true;
-        }
-        if phase == GlobalProxyPhase::Starting {
-            self.cancel_start().await;
+        } else if phase == GlobalProxyPhase::Stopping {
             return true;
-        }
-        if phase == GlobalProxyPhase::Stopping {
-            return true;
-        }
-        match self
-            .start(None, false, HashMap::new(), HashSet::new())
-            .await
-        {
-            Ok(_) => true,
-            Err(err) => {
-                self.emit_tray_notice("proxy_error", &err.message).await;
-                false
-            }
-        }
+        } else {
+            self.start(None, false, HashMap::new(), HashSet::new())
+                .await
+        };
+        self.tray_result(result).await
     }
 
     pub(crate) async fn handle_tray_toggle_system_proxy(&self) -> bool {
         let enabled = !self.inner.lock().await.config.auto_system_proxy;
-        match self.set_system_proxy_locked_top(enabled, true).await {
-            Ok(_) => true,
-            Err(err) => {
-                self.emit_tray_notice("proxy_error", &err.message).await;
-                false
-            }
-        }
-    }
-
-    async fn set_system_proxy_locked_top(
-        &self,
-        enabled: bool,
-        mark_config_changed: bool,
-    ) -> Result<Value, DaemonProxyError> {
-        let _op = self.op_lock.lock().await;
-        self.set_system_proxy_locked(enabled, mark_config_changed)
-            .await
+        let result = {
+            let _op = self.op_lock.lock().await;
+            self.set_system_proxy_locked(enabled, true).await
+        };
+        self.tray_result(result).await
     }
 
     pub(crate) async fn handle_tray_toggle_tun(&self) -> bool {
@@ -2664,60 +2097,47 @@ impl DynamicProxyManager {
             return false;
         }
         let _op = self.op_lock.lock().await;
-        match self.set_tun_enabled_locked(enabled, true).await {
-            Ok(_) => true,
-            Err(err) => {
-                self.emit_tray_notice("proxy_error", &err.message).await;
-                false
-            }
-        }
+        self.tray_result(self.set_tun_enabled_locked(enabled, true).await)
+            .await
     }
 
     pub(crate) async fn handle_tray_toggle_gateway(&self, gateway_id: &str) -> bool {
-        let (mode, currently_enabled) = {
+        let (global, currently_enabled) = {
             let inner = self.inner.lock().await;
             (
-                inner.config.mode.clone(),
-                inner
-                    .config
-                    .gateways
-                    .iter()
-                    .find(|e| e.gateway_id == gateway_id)
-                    .is_some_and(|e| e.enabled),
+                inner.config.mode == "global",
+                inner.config.gateway_selected(gateway_id),
             )
         };
-        let res = if mode == "global" {
+        let res = if global {
             self.set_routing_mode("global", Some(gateway_id.to_owned()), false, HashMap::new())
                 .await
         } else {
             self.set_gateway_enabled(gateway_id, !currently_enabled, false, None)
                 .await
         };
-        match res {
-            Ok(_) => {
-                self.emit_state(true).await;
-                true
-            }
-            Err(err) => {
-                self.emit_tray_notice("proxy_error", &err.message).await;
-                false
-            }
+        if res.is_ok() {
+            self.emit_state(true).await;
         }
+        self.tray_result(res).await
     }
 
     pub(crate) async fn shutdown(&self) {
-        self.cancel_start().await;
         let _ = self.stop().await;
     }
 
-    async fn emit_tray_notice(&self, kind: &str, message: &str) {
+    async fn tray_result(&self, result: Result<Value, IpcError>) -> bool {
+        let Err(err) = result else {
+            return true;
+        };
         if let Some(hub) = self.hub.upgrade() {
             hub.send_event_to_ui(
                 "tray.notice",
-                json!({ "kind": kind, "ok": false, "message": message }),
+                json!({ "kind": "proxy_error", "ok": false, "message": err.message }),
             )
             .await;
         }
+        false
     }
 
     async fn activate_gateway_locked(
@@ -2726,34 +2146,22 @@ impl DynamicProxyManager {
         previous: SyncedGlobalDynamicProxyConfig,
         allow_prompt: bool,
         override_chain: Option<OverrideConnectChain>,
-    ) -> Result<(), DaemonProxyError> {
-        let next = self.inner.lock().await.config.clone();
-        let step_res: Result<(), DaemonProxyError> = async {
+    ) -> Result<(), IpcError> {
+        let step_res: Result<(), IpcError> = async {
             let ready = self
-                .connect_gateway_locked(
-                    host,
-                    allow_prompt,
-                    override_chain,
-                    CancellationToken::new(),
-                    Some(previous.clone()),
-                )
+                .connect_gateway_locked(host, allow_prompt, override_chain, None, Some(&previous))
                 .await?;
-            if self.inner.lock().await.phase != GlobalProxyPhase::Running {
-                return Ok(());
-            }
             // Fail closed even if auth failed.
-            self.sync_rust_routes_locked(Some(next.clone()), None, false, None)
-                .await?;
-            let tun_active = {
+            self.sync_rust_routes_locked(None, None, None).await?;
+            let needs_update = {
                 let inner = self.inner.lock().await;
-                inner.tun_phase == TakeoverPhase::Active && inner.tun_lease.is_some()
+                inner.tun_active() && inner.config != previous
             };
-            if tun_active && next != previous {
-                self.reconfigure_tun_locked(Some(next), None, false, &[], true)
-                    .await?;
+            if needs_update {
+                self.reconfigure_tun_locked(None, &[], true).await?;
             }
-            if ready && self.inner.lock().await.phase == GlobalProxyPhase::Running {
-                let mut inner = self.inner.lock().await;
+            let mut inner = self.inner.lock().await;
+            if ready {
                 if let Some(rt) = inner.runtimes.get_mut(&host.id) {
                     rt.phase = ProxyGatewayPhase::Connected;
                 }
@@ -2777,24 +2185,21 @@ impl DynamicProxyManager {
         cause: &str,
         published_tun: bool,
     ) {
-        if self.inner.lock().await.phase != GlobalProxyPhase::Running {
-            return;
-        }
         for id in attempted {
             self.disconnect_gateway_locked(id).await;
         }
         let Some(hub) = self.hub.upgrade() else {
             return;
         };
-        let all_gateways = hub.state.read().await.gateways.clone();
-        let previous_targets = targets_for_config(&previous, &all_gateways);
         {
+            let state = hub.state.read().await;
+            let previous_targets = targets_for_config(&previous, &state.gateways);
             let mut inner = self.inner.lock().await;
             for &id in attempted {
                 if previous_targets.iter().any(|h| h.id == id) {
-                    let mut rt = GatewayRuntimeState::new(id, ProxyGatewayPhase::Failed);
-                    rt.error = Some(cause.to_owned());
-                    inner.runtimes.insert(id.to_owned(), rt);
+                    inner
+                        .runtimes
+                        .insert(id.to_owned(), GatewayRuntimeState::failed(id, cause));
                 } else {
                     inner.runtimes.remove(id);
                 }
@@ -2803,7 +2208,7 @@ impl DynamicProxyManager {
         }
         self.restore_tun_routes_locked(&previous, published_tun)
             .await;
-        if let Err(err) = self.sync_rust_routes_locked(None, None, false, None).await {
+        if let Err(err) = self.sync_rust_routes_locked(None, None, None).await {
             self.inner.lock().await.error = Some(err.message);
         }
     }
@@ -2815,7 +2220,7 @@ impl DynamicProxyManager {
     ) {
         let reuse = self.controls_are_pinned(previous).await;
         if let Err(err) = self
-            .reconfigure_tun_locked(Some(previous.clone()), None, false, &[], reuse)
+            .reconfigure_tun_locked(Some(previous), &[], reuse)
             .await
         {
             // Once the OS accepted a new scope, failing to restore it could
@@ -2831,14 +2236,11 @@ impl DynamicProxyManager {
         &self,
         host: &SyncedHost,
         allow_prompt: bool,
-        mut override_chain: Option<OverrideConnectChain>,
-        outer_cancel: CancellationToken,
-        before_activation: Option<SyncedGlobalDynamicProxyConfig>,
-    ) -> Result<bool, DaemonProxyError> {
+        override_chain: Option<OverrideConnectChain>,
+        outer_cancel: Option<&CancellationToken>,
+        before_activation: Option<&SyncedGlobalDynamicProxyConfig>,
+    ) -> Result<bool, IpcError> {
         self.disconnect_gateway_locked(&host.id).await;
-        if self.inner.lock().await.phase == GlobalProxyPhase::Stopping {
-            return Ok(false);
-        }
         {
             let mut inner = self.inner.lock().await;
             inner.runtimes.insert(
@@ -2851,44 +2253,37 @@ impl DynamicProxyManager {
         let Some(hub) = self.hub.upgrade() else {
             return Ok(false);
         };
-        if let Some(prev_cfg) = &before_activation {
+        if let Some(prev_cfg) = before_activation {
             let tun_active = self.inner.lock().await.tun_phase == TakeoverPhase::Active;
             if tun_active {
                 let extra = {
                     let state = hub.state.read().await;
-                    resolve_gateway_control_hostname(&state, &host.id)
+                    resolve_gateway_control_hostname(&state.gateways, &host.id)
                         .unwrap_or_else(|| host.hostname.clone())
                 };
-                self.reconfigure_tun_locked(Some(prev_cfg.clone()), None, false, &[extra], false)
+                self.reconfigure_tun_locked(Some(prev_cfg), &[extra], false)
                     .await?;
-                if self.inner.lock().await.phase != GlobalProxyPhase::Running {
-                    return Ok(false);
-                }
             }
         }
 
-        let gw_cancel = outer_cancel.child_token();
-        self.cancels
-            .lock()
-            .unwrap()
-            .gateway_cancels
-            .insert(host.id.clone(), gw_cancel.clone());
-
+        // During startup all gateways use the active start's token. A
+        // standalone reconnect owns that same slot for just this call.
+        let gw_cancel = outer_cancel
+            .cloned()
+            .unwrap_or_else(|| self.cancels.lock().unwrap().begin_start());
         let result = self
             .connect_gateway_inner(
                 host,
                 allow_prompt,
-                override_chain.take(),
-                gw_cancel.clone(),
+                override_chain,
+                gw_cancel,
                 before_activation,
             )
             .await;
 
-        self.cancels
-            .lock()
-            .unwrap()
-            .gateway_cancels
-            .remove(&host.id);
+        if outer_cancel.is_none() {
+            self.cancels.lock().unwrap().start_cancel = None;
+        }
         result
     }
 
@@ -2896,109 +2291,75 @@ impl DynamicProxyManager {
         &self,
         host: &SyncedHost,
         allow_prompt: bool,
-        mut override_chain: Option<OverrideConnectChain>,
+        override_chain: Option<OverrideConnectChain>,
         gw_cancel: CancellationToken,
-        before_activation: Option<SyncedGlobalDynamicProxyConfig>,
-    ) -> Result<bool, DaemonProxyError> {
+        before_activation: Option<&SyncedGlobalDynamicProxyConfig>,
+    ) -> Result<bool, IpcError> {
         let Some(hub) = self.hub.upgrade() else {
             return Ok(false);
         };
-        let target = {
-            let initial = {
-                let state = hub.state.read().await;
-                if let Some(chain) = override_chain.take() {
-                    build_gateway_connect_target_from_override(&state, chain)
-                } else {
-                    build_gateway_connect_target_from_state(&state, &host.id)
-                }
-            };
-            match initial {
-                Ok(t) => t,
-                Err(ConnectError::Other { code, .. })
-                    if allow_prompt
-                        && matches!(
-                            code,
-                            "ssh_credentials_unavailable" | "ssh_gateway_unavailable"
-                        ) =>
-                {
-                    match self.request_ui_gateway_credentials(&host.id).await {
-                        Ok(Some(chain)) => {
-                            let state = hub.state.read().await;
-                            build_gateway_connect_target_from_override(&state, chain)
-                        }
-                        Ok(None) => {
-                            let state = hub.state.read().await;
-                            build_gateway_connect_target_from_state(&state, &host.id)
-                        }
-                        Err(msg) => Err(ConnectError::other(code, msg)),
-                    }
-                    .unwrap_or_else(|e| {
-                        // Will be converted below via marker error.
-                        GatewayConnectTarget::Page {
-                            gateway: PageGateway {
-                                server_host: String::new(),
-                                server_port: 0,
-                                client_id: String::new(),
-                                token: e.message(),
-                                server_fingerprint: String::new(),
-                            },
-                            control_hostname: String::new(),
-                        }
-                    })
-                }
-                Err(e) => {
-                    let mut inner = self.inner.lock().await;
-                    let mut rt = GatewayRuntimeState::new(&host.id, ProxyGatewayPhase::Failed);
-                    rt.error = Some(e.message());
-                    inner.runtimes.insert(host.id.clone(), rt);
+        let resolve = async |chain| {
+            let state = hub.state.read().await;
+            build_gateway_connect_target(&state, &host.id, chain)
+        };
+        let target = match resolve(override_chain).await {
+            Err(ConnectError::Other { code, .. })
+                if allow_prompt
+                    && matches!(
+                        code,
+                        "ssh_credentials_unavailable" | "ssh_gateway_unavailable"
+                    ) =>
+            {
+                let retry = match self.request_ui_gateway_credentials(&host.id).await {
+                    Ok(chain) => resolve(chain).await,
+                    Err(msg) => Err(ConnectError::other(code, msg)),
+                };
+                if gw_cancel.is_cancelled() {
                     return Ok(false);
                 }
+                retry
+            }
+            target => target,
+        };
+        let target = match target {
+            Ok(target) if !gw_cancel.is_cancelled() => target,
+            Ok(_) => return Ok(false),
+            Err(err) => {
+                let message = err.message();
+                let message = if message.is_empty() {
+                    "未完成网关认证或凭据缺失".into()
+                } else {
+                    message
+                };
+                self.inner.lock().await.runtimes.insert(
+                    host.id.clone(),
+                    GatewayRuntimeState::failed(&host.id, message),
+                );
+                return Ok(false);
             }
         };
-
-        if gw_cancel.is_cancelled() {
-            return Ok(false);
-        }
-
-        match target {
-            GatewayConnectTarget::Page {
-                gateway,
-                control_hostname,
-            } => {
-                if control_hostname.is_empty() {
-                    let mut inner = self.inner.lock().await;
-                    let mut rt = GatewayRuntimeState::new(&host.id, ProxyGatewayPhase::Failed);
-                    rt.error = Some(if gateway.token.is_empty() {
-                        "未完成网关认证或凭据缺失".into()
-                    } else {
-                        gateway.token
-                    });
-                    inner.runtimes.insert(host.id.clone(), rt);
+        let live = match target {
+            GatewayConnectTarget::Page(gateway) => {
+                if gateway.server_host.is_empty() {
+                    // A real token must never double as an authentication error.
+                    self.inner.lock().await.runtimes.insert(
+                        host.id.clone(),
+                        GatewayRuntimeState::failed(&host.id, "未完成网关认证或凭据缺失"),
+                    );
                     return Ok(false);
                 }
-                let phase = if before_activation.is_none() {
-                    ProxyGatewayPhase::Connected
-                } else {
-                    ProxyGatewayPhase::Connecting
-                };
-                let mut inner = self.inner.lock().await;
-                inner.page_gateways.insert(
-                    host.id.clone(),
-                    LivePageGateway {
-                        gateway,
-                        control_hostname,
-                        host_snapshot: host.clone(),
-                    },
-                );
-                inner
-                    .runtimes
-                    .insert(host.id.clone(), GatewayRuntimeState::new(&host.id, phase));
-                Ok(true)
+                LiveGateway::Page {
+                    gateway,
+                    host_snapshot: Box::new(host.clone()),
+                }
             }
-            GatewayConnectTarget::Ssh {
-                mut request,
-                control_hostname,
-            } => {
+            GatewayConnectTarget::Ssh(mut request) => {
+                let control_hostname = request
+                    .gateway_chain
+                    .first()
+                    .unwrap_or(&request.target)
+                    .hostname
+                    .clone();
                 let normalized = normalize_control_hostname(&control_hostname);
                 let tun_active = {
                     let inner = self.inner.lock().await;
@@ -3007,30 +2368,21 @@ impl DynamicProxyManager {
                 };
                 if tun_active {
                     self.reconfigure_tun_locked(
-                        before_activation.clone(),
-                        None,
-                        false,
+                        before_activation,
                         std::slice::from_ref(&control_hostname),
                         false,
                     )
                     .await?;
                 }
-                if self.inner.lock().await.phase == GlobalProxyPhase::Stopping {
-                    return Ok(false);
-                }
-                if let Some(ips) = self
-                    .inner
-                    .lock()
-                    .await
-                    .tun_control_addresses
-                    .get(&normalized)
                 {
-                    request.direct_addresses = ips.iter().map(ToString::to_string).collect();
+                    let inner = self.inner.lock().await;
+                    if let Some(ips) = inner.tun_control_addresses.get(&normalized) {
+                        request.direct_addresses = ips.iter().map(ToString::to_string).collect();
+                    }
                 }
 
                 let policy = if allow_prompt {
-                    let confirm = self.make_host_key_confirm(&host.id);
-                    HostKeyPolicy::Interactive(confirm)
+                    HostKeyPolicy::Interactive(self.make_host_key_confirm(&host.id))
                 } else {
                     HostKeyPolicy::StrictTrustedOnly
                 };
@@ -3047,66 +2399,37 @@ impl DynamicProxyManager {
                                 .await;
                             return Ok(false);
                         }
-                        if !connected.newly_trusted.is_empty() {
-                            let mut state = hub.state.write().await;
-                            for rec in connected.newly_trusted {
-                                state.record_known_host(rec);
-                            }
+                        hub.record_known_hosts(connected.newly_trusted).await;
+                        LiveGateway::Ssh {
+                            session_id: connected.session_id,
+                            control_hostname,
+                            monitor_task: self
+                                .spawn_ssh_gateway_watcher(host.id.clone(), connected.session_id),
                         }
-                        let monitor =
-                            self.spawn_ssh_gateway_watcher(host.id.clone(), connected.session_id);
-                        let mut inner = self.inner.lock().await;
-                        inner.ssh_gateways.insert(
-                            host.id.clone(),
-                            LiveSshGateway {
-                                session_id: connected.session_id,
-                                control_hostname,
-                                monitor_task: monitor,
-                            },
-                        );
-                        let phase = if before_activation.is_none() {
-                            ProxyGatewayPhase::Connected
-                        } else {
-                            ProxyGatewayPhase::Connecting
-                        };
-                        inner
-                            .runtimes
-                            .insert(host.id.clone(), GatewayRuntimeState::new(&host.id, phase));
-                        Ok(true)
                     }
                     Err(err) => {
-                        let mut rt = GatewayRuntimeState::new(&host.id, ProxyGatewayPhase::Failed);
-                        rt.error = Some(err.message());
-                        if let ConnectError::HostKeyChanged {
-                            prompt,
-                            expected_key_type,
-                            expected_fingerprint,
-                        } = &err
-                        {
-                            rt.host_key_failure = Some(HostKeyFailurePayload {
-                                presented: HostKeyRecordPayload {
-                                    protocol: "ssh".into(),
-                                    hostname: prompt.hostname.clone(),
-                                    port: prompt.port,
-                                    key_type: prompt.key_type.clone(),
-                                    fingerprint: prompt.fingerprint.clone(),
-                                },
-                                trusted: Some(HostKeyRecordPayload {
-                                    protocol: "ssh".into(),
-                                    hostname: prompt.hostname.clone(),
-                                    port: prompt.port,
-                                    key_type: expected_key_type.clone(),
-                                    fingerprint: expected_fingerprint.clone(),
-                                }),
-                            });
-                        }
+                        let mut rt = GatewayRuntimeState::failed(&host.id, err.message());
+                        rt.host_key_failure = HostKeyReviewPayload::from_error(&err);
                         self.inner.lock().await.runtimes.insert(host.id.clone(), rt);
                         self.emit_state(false).await;
-                        Ok(false)
+                        return Ok(false);
                     }
                 }
             }
-        }
+        };
+        let phase = if before_activation.is_none() {
+            ProxyGatewayPhase::Connected
+        } else {
+            ProxyGatewayPhase::Connecting
+        };
+        self.inner.lock().await.runtimes.insert(
+            host.id.clone(),
+            GatewayRuntimeState {
+                live: Some(live),
+                ..GatewayRuntimeState::new(&host.id, phase)
+            },
+        );
+        Ok(true)
     }
 
     async fn request_ui_gateway_credentials(
@@ -3128,12 +2451,12 @@ impl DynamicProxyManager {
         if reply.get("cancelled").and_then(Value::as_bool) == Some(true) {
             return Err("未完成网关认证或凭据缺失".into());
         }
-        if let Some(raw_chain) = reply.get("overrideChain").filter(|v| !v.is_null()) {
-            let parsed: OverrideConnectChain = serde_json::from_value(raw_chain.clone())
-                .map_err(|_| "未完成网关认证或凭据缺失".to_owned())?;
-            return Ok(Some(parsed));
-        }
-        Ok(None)
+        reply
+            .get("overrideChain")
+            .filter(|v| !v.is_null())
+            .map(OverrideConnectChain::deserialize)
+            .transpose()
+            .map_err(|_| "未完成网关认证或凭据缺失".to_owned())
     }
 
     fn make_host_key_confirm(&self, gateway_id: &str) -> HostKeyConfirmFn {
@@ -3154,13 +2477,7 @@ impl DynamicProxyManager {
                         if let Some(rt) = inner.runtimes.get_mut(&gw_id) {
                             rt.phase = ProxyGatewayPhase::HostKeyPending;
                             rt.host_key_review = Some(HostKeyReviewPayload {
-                                presented: HostKeyRecordPayload {
-                                    protocol: "ssh".into(),
-                                    hostname: prompt.hostname.clone(),
-                                    port: prompt.port,
-                                    key_type: prompt.key_type.clone(),
-                                    fingerprint: prompt.fingerprint.clone(),
-                                },
+                                presented: (&prompt).into(),
                                 trusted: None,
                             });
                         }
@@ -3183,11 +2500,8 @@ impl DynamicProxyManager {
                         HOST_KEY_REVIEW_TIMEOUT,
                     )
                     .await;
-                let approved = res
-                    .as_ref()
-                    .ok()
-                    .and_then(|v| v.get("approved").and_then(Value::as_bool))
-                    == Some(true);
+                let approved =
+                    res.is_ok_and(|reply| reply.get("approved") == Some(&Value::Bool(true)));
 
                 if let Some(mgr) = mgr_weak.upgrade() {
                     {
@@ -3207,69 +2521,48 @@ impl DynamicProxyManager {
     }
 
     async fn disconnect_gateway_locked(&self, gateway_id: &str) {
-        if let Some(c) = self
-            .cancels
+        let live = self
+            .inner
             .lock()
-            .unwrap()
-            .gateway_cancels
-            .remove(gateway_id)
-        {
-            c.cancel();
-        }
-        let ssh = {
-            let mut inner = self.inner.lock().await;
-            inner.page_gateways.remove(gateway_id);
-            inner.ssh_gateways.remove(gateway_id)
-        };
-        if let Some(live) = ssh {
-            live.monitor_task.abort();
-            self.engine.disconnect_ssh_gateway(live.session_id).await;
+            .await
+            .runtimes
+            .get_mut(gateway_id)
+            .and_then(|rt| rt.live.take());
+        if let Some(live) = live {
+            self.disconnect(live).await;
         }
     }
 
-    async fn close_all_gateways_locked(&self) {
+    async fn disconnect(&self, live: LiveGateway) {
+        if let LiveGateway::Ssh {
+            session_id,
+            monitor_task,
+            ..
+        } = live
         {
-            let mut reg = self.cancels.lock().unwrap();
-            for c in reg.gateway_cancels.values() {
-                c.cancel();
-            }
-            reg.gateway_cancels.clear();
-        }
-        let ssh_list: Vec<LiveSshGateway> = {
-            let mut inner = self.inner.lock().await;
-            inner.page_gateways.clear();
-            inner.ssh_gateways.drain().map(|(_, v)| v).collect()
-        };
-        for live in ssh_list {
-            live.monitor_task.abort();
-            self.engine.disconnect_ssh_gateway(live.session_id).await;
+            monitor_task.abort();
+            self.engine.disconnect_ssh_gateway(session_id).await;
         }
     }
 
-    async fn reconfigure_running_locked(&self, keep_control: bool) -> Result<(), DaemonProxyError> {
-        let tun_active = {
-            let inner = self.inner.lock().await;
-            inner.tun_phase == TakeoverPhase::Active && inner.tun_lease.is_some()
-        };
-        if tun_active {
-            self.reconfigure_tun_locked(None, None, false, &[], keep_control)
-                .await?;
-        }
-        self.sync_rust_routes_locked(None, None, false, None).await
+    async fn reconfigure_running_locked(&self) -> Result<(), IpcError> {
+        self.reconfigure_tun_locked(None, &[], false).await?;
+        self.sync_rust_routes_locked(None, None, None).await
     }
 
     async fn controls_are_pinned(&self, cfg: &SyncedGlobalDynamicProxyConfig) -> bool {
         let Some(hub) = self.hub.upgrade() else {
             return false;
         };
-        let gateways = hub.state.read().await.gateways.clone();
+        let state = hub.state.read().await;
+        let gateways = &state.gateways;
         let inner = self.inner.lock().await;
         let hosts: HashSet<_> = collect_control_hosts(
-            &targets_for_config(cfg, &gateways),
-            &gateways,
+            &targets_for_config(cfg, gateways),
+            gateways,
             inner.chained_upstream.as_ref(),
             &[],
-            &inner.ssh_gateways,
+            inner.ssh_controls(),
         )
         .iter()
         .map(|h| normalize_control_hostname(h))
@@ -3281,19 +2574,33 @@ impl DynamicProxyManager {
                 .all(|h| inner.tun_control_addresses.contains_key(h))
     }
 
+    // Route refresh shares one cancellation slot under op_lock. Register the
+    // token before starting the backend operation so stop() can interrupt it.
+    async fn route_update<F: std::future::Future>(
+        &self,
+        start: impl FnOnce() -> F,
+    ) -> Option<F::Output> {
+        let cancel = CancellationToken::new();
+        self.cancels.lock().unwrap().route_update_cancel = Some(cancel.clone());
+        let result = tokio::select! {
+            _ = cancel.cancelled() => None,
+            out = start() => Some(out),
+        };
+        self.cancels.lock().unwrap().route_update_cancel = None;
+        result
+    }
+
     async fn reconfigure_tun_locked(
         &self,
-        config_override: Option<SyncedGlobalDynamicProxyConfig>,
-        upstream_override: Option<UpstreamProxyConfig>,
-        clear_upstream: bool,
+        config_override: Option<&SyncedGlobalDynamicProxyConfig>,
         extra_control_hosts: &[String],
         keep_control_addresses: bool,
-    ) -> Result<(), DaemonProxyError> {
+    ) -> Result<(), IpcError> {
         let Some(hub) = self.hub.upgrade() else {
             return Ok(());
         };
-        let all_gateways = hub.state.read().await.gateways.clone();
-        let (lease, cfg, hosts, spec) = {
+        let (lease, hosts, spec) = {
+            let state = hub.state.read().await;
             let inner = self.inner.lock().await;
             let Some(lease) = inner.tun_lease.clone() else {
                 return Ok(());
@@ -3302,55 +2609,42 @@ impl DynamicProxyManager {
             {
                 return Ok(());
             }
-            let cfg = config_override.unwrap_or_else(|| inner.config.clone());
-            let targets = targets_for_config(&cfg, &all_gateways);
-            let upstream = if clear_upstream {
-                None
-            } else {
-                upstream_override.or_else(|| inner.chained_upstream.clone())
-            };
-            let spec = build_tun_spec(&cfg, &targets, keep_control_addresses);
+            let cfg = config_override.unwrap_or(&inner.config);
+            let targets = targets_for_config(cfg, &state.gateways);
+            let spec = build_tun_spec(cfg, &targets, keep_control_addresses);
             let hosts = collect_control_hosts(
                 &targets,
-                &all_gateways,
-                upstream.as_ref(),
+                &state.gateways,
+                inner.chained_upstream.as_ref(),
                 extra_control_hosts,
-                &inner.ssh_gateways,
+                inner.ssh_controls(),
             );
-            (lease, cfg, hosts, spec)
+            (lease, hosts, spec)
         };
-        let _ = cfg;
 
-        let cancel = CancellationToken::new();
-        self.cancels.lock().unwrap().route_update_cancel = Some(cancel.clone());
-        let res = tokio::select! {
-            _ = cancel.cancelled() => None,
-            out = lease.reconfigure(&spec, &hosts) => Some(out),
-        };
-        self.cancels.lock().unwrap().route_update_cancel = None;
-
-        match res {
-            Some(Ok(addresses)) => {
-                self.inner.lock().await.tun_control_addresses = addresses;
-                Ok(())
-            }
-            Some(Err(err)) => Err(DaemonProxyError::new(err.code, err.message)),
-            None => Ok(()),
+        if let Some(addresses) = self
+            .route_update(|| lease.reconfigure(&spec, &hosts))
+            .await
+            .transpose()?
+        {
+            self.inner.lock().await.tun_control_addresses = addresses;
         }
+        Ok(())
     }
 
+    // A chain replacement must distinguish the lease preview Some(None)
+    // from the current upstream (None) before applying it.
     async fn sync_rust_routes_locked(
         &self,
-        config_override: Option<SyncedGlobalDynamicProxyConfig>,
-        upstream_override: Option<UpstreamProxyConfig>,
-        clear_upstream: bool,
+        config_override: Option<&SyncedGlobalDynamicProxyConfig>,
+        upstream_override: Option<Option<&UpstreamProxyConfig>>,
         tun_active_override: Option<bool>,
-    ) -> Result<(), DaemonProxyError> {
+    ) -> Result<(), IpcError> {
         let Some(hub) = self.hub.upgrade() else {
             return Ok(());
         };
-        let all_gateways = hub.state.read().await.gateways.clone();
         let (proxy_id, engine_json, bindings) = {
+            let state = hub.state.read().await;
             let inner = self.inner.lock().await;
             let Some(proxy_id) = inner.proxy_id else {
                 return Ok(());
@@ -3358,39 +2652,19 @@ impl DynamicProxyManager {
             if inner.phase == GlobalProxyPhase::Stopping {
                 return Ok(());
             }
-            let cfg = config_override.unwrap_or_else(|| inner.config.clone());
-            let targets = targets_for_config(&cfg, &all_gateways);
-            let upstream = if clear_upstream {
-                None
-            } else {
-                upstream_override.or_else(|| inner.chained_upstream.clone())
-            };
+            let cfg = config_override.unwrap_or(&inner.config);
+            let targets = targets_for_config(cfg, &state.gateways);
+            let upstream = upstream_override.unwrap_or(inner.chained_upstream.as_ref());
             let is_tun_on = tun_active_override
                 .unwrap_or(inner.tun_phase == TakeoverPhase::Active || inner.tun_lease.is_some());
-            let (json, bindings) = build_engine_payload(
-                &cfg,
-                &targets,
-                &inner.ssh_gateways,
-                &inner.page_gateways,
-                upstream.as_ref(),
-                is_tun_on,
-                &inner.tun_control_addresses,
-            );
+            let (json, bindings) = build_engine_payload(cfg, &targets, &inner, upstream, is_tun_on);
             (proxy_id, json, bindings)
         };
 
-        let cancel = CancellationToken::new();
-        self.cancels.lock().unwrap().route_update_cancel = Some(cancel.clone());
-        let res = tokio::select! {
-            _ = cancel.cancelled() => None,
-            out = self.engine.update_routes(proxy_id, engine_json, bindings) => Some(out),
-        };
-        self.cancels.lock().unwrap().route_update_cancel = None;
-
-        match res {
-            Some(Ok(())) | None => Ok(()),
-            Some(Err(msg)) => Err(DaemonProxyError::new("proxy_update_failed", msg)),
-        }
+        self.route_update(|| self.engine.update_routes(proxy_id, engine_json, bindings))
+            .await
+            .unwrap_or(Ok(()))
+            .map_err(|msg| IpcError::new("proxy_update_failed", msg))
     }
 
     fn spawn_ssh_gateway_watcher(
@@ -3410,40 +2684,30 @@ impl DynamicProxyManager {
                 Err(msg) => msg,
             };
             let _op = mgr.op_lock.lock().await;
-            let still_same = {
+            {
                 let mut inner = mgr.inner.lock().await;
-                if inner
-                    .ssh_gateways
-                    .get(&gateway_id)
-                    .is_some_and(|g| g.session_id == session_id)
-                {
-                    inner.ssh_gateways.remove(&gateway_id);
-                    if inner.phase != GlobalProxyPhase::Running || inner.proxy_id.is_none() {
-                        false
-                    } else {
-                        let mut rt =
-                            GatewayRuntimeState::new(&gateway_id, ProxyGatewayPhase::Failed);
-                        rt.error = Some(reason);
-                        inner.runtimes.insert(gateway_id.clone(), rt);
-                        true
-                    }
-                } else {
-                    false
+                let running = inner.running();
+                let Some(rt) = inner.runtimes.get_mut(&gateway_id) else {
+                    return;
+                };
+                if rt.ssh_id() != Some(session_id) {
+                    return;
                 }
-            };
-            if still_same {
-                if let Err(err) = mgr.sync_rust_routes_locked(None, None, false, None).await {
-                    mgr.inner.lock().await.error = Some(err.message);
+                rt.live = None;
+                if !running {
+                    return;
                 }
-                let tun_active = mgr.inner.lock().await.tun_phase == TakeoverPhase::Active;
-                if tun_active {
-                    let _ = mgr
-                        .reconfigure_tun_locked(None, None, false, &[], false)
-                        .await;
-                    let _ = mgr.sync_rust_routes_locked(None, None, false, None).await;
-                }
-                mgr.emit_state(false).await;
+                *rt = GatewayRuntimeState::failed(&gateway_id, reason);
             }
+            if let Err(err) = mgr.sync_rust_routes_locked(None, None, None).await {
+                mgr.inner.lock().await.error = Some(err.message);
+            }
+            let tun_active = mgr.inner.lock().await.tun_phase == TakeoverPhase::Active;
+            if tun_active {
+                let _ = mgr.reconfigure_tun_locked(None, &[], false).await;
+                let _ = mgr.sync_rust_routes_locked(None, None, None).await;
+            }
+            mgr.emit_state(false).await;
         })
     }
 
@@ -3462,6 +2726,8 @@ impl DynamicProxyManager {
                     return;
                 }
                 inner.proxy_id = None;
+                // The watcher itself must finish restoring both leases.
+                inner.proxy_watch_task.take();
             }
             let reason = match exit {
                 Ok(Some(msg)) if !msg.is_empty() => msg,
@@ -3482,13 +2748,8 @@ impl DynamicProxyManager {
         let mgr_weak = self.self_ref.clone();
         let mut done_rx = lease.subscribe_done();
         let handle = tokio::spawn(async move {
-            loop {
-                if *done_rx.borrow_and_update() {
-                    break;
-                }
-                if done_rx.changed().await.is_err() {
-                    return;
-                }
+            if done_rx.wait_for(|done| *done).await.is_err() {
+                return;
             }
             let Some(mgr) = mgr_weak.upgrade() else {
                 return;
@@ -3504,30 +2765,18 @@ impl DynamicProxyManager {
                     return;
                 }
             }
-            if let Err(err) = lease.restore().await {
-                let mut inner = mgr.inner.lock().await;
-                inner.tun_phase = TakeoverPhase::RestoreFailed;
-                inner.tun_error = Some(err.message);
-                drop(inner);
-                mgr.emit_state(false).await;
+            if mgr.restore_tun(lease).await.is_err() {
                 return;
             }
-            let (is_running, has_proxy) = {
+            let running = {
                 let mut inner = mgr.inner.lock().await;
-                inner.tun_lease = None;
-                inner.tun_control_addresses.clear();
-                inner.tun_phase = TakeoverPhase::Off;
+                inner.clear_tun_lease();
                 inner.tun_error = Some("虚拟网卡已意外断开，已恢复网络设置".into());
                 inner.config.tun_enabled = false;
-                (
-                    inner.phase == GlobalProxyPhase::Running,
-                    inner.proxy_id.is_some(),
-                )
+                inner.running()
             };
-            if is_running && has_proxy {
-                let _ = mgr
-                    .sync_rust_routes_locked(None, None, false, Some(false))
-                    .await;
+            if running {
+                let _ = mgr.sync_rust_routes_locked(None, None, Some(false)).await;
             }
             mgr.emit_state(true).await;
         });
@@ -3544,11 +2793,8 @@ impl DynamicProxyManager {
         let handle = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_sent = 0u64;
-            let mut last_recv = 0u64;
             let mut last_at: Option<Instant> = None;
-            type TrafficFingerprint = (u64, u64, u64, u64, Vec<(String, u64, u64)>);
-            let mut last_emitted: Option<TrafficFingerprint> = None;
+            let mut first = true;
 
             loop {
                 tick.tick().await;
@@ -3558,11 +2804,7 @@ impl DynamicProxyManager {
                 let Some(hub) = hub_weak.upgrade() else {
                     break;
                 };
-                let visible = {
-                    let state = hub.state.read().await;
-                    state.ui_attached && state.ui_visible
-                };
-                if !visible {
+                if !hub.state.read().await.ui_visible() {
                     last_at = None;
                     continue;
                 }
@@ -3577,78 +2819,21 @@ impl DynamicProxyManager {
                     continue;
                 };
                 let now = Instant::now();
-                let (send_bps, recv_bps) = match last_at {
-                    Some(prev) => {
-                        let ms = now.saturating_duration_since(prev).as_millis() as u64;
-                        (
-                            snapshot
-                                .sent
-                                .saturating_sub(last_sent)
-                                .saturating_mul(1000)
-                                .checked_div(ms)
-                                .unwrap_or(0),
-                            snapshot
-                                .received
-                                .saturating_sub(last_recv)
-                                .saturating_mul(1000)
-                                .checked_div(ms)
-                                .unwrap_or(0),
-                        )
-                    }
-                    None => (0, 0),
-                };
-                last_sent = snapshot.sent;
-                last_recv = snapshot.received;
-                last_at = Some(now);
-                let gw_totals: Vec<(String, u64, u64)> = snapshot
-                    .gateways
-                    .iter()
-                    .map(|gw| (gw.gateway_id.clone(), gw.sent, gw.received))
-                    .collect();
-                let fingerprint = (
-                    snapshot.sent,
-                    snapshot.received,
-                    send_bps,
-                    recv_bps,
-                    gw_totals,
-                );
-                let unchanged = last_emitted.as_ref() == Some(&fingerprint);
-                if !unchanged {
-                    last_emitted = Some(fingerprint);
-                }
-
+                let elapsed = last_at.replace(now).map_or(0, |prev| {
+                    now.saturating_duration_since(prev).as_millis() as u64
+                });
                 let payload = {
                     let mut inner = mgr.inner.lock().await;
                     if inner.proxy_id != Some(proxy_id) || inner.phase != GlobalProxyPhase::Running
                     {
                         continue;
                     }
-                    inner.total_sent_bytes = snapshot.sent;
-                    inner.total_received_bytes = snapshot.received;
-                    inner.send_bps = send_bps;
-                    inner.receive_bps = recv_bps;
-                    for gw in &snapshot.gateways {
-                        if let Some(rt) = inner.runtimes.get_mut(&gw.gateway_id) {
-                            rt.sent_bytes = gw.sent;
-                            rt.received_bytes = gw.received;
-                        }
-                    }
-                    if unchanged {
-                        continue;
-                    }
-                    json!({
-                        "totalSentBytes": snapshot.sent,
-                        "totalReceivedBytes": snapshot.received,
-                        "sendBytesPerSecond": send_bps,
-                        "receiveBytesPerSecond": recv_bps,
-                        "gateways": snapshot.gateways.iter().map(|gw| json!({
-                            "gatewayId": gw.gateway_id,
-                            "sentBytes": gw.sent,
-                            "receivedBytes": gw.received,
-                        })).collect::<Vec<_>>(),
-                    })
+                    inner.sample_traffic(snapshot, elapsed, first)
                 };
-                hub.send_event_to_ui("proxy.traffic", payload).await;
+                if let Some(payload) = payload {
+                    first = false;
+                    hub.send_event_to_ui("proxy.traffic", payload).await;
+                }
             }
         });
         let mut inner = self.inner.lock().await;
@@ -3665,28 +2850,18 @@ impl DynamicProxyManager {
     }
 }
 
-fn check_cancelled(cancel: &CancellationToken) -> Result<(), DaemonProxyError> {
+fn check_cancelled(cancel: &CancellationToken) -> Result<(), IpcError> {
     if cancel.is_cancelled() {
-        Err(DaemonProxyError::new("cancelled", "连接已取消"))
+        Err(IpcError::new("cancelled", "连接已取消"))
     } else {
         Ok(())
     }
 }
 
-fn check_rule_removal(active: &[SyncedProxyRule], next: &[SyncedProxyRule]) -> Result<(), String> {
-    if active.is_empty() {
-        return Ok(());
-    }
-    if next.len() < active.len() {
-        return Err("请先停用网关或停止代理再移除规则".into());
-    }
-    Ok(())
-}
-
-fn targets_for_config(
+fn targets_for_config<'a>(
     cfg: &SyncedGlobalDynamicProxyConfig,
-    gateways: &HashMap<String, SyncedHost>,
-) -> Vec<SyncedHost> {
+    gateways: &'a HashMap<String, SyncedHost>,
+) -> Vec<&'a SyncedHost> {
     if cfg.mode == "global" {
         let Some(id) = cfg.global_gateway_id.as_deref() else {
             return Vec::new();
@@ -3694,18 +2869,18 @@ fn targets_for_config(
         if id.is_empty() || !cfg.has_gateway(id) {
             return Vec::new();
         }
-        return gateways.get(id).cloned().into_iter().collect();
+        return gateways.get(id).into_iter().collect();
     }
     cfg.gateways
         .iter()
         .filter(|e| e.enabled)
-        .filter_map(|e| gateways.get(&e.gateway_id).cloned())
+        .filter_map(|e| gateways.get(&e.gateway_id))
         .collect()
 }
 
 fn build_tun_spec(
     cfg: &SyncedGlobalDynamicProxyConfig,
-    targets: &[SyncedHost],
+    targets: &[&SyncedHost],
     keep_control_addresses: bool,
 ) -> TunRoutingSpec {
     TunRoutingSpec {
@@ -3719,7 +2894,7 @@ fn build_tun_spec(
                 rules: cfg
                     .rules_for(&h.id)
                     .iter()
-                    .map(SyncedProxyRule::to_tun_rule)
+                    .map(SyncedProxyRule::trimmed)
                     .collect(),
             })
             .collect(),
@@ -3728,14 +2903,13 @@ fn build_tun_spec(
     }
 }
 
-fn collect_control_hosts(
-    targets: &[SyncedHost],
+fn collect_control_hosts<'a>(
+    targets: &[&SyncedHost],
     all_gateways: &HashMap<String, SyncedHost>,
     upstream: Option<&UpstreamProxyConfig>,
     extra: &[String],
-    ssh_connections: &HashMap<String, LiveSshGateway>,
+    ssh_controls: impl Iterator<Item = &'a str>,
 ) -> Vec<String> {
-    let dummy_state_gateways = all_gateways;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut push = |raw: &str| {
@@ -3745,12 +2919,12 @@ fn collect_control_hosts(
         }
     };
     for h in targets {
-        let first_hop = resolve_control_hostname_in_map(dummy_state_gateways, &h.id)
+        let first_hop = resolve_gateway_control_hostname(all_gateways, &h.id)
             .unwrap_or_else(|| h.hostname.clone());
         push(&first_hop);
     }
-    for conn in ssh_connections.values() {
-        push(&conn.control_hostname);
+    for host in ssh_controls {
+        push(host);
     }
     if let Some(up) = upstream {
         for host in up.hostnames() {
@@ -3763,37 +2937,12 @@ fn collect_control_hosts(
     out
 }
 
-fn resolve_control_hostname_in_map(
-    gateways: &HashMap<String, SyncedHost>,
-    gateway_id: &str,
-) -> Option<String> {
-    let root = gateways.get(gateway_id)?;
-    let mut current = root;
-    let mut visited = HashSet::new();
-    visited.insert(root.id.as_str());
-    while current.gateway_type != "page" {
-        let Some(next_id) = current.gateway_id.as_deref() else {
-            break;
-        };
-        if !visited.insert(next_id) || visited.len() > 6 {
-            return Some(root.hostname.clone());
-        }
-        let Some(next) = gateways.get(next_id) else {
-            return Some(root.hostname.clone());
-        };
-        current = next;
-    }
-    Some(current.hostname.clone())
-}
-
 fn build_engine_payload(
     cfg: &SyncedGlobalDynamicProxyConfig,
-    targets: &[SyncedHost],
-    ssh_gateways: &HashMap<String, LiveSshGateway>,
-    page_gateways: &HashMap<String, LivePageGateway>,
+    targets: &[&SyncedHost],
+    inner: &ProxyInner,
     upstream: Option<&UpstreamProxyConfig>,
     tun_active: bool,
-    tun_control_addresses: &HashMap<String, Vec<IpAddr>>,
 ) -> (String, Vec<ProxyGatewayBinding>) {
     let empty_pinned = HashMap::new();
     let payload = EngineConfigPayload {
@@ -3815,7 +2964,7 @@ fn build_engine_payload(
         upstream: upstream.filter(|u| u.has_endpoint()),
         tun_active,
         tun_control_addresses: if tun_active {
-            tun_control_addresses
+            &inner.tun_control_addresses
         } else {
             &empty_pinned
         },
@@ -3828,40 +2977,31 @@ fn build_engine_payload(
     let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
     let bindings = targets
         .iter()
-        .map(|h| ProxyGatewayBinding {
-            gateway_id: h.id.clone(),
-            ssh_gateway_id: ssh_gateways.get(&h.id).map(|g| g.session_id),
-            page_gateway: page_gateways.get(&h.id).map(|g| g.gateway.clone()),
+        .map(|h| {
+            let live = inner.runtimes.get(&h.id);
+            ProxyGatewayBinding {
+                gateway_id: h.id.clone(),
+                ssh_gateway_id: live.and_then(GatewayRuntimeState::ssh_id),
+                page_gateway: match live.and_then(|rt| rt.live.as_ref()) {
+                    Some(LiveGateway::Page { gateway, .. }) => Some(gateway.clone()),
+                    _ => None,
+                },
+            }
         })
         .collect();
     (json, bindings)
-}
-
-fn tr_lang<'a>(code: &str, zh_cn: &'a str, zh_tw: &'a str, en: &'a str) -> &'a str {
-    let lower = code.trim().to_ascii_lowercase();
-    if lower.starts_with("en") {
-        en
-    } else if lower.contains("tw") || lower.contains("hant") || lower.contains("hk") {
-        zh_tw
-    } else {
-        zh_cn
-    }
 }
 
 fn first_line_str(raw: &str) -> String {
     raw.lines().next().unwrap_or(raw).trim().to_owned()
 }
 
-pub(crate) fn map_proxy_ipc_error(err: DaemonProxyError) -> super::protocol::IpcError {
-    super::protocol::IpcError::new(err.code, err.message)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::proxy::ProxyGatewayTraffic;
     use crate::daemon::{
         proxy_os::{SystemProxyError, UpstreamProxyEndpoint, UpstreamProxyProtocol},
+        proxy_tun::TunRuleType,
         ssh_connect::HostKeyReviewPrompt,
         state::{SyncedKnownHost, SyncedSettings},
     };
@@ -3876,8 +3016,9 @@ mod tests {
         fail_update_once: StdMutex<bool>,
         stopped_proxies: Mutex<Vec<u32>>,
         disconnected_ssh: Arc<Mutex<Vec<u32>>>,
-        traffic: Mutex<ProxyTraffic>,
+        traffic: Mutex<TrafficDetail>,
         ssh_exit_notify: Mutex<HashMap<u32, oneshot::Sender<()>>>,
+        proxy_exit: CancellationToken,
         next_ssh_id: StdMutex<u32>,
     }
 
@@ -3890,16 +3031,9 @@ mod tests {
                 fail_update_once: StdMutex::new(false),
                 stopped_proxies: Mutex::new(Vec::new()),
                 disconnected_ssh: Arc::new(Mutex::new(Vec::new())),
-                traffic: Mutex::new(ProxyTraffic {
-                    sent: 100,
-                    received: 250,
-                    gateways: vec![ProxyGatewayTraffic {
-                        gateway_id: "gw-ssh".into(),
-                        sent: 100,
-                        received: 250,
-                    }],
-                }),
+                traffic: Mutex::new((100, 250, vec![("gw-ssh".into(), 100, 250)])),
                 ssh_exit_notify: Mutex::new(HashMap::new()),
+                proxy_exit: CancellationToken::new(),
                 next_ssh_id: StdMutex::new(500),
             })
         }
@@ -3910,7 +3044,7 @@ mod tests {
             &self,
             _request: ConnectChainRequest,
             policy: HostKeyPolicy,
-            _cancel: CancellationToken,
+            cancel: CancellationToken,
         ) -> BoxFuture<'static, Result<ConnectedChain, ConnectError>> {
             let mode = self.ssh_mode.lock().unwrap().clone();
             let id = {
@@ -3920,6 +3054,10 @@ mod tests {
             };
             Box::pin(async move {
                 match mode.as_str() {
+                    "pending" => {
+                        cancel.cancelled().await;
+                        Err(ConnectError::other("cancelled", "连接已取消"))
+                    }
                     "untrusted" => {
                         if let HostKeyPolicy::Interactive(confirm) = policy {
                             let ok = confirm(HostKeyReviewPrompt {
@@ -4034,20 +3172,8 @@ mod tests {
             Box::pin(async move { Ok(()) })
         }
 
-        fn read_traffic(&self, _proxy_id: u32) -> BoxFuture<'static, Option<ProxyTraffic>> {
-            let snap = self.traffic.try_lock().ok().map(|t| ProxyTraffic {
-                sent: t.sent,
-                received: t.received,
-                gateways: t
-                    .gateways
-                    .iter()
-                    .map(|g| ProxyGatewayTraffic {
-                        gateway_id: g.gateway_id.clone(),
-                        sent: g.sent,
-                        received: g.received,
-                    })
-                    .collect(),
-            });
+        fn read_traffic(&self, _proxy_id: u32) -> BoxFuture<'static, Option<TrafficDetail>> {
+            let snap = self.traffic.try_lock().ok().map(|t| t.clone());
             Box::pin(async move { snap })
         }
 
@@ -4055,7 +3181,11 @@ mod tests {
             &self,
             _proxy_id: u32,
         ) -> BoxFuture<'static, Result<Option<String>, String>> {
-            Box::pin(std::future::pending())
+            let exit = self.proxy_exit.clone();
+            Box::pin(async move {
+                exit.cancelled().await;
+                Ok(Some("test exit".into()))
+            })
         }
 
         fn stop_proxy(&self, _proxy_id: u32) -> BoxFuture<'static, ()> {
@@ -4123,12 +3253,12 @@ mod tests {
 
         fn prepare(
             &self,
-            _spec: ProxyPortSpec,
+            spec: ProxyPortSpec,
             _with_tun: bool,
         ) -> BoxFuture<'_, Result<Arc<dyn SystemProxyLeaseHandle>, SystemProxyError>> {
             let fail = std::mem::take(&mut *self.fail_restore_once.lock().unwrap());
             let lease = Arc::new(FakeSpLease {
-                upstream: Some(UpstreamProxyConfig {
+                upstream: spec.chain_existing.then(|| UpstreamProxyConfig {
                     http: Some(UpstreamProxyEndpoint {
                         protocol: UpstreamProxyProtocol::Http,
                         host: "127.0.0.1".into(),
@@ -4151,6 +3281,7 @@ mod tests {
         done_tx: watch::Sender<bool>,
         reconfigured: StdMutex<Vec<TunRoutingSpec>>,
         fail_mode_once: StdMutex<Option<bool>>,
+        fail_restore_once: StdMutex<bool>,
         restored_count: StdMutex<usize>,
     }
 
@@ -4201,9 +3332,20 @@ mod tests {
         }
 
         fn restore(&self) -> BoxFuture<'_, Result<(), SystemProxyError>> {
+            if std::mem::take(&mut *self.fail_restore_once.lock().unwrap()) {
+                return Box::pin(async {
+                    Err(SystemProxyError::new(
+                        "tun_restore_failed",
+                        "tun restore fault",
+                    ))
+                });
+            }
             *self.restored_count.lock().unwrap() += 1;
             let _ = self.done_tx.send(true);
-            Box::pin(async { Ok(()) })
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                Ok(())
+            })
         }
 
         fn subscribe_done(&self) -> watch::Receiver<bool> {
@@ -4254,10 +3396,471 @@ mod tests {
                 done_tx,
                 reconfigured: StdMutex::new(Vec::new()),
                 fail_mode_once: StdMutex::new(None),
+                fail_restore_once: StdMutex::new(false),
                 restored_count: StdMutex::new(0),
             });
             *self.last_lease.lock().unwrap() = Some(lease.clone());
             Box::pin(async move { Ok(lease as Arc<dyn ProxyTunLeaseHandle>) })
+        }
+    }
+
+    #[test]
+    fn rates_reset_after_hidden_intervals_and_unchanged_traffic_still_seeds_new_runtimes() {
+        let mut inner = ProxyInner::default();
+        let sample = |n| (n, 12, vec![("g".to_owned(), n, 8)]);
+        let initial = inner.sample_traffic(sample(8), 0, true).unwrap();
+        assert_eq!(initial["sendBytesPerSecond"], 0);
+        assert_eq!(
+            initial["gateways"][0],
+            json!({"gatewayId":"g","sentBytes":8,"receivedBytes":8})
+        );
+        inner.runtimes.insert(
+            "g".into(),
+            GatewayRuntimeState::new("g", ProxyGatewayPhase::Connected),
+        );
+        assert!(inner.sample_traffic(sample(8), 1000, false).is_none());
+        assert_eq!(inner.runtimes["g"].sent_bytes, 8);
+        assert_eq!(
+            inner.sample_traffic(sample(13), 500, false).unwrap()["sendBytesPerSecond"],
+            10
+        );
+        assert_eq!(
+            inner.sample_traffic(sample(99), 0, false).unwrap()["sendBytesPerSecond"],
+            0
+        );
+        assert_eq!(
+            inner.sample_traffic(sample(1), 500, false).unwrap()["sendBytesPerSecond"],
+            0
+        );
+        assert!(inner.sample_traffic(sample(1), 1000, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn unexpected_exit_restores_leases_even_when_the_backend_yields() {
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
+        let engine = FakeEngine::new();
+        let sp = FakeSpBackend::new();
+        let tun = FakeTunBackend::new();
+        let mgr = DynamicProxyManager::with_backends(
+            Arc::downgrade(&hub),
+            engine.clone(),
+            sp.clone(),
+            tun.clone(),
+        );
+        let config = SyncedGlobalDynamicProxyConfig {
+            tun_enabled: true,
+            auto_system_proxy: true,
+            ..Default::default()
+        };
+        mgr.start(Some(config), false, HashMap::new(), HashSet::new())
+            .await
+            .unwrap();
+        let watcher = mgr
+            .inner
+            .lock()
+            .await
+            .proxy_watch_task
+            .as_ref()
+            .unwrap()
+            .abort_handle();
+        engine.proxy_exit.cancel();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !watcher.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let snap = mgr.status_snapshot().await;
+        assert_eq!(snap["phase"], "stopped");
+        assert_eq!(snap["error"], "test exit");
+        assert_eq!(snap["tunPhase"], "off");
+        assert_eq!(snap["systemProxyPhase"], "off");
+        assert!(engine.stopped_proxies.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn canceled_reconnect_releases_the_start_slot_and_a_stale_watcher_cannot_remove_its_replacement(
+    ) {
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
+        let engine = FakeEngine::new();
+        let mgr = DynamicProxyManager::with_backends(
+            Arc::downgrade(&hub),
+            engine.clone(),
+            FakeSpBackend::new(),
+            FakeTunBackend::new(),
+        );
+        {
+            let mut state = hub.state.write().await;
+            state.gateways.insert(
+                "gw".into(),
+                SyncedHost {
+                    id: "gw".into(),
+                    hostname: "host.example".into(),
+                    port: 22,
+                    username: "test".into(),
+                    is_gateway: true,
+                    gateway_type: "ssh".into(),
+                    ..Default::default()
+                },
+            );
+            state
+                .secrets
+                .apply_updates(HashMap::from([("sec-host-gw".into(), Some("test".into()))]));
+        }
+        let config = SyncedGlobalDynamicProxyConfig {
+            gateways: vec![SyncedProxyGatewayEntry {
+                gateway_id: "gw".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        mgr.start(Some(config), false, HashMap::new(), HashSet::new())
+            .await
+            .unwrap();
+        *engine.ssh_mode.lock().unwrap() = "pending".into();
+        let mut pending = Box::pin(mgr.reconnect_gateway("gw", false, None));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(mgr.cancels.lock().unwrap().start_cancel.is_some());
+        mgr.cancel_start();
+        let failed = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed["runtimes"]["gw"]["phase"], "failed");
+        assert!(mgr.cancels.lock().unwrap().start_cancel.is_none());
+        *engine.ssh_mode.lock().unwrap() = "ok".into();
+        mgr.reconnect_gateway("gw", false, None).await.unwrap();
+        let current = mgr.inner.lock().await.runtimes["gw"].ssh_id().unwrap();
+        let stale = mgr.spawn_ssh_gateway_watcher("gw".into(), 1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(tx) = engine.ssh_exit_notify.lock().await.remove(&1) {
+                    tx.send(()).unwrap();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            stale.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            mgr.inner.lock().await.runtimes["gw"].ssh_id(),
+            Some(current)
+        );
+        mgr.stop().await.unwrap();
+        assert_eq!(
+            engine.disconnected_ssh.lock().await.as_slice(),
+            &[501, current]
+        );
+    }
+
+    #[tokio::test]
+    async fn tray_wire_state_preserves_empty_defaults_and_all_busy_and_restore_indicators() {
+        let mut state = DaemonState::default();
+        let cold = state.services.snapshot();
+        for key in ["proxyPhase", "proxyTunPhase", "proxySystemPhase"] {
+            assert_eq!(cold[key], "");
+        }
+        for key in [
+            "proxyBusy",
+            "proxyTunBusy",
+            "proxySystemBusy",
+            "proxyNeedsRestore",
+        ] {
+            assert_eq!(cold[key], false);
+        }
+        let mgr = DynamicProxyManager::with_backends(
+            Weak::new(),
+            FakeEngine::new(),
+            FakeSpBackend::new(),
+            FakeTunBackend::new(),
+        );
+        let mut input = ProxyInner {
+            phase: GlobalProxyPhase::Starting,
+            tun_phase: TakeoverPhase::Enabling,
+            system_proxy_phase: TakeoverPhase::Disabling,
+            ..Default::default()
+        };
+        mgr.write_tray_summary(&mut state, &input);
+        let busy = state.services.snapshot();
+        assert_eq!(busy["proxyPhase"], "starting");
+        assert_eq!(busy["proxySystemPhase"], "disabling");
+        assert_eq!(busy["proxyTunPhase"], "enabling");
+        for key in ["proxyBusy", "proxyTunBusy", "proxySystemBusy"] {
+            assert_eq!(busy[key], true);
+        }
+        input.phase = GlobalProxyPhase::Running;
+        input.tun_phase = TakeoverPhase::RestoreFailed;
+        mgr.write_tray_summary(&mut state, &input);
+        let failed = state.services.snapshot();
+        assert_eq!(failed["proxyTunPhase"], "restoreFailed");
+        assert_eq!(failed["proxyBusy"], false);
+        assert_eq!(failed["proxyTunBusy"], false);
+        assert_eq!(failed["proxyNeedsRestore"], true);
+    }
+
+    #[tokio::test]
+    async fn page_token_stays_private_on_empty_host_and_snapshot_updates() {
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
+        let engine = FakeEngine::new();
+        let mgr = DynamicProxyManager::with_backends(
+            Arc::downgrade(&hub),
+            engine.clone(),
+            FakeSpBackend::new(),
+            FakeTunBackend::new(),
+        );
+        let mut gw = SyncedHost {
+            id: "pg".into(),
+            gateway_type: "page".into(),
+            is_gateway: true,
+            port: 443,
+            ..Default::default()
+        };
+        {
+            let mut state = hub.state.write().await;
+            state.gateways.insert(gw.id.clone(), gw.clone());
+            state.secrets.apply_updates(HashMap::from([(
+                "sec-host-pg".into(),
+                Some("opaque-test-value".into()),
+            )]));
+        }
+        let config = SyncedGlobalDynamicProxyConfig {
+            gateways: vec![SyncedProxyGatewayEntry {
+                gateway_id: "pg".into(),
+                enabled: true,
+                rules: vec![],
+            }],
+            ..Default::default()
+        };
+        let failed = mgr
+            .start(Some(config), false, HashMap::new(), HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(failed["runtimes"]["pg"]["phase"], "failed");
+        assert!(!failed.to_string().contains("opaque-test-value"));
+        gw.hostname = "first.example".into();
+        hub.state
+            .write()
+            .await
+            .gateways
+            .insert(gw.id.clone(), gw.clone());
+        let connected = mgr.reconnect_gateway("pg", false, None).await.unwrap();
+        assert_eq!(connected["runtimes"]["pg"]["phase"], "connected");
+        assert!(!connected.to_string().contains("opaque-test-value"));
+        assert!(connected["runtimes"]["pg"].get("live").is_none());
+        gw.hostname = "next.example".into();
+        hub.state.write().await.gateways.insert(gw.id.clone(), gw);
+        mgr.on_snapshot_updated(&hub, false).await;
+        {
+            let inner = mgr.inner.lock().await;
+            let Some(LiveGateway::Page { gateway, .. }) = &inner.runtimes["pg"].live else {
+                panic!("missing page gateway")
+            };
+            assert_eq!(gateway.server_host, "next.example");
+            assert!(gateway.token == "opaque-test-value");
+        }
+        hub.state.write().await.gateways.remove("pg");
+        mgr.on_snapshot_updated(&hub, false).await;
+        assert!(mgr.inner.lock().await.runtimes["pg"].live.is_none());
+        mgr.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_fails_fast_but_rollback_also_restores_system_proxy_after_tun_failure() {
+        for rollback in [false, true] {
+            let (tx, _rx) = oneshot::channel();
+            let hub = DaemonHub::new(tx);
+            let engine = FakeEngine::new();
+            let sp = FakeSpBackend::new();
+            let tun = FakeTunBackend::new();
+            let mgr = DynamicProxyManager::with_backends(
+                Arc::downgrade(&hub),
+                engine.clone(),
+                sp.clone(),
+                tun.clone(),
+            );
+            let cfg = SyncedGlobalDynamicProxyConfig {
+                tun_enabled: true,
+                auto_system_proxy: true,
+                ..Default::default()
+            };
+            mgr.start(Some(cfg), false, HashMap::new(), HashSet::new())
+                .await
+                .unwrap();
+            let tun_lease = tun.last_lease.lock().unwrap().clone().unwrap();
+            let sp_lease = sp.last_lease.lock().unwrap().clone().unwrap();
+            *tun_lease.fail_restore_once.lock().unwrap() = true;
+            if rollback {
+                let _op = mgr.op_lock.lock().await;
+                mgr.inner.lock().await.phase = GlobalProxyPhase::Starting;
+                mgr.release_listener(true).await.unwrap();
+            } else {
+                assert_eq!(mgr.stop().await.unwrap_err().code, "proxy_restore_failed");
+            }
+            let state = mgr.status_snapshot().await;
+            assert_eq!(state["phase"], "running");
+            assert_eq!(state["tunPhase"], "restoreFailed");
+            assert_eq!(
+                state["systemProxyPhase"],
+                if rollback { "off" } else { "active" }
+            );
+            assert_eq!(
+                *sp_lease.restored_count.lock().unwrap(),
+                usize::from(rollback)
+            );
+            assert!(engine.stopped_proxies.lock().await.is_empty());
+            assert_eq!(mgr.stop().await.unwrap()["phase"], "stopped");
+            assert_eq!(*tun_lease.restored_count.lock().unwrap(), 1);
+            assert_eq!(*sp_lease.restored_count.lock().unwrap(), 1);
+            assert_eq!(engine.stopped_proxies.lock().await.as_slice(), &[900]);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_proxy_replacement_clears_upstream_and_recovers_after_route_failure() {
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
+        let engine = FakeEngine::new();
+        let sp = FakeSpBackend::new();
+        let mgr = DynamicProxyManager::with_backends(
+            Arc::downgrade(&hub),
+            engine.clone(),
+            sp.clone(),
+            FakeTunBackend::new(),
+        );
+        {
+            let mut inner = mgr.inner.lock().await;
+            inner.phase = GlobalProxyPhase::Running;
+            inner.proxy_id = Some(900);
+        }
+        *engine.fail_update_once.lock().unwrap() = true;
+        let error = mgr.set_system_proxy(true).await.unwrap_err();
+        assert_eq!(error.code, "proxy_update_failed");
+        let failed = mgr.status_snapshot().await;
+        assert_eq!(failed["systemProxyPhase"], "off");
+        assert_eq!(failed["config"]["autoSystemProxy"], false);
+        assert!(failed["chainedUpstream"].is_null());
+
+        assert!(mgr.handle_tray_toggle_system_proxy().await);
+        let lease = sp.last_lease.lock().unwrap().clone().unwrap();
+        assert!(mgr.inner.lock().await.chained_upstream.is_some());
+        let changed = mgr.set_chain_system_proxy(false).await.unwrap();
+        assert_eq!(*lease.restored_count.lock().unwrap(), 1);
+        assert_eq!(changed["systemProxyPhase"], "active");
+        assert!(changed["chainedUpstream"].is_null());
+        assert!(!engine
+            .update_calls
+            .lock()
+            .await
+            .last()
+            .unwrap()
+            .0
+            .contains("127.0.0.1"));
+
+        *engine.fail_update_once.lock().unwrap() = true;
+        let error = mgr.set_chain_system_proxy(true).await.unwrap_err();
+        assert_eq!(error.code, "proxy_update_failed");
+        let rolled_back = mgr.status_snapshot().await;
+        assert_eq!(rolled_back["phase"], "running");
+        assert_eq!(rolled_back["systemProxyPhase"], "off");
+        assert_eq!(rolled_back["config"]["autoSystemProxy"], false);
+        assert_eq!(rolled_back["config"]["chainSystemProxy"], true);
+        assert!(rolled_back["chainedUpstream"].is_null());
+        assert!(mgr.cancels.lock().unwrap().route_update_cancel.is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_pending_route_update_before_waiting_for_op_lock() {
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
+        let mgr = DynamicProxyManager::with_backends(
+            Arc::downgrade(&hub),
+            FakeEngine::new(),
+            FakeSpBackend::new(),
+            FakeTunBackend::new(),
+        );
+        let (started, ready) = oneshot::channel();
+        let update = async {
+            let _op = mgr.op_lock.lock().await;
+            mgr.route_update(|| {
+                started.send(()).unwrap();
+                std::future::pending::<()>()
+            })
+            .await
+        };
+        let stop = async {
+            ready.await.unwrap();
+            mgr.stop().await.unwrap()
+        };
+        let (result, state) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(update, stop) })
+                .await
+                .expect("stop must cancel before locking");
+        assert!(result.is_none());
+        assert_eq!(state["phase"], "stopped");
+        assert!(mgr.cancels.lock().unwrap().route_update_cancel.is_none());
+    }
+
+    #[tokio::test]
+    async fn tray_counts_only_selected_targets_even_outside_the_visible_limit() {
+        let (tx, _rx) = oneshot::channel();
+        let hub = DaemonHub::new(tx);
+        let mgr = DynamicProxyManager::with_backends(
+            Arc::downgrade(&hub),
+            FakeEngine::new(),
+            FakeSpBackend::new(),
+            FakeTunBackend::new(),
+        );
+        let mut input = ProxyInner::default();
+        for i in 0..MAX_TRAY_GATEWAYS + 3 {
+            let id = i.to_string();
+            if i != 1 {
+                hub.state.write().await.gateways.insert(
+                    id.clone(),
+                    SyncedHost {
+                        id: id.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
+            input.config.gateways.push(SyncedProxyGatewayEntry {
+                gateway_id: id.clone(),
+                enabled: i != 0,
+                rules: vec![],
+            });
+            let phase = if i == 2 {
+                ProxyGatewayPhase::Failed
+            } else {
+                ProxyGatewayPhase::Connected
+            };
+            input
+                .runtimes
+                .insert(id.clone(), GatewayRuntimeState::new(id, phase));
+        }
+        mgr.write_tray_summary(&mut *hub.state.write().await, &input);
+        {
+            let state = hub.state.read().await;
+            let svc = &state.services;
+            assert_eq!(svc.proxy_gateways.len(), MAX_TRAY_GATEWAYS);
+            assert_eq!(svc.proxy_gateways_overflow, 2);
+            assert!(!svc.proxy_gateways[0].checked);
+            assert_eq!(svc.proxy_gateways[1].gateway_id, "2");
+            assert_eq!(svc.proxy_gateways_connected, MAX_TRAY_GATEWAYS);
+            assert_eq!(svc.proxy_gateways_failed, 1);
+        }
+        input.config.mode = "global".into();
+        for (id, count) in [("0", 1), ("1", 0), ("", 0)] {
+            input.config.global_gateway_id = Some(id.into());
+            mgr.write_tray_summary(&mut *hub.state.write().await, &input);
+            let state = hub.state.read().await;
+            assert_eq!(state.services.proxy_gateways_connected, count);
+            assert_eq!(state.services.proxy_gateways_failed, 0);
         }
     }
 
@@ -4625,21 +4228,22 @@ mod tests {
         };
         let mut pinned = HashMap::new();
         pinned.insert("gw1.example.com".into(), vec!["192.0.2.1".parse().unwrap()]);
-        let targets = vec![SyncedHost {
+        let target = SyncedHost {
             id: "gw1".into(),
             name: "GW1".into(),
             hostname: "gw1.example.com".into(),
             port: 22,
             ..SyncedHost::default()
-        }];
+        };
         let (json, _) = build_engine_payload(
             &cfg,
-            &targets,
-            &HashMap::new(),
-            &HashMap::new(),
+            &[&target],
+            &ProxyInner {
+                tun_control_addresses: pinned,
+                ..Default::default()
+            },
             Some(&upstream),
             true,
-            &pinned,
         );
         assert!(crate::proxy::validate_multi_config_json_for_test(&json).is_ok());
     }

@@ -14,27 +14,19 @@ class NetworkPortAddress {
   String endpoint(int port) => ipv6 ? '[$address]:$port' : '$address:$port';
 }
 
-class NetworkPortProcess {
-  const NetworkPortProcess({required this.pid, required this.name});
-  final int pid;
-  final String name;
-}
+class const NetworkPortProcess({
+  required final int pid,
+  required final String name,
+});
 
 /// 同一协议、端口和进程集合的 IPv4/IPv6 绑定合并展示。
-class ListeningNetworkPort {
-  const ListeningNetworkPort({
-    required this.protocol,
-    required this.port,
-    required this.addresses,
-    required this.processes,
-    this.ownersVerified = false,
-  });
-  final NetworkPortProtocol protocol;
-  final int port;
-  final List<NetworkPortAddress> addresses;
-  final List<NetworkPortProcess> processes;
-  final bool ownersVerified;
-
+class const ListeningNetworkPort({
+  required final NetworkPortProtocol protocol,
+  required final int port,
+  required final List<NetworkPortAddress> addresses,
+  required final List<NetworkPortProcess> processes,
+  final bool ownersVerified = false,
+}) {
   String get identity =>
       '${protocol.name}:$port:${processes.map((p) => '${p.pid}:${p.name}').join(',')}';
   bool matches(String term) =>

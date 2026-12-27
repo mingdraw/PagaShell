@@ -28,11 +28,7 @@ mixin Disposable {
   }
 }
 
-class _DisposeCallback with Disposable {
-  final void Function() callback;
-
-  _DisposeCallback(this.callback);
-
+class _DisposeCallback(final void Function() callback) with Disposable {
   @override
   void dispose() {
     super.dispose();

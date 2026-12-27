@@ -20,41 +20,24 @@ class PortForwardServiceSnapshot {
 }
 
 /// 跨服务本地端口冲突记录（指向具体 SSH 服务及其映射行下标）。
-class PortForwardConflict {
-  const PortForwardConflict({
-    required this.hostId,
-    required this.portIndex,
-    required this.localPort,
-    required this.conflictingHostIds,
-    required this.conflictingHostNames,
-  });
-
-  final String hostId;
-  final int portIndex;
-  final int localPort;
-  final List<String> conflictingHostIds;
-  final List<String> conflictingHostNames;
-}
+class const PortForwardConflict({
+  required final String hostId,
+  required final int portIndex,
+  required final int localPort,
+  required final List<String> conflictingHostIds,
+  required final List<String> conflictingHostNames,
+});
 
 /// 启动单个 SSH 服务前的运行态本地端口冲突结果。
-class RunningPortForwardConflict {
-  const RunningPortForwardConflict({
-    required this.localPort,
-    required this.occupyingHostId,
-    required this.occupyingHostName,
-  });
-
-  final int localPort;
-  final String occupyingHostId;
-  final String occupyingHostName;
-}
+class const RunningPortForwardConflict({
+  required final int localPort,
+  required final String occupyingHostId,
+  required final String occupyingHostName,
+});
 
 /// 同一端口的冲突记录共用一份列表，按下标跳过当前服务。
-class _OtherHosts extends ListBase<String> {
-  _OtherHosts(this._all, this._self);
-  final List<String> _all;
-  final int _self;
-
+class _OtherHosts(final List<String> _all, final int _self)
+    extends ListBase<String> {
   @override
   int get length => _all.length - 1;
   @override

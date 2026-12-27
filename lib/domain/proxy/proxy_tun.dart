@@ -13,17 +13,11 @@ enum ProxyTunInstallation {
 enum TunInstallationAction { install, update, uninstall }
 
 /// 单个网关贡献给全局虚拟网卡的规则集合，携带网关名称以便精确定位校验错误。
-class TunGatewayRules {
-  const TunGatewayRules({
-    required this.gatewayId,
-    required this.gatewayName,
-    required this.rules,
-  });
-
-  final String gatewayId;
-  final String gatewayName;
-  final List<ProxyRule> rules;
-}
+class const TunGatewayRules({
+  required final String gatewayId,
+  required final String gatewayName,
+  required final List<ProxyRule> rules,
+});
 
 /// 全局虚拟网卡路由与分域 DNS 规格。
 class TunRoutingSpec {

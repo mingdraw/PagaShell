@@ -7,12 +7,11 @@ import '../../domain/entities/host.dart';
 import '../theme/app_theme.dart';
 
 /// 服务名称悬停提示，不占用标签和快捷操作的空间。
-class HostTooltip extends StatefulWidget {
-  const HostTooltip({required this.host, required this.child, super.key});
-
-  final Host host;
-  final Widget child;
-
+class const HostTooltip({
+  required final Host host,
+  required final Widget child,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<HostTooltip> createState() => _HostTooltipState();
 }
@@ -64,11 +63,7 @@ class _HostTooltipState extends State<HostTooltip> {
   );
 }
 
-class _HostDetails extends StatelessWidget {
-  const _HostDetails(this.host);
-
-  final Host host;
-
+class const _HostDetails(final Host host) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);

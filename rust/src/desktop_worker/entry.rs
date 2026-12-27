@@ -7,10 +7,11 @@ use tokio::{
 };
 
 use super::{
-    handles::{accept_tunnel, FrameWriter},
+    frame_buffer::FrameWriter,
+    handles::accept_tunnel,
     wire::{self, Packet, Reply, Request, MAX_FRAME_BYTES, MAX_IN_FLIGHT, VERSION},
 };
-use crate::{desktop, vnc};
+use crate::{desktop, desktop_frame::FrameDestination, vnc};
 
 #[derive(Clone, Copy)]
 enum SessionKind {
@@ -52,132 +53,10 @@ where
 {
     let mut input = tokio::io::BufReader::with_capacity(8192, input);
     let first = wire::read_request(&mut input).await?;
-    let session = match first.body {
-        Request::Prepare {
-            version,
-            host,
-            port,
-        } if version == VERSION => {
-            prepare_rdp(&mut output, first.id, desktop::prepare(host, port, None)).await?
-        }
-        Request::PreparePage {
-            version,
-            host,
-            port,
-            gateway,
-        } if version == VERSION => {
-            prepare_rdp(
-                &mut output,
-                first.id,
-                desktop::prepare_with_page(host, port, None, Some(gateway)),
-            )
-            .await?
-        }
-        Request::PrepareTunnel {
-            version,
-            host,
-            port,
-            tunnel_handle,
-        } if version == VERSION => match accept_tunnel(tunnel_handle) {
-            Ok(pipe) => {
-                prepare_rdp(
-                    &mut output,
-                    first.id,
-                    desktop::prepare_transport(host, port, desktop::Transport::Pipe(pipe)),
-                )
-                .await?
-            }
-            Err(error) => {
-                wire::write(
-                    &mut output,
-                    Packet {
-                        id: first.id,
-                        body: error_reply(error),
-                    },
-                )
-                .await?;
-                return Ok(());
-            }
-        },
-        Request::VncConnect {
-            version,
-            host,
-            port,
-            username,
-            password,
-            audio_playback,
-            page_gateway,
-        } if version == VERSION => {
-            connect_vnc(
-                &mut output,
-                first.id,
-                vnc::connect(
-                    host,
-                    port,
-                    username,
-                    password,
-                    audio_playback,
-                    None,
-                    page_gateway,
-                ),
-            )
-            .await?
-        }
-        Request::VncConnectTunnel {
-            version,
-            username,
-            password,
-            audio_playback,
-            tunnel_handle,
-        } if version == VERSION => match accept_tunnel(tunnel_handle) {
-            Ok(pipe) => {
-                connect_vnc(
-                    &mut output,
-                    first.id,
-                    vnc::connect_transport(
-                        username,
-                        password,
-                        audio_playback,
-                        desktop::Transport::Pipe(pipe),
-                    ),
-                )
-                .await?
-            }
-            Err(error) => {
-                wire::write(
-                    &mut output,
-                    Packet {
-                        id: first.id,
-                        body: error_reply(error),
-                    },
-                )
-                .await?;
-                return Ok(());
-            }
-        },
-        Request::Close => {
-            wire::write(
-                &mut output,
-                Packet {
-                    id: first.id,
-                    body: Reply::Done,
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-        _ => {
-            wire::write(
-                &mut output,
-                Packet {
-                    id: first.id,
-                    body: Reply::Error("桌面会话进程协议版本不兼容".into()),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-    };
+    let (session, body) = open_session(first.body)
+        .await
+        .unwrap_or_else(|error| (None, error_reply(error)));
+    wire::write(&mut output, Packet { id: first.id, body }).await?;
     let Some(session) = session else {
         return Ok(());
     };
@@ -229,67 +108,73 @@ where
     result
 }
 
-async fn prepare_rdp<W: AsyncWrite + Unpin>(
-    output: &mut W,
-    packet_id: u32,
-    future: impl std::future::Future<Output = Result<crate::api::desktop::DesktopHandshake>>,
-) -> Result<Option<SessionKind>> {
-    match future.await {
-        Ok(handshake) => {
-            let session_id = handshake.session_id;
-            wire::write(
-                output,
-                Packet {
-                    id: packet_id,
-                    body: Reply::Handshake(handshake),
-                },
+async fn open_session(request: Request) -> Result<(Option<SessionKind>, Reply)> {
+    let handshake = match request {
+        Request::Prepare {
+            version: VERSION,
+            host,
+            port,
+        } => desktop::prepare(host, port, None).await?,
+        Request::PreparePage {
+            version: VERSION,
+            host,
+            port,
+            gateway,
+        } => desktop::prepare_with_page(host, port, None, Some(gateway)).await?,
+        Request::PrepareTunnel {
+            version: VERSION,
+            host,
+            port,
+            tunnel_handle,
+        } => {
+            let pipe = accept_tunnel(tunnel_handle)?;
+            desktop::prepare_transport(host, port, desktop::Transport::Pipe(pipe)).await?
+        }
+        Request::VncConnect {
+            version: VERSION,
+            host,
+            port,
+            username,
+            password,
+            audio_playback,
+            page_gateway,
+        } => {
+            let id = vnc::connect(
+                host,
+                port,
+                username,
+                password,
+                audio_playback,
+                None,
+                page_gateway,
             )
             .await?;
-            Ok(Some(SessionKind::Rdp(session_id)))
+            return Ok((Some(SessionKind::Vnc(id)), Reply::Done));
         }
-        Err(error) => {
-            wire::write(
-                output,
-                Packet {
-                    id: packet_id,
-                    body: error_reply(error),
-                },
+        Request::VncConnectTunnel {
+            version: VERSION,
+            username,
+            password,
+            audio_playback,
+            tunnel_handle,
+        } => {
+            let pipe = accept_tunnel(tunnel_handle)?;
+            let id = vnc::connect_transport(
+                username,
+                password,
+                audio_playback,
+                desktop::Transport::Pipe(pipe),
             )
             .await?;
-            Ok(None)
+            return Ok((Some(SessionKind::Vnc(id)), Reply::Done));
         }
-    }
-}
-
-async fn connect_vnc<W: AsyncWrite + Unpin>(
-    output: &mut W,
-    packet_id: u32,
-    future: impl std::future::Future<Output = Result<u32>>,
-) -> Result<Option<SessionKind>> {
-    match future.await {
-        Ok(session_id) => {
-            wire::write(
-                output,
-                Packet {
-                    id: packet_id,
-                    body: Reply::Done,
-                },
-            )
-            .await?;
-            Ok(Some(SessionKind::Vnc(session_id)))
-        }
-        Err(error) => {
-            wire::write(
-                output,
-                Packet {
-                    id: packet_id,
-                    body: error_reply(error),
-                },
-            )
-            .await?;
-            Ok(None)
-        }
-    }
+        Request::Close => return Ok((None, Reply::Done)),
+        _ => bail!("桌面会话进程协议版本不兼容"),
+    };
+    Ok((
+        Some(SessionKind::Rdp(handshake.session_id)),
+        Reply::Handshake(handshake),
+    ))
 }
 
 fn error_reply(error: anyhow::Error) -> Reply {
@@ -489,34 +374,26 @@ async fn invoke(
         (SessionKind::Rdp(session_id), Request::InputBatch(events)) => {
             desktop::input_batch(session_id, events).await?;
         }
-        (SessionKind::Rdp(session_id), Request::Resize { width, height }) => {
-            return Ok(Reply::Resize(
-                desktop::resize(session_id, width, height).await?,
-            ));
+        (kind, Request::Resize { width, height }) => {
+            return Ok(Reply::Resize(match kind {
+                SessionKind::Rdp(id) => desktop::resize(id, width, height).await?,
+                SessionKind::Vnc(id) => vnc::resize(id, width, height).await?,
+            }));
         }
-        (SessionKind::Vnc(session_id), Request::Resize { width, height }) => {
-            return Ok(Reply::Resize(vnc::resize(session_id, width, height).await?));
+        (kind, Request::NetworkStats) => {
+            return Ok(Reply::NetworkStats(match kind {
+                SessionKind::Rdp(id) => desktop::network_stats(id).await?,
+                SessionKind::Vnc(id) => vnc::network_stats(id).await?,
+            }));
         }
-        (SessionKind::Rdp(session_id), Request::NetworkStats) => {
-            return Ok(Reply::NetworkStats(
-                desktop::network_stats(session_id).await?,
-            ));
-        }
-        (SessionKind::Vnc(session_id), Request::NetworkStats) => {
-            return Ok(Reply::NetworkStats(vnc::network_stats(session_id).await?));
-        }
-        (SessionKind::Rdp(session_id), Request::SetAudioPlayback(enabled)) => {
-            desktop::set_audio_playback(session_id, enabled).await?;
-        }
-        (SessionKind::Vnc(session_id), Request::SetAudioPlayback(enabled)) => {
-            vnc::set_audio_playback(session_id, enabled).await?;
-        }
-        (SessionKind::Rdp(session_id), Request::SetQualityMode { mode }) => {
-            desktop::set_quality_mode(session_id, mode).await?;
-        }
-        (SessionKind::Vnc(session_id), Request::SetQualityMode { mode }) => {
-            vnc::set_quality_mode(session_id, mode).await?;
-        }
+        (kind, Request::SetAudioPlayback(enabled)) => match kind {
+            SessionKind::Rdp(id) => desktop::set_audio_playback(id, enabled).await?,
+            SessionKind::Vnc(id) => vnc::set_audio_playback(id, enabled).await?,
+        },
+        (kind, Request::SetQualityMode { mode }) => match kind {
+            SessionKind::Rdp(id) => desktop::set_quality_mode(id, mode).await?,
+            SessionKind::Vnc(id) => vnc::set_quality_mode(id, mode).await?,
+        },
         (SessionKind::Rdp(session_id), Request::ClipboardActive { active, directory }) => {
             desktop::clipboard_active(session_id, active, directory).await?;
         }
@@ -529,15 +406,11 @@ async fn invoke(
         (SessionKind::Vnc(session_id), Request::ClipboardUpdate { text, .. }) => {
             vnc::clipboard_update(session_id, text).await?;
         }
-        (SessionKind::Rdp(session_id), Request::ClipboardEvent { after }) => {
-            return Ok(Reply::Clipboard(
-                desktop::clipboard_event(session_id, after).await?,
-            ));
-        }
-        (SessionKind::Vnc(session_id), Request::ClipboardEvent { after }) => {
-            return Ok(Reply::Clipboard(
-                vnc::clipboard_event(session_id, after).await?,
-            ));
+        (kind, Request::ClipboardEvent { after }) => {
+            return Ok(Reply::Clipboard(match kind {
+                SessionKind::Rdp(id) => desktop::clipboard_event(id, after).await?,
+                SessionKind::Vnc(id) => vnc::clipboard_event(id, after).await?,
+            }));
         }
         (
             SessionKind::Rdp(session_id),
@@ -560,15 +433,55 @@ async fn invoke(
         (SessionKind::Vnc(session_id), Request::ClipboardPreparePaste) => {
             vnc::clipboard_prepare_paste(session_id).await?;
         }
-        (SessionKind::Rdp(session_id), Request::ClipboardCancel) => {
-            desktop::clipboard_cancel(session_id).await?;
-        }
-        (SessionKind::Vnc(session_id), Request::ClipboardCancel) => {
-            vnc::clipboard_cancel(session_id).await?;
-        }
+        (kind, Request::ClipboardCancel) => match kind {
+            SessionKind::Rdp(id) => desktop::clipboard_cancel(id).await?,
+            SessionKind::Vnc(id) => vnc::clipboard_cancel(id).await?,
+        },
         (SessionKind::Rdp(session_id), Request::Probe) => desktop::probe(session_id).await?,
         (SessionKind::Vnc(session_id), Request::Probe) => vnc::probe(session_id).await?,
         _ => bail!("桌面会话进程状态无效"),
     }
     Ok(Reply::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn initial_close_and_invalid_open_reply_once_with_the_request_id() -> Result<()> {
+        for body in [
+            Request::Close,
+            Request::Prepare {
+                version: VERSION + 1,
+                host: String::new(),
+                port: 0,
+            },
+            Request::VncConnectTunnel {
+                version: VERSION + 1,
+                username: String::new(),
+                password: String::new(),
+                audio_playback: false,
+                tunnel_handle: 0,
+            },
+            Request::Probe,
+        ] {
+            let close = matches!(body, Request::Close);
+            let (mut client, server) = tokio::io::duplex(1024);
+            let (input, output) = tokio::io::split(server);
+            wire::write_request(&mut client, Packet { id: 23, body }).await?;
+            serve(input, output).await?;
+            let reply = wire::read_reply(&mut client).await?;
+            assert_eq!(reply.id, 23);
+            if close {
+                assert!(matches!(reply.body, Reply::Done));
+            } else {
+                assert!(
+                    matches!(reply.body, Reply::Error(msg) if msg == "桌面会话进程协议版本不兼容")
+                );
+            }
+            assert!(wire::read_reply(&mut client).await.is_err());
+        }
+        Ok(())
+    }
 }

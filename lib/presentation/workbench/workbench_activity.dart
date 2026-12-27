@@ -1,24 +1,14 @@
 part of 'workbench_page.dart';
 
-class _SectionHeader extends StatelessWidget {
-  const _SectionHeader({
-    required this.section,
-    required this.counts,
-    required this.search,
-    required this.onSelect,
-    required this.recentTypes,
-    required this.recentProtocol,
-    required this.onRecentFilter,
-  });
-
-  final _Section section;
-  final Map<_Section, int> counts;
-  final TextEditingController search;
-  final ValueChanged<_Section> onSelect;
-  final Set<ServiceType> recentTypes;
-  final ServiceType? recentProtocol;
-  final ValueChanged<ServiceType?> onRecentFilter;
-
+class const _SectionHeader({
+  required final _Section section,
+  required final Map<_Section, int> counts,
+  required final TextEditingController search,
+  required final ValueChanged<_Section> onSelect,
+  required final Set<ServiceType> recentTypes,
+  required final ServiceType? recentProtocol,
+  required final ValueChanged<ServiceType?> onRecentFilter,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, size) {
@@ -156,12 +146,10 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-class _SearchField extends StatelessWidget {
-  const _SearchField({required this.section, required this.search});
-
-  final _Section section;
-  final TextEditingController search;
-
+class const _SearchField({
+  required final _Section section,
+  required final TextEditingController search,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ValueListenableBuilder(
     valueListenable: search,
@@ -206,23 +194,14 @@ class _SearchField extends StatelessWidget {
   );
 }
 
-class _RecentConnections extends StatelessWidget {
-  const _RecentConnections({
-    required this.hosts,
-    required this.hasServices,
-    required this.protocol,
-    required this.connected,
-    required this.rowHeight,
-    required this.onQuickConnect,
-  });
-
-  final List<Host> hosts;
-  final bool hasServices;
-  final ServiceType? protocol;
-  final Set<String> connected;
-  final double rowHeight;
-  final VoidCallback onQuickConnect;
-
+class const _RecentConnections({
+  required final List<Host> hosts,
+  required final bool hasServices,
+  required final ServiceType? protocol,
+  required final Set<String> connected,
+  required final double rowHeight,
+  required final VoidCallback onQuickConnect,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (hosts.isEmpty) {
@@ -267,23 +246,14 @@ class _RecentConnections extends StatelessWidget {
   }
 }
 
-class _Activity extends StatelessWidget {
-  const _Activity({
-    required this.sessions,
-    required this.rowHeight,
-    required this.group,
-    required this.search,
-    required this.onClear,
-    required this.onQuickConnect,
-  });
-
-  final List<Session> sessions;
-  final double rowHeight;
-  final _SessionGroup? group;
-  final TextEditingController search;
-  final VoidCallback onClear;
-  final VoidCallback onQuickConnect;
-
+class const _Activity({
+  required final List<Session> sessions,
+  required final double rowHeight,
+  required final _SessionGroup? group,
+  required final TextEditingController search,
+  required final VoidCallback onClear,
+  required final VoidCallback onQuickConnect,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ValueListenableBuilder(
     valueListenable: search,
@@ -327,21 +297,13 @@ class _Activity extends StatelessWidget {
   );
 }
 
-class _EmptyActivity extends StatelessWidget {
-  const _EmptyActivity(
-    this.icon,
-    this.message, {
-    required this.action,
-    this.subtitle,
-    this.secondary,
-  });
-
-  final AppIcons icon;
-  final String message;
-  final String? subtitle;
-  final (String, VoidCallback) action;
-  final Widget? secondary;
-
+class const _EmptyActivity(
+  final AppIcons icon,
+  final String message, {
+  required final (String, VoidCallback) action,
+  final String? subtitle,
+  final Widget? secondary,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Center(
@@ -439,12 +401,10 @@ extension on Session {
   }
 }
 
-class _SessionRow extends StatelessWidget {
-  const _SessionRow({required this.session, required this.divider});
-
-  final Session session;
-  final bool divider;
-
+class const _SessionRow({
+  required final Session session,
+  required final bool divider,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final controller = Get.find<SessionController>();

@@ -9,80 +9,72 @@ use tokio::{
 
 use super::wire::{self, Packet, Reply, Request, MAX_IN_FLIGHT};
 
-pub(super) const EXITED: &str = "RDP 会话进程已退出，请重新连接";
-pub(super) const STALLED: &str = "RDP 会话进程无响应，请重新连接";
-pub(super) const INVALID_REPLY: &str = "RDP 会话进程通信失败，请重新连接";
-pub(super) const CLOSED: &str = "RDP 会话已关闭";
-
-#[derive(Clone, Copy)]
-pub(super) struct Messages {
-    pub exited: &'static str,
-    pub stalled: &'static str,
-    pub invalid_reply: &'static str,
-    pub closed: &'static str,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    Rdp,
+    Vnc,
 }
 
-pub(super) const RDP_MESSAGES: Messages = Messages {
-    exited: EXITED,
-    stalled: STALLED,
-    invalid_reply: INVALID_REPLY,
-    closed: CLOSED,
-};
+impl Protocol {
+    fn exited(self) -> &'static str {
+        match self {
+            Self::Rdp => "RDP 会话进程已退出，请重新连接",
+            Self::Vnc => "VNC 会话进程已退出，请重新连接",
+        }
+    }
 
-pub(super) const VNC_MESSAGES: Messages = Messages {
-    exited: "VNC 会话进程已退出，请重新连接",
-    stalled: "VNC 会话进程无响应，请重新连接",
-    invalid_reply: "VNC 会话进程通信失败，请重新连接",
-    closed: "VNC 会话已关闭",
-};
+    fn stalled(self) -> &'static str {
+        match self {
+            Self::Rdp => "RDP 会话进程无响应，请重新连接",
+            Self::Vnc => "VNC 会话进程无响应，请重新连接",
+        }
+    }
+
+    fn invalid_reply(self) -> &'static str {
+        match self {
+            Self::Rdp => "RDP 会话进程通信失败，请重新连接",
+            Self::Vnc => "VNC 会话进程通信失败，请重新连接",
+        }
+    }
+
+    pub(super) fn closed(self) -> &'static str {
+        match self {
+            Self::Rdp => "RDP 会话已关闭",
+            Self::Vnc => "VNC 会话已关闭",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Client {
     tx: mpsc::Sender<Call>,
     terminal: watch::Sender<Option<&'static str>>,
-    exited: &'static str,
-    stalled: &'static str,
+    pub protocol: Protocol,
 }
 
-type Prepare = Box<dyn FnOnce(&mut Request) -> Result<()> + Send>;
+// Transfer OS handles only after the writer accepts a live request.
+// Ordinary commands stay inline and need no allocation.
+pub(super) enum Outgoing {
+    Ready(Request),
+    Deferred(Box<dyn FnOnce() -> Result<Request> + Send>),
+}
+
+impl From<Request> for Outgoing {
+    fn from(request: Request) -> Self {
+        Self::Ready(request)
+    }
+}
 
 struct Call {
-    request: Request,
-    prepare: Option<Prepare>,
+    request: Outgoing,
     reply: oneshot::Sender<Reply>,
 }
 
 impl Client {
-    #[cfg(test)]
     pub(super) fn start(
-        reader: impl AsyncRead + Unpin + Send + 'static,
-        writer: impl AsyncWrite + Unpin + Send + 'static,
-    ) -> Self {
-        Self::start_inner(reader, writer, EXITED, STALLED, INVALID_REPLY, CLOSED)
-    }
-
-    pub(super) fn start_with_messages(
-        reader: impl AsyncRead + Unpin + Send + 'static,
-        writer: impl AsyncWrite + Unpin + Send + 'static,
-        messages: Messages,
-    ) -> Self {
-        Self::start_inner(
-            reader,
-            writer,
-            messages.exited,
-            messages.stalled,
-            messages.invalid_reply,
-            messages.closed,
-        )
-    }
-
-    fn start_inner(
         mut reader: impl AsyncRead + Unpin + Send + 'static,
         writer: impl AsyncWrite + Unpin + Send + 'static,
-        exited: &'static str,
-        stalled: &'static str,
-        invalid_reply: &'static str,
-        closed: &'static str,
+        protocol: Protocol,
     ) -> Self {
         let (tx, calls) = mpsc::channel(MAX_IN_FLIGHT);
         let (replies, responses) = mpsc::channel(MAX_IN_FLIGHT);
@@ -104,41 +96,29 @@ impl Client {
                 } => {}
             }
         });
-        tokio::spawn(drive(
-            writer,
-            calls,
-            responses,
-            terminal.clone(),
-            exited,
-            invalid_reply,
-            closed,
-        ));
+        tokio::spawn(drive(writer, calls, responses, terminal.clone(), protocol));
         Self {
             tx,
             terminal,
-            exited,
-            stalled,
+            protocol,
         }
     }
 
-    pub(super) async fn call(&self, request: Request, timeout: Duration) -> Result<Reply> {
-        self.call_inner(request, None, timeout).await
+    pub(super) fn protocol_error(&self) -> anyhow::Error {
+        self.stop(self.protocol.invalid_reply());
+        anyhow!(self.protocol.invalid_reply())
     }
 
-    pub(super) async fn call_prepared(
-        &self,
-        request: Request,
-        prepare: impl FnOnce(&mut Request) -> Result<()> + Send + 'static,
-        timeout: Duration,
-    ) -> Result<Reply> {
-        self.call_inner(request, Some(Box::new(prepare)), timeout)
-            .await
+    pub(super) async fn done(&self, request: impl Into<Outgoing>, timeout: Duration) -> Result<()> {
+        match self.call(request, timeout).await? {
+            Reply::Done => Ok(()),
+            _ => Err(self.protocol_error()),
+        }
     }
 
-    async fn call_inner(
+    pub(super) async fn call(
         &self,
-        request: Request,
-        prepare: Option<Prepare>,
+        request: impl Into<Outgoing>,
         timeout: Duration,
     ) -> Result<Reply> {
         if let Some(reason) = *self.terminal.borrow() {
@@ -148,8 +128,7 @@ impl Client {
         match time::timeout(timeout, async {
             self.tx
                 .send(Call {
-                    request,
-                    prepare,
+                    request: request.into(),
                     reply,
                 })
                 .await
@@ -160,10 +139,16 @@ impl Client {
         {
             Ok(Ok(Reply::Error(error))) => Err(anyhow!(error)),
             Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(())) => Err(anyhow!(self.terminal.borrow().unwrap_or(self.exited))),
+            Ok(Err(())) => Err(anyhow!(self
+                .terminal
+                .borrow()
+                .unwrap_or(self.protocol.exited()))),
             Err(_) => {
-                self.stop(self.stalled);
-                Err(anyhow!(self.terminal.borrow().unwrap_or(self.stalled)))
+                self.stop(self.protocol.stalled());
+                Err(anyhow!(self
+                    .terminal
+                    .borrow()
+                    .unwrap_or(self.protocol.stalled())))
             }
         }
     }
@@ -197,10 +182,10 @@ async fn drive(
     mut calls: mpsc::Receiver<Call>,
     mut responses: mpsc::Receiver<std::io::Result<Packet<Reply>>>,
     terminal: watch::Sender<Option<&'static str>>,
-    exited: &'static str,
-    invalid_reply: &'static str,
-    closed: &'static str,
+    protocol: Protocol,
 ) {
+    let closed = protocol.closed();
+    let invalid_reply = protocol.invalid_reply();
     let mut pending = HashMap::<u32, oneshot::Sender<Reply>>::new();
     let mut next_id = 1u32;
     let reason = loop {
@@ -213,29 +198,33 @@ async fn drive(
                     Some(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
                         break invalid_reply;
                     }
-                    _ => break exited,
+                    _ => break protocol.exited(),
                 };
                 let Some(reply) = pending.remove(&response.id) else { break invalid_reply };
                 let _ = reply.send(response.body);
             }
             call = calls.recv(), if pending.len() < MAX_IN_FLIGHT => {
-                let Some(mut call) = call else { break closed };
+                let Some(call) = call else { break closed };
                 if call.reply.is_closed() {
                     continue;
                 }
-                if let Some(prepare) = call.prepare.take() {
-                    if let Err(error) = prepare(&mut call.request) {
-                        let _ = call.reply.send(Reply::Error(format!("{error:#}")));
-                        continue;
-                    }
-                }
+                let request = match call.request {
+                    Outgoing::Ready(request) => request,
+                    Outgoing::Deferred(prepare) => match prepare() {
+                        Ok(request) => request,
+                        Err(error) => {
+                            let _ = call.reply.send(Reply::Error(format!("{error:#}")));
+                            continue;
+                        }
+                    },
+                };
                 let id = next_id;
                 next_id = next_id.wrapping_add(1);
                 pending.insert(id, call.reply);
                 let result = tokio::select! {
                     biased;
                     _ = wait_stopped(&terminal) => break closed,
-                    result = wire::write_request(&mut writer, Packet { id, body: call.request }) => result,
+                    result = wire::write_request(&mut writer, Packet { id, body: request }) => result,
                 };
                 if result.is_err() {
                     break invalid_reply;
@@ -256,7 +245,7 @@ mod tests {
     async fn input_can_complete_while_the_same_workers_frame_poll_is_pending() {
         let (app, mut child) = duplex(4096);
         let (read, write) = split(app);
-        let client = Client::start(read, write);
+        let client = Client::start(read, write, Protocol::Rdp);
         let frames = client.clone();
         let pending = tokio::spawn(async move {
             frames
@@ -305,7 +294,7 @@ mod tests {
             pending.await.unwrap().unwrap(),
             Reply::Frame(None)
         ));
-        client.stop(CLOSED);
+        client.stop(Protocol::Rdp.closed());
         client.stopped().await;
     }
 
@@ -313,7 +302,7 @@ mod tests {
     async fn a_stalled_worker_times_out_without_stopping_another_session() {
         let (app, mut stalled) = duplex(4096);
         let (read, write) = split(app);
-        let broken = Client::start(read, write);
+        let broken = Client::start(read, write, Protocol::Rdp);
         let command = broken.clone();
         let error =
             tokio::spawn(async move { command.call(Request::Probe, Duration::from_secs(1)).await });
@@ -322,7 +311,7 @@ mod tests {
 
         let (app, mut live) = duplex(4096);
         let (read, write) = split(app);
-        let healthy = Client::start(read, write);
+        let healthy = Client::start(read, write, Protocol::Rdp);
         let worker = tokio::spawn(async move {
             let request = wire::read_request(&mut live).await.unwrap();
             wire::write(
@@ -342,7 +331,9 @@ mod tests {
                 .unwrap(),
             Reply::Done
         ));
-        assert!(matches!(error.await.unwrap(), Err(error) if error.to_string() == STALLED));
+        assert!(
+            matches!(error.await.unwrap(), Err(error) if error.to_string() == "RDP 会话进程无响应，请重新连接")
+        );
         broken.stopped().await;
         worker.await.unwrap();
     }
@@ -351,13 +342,15 @@ mod tests {
     async fn a_worker_exit_wakes_the_inflight_call() {
         let (app, mut child) = duplex(4096);
         let (read, write) = split(app);
-        let client = Client::start(read, write);
+        let client = Client::start(read, write, Protocol::Rdp);
         let probe = client.clone();
         let waiting =
             tokio::spawn(async move { probe.call(Request::Probe, Duration::from_secs(2)).await });
         let _ = wire::read_request(&mut child).await.unwrap();
         drop(child);
-        assert!(matches!(waiting.await.unwrap(), Err(error) if error.to_string() == EXITED));
+        assert!(
+            matches!(waiting.await.unwrap(), Err(error) if error.to_string() == "RDP 会话进程已退出，请重新连接")
+        );
         client.stopped().await;
     }
 
@@ -370,23 +363,22 @@ mod tests {
 
         let (app, mut child) = duplex(4096);
         let (read, write) = split(app);
-        let client = Client::start(read, write);
+        let client = Client::start(read, write, Protocol::Rdp);
 
         let shared = Arc::new(AtomicUsize::new(0));
         let shared_clone = Arc::clone(&shared);
         // Poll once on the current-thread runtime to enqueue the request.
         // Drop its reply receiver before the driver is allowed to run.
         {
-            let cancelled = client.call_prepared(
-                Request::Frame {
-                    after: 0,
-                    native: false,
-                    mapping: None,
-                },
-                move |_| {
+            let cancelled = client.call(
+                Outgoing::Deferred(Box::new(move || {
                     shared_clone.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                },
+                    Ok(Request::Frame {
+                        after: 0,
+                        native: false,
+                        mapping: None,
+                    })
+                })),
                 Duration::from_secs(2),
             );
             tokio::pin!(cancelled);
@@ -411,7 +403,7 @@ mod tests {
         .unwrap();
         assert!(matches!(probe.await.unwrap().unwrap(), Reply::Done));
         assert_eq!(shared.load(Ordering::Relaxed), 0);
-        client.stop(CLOSED);
+        client.stop(Protocol::Rdp.closed());
         client.stopped().await;
     }
 }

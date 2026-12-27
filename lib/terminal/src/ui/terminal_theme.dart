@@ -1,64 +1,34 @@
 import 'package:flutter/widgets.dart';
 
-class TerminalTheme {
-  const TerminalTheme({
-    required this.cursor,
-    required this.selection,
-    required this.foreground,
-    required this.background,
-    required this.black,
-    required this.white,
-    required this.red,
-    required this.green,
-    required this.yellow,
-    required this.blue,
-    required this.magenta,
-    required this.cyan,
-    required this.brightBlack,
-    required this.brightRed,
-    required this.brightGreen,
-    required this.brightYellow,
-    required this.brightBlue,
-    required this.brightMagenta,
-    required this.brightCyan,
-    required this.brightWhite,
-    required this.searchHitBackground,
-    required this.searchHitBackgroundCurrent,
-    required this.searchHitForeground,
-  });
-
-  final Color cursor;
-  final Color selection;
-
+class const TerminalTheme({
+  required final Color cursor,
+  required final Color selection,
+  required final Color foreground,
+  required final Color background,
+  required final Color black,
+  required final Color white,
+  required final Color red,
+  required final Color green,
+  required final Color yellow,
+  required final Color blue,
+  required final Color magenta,
+  required final Color cyan,
+  required final Color brightBlack,
+  required final Color brightRed,
+  required final Color brightGreen,
+  required final Color brightYellow,
+  required final Color brightBlue,
+  required final Color brightMagenta,
+  required final Color brightCyan,
+  required final Color brightWhite,
+  required final Color searchHitBackground,
+  required final Color searchHitBackgroundCurrent,
+  required final Color searchHitForeground,
+}) {
   /// Selection overlays the cached row, so leave the glyphs and ANSI
   /// backgrounds visible even when the palette specifies an opaque color.
   Color get selectionOverlay =>
       selection.a > .4 ? selection.withValues(alpha: .4) : selection;
-
-  final Color foreground;
-  final Color background;
-
-  final Color black;
-  final Color red;
-  final Color green;
-  final Color yellow;
-  final Color blue;
-  final Color magenta;
-  final Color cyan;
-  final Color white;
-
-  final Color brightBlack;
-  final Color brightRed;
-  final Color brightGreen;
-  final Color brightYellow;
-  final Color brightBlue;
-  final Color brightMagenta;
-  final Color brightCyan;
-  final Color brightWhite;
-
-  final Color searchHitBackground;
-  final Color searchHitBackgroundCurrent;
-  final Color searchHitForeground;
 
   @override
   bool operator ==(Object other) =>

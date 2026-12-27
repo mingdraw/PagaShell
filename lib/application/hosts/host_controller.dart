@@ -12,6 +12,7 @@ import '../../domain/ssh/ssh_agent.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/ssh_private_key_secret.dart';
 import '../../domain/vault/secret_store.dart';
+import '../../domain/vault/src/secret_changes.dart';
 import '../folders/directory_controller.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
@@ -260,45 +261,13 @@ class HostController extends DirectoryController<Host> {
     Map<String, String?> changes,
     Future<void> Function() saveMetadata,
   ) async {
-    final store = _secretStore;
     if (changes.isEmpty) return saveMetadata();
-    if (store is BatchSecretStore) {
-      final previous = await store.replaceMany(changes);
-      try {
-        await saveMetadata();
-      } on Object {
-        try {
-          await store.replaceMany(previous);
-        } on Object {
-          throw const SecretStoreException('无法恢复服务登录信息，请解锁钥匙串后重试');
-        }
-        rethrow;
-      }
-      return;
-    }
-    Future<void> write(String ref, String? value) =>
-        value == null ? store.delete(ref) : store.put(ref, value);
-    final previous = {
-      for (final ref in changes.keys) ref: await store.read(ref),
-    };
-    final attempted = <String>[];
+    final secrets = SecretChanges(_secretStore);
     try {
-      for (final entry in changes.entries) {
-        if (previous[entry.key] == entry.value) continue;
-        attempted.add(entry.key);
-        await write(entry.key, entry.value);
-      }
+      await secrets.apply(changes, skipUnchanged: true);
       await saveMetadata();
     } on Object {
-      var restored = true;
-      for (final ref in attempted.reversed) {
-        try {
-          await write(ref, previous[ref]);
-        } on Object {
-          restored = false;
-        }
-      }
-      if (!restored) {
+      if (!await secrets.restore()) {
         throw const SecretStoreException('无法恢复服务登录信息，请解锁钥匙串后重试');
       }
       rethrow;
@@ -369,9 +338,7 @@ class HostController extends DirectoryController<Host> {
   /// 删除主机前检查关联的后台服务，再清掉其自有密文。
   Future<void> remove(String id) async {
     checkRemoval?.call(id);
-    for (final handler in List<Future<void> Function(String)>.of(
-      _hostRemovingHandlers,
-    )) {
+    for (final handler in _hostRemovingHandlers.toList()) {
       await handler(id);
     }
     final host = await findSaved(id);
@@ -396,15 +363,13 @@ class HostController extends DirectoryController<Host> {
 
   Map<String, int>? _tagCounts;
   Map<int, int>? _colorCounts;
-  HostLabelCatalog? _catalog;
-  List<String>? _knownTags;
+  ({HostLabelCatalog catalog, List<String> names})? _knownTags;
 
   @override
   void clearEntryCaches() {
     super.clearEntryCaches();
     _tagCounts = null;
     _colorCounts = null;
-    _catalog = null;
     _knownTags = null;
   }
 
@@ -428,12 +393,13 @@ class HostController extends DirectoryController<Host> {
   /// 返回全库已使用或已录入的全部标签（优先保留设置库顺序，其余按字母序追加）。
   List<String> knownTags(HostLabelCatalog catalog) {
     final used = tagUsageCounts();
-    if (identical(catalog, _catalog)) return _knownTags!;
+    if (identical(catalog, _knownTags?.catalog)) return _knownTags!.names;
     final names = catalog.tagNames;
     final extra = used.keys.where((name) => !names.contains(name)).toList()
       ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-    _catalog = catalog;
-    return _knownTags = List.unmodifiable([...names, ...extra]);
+    final result = List<String>.unmodifiable([...names, ...extra]);
+    _knownTags = (catalog: catalog, names: result);
+    return result;
   }
 
   Map<int, int> get _colors {

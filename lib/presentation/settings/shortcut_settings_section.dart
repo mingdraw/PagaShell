@@ -9,6 +9,7 @@ import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_text_form_field.dart';
+import '../components/src/confirmation_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
@@ -32,11 +33,10 @@ String _issueMessage(ShortcutIssue issue) => switch (issue.kind) {
   }),
 };
 
-class ShortcutSettingsSection extends StatefulWidget {
-  const ShortcutSettingsSection({required this.settings, super.key});
-
-  final SettingsController settings;
-
+class const ShortcutSettingsSection({
+  required final SettingsController settings,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<ShortcutSettingsSection> createState() =>
       _ShortcutSettingsSectionState();
@@ -68,20 +68,11 @@ class _ShortcutSettingsSectionState extends State<ShortcutSettingsSection> {
 
   Future<void> _resetAll() async {
     final confirmed = await AppNavigation.dialog<bool>(
-      AppDialog(
-        title: Text('全部恢复默认'.tr),
+      confirmationDialog(
+        title: '全部恢复默认'.tr,
         content: Text('将所有快捷键恢复为此平台的默认值？'.tr),
-        actions: [
-          shadcn.OutlineButton(
-            onPressed: () => AppNavigation.closeDialog(result: false),
-            child: Text('取消'.tr),
-          ),
-          shadcn.PrimaryButton(
-            key: const ValueKey('shortcut-confirm-reset-all'),
-            onPressed: () => AppNavigation.closeDialog(result: true),
-            child: Text('恢复默认'.tr),
-          ),
-        ],
+        action: '恢复默认'.tr,
+        actionKey: const ValueKey('shortcut-confirm-reset-all'),
       ),
     );
     if (!mounted || confirmed != true) return;
@@ -249,12 +240,10 @@ class _ShortcutSettingsSectionState extends State<ShortcutSettingsSection> {
   }
 }
 
-class _ShortcutEditor extends StatefulWidget {
-  const _ShortcutEditor({required this.command, required this.settings});
-
-  final AppShortcut command;
-  final SettingsController settings;
-
+class const _ShortcutEditor({
+  required final AppShortcut command,
+  required final SettingsController settings,
+}) extends StatefulWidget {
   @override
   State<_ShortcutEditor> createState() => _ShortcutEditorState();
 }

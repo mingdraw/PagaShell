@@ -1,15 +1,10 @@
 import 'forward_port.dart';
 
 /// 端口转发中心内单个已加入 SSH 服务的独立映射配置（归属端口转发中心，独立保存）。
-class GlobalPortForwardServiceEntry {
-  const GlobalPortForwardServiceEntry({
-    required this.hostId,
-    this.ports = const [],
-  });
-
-  final String hostId;
-  final List<ForwardPort> ports;
-
+class const GlobalPortForwardServiceEntry({
+  required final String hostId,
+  final List<ForwardPort> ports = const [],
+}) {
   GlobalPortForwardServiceEntry copyWith({List<ForwardPort>? ports}) =>
       GlobalPortForwardServiceEntry(
         hostId: hostId,

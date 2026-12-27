@@ -102,6 +102,19 @@ fn filtered_pages_have_stable_numeric_order_and_bounded_size() {
 }
 
 #[test]
+fn search_keeps_ownerless_ports_and_respects_protocol_with_empty_query() {
+    let raw = frame("SS4\ntcp LISTEN 0 1 *:65535 *:*\nudp UNCONN 0 0 *:123 *:*");
+    let table = parse_ports(&raw).unwrap().table;
+    let count =
+        |protocol, term: &str| network_port_matches(table.clone(), protocol, term.into()).count;
+    assert_eq!(count(None, "  "), 2);
+    assert_eq!(count(Some(PortProtocol::Udp), ""), 1);
+    assert_eq!(count(Some(PortProtocol::Udp), "553"), 0);
+    assert_eq!(count(None, "553"), 1);
+    assert_eq!(count(None, "065535"), 0);
+}
+
+#[test]
 fn invalid_frames_are_rejected_without_echoing_input() {
     for invalid in [
         "SS6\ntcp LISTEN 0 0 [fe80::1%en0]%en1:80 *:*",

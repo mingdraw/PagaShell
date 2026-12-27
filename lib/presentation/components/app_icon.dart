@@ -87,11 +87,10 @@ class AppIcon extends StatelessWidget {
   }
 }
 
-class _PixelSnappedPaint extends SingleChildRenderObjectWidget {
-  const _PixelSnappedPaint({required this.devicePixelRatio, super.child});
-
-  final double devicePixelRatio;
-
+class const _PixelSnappedPaint({
+  required final double devicePixelRatio,
+  super.child,
+}) extends SingleChildRenderObjectWidget {
   @override
   RenderObject createRenderObject(BuildContext context) =>
       _RenderPixelSnappedPaint(devicePixelRatio);

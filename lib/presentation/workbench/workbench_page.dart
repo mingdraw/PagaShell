@@ -41,11 +41,8 @@ part 'workbench_overview.dart';
 part 'workbench_tools.dart';
 
 /// 工作区首页固定在会话列表之外。返回首页时恢复列表、筛选和滚动位置。
-class WorkbenchPage extends StatefulWidget {
-  const WorkbenchPage({required this.active, super.key});
-
-  final bool active;
-
+class const WorkbenchPage({required final bool active, super.key})
+    extends StatefulWidget {
   @override
   State<WorkbenchPage> createState() => _WorkbenchPageState();
 }
@@ -384,10 +381,8 @@ class _WorkbenchHeader extends StatelessWidget {
   );
 }
 
-class _ConnectionActions extends StatelessWidget {
-  const _ConnectionActions({this.ai = false});
-  final bool ai;
-
+class const _ConnectionActions({final bool ai = false})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ShortcutBindingBuilder(
     builder: (bindings) {
@@ -508,13 +503,11 @@ BoxDecoration _panelHeaderDecoration(BuildContext context) => BoxDecoration(
   ),
 );
 
-class _Count extends StatelessWidget {
-  const _Count(this.value, {required this.highlight, required this.textKey});
-
-  final int value;
-  final bool highlight;
-  final Key textKey;
-
+class const _Count(
+  final int value, {
+  required final bool highlight,
+  required final Key textKey,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final secondary = AppTheme.workbenchSecondary(context);
@@ -543,10 +536,8 @@ class _Count extends StatelessWidget {
   }
 }
 
-class _Panel extends StatelessWidget {
-  const _Panel({required this.child, super.key});
-  final Widget child;
-
+class const _Panel({required final Widget child, super.key})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final radius = BorderRadius.circular(
@@ -575,10 +566,7 @@ class _Panel extends StatelessWidget {
   }
 }
 
-class _Dot extends StatelessWidget {
-  const _Dot(this.color);
-  final Color color;
-
+class const _Dot(final Color color) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     width: 6,

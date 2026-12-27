@@ -4,7 +4,6 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -19,6 +18,7 @@ import '../../domain/rdp/rdp_network_stats.dart';
 import '../../domain/rdp/rdp_resolution.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/vnc/vnc_engine.dart';
+import '../../src/serial_queue.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
@@ -39,33 +39,26 @@ import 'rdp_windows_keyboard.dart';
 export '../../application/rdp/rdp_scan_codes.dart';
 
 /// Decodes one update at a time; native damage accumulates until requested.
-class RdpDesktopPanel extends StatefulWidget {
-  const RdpDesktopPanel({
-    super.key,
-    required this.session,
-    required this.active,
-    required this.onError,
-    this.fullscreen = false,
-    this.fullscreenBusy = false,
-    this.onToggleFullscreen,
-    this.onCloseFullscreenTab,
-    this.onReconnectAudio,
-    this.protocolLabel = 'RDP',
-    this.dynamicResolution = true,
-  });
-  final RdpEngineSession session;
-  final bool active;
-  final ValueChanged<String> onError;
-  final bool fullscreen;
-  final bool fullscreenBusy;
-  final VoidCallback? onToggleFullscreen;
-  final VoidCallback? onCloseFullscreenTab;
-  final Future<void> Function(bool enabled)? onReconnectAudio;
-  final String protocolLabel;
-  final bool dynamicResolution;
+class const RdpDesktopPanel({
+  super.key,
+  required final RdpEngineSession session,
+  required final bool active,
+  required final ValueChanged<String> onError,
+  final bool fullscreen = false,
+  final bool fullscreenBusy = false,
+  final VoidCallback? onToggleFullscreen,
+  final VoidCallback? onCloseFullscreenTab,
+  final Future<void> Function(bool enabled)? onReconnectAudio,
+  final String protocolLabel = 'RDP',
+  final bool dynamicResolution = true,
+}) extends StatefulWidget {
   @override
   State<RdpDesktopPanel> createState() => _RdpDesktopPanelState();
 }
+
+enum _Presentation { visible, paused, suspended }
+
+enum _ResolutionFallback { retain, restore }
 
 class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     with WidgetsBindingObserver, WorkspaceVisibilityObserver<RdpDesktopPanel> {
@@ -78,12 +71,12 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   RdpClipboardController? _clipboard;
   StreamSubscription<void>? _frames;
   int _frameBindingGeneration = 0;
-  Future<void> _visibilityWork = Future<void>.value();
+  final _visibilityWork = SerialQueue();
   StreamSubscription<RdpNetworkStats>? _networkSub;
   final _networkStats = ValueNotifier<RdpNetworkStats?>(null);
   final _surface = RdpSurface();
   final _cursorPosition = ValueNotifier<Offset?>(null);
-  final _cursorVisible = ValueNotifier<bool>(false);
+  bool _cursorInside = false;
   final _nativeCursors = RdpWindowsCursorCache();
   final _cursorState = ValueNotifier(const _CursorState());
   late final RdpInputQueue _inputs;
@@ -98,22 +91,20 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   bool _disposed = false;
   AppLifecycleState _lifecycle =
       WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed;
-  bool _framesPaused = false;
-  bool _releaseRequested = false;
+  _Presentation _presentation = _Presentation.visible;
+  bool get _framesPaused => _presentation != _Presentation.visible;
   bool _presentationReleased = false;
   RdpResolution? _resolution;
   RdpResolution? _initialResolution;
-  RdpResolution? _viewport;
-  bool _viewportTooSmall = false;
+  ({RdpResolution size, bool tooSmall})? _viewport;
   RdpResolution? _awaitingResolution;
   RdpResolution? _deferredAutoResolution;
-  bool _resolutionFallback = false;
-  bool _mayRestoreDefault = false;
-  bool _resizeBusy = false;
+  _ResolutionFallback? _fallback;
+  bool get _resizeBusy => _awaitingResolution != null;
   PhysicalKeyboardKey? _fullscreenShortcutKey;
   int _resizeSerial = 0;
-  Timer? _resizeDebounce;
-  Timer? _resizeConfirmation;
+  // Debouncing a viewport and awaiting a remote frame are mutually exclusive.
+  Timer? _resizeTimer;
   bool _useLocalIme = false;
   late final RdpLocalTextInput _localTextInput;
   late final RdpWindowsKeyboard _windowsKeyboard;
@@ -123,6 +114,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   static const _wheelUnit = 120;
   static const _wheelInterval = Duration(milliseconds: 16);
 
+  bool get _alive => !_disposed && mounted;
   bool get _appResumed => _lifecycle == AppLifecycleState.resumed;
   // A desktop window can remain visible beside the app that has input focus.
   bool get _windowVisible =>
@@ -177,9 +169,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           (_) {},
           onError: (Object error) => _fail(error),
           onDone: () {
-            if (mounted &&
-                binding == _frameBindingGeneration &&
-                !_framesPaused) {
+            if (_acceptsFrame(binding)) {
               _fail(const SshEngineException('远程桌面已断开，请重新连接'));
             }
           },
@@ -193,8 +183,11 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     await subscription?.cancel();
   }
 
+  bool _acceptsFrame(int binding) =>
+      mounted && !_framesPaused && binding == _frameBindingGeneration;
+
   Future<void> _decode(RdpFrame frame, int binding) async {
-    if (!mounted || _framesPaused || binding != _frameBindingGeneration) return;
+    if (!_acceptsFrame(binding)) return;
     final previousWidth = _surface.width;
     final previousHeight = _surface.height;
     final previousTexture = _surface.textureId;
@@ -202,9 +195,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     RdpWindowsCursor? nativeCursor;
     try {
       await _surface.apply(frame);
-      if (!mounted || _framesPaused || binding != _frameBindingGeneration) {
-        return;
-      }
+      if (!_acceptsFrame(binding)) return;
       final cursor = frame.cursor;
       if (cursor?.kind == RdpCursorKind.bitmap) {
         if (cursor!.width < 1 ||
@@ -221,7 +212,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           );
         }
       }
-      if (!mounted || _framesPaused || binding != _frameBindingGeneration) {
+      if (!_acceptsFrame(binding)) {
         cursorImage?.dispose();
         nativeCursor?.release();
         return;
@@ -234,15 +225,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       final resizeConfirmed =
           awaiting == actual ||
           (layoutChanged && awaiting?.matchesAligned(actual) == true);
-      if (resizeConfirmed) {
-        _resizeConfirmation?.cancel();
-        _awaitingResolution = null;
-        _deferredAutoResolution = null;
-        _resizeBusy = false;
-      }
-      if (layoutChanged) {
-        _deferredAutoResolution = null;
-      }
+      if (resizeConfirmed) _cancelResize();
+      if (resizeConfirmed || layoutChanged) _deferredAutoResolution = null;
       if (layoutChanged && _awaitingResolution == null && _resolution != null) {
         _resolution = actual;
       }
@@ -278,23 +262,14 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     final message = error is SshEngineException
         ? error.message
         : '远程桌面已断开，请重新连接';
-    setState(() {
-      _failed = true;
-      _resizeBusy = false;
-    });
+    setState(() => _failed = true);
     unawaited(_stopFrames());
     _inputs.cancel();
     _localTextInput.close();
     _windowsKeyboard.setEnabled(false);
-    _resizeDebounce?.cancel();
-    _resizeConfirmation?.cancel();
+    _cancelResize();
     _clipboard?.setActive(false);
     widget.onError(message);
-  }
-
-  void _send(Future<void> Function() action) {
-    if (_failed) return;
-    _inputs.add(action);
   }
 
   Future<void> _writeInputs(List<RdpInputEvent> events) async {
@@ -330,32 +305,35 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   );
 
   void _syncFrames() {
-    if (_disposed || !mounted) return;
-    final release = !_windowVisible;
-    final paused = !widget.active || release;
-    if (paused == _framesPaused && release == _releaseRequested) return;
-    _framesPaused = paused;
-    _releaseRequested = release;
-    _visibilityWork = _visibilityWork
-        .then((_) => _applyFrameVisibility(paused, release: release))
-        .catchError((Object error, StackTrace _) {
-          if (!_disposed && mounted) _fail(error);
-        });
+    if (!_alive) return;
+    final mode = !_windowVisible
+        ? _Presentation.suspended
+        : widget.active
+        ? _Presentation.visible
+        : _Presentation.paused;
+    if (mode == _presentation) return;
+    _presentation = mode;
+    unawaited(
+      _visibilityWork.run(() async {
+        try {
+          await _applyFrameVisibility(mode);
+        } on Object catch (error) {
+          if (_alive) _fail(error);
+        }
+      }),
+    );
   }
 
-  Future<void> _applyFrameVisibility(
-    bool paused, {
-    required bool release,
-  }) async {
-    if (_disposed || !mounted) return;
+  Future<void> _applyFrameVisibility(_Presentation mode) async {
+    if (!_alive) return;
     final session = widget.session;
-    if (paused) {
+    if (mode != _Presentation.visible) {
       if (session case final RdpFrameVisibilitySession visibleSession) {
         visibleSession.setFramesVisible(false);
       }
-      if (release && !_presentationReleased) {
+      if (mode == _Presentation.suspended && !_presentationReleased) {
         await _stopFrames();
-        if (_disposed || !mounted) return;
+        if (!_alive) return;
         _surface.suspend();
         final previous = _cursorState.value;
         _cursorState.value = const _CursorState();
@@ -363,17 +341,17 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         previous.nativeCursor?.release();
         if (session case final RdpPresentationSession presentation) {
           await presentation.suspendPresentation();
-          if (_disposed || !mounted) return;
+          if (!_alive) return;
         }
         _presentationReleased = true;
-      } else if (!release && !_presentationReleased) {
+      } else if (!_presentationReleased) {
         _frames?.pause();
       }
     } else {
       if (_presentationReleased) {
         if (session case final RdpPresentationSession presentation) {
           await presentation.resumePresentation();
-          if (_disposed || !mounted) return;
+          if (!_alive) return;
         }
         _presentationReleased = false;
         _bindFrames();
@@ -384,14 +362,18 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         visibleSession.setFramesVisible(true);
       }
     }
-    if (_disposed || !mounted) return;
+    if (!_alive) return;
     _syncNetworkStats();
     _syncClipboard();
   }
 
   @override
   void onWorkspaceVisibilityChanged() {
-    if (!workspaceVisible) _release();
+    _syncVisibility(releaseInput: !workspaceVisible);
+  }
+
+  void _syncVisibility({required bool releaseInput}) {
+    if (releaseInput) _release();
     _syncFrames();
     _syncLocalTextInput();
     _syncRemoteKeyboard();
@@ -419,7 +401,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         (locks.contains(KeyboardLockMode.scrollLock) ? 1 : 0) |
         (locks.contains(KeyboardLockMode.numLock) ? 2 : 0) |
         (locks.contains(KeyboardLockMode.capsLock) ? 4 : 0);
-    _send(() => session.synchronizeKeyboard(flags));
+    _inputs.add(() => session.synchronizeKeyboard(flags));
   }
 
   void _syncLocalTextInput() {
@@ -492,44 +474,32 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         end--;
       }
       final chunk = text.substring(offset, end);
-      _send(() => session.text(chunk));
+      _inputs.add(() => session.text(chunk));
       offset = end;
     }
   }
 
-  void _bindNetworkStats() {
-    unawaited(_networkSub?.cancel());
-    _networkSub = null;
-    final session = widget.session;
-    if (session is! RdpNetworkSession) {
-      _networkStats.value = null;
-      _surface.setLowQuality(false);
-      return;
-    }
-    _networkStats.value = session.latestNetworkStats;
-    _surface.setLowQuality(
-      _networkStats.value?.qualityTier == RdpQualityTier.low,
-    );
-    _networkSub = session.networkStats.listen((stats) {
-      if (!mounted) return;
-      _surface.setLowQuality(stats.qualityTier == RdpQualityTier.low);
-      if (_networkStats.value != stats) {
-        _networkStats.value = stats;
-      }
-    });
-  }
-
-  void _syncNetworkStats() {
-    final session = widget.session;
-    final shouldListen =
+  void _syncNetworkStats({bool rebind = false}) {
+    final listen =
         !_framesPaused && widget.active && _windowVisible && !_failed;
-    if (!shouldListen) {
+    final session = widget.session;
+    if (rebind || !listen) {
       unawaited(_networkSub?.cancel());
       _networkSub = null;
-      return;
+      if (!rebind) return;
     }
-    if (session is RdpNetworkSession && _networkSub == null) {
-      _bindNetworkStats();
+    if (_networkSub != null) return;
+    void update(RdpNetworkStats? stats) {
+      if (!mounted) return;
+      _surface.setLowQuality(stats?.qualityTier == RdpQualityTier.low);
+      _networkStats.value = stats;
+    }
+
+    if (session is RdpNetworkSession) {
+      update(session.latestNetworkStats);
+      if (listen) _networkSub = session.networkStats.listen(update);
+    } else if (rebind) {
+      update(null);
     }
   }
 
@@ -558,24 +528,15 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _lifecycle = state;
-    if (!_appResumed) _release();
-    _syncFrames();
-    _syncLocalTextInput();
-    _syncRemoteKeyboard();
-    _syncKeyboard();
-    _syncClipboard();
-    _syncNetworkStats();
+    _syncVisibility(releaseInput: !_appResumed);
   }
 
   @override
   void didUpdateWidget(RdpDesktopPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(widget.session, oldWidget.session)) {
-      _bindNetworkStats();
-    }
     _syncFrames();
     _syncClipboard();
-    _syncNetworkStats();
+    _syncNetworkStats(rebind: !identical(widget.session, oldWidget.session));
     if (widget.active && !oldWidget.active) {
       _focus.requestFocus();
       _restoreDefaultIfNeeded();
@@ -584,11 +545,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     if (!widget.active && oldWidget.active) {
       _release();
       _focus.unfocus();
-      _resizeDebounce?.cancel();
-      _resizeConfirmation?.cancel();
+      _cancelResize();
       _resizeSerial++;
-      _awaitingResolution = null;
-      _resizeBusy = false;
     }
     if (widget.fullscreen != oldWidget.fullscreen) {
       _release();
@@ -684,7 +642,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           event is KeyDownEvent) {
         _clipboardShortcutKeys.add(physical);
         final scan = rdpScanCode(physical)!;
-        _send(() async {
+        _inputs.add(() async {
           if (physical == PhysicalKeyboardKey.keyV) {
             if (!await _clipboard!.syncBeforePaste()) return;
           }
@@ -704,50 +662,34 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         }
       }
     }
-    final vncSession = widget.session;
-    if (vncSession is VncEngineSession) {
-      // A modifier sent before composition must still be released remotely.
-      if (!_vncPressed.containsKey(event.physicalKey) &&
-          _localTextInput.handlesKey(event)) {
-        return KeyEventResult.skipRemainingHandlers;
-      }
-      final down = event is! KeyUpEvent;
-      final symbol = down
-          ? _vncPressed[event.physicalKey] ?? vncKeySymbol(event)
-          : _vncPressed.remove(event.physicalKey);
-      if (symbol == null) return KeyEventResult.ignored;
-      if (down) _vncPressed[event.physicalKey] = symbol;
-      final clipboard = _clipboard;
-      final isPaste =
-          down &&
-          event is KeyDownEvent &&
-          event.physicalKey == PhysicalKeyboardKey.keyV &&
-          (HardwareKeyboard.instance.isControlPressed ||
-              HardwareKeyboard.instance.isMetaPressed);
-      if (isPaste && clipboard != null) {
-        _send(() async {
-          if (!await clipboard.syncBeforePaste()) return;
-          await _writeInputs([RdpKeyInput(symbol, down: true)]);
-        });
-      } else {
-        _inputs.addEvent(RdpKeyInput(symbol, down: down));
-      }
-      return KeyEventResult.handled;
-    }
-    final scan = rdpScanCode(event.physicalKey);
+    final down = event is! KeyUpEvent;
+    final physical = event.physicalKey;
+    final scan = _isVnc ? null : rdpScanCode(physical);
+    final pressed = _isVnc
+        ? _vncPressed.containsKey(physical)
+        : _pressed.contains(scan);
     // A modifier sent before composition must still be released remotely.
-    if ((scan == null || !_pressed.contains(scan)) &&
-        _localTextInput.handlesKey(event)) {
+    if (!pressed && _localTextInput.handlesKey(event)) {
       return KeyEventResult.skipRemainingHandlers;
     }
-    if (scan == null) return KeyEventResult.ignored;
-    _forwardScan(
-      scan,
-      down: event is! KeyUpEvent,
-      paste:
-          event.physicalKey == PhysicalKeyboardKey.keyV &&
-          HardwareKeyboard.instance.isControlPressed,
-    );
+    final keyboard = HardwareKeyboard.instance;
+    final paste =
+        physical == PhysicalKeyboardKey.keyV &&
+        (keyboard.isControlPressed || _isVnc && keyboard.isMetaPressed);
+    if (_isVnc) {
+      final symbol = down
+          ? _vncPressed[physical] ?? vncKeySymbol(event)
+          : _vncPressed.remove(physical);
+      if (symbol == null) return KeyEventResult.ignored;
+      if (down) _vncPressed[physical] = symbol;
+      _queueKey(
+        RdpKeyInput(symbol, down: down),
+        paste: paste && event is KeyDownEvent,
+      );
+    } else {
+      if (scan == null) return KeyEventResult.ignored;
+      _forwardScan(scan, down: down, paste: paste);
+    }
     return KeyEventResult.handled;
   }
 
@@ -757,17 +699,21 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     } else if (!_pressed.remove(scan)) {
       return;
     }
+    _queueKey(
+      RdpKeyInput(scan & 0xff, down: down, extended: scan > 255),
+      paste: paste,
+    );
+  }
+
+  void _queueKey(RdpKeyInput key, {required bool paste}) {
     final clipboard = _clipboard;
-    if (down && paste && clipboard != null) {
-      _send(() async {
-        if (!await clipboard.syncBeforePaste()) return;
-        await _writeInputs([
-          RdpKeyInput(scan & 0xff, down: down, extended: scan > 255),
-        ]);
-      });
-    } else {
-      _sendScan(scan, down: down);
+    if (!key.down || !paste || clipboard == null) {
+      _inputs.addEvent(key);
+      return;
     }
+    _inputs.add(() async {
+      if (await clipboard.syncBeforePaste()) await _writeInputs([key]);
+    });
   }
 
   void _pointer(Offset position, int flags) {
@@ -838,7 +784,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     if (!_acceptsInput) return;
     _position = event.localPosition;
     _cursorPosition.value = _position;
-    if (!_cursorVisible.value) _cursorVisible.value = true;
+    _cursorInside = true;
     _move = _position;
     // Send the first position now, then sample only the latest move per tick.
     if (_moveTimer == null) _flushMove(pace: true);
@@ -854,7 +800,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _flushMove();
     _flushWheel();
     _position = event.localPosition;
-    _cursorPosition.value = _position;
+    if (_cursorInside) _cursorPosition.value = _position;
     const buttons = {
       kPrimaryMouseButton: 0x1000,
       kSecondaryMouseButton: 0x2000,
@@ -891,24 +837,29 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     });
   }
 
+  void _cancelResize() {
+    _resizeTimer?.cancel();
+    _awaitingResolution = null;
+  }
+
+  bool get _canResize =>
+      widget.dynamicResolution && !_resizeBusy && widget.active && !_failed;
+
   void _scheduleAutomaticResize() {
-    _resizeDebounce?.cancel();
-    if (!widget.dynamicResolution ||
+    if (_resizeBusy) return;
+    _resizeTimer?.cancel();
+    final viewport = _viewport;
+    if (!_canResize ||
+        !_surface.hasImage ||
         _resolution != null ||
-        _viewport == null ||
-        _viewport == _deferredAutoResolution ||
-        (!_viewportTooSmall && _viewport!.matchesAligned(_currentResolution)) ||
-        _resizeBusy ||
-        !widget.active ||
-        _failed ||
-        !_surface.hasImage) {
+        viewport == null ||
+        viewport.size == _deferredAutoResolution ||
+        (!viewport.tooSmall &&
+            viewport.size.matchesAligned(_currentResolution))) {
       return;
     }
-    _resizeDebounce = Timer(const Duration(milliseconds: 350), () {
-      if (mounted &&
-          widget.active &&
-          _resolution == null &&
-          _viewport != null) {
+    _resizeTimer = Timer(const Duration(milliseconds: 350), () {
+      if (mounted && widget.active && _resolution == null) {
         _applyAutomaticResolution();
       }
     });
@@ -922,12 +873,11 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
             (r) => '${r.width}x${r.height}' == value,
             orElse: () => actual,
           );
-    _resizeDebounce?.cancel();
+    if (!_resizeBusy) _resizeTimer?.cancel();
     _deferredAutoResolution = null;
     setState(() {
       _resolution = resolution;
-      _resolutionFallback = false;
-      _mayRestoreDefault = false;
+      _fallback = null;
     });
     if (resolution == null) {
       _applyAutomaticResolution(userInitiated: true);
@@ -940,40 +890,35 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   void _applyAutomaticResolution({bool userInitiated = false}) {
     final target = _viewport;
     if (target == null) return;
-    if (_viewportTooSmall) {
+    if (target.tooSmall) {
       _useDefaultResolution();
     } else {
-      unawaited(_resize(target, userInitiated: userInitiated));
+      unawaited(_resize(target.size, userInitiated: userInitiated));
     }
   }
 
   void _useDefaultResolution({bool mayRestore = true}) {
-    _resizeConfirmation?.cancel();
-    _resizeDebounce?.cancel();
     setState(() {
+      _cancelResize();
       _resolution = _currentResolution;
-      _resolutionFallback = true;
-      _mayRestoreDefault = mayRestore;
-      _awaitingResolution = null;
-      _resizeBusy = false;
+      _fallback = mayRestore
+          ? _ResolutionFallback.restore
+          : _ResolutionFallback.retain;
     });
     _restoreDefaultIfNeeded();
   }
 
   void _restoreDefaultIfNeeded() {
     final initial = _initialResolution;
-    if (!_mayRestoreDefault ||
+    if (_fallback != _ResolutionFallback.restore ||
         initial == null ||
-        !widget.dynamicResolution ||
-        !widget.active ||
-        _failed ||
-        _resizeBusy ||
+        !_canResize ||
         initial.matchesAligned(_currentResolution)) {
       return;
     }
     // A late resize confirmation can arrive after the timeout. Request the
     // original size once when needed, on the same session.
-    _mayRestoreDefault = false;
+    _fallback = _ResolutionFallback.retain;
     unawaited(_resize(initial));
   }
 
@@ -981,29 +926,17 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     RdpResolution target, {
     bool userInitiated = false,
   }) async {
-    if (!widget.dynamicResolution ||
-        _resizeBusy ||
-        !widget.active ||
-        _failed ||
-        !_surface.hasImage ||
-        target == _currentResolution) {
+    if (!_canResize || !_surface.hasImage || target == _currentResolution) {
       return;
     }
     _release();
     final serial = ++_resizeSerial;
+    bool current() => mounted && !_failed && serial == _resizeSerial;
     final automaticRdpResize = !_isVnc && _resolution == null;
-    setState(() {
-      _resizeBusy = true;
-      _awaitingResolution = target;
-    });
+    setState(() => _awaitingResolution = target);
     try {
       final sent = await widget.session.resize(target.width, target.height);
-      if (!mounted ||
-          _failed ||
-          serial != _resizeSerial ||
-          _awaitingResolution == null) {
-        return;
-      }
+      if (!current() || !_resizeBusy) return;
       if (!sent) {
         if (automaticRdpResize) {
           _useDefaultResolution(mayRestore: false);
@@ -1011,10 +944,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           _resizeFailed('远端不支持动态分辨率，已保留当前画面', notify: userInitiated);
         }
       } else {
-        _resizeConfirmation = Timer(const Duration(seconds: 8), () {
-          if (mounted &&
-              serial == _resizeSerial &&
-              _awaitingResolution != null) {
+        _resizeTimer = Timer(const Duration(seconds: 8), () {
+          if (current() && _resizeBusy) {
             if (automaticRdpResize) {
               _useDefaultResolution();
               return;
@@ -1030,19 +961,19 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         });
       }
     } on Object catch (error) {
-      if (!mounted || _failed || serial != _resizeSerial) return;
+      if (!current()) return;
       if (error is RdpGraphicsException) {
         _fail(error);
         return;
       }
-      if (_awaitingResolution == null) return;
+      if (!_resizeBusy) return;
       if (automaticRdpResize && error is RdpResolutionChangeException) {
         _useDefaultResolution();
         return;
       }
       _resizeFailed(
         error is SshEngineException ? error.message : '无法调整远程桌面分辨率，请重试',
-        notify: !_resolutionFallback,
+        notify: _fallback == null,
       );
     }
   }
@@ -1052,36 +983,27 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     bool notify = true,
     bool keepAutoMode = false,
   }) {
-    _resizeConfirmation?.cancel();
-    _resizeDebounce?.cancel();
     setState(() {
-      _resizeBusy = false;
-      _awaitingResolution = null;
-      if (!keepAutoMode) {
-        _resolution = _currentResolution;
-      }
+      _cancelResize();
+      if (!keepAutoMode) _resolution = _currentResolution;
     });
     if (notify && widget.active) AppNotice.error(message);
   }
 
   void _secureAttention() {
     _release();
-    final vncSession = widget.session;
-    if (vncSession is VncEngineSession) {
-      for (final symbol in [0xffe3, 0xffe9, 0xffff]) {
-        _send(() => vncSession.keySymbol(symbol, down: true));
+    final session = widget.session;
+    final keys = session is VncEngineSession
+        ? const [0xffe3, 0xffe9, 0xffff]
+        : const [0x1d, 0x38, 0x153];
+    for (final down in [true, false]) {
+      for (final key in down ? keys : keys.reversed) {
+        if (session is VncEngineSession) {
+          _inputs.add(() => session.keySymbol(key, down: down));
+        } else {
+          _sendScan(key, down: down);
+        }
       }
-      for (final symbol in [0xffff, 0xffe9, 0xffe3]) {
-        _send(() => vncSession.keySymbol(symbol, down: false));
-      }
-      _focus.requestFocus();
-      return;
-    }
-    for (final scan in [0x1d, 0x38, 0x153]) {
-      _sendScan(scan, down: true);
-    }
-    for (final scan in [0x153, 0x38, 0x1d]) {
-      _sendScan(scan, down: false);
     }
     _focus.requestFocus();
   }
@@ -1260,7 +1182,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   String? get _resolutionFallbackNotice {
-    if (!_resolutionFallback) return null;
+    if (_fallback == null) return null;
     if (_resizeBusy) return '分辨率不满足自适应要求，正在切回默认分辨率…'.tr;
     final actual = _currentResolution;
     return (_initialResolution?.matchesAligned(actual) == true
@@ -1274,8 +1196,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
     _windowsKeyboard.setEnabled(false);
-    _resizeDebounce?.cancel();
-    _resizeConfirmation?.cancel();
+    _cancelResize();
     _release();
     _localTextInput.close();
     _clipboard?.dispose();
@@ -1289,9 +1210,20 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _cursorState.dispose();
     _nativeCursors.dispose();
     _cursorPosition.dispose();
-    _cursorVisible.dispose();
     _networkStats.dispose();
     super.dispose();
+  }
+
+  void _updateViewport(Size bounds) {
+    if (!bounds.isFinite || bounds.isEmpty) return;
+    final viewport = (
+      size: RdpResolution.fromViewport(bounds.width, bounds.height),
+      tooSmall: !_isVnc && bounds.shortestSide < RdpResolution.minimumDimension,
+    );
+    if (_viewport == viewport) return;
+    _deferredAutoResolution = null;
+    _viewport = viewport;
+    _scheduleAutomaticResize();
   }
 
   @override
@@ -1306,28 +1238,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
             Expanded(
               child: LayoutBuilder(
                 builder: (context, constraints) {
-                  if (constraints.maxWidth.isFinite &&
-                      constraints.maxHeight.isFinite &&
-                      constraints.maxWidth > 0 &&
-                      constraints.maxHeight > 0) {
-                    final viewport = RdpResolution.fromViewport(
-                      constraints.maxWidth,
-                      constraints.maxHeight,
-                    );
-                    final tooSmall =
-                        !_isVnc &&
-                        (constraints.maxWidth <
-                                RdpResolution.minimumDimension ||
-                            constraints.maxHeight <
-                                RdpResolution.minimumDimension);
-                    if (_viewport != viewport ||
-                        _viewportTooSmall != tooSmall) {
-                      _deferredAutoResolution = null;
-                      _viewport = viewport;
-                      _viewportTooSmall = tooSmall;
-                      _scheduleAutomaticResize();
-                    }
-                  }
+                  _updateViewport(constraints.biggest);
                   return Focus(
                     focusNode: _focus,
                     onKeyEvent: _key,
@@ -1475,33 +1386,33 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         cursor: state.mouseCursor,
         onEnter: (event) {
           _cursorPosition.value = event.localPosition;
-          _cursorVisible.value = true;
+          _cursorInside = true;
         },
         onExit: (_) {
           _cursorPosition.value = null;
-          _cursorVisible.value = false;
+          _cursorInside = false;
         },
         child: Stack(
           children: [
             desktop!,
             if (state.image case final image?)
-              ValueListenableBuilder<bool>(
-                valueListenable: _cursorVisible,
-                child: _CursorPositionLayer(
-                  position: _cursorPosition,
-                  hotspot: Offset(
-                    state.cursor!.hotspotX.toDouble(),
-                    state.cursor!.hotspotY.toDouble(),
+              IgnorePointer(
+                child: Flow(
+                  clipBehavior: Clip.none,
+                  delegate: _CursorFlow(
+                    _cursorPosition,
+                    Offset(
+                      state.cursor!.hotspotX.toDouble(),
+                      state.cursor!.hotspotY.toDouble(),
+                    ),
                   ),
-                  child: IgnorePointer(
-                    child: RawImage(
+                  children: [
+                    RawImage(
                       key: const ValueKey('rdp-cursor-image'),
                       image: image,
                     ),
-                  ),
+                  ],
                 ),
-                builder: (_, visible, child) =>
-                    visible ? child! : const SizedBox.shrink(),
               ),
           ],
         ),
@@ -1511,92 +1422,33 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 }
 
 /// Moves the software cursor solely during paint without triggering Stack layout.
-class _CursorPositionLayer extends SingleChildRenderObjectWidget {
-  const _CursorPositionLayer({
-    required this.position,
-    required this.hotspot,
-    super.child,
-  });
+class _CursorFlow extends FlowDelegate {
+  _CursorFlow(this.position, this.hotspot) : super(repaint: position);
 
   final ValueNotifier<Offset?> position;
   final Offset hotspot;
 
   @override
-  RenderObject createRenderObject(BuildContext context) =>
-      _RenderCursorPositionLayer(position, hotspot);
+  void paintChildren(FlowPaintingContext context) {
+    final point = position.value;
+    if (point == null) return;
+    final offset = point - hotspot;
+    context.paintChild(
+      0,
+      transform: Matrix4.translationValues(offset.dx, offset.dy, 0),
+    );
+  }
 
   @override
-  void updateRenderObject(
-    BuildContext context,
-    _RenderCursorPositionLayer renderObject,
-  ) {
-    renderObject
-      ..position = position
-      ..hotspot = hotspot;
-  }
+  bool shouldRepaint(_CursorFlow oldDelegate) =>
+      oldDelegate.position != position || oldDelegate.hotspot != hotspot;
 }
 
-class _RenderCursorPositionLayer extends RenderProxyBox {
-  _RenderCursorPositionLayer(this._position, this._hotspot);
-
-  ValueNotifier<Offset?> _position;
-  Offset _hotspot;
-
-  set position(ValueNotifier<Offset?> value) {
-    if (identical(_position, value)) return;
-    if (attached) _position.removeListener(markNeedsPaint);
-    _position = value;
-    if (attached) _position.addListener(markNeedsPaint);
-    markNeedsPaint();
-  }
-
-  set hotspot(Offset value) {
-    if (_hotspot == value) return;
-    _hotspot = value;
-    markNeedsPaint();
-  }
-
-  @override
-  bool get isRepaintBoundary => true;
-
-  @override
-  void attach(PipelineOwner owner) {
-    super.attach(owner);
-    _position.addListener(markNeedsPaint);
-  }
-
-  @override
-  void detach() {
-    _position.removeListener(markNeedsPaint);
-    super.detach();
-  }
-
-  Offset get _offset {
-    final pos = _position.value;
-    return pos == null ? Offset.zero : pos - _hotspot;
-  }
-
-  @override
-  void applyPaintTransform(RenderObject child, Matrix4 transform) {
-    final delta = _offset;
-    transform.translateByDouble(delta.dx, delta.dy, 0, 1);
-  }
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    final currentChild = child;
-    if (currentChild == null || _position.value == null) return;
-    context.paintChild(currentChild, offset + _offset);
-  }
-}
-
-class _CursorState {
-  const _CursorState([this.cursor, this.image, this.nativeCursor]);
-
-  final RdpCursor? cursor;
-  final ui.Image? image;
-  final RdpWindowsCursor? nativeCursor;
-
+class const _CursorState([
+  final RdpCursor? cursor,
+  final ui.Image? image,
+  final RdpWindowsCursor? nativeCursor,
+]) {
   MouseCursor get mouseCursor =>
       nativeCursor ??
       switch (cursor?.kind) {

@@ -1,18 +1,10 @@
-final class WindowPlacement {
-  const WindowPlacement({
-    required this.x,
-    required this.y,
-    required this.width,
-    required this.height,
-    required this.maximized,
-  });
-
-  final int x;
-  final int y;
-  final int width;
-  final int height;
-  final bool maximized;
-
+final class const WindowPlacement({
+  required final int x,
+  required final int y,
+  required final int width,
+  required final int height,
+  required final bool maximized,
+}) {
   static WindowPlacement? fromJson(Object? data) {
     if (data
         case {

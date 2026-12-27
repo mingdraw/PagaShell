@@ -5,41 +5,28 @@ abstract interface class TransferTargetSource {
 
 /// A directory listing supplies names and metadata before the browser resolves
 /// paths relative to its current directory.
-class DirectoryEntry {
-  const DirectoryEntry({
-    required this.name,
-    required this.isDir,
-    required this.size,
-    this.modified,
-    this.permissions,
-    this.isSymlink = false,
-    this.symlinkTarget,
-  });
-
-  final String name;
-  final bool isDir;
-  final int size;
-  final DateTime? modified;
-  final int? permissions;
-  final bool isSymlink;
-  final String? symlinkTarget;
-
+class const DirectoryEntry({
+  required final String name,
+  required final bool isDir,
+  required final int size,
+  final DateTime? modified,
+  final int? permissions,
+  final bool isSymlink = false,
+  final String? symlinkTarget,
+}) {
   bool get visible => !name.startsWith('.');
 }
 
-class FileEntry extends DirectoryEntry {
-  const FileEntry({
-    required this.path,
-    required super.name,
-    required super.isDir,
-    required super.size,
-    super.modified,
-    super.permissions,
-    super.isSymlink,
-    super.symlinkTarget,
-  });
-
-  final String path;
+class const FileEntry({
+  required final String path,
+  required super.name,
+  required super.isDir,
+  required super.size,
+  super.modified,
+  super.permissions,
+  super.isSymlink,
+  super.symlinkTarget,
+}) extends DirectoryEntry {
   String get lowerName => name.toLowerCase();
 
   bool sameContents(FileEntry other) =>

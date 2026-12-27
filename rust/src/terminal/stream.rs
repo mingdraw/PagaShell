@@ -51,7 +51,12 @@ impl FramePacer {
         }
     }
 
-    pub(crate) async fn due(&self) {
+    // A synchronized update must expire even when the last frame is unacknowledged.
+    pub(crate) async fn due(&self, sync: Option<std::time::Instant>) {
+        if let Some(deadline) = sync {
+            tokio::time::sleep(deadline.saturating_duration_since(std::time::Instant::now())).await;
+            return;
+        }
         loop {
             if self.acks.is_waiting() {
                 self.acks.notify.notified().await;
@@ -73,79 +78,41 @@ impl FramePacer {
         self.acks.awaiting.store(self.next_id, Ordering::Release);
         self.next_id
     }
-}
 
-pub(crate) type FrameEmitter = Box<dyn Fn(TerminalFrame) -> bool + Send>;
-
-pub(crate) struct ShellOutput {
-    pub(crate) core: Box<TerminalCore>,
-    pub(crate) emit: FrameEmitter,
-}
-
-impl ShellOutput {
-    pub(crate) fn record_output(&self, data: &[u8]) {
-        self.core.record_output(data);
-    }
-
-    pub(crate) fn feed(&mut self, data: &[u8]) -> Vec<u8> {
-        self.core.feed(data)
-    }
-
-    pub(crate) fn feed_parsed(&mut self, data: &[u8]) -> Vec<u8> {
-        self.core.feed_parsed(data)
-    }
-
-    pub(crate) fn resize(&mut self, cols: u32, rows: u32) {
-        self.core.resize(cols, rows);
-    }
-
-    pub(crate) fn pending(&self) -> bool {
-        self.core.pending()
-    }
-
-    pub(crate) fn synchronizing(&self) -> bool {
-        self.core.synchronizing()
-    }
-
-    pub(crate) fn sync_remaining(&self) -> Option<Duration> {
-        self.core
-            .sync_deadline()
-            .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
-    }
-
-    pub(crate) fn accepts_input(&self, parsed: usize) -> bool {
-        // Only local PTYs can pause reads without blocking the write path.
-        // VTE separately bounds the size and age of synchronized updates.
-        self.core.synchronizing()
-            || (parsed < TERMINAL_INPUT_BUDGET
-                && self.core.pending_cell_bytes() < TERMINAL_DIRTY_BUDGET)
-    }
-
-    pub(crate) fn parse_chunk_size(&self) -> usize {
-        // Newlines can turn a single packet into many dirty rows.
-        (TERMINAL_DIRTY_BUDGET / self.core.cell_bytes_per_row() / 4).clamp(1, 2048)
-    }
-
-    pub(crate) fn expire_sync(&mut self) -> Vec<u8> {
-        self.core.expire_sync()
-    }
-
-    pub(crate) fn flush(&mut self, pacer: &mut FramePacer) -> bool {
-        if let Some(frame) = self.core.frame() {
-            pacer.attempted();
+    pub(crate) fn flush(
+        &mut self,
+        core: &mut TerminalCore,
+        emit: &dyn Fn(TerminalFrame) -> bool,
+    ) -> bool {
+        if let Some(frame) = core.frame() {
+            self.attempted();
             let mut frame: TerminalFrame = frame.into();
             // Register before emit; fast acknowledgements must never get lost.
-            let frame_id = pacer.begin_frame();
-            frame.frame_id = frame_id;
-            if !(self.emit)(frame) {
-                pacer.acks.ack(frame_id);
+            frame.frame_id = self.begin_frame();
+            if !emit(frame) {
+                self.acks.ack(self.next_id);
                 return false;
             }
         }
         true
     }
+}
 
-    pub(crate) fn finish(&mut self) {
-        let _ = self.core.finish();
+pub(crate) struct Renderer {
+    pub(crate) scrollback: u32,
+    pub(crate) emit: Box<dyn Fn(TerminalFrame) -> bool + Send>,
+}
+
+impl TerminalCore {
+    pub(crate) fn accepts_input(&self, parsed: usize) -> bool {
+        // Only local PTYs can pause reads without blocking the write path.
+        // VTE separately bounds the size and age of synchronized updates.
+        self.synchronizing()
+            || (parsed < TERMINAL_INPUT_BUDGET && self.pending_cell_bytes() < TERMINAL_DIRTY_BUDGET)
+    }
+
+    pub(crate) fn parse_chunk_size(&self) -> usize {
+        // Newlines can turn a single packet into many dirty rows.
+        (TERMINAL_DIRTY_BUDGET / self.cell_bytes_per_row() / 4).clamp(1, 2048)
     }
 }

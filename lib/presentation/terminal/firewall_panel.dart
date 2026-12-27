@@ -13,6 +13,7 @@ import '../navigation/app_navigation.dart';
 import '../theme/app_theme.dart';
 import 'firewall_confirm_dialog.dart';
 import 'firewall_rule_dialog.dart';
+import 'operation_card.dart';
 import 'operations_panel.dart';
 
 class FirewallPanel extends OperationsPanel<FirewallSource> {
@@ -197,6 +198,29 @@ class _FirewallPanelState
   Widget _statusCard(FirewallController controller, FirewallSnapshot snapshot) {
     final active = snapshot.isActive;
     final busy = controller.busy || controller.loading.value || !widget.active;
+    final actions = snapshot.serviceActions;
+    Widget serviceButton(
+      FirewallServiceAction action,
+      String label,
+      Color color,
+    ) => shadcn.TextButton(
+      key: ValueKey('firewall-service-${action.name}'),
+      size: shadcn.ButtonSize.small,
+      density: shadcn.ButtonDensity.compact,
+      onPressed: busy || _showingDialog
+          ? null
+          : () => unawaited(
+              _showDialog(
+                FirewallServiceActionDialog(
+                  backend: snapshot.backend,
+                  action: action,
+                  onConfirm: () => controller.runServiceAction(action),
+                ),
+              ),
+            ),
+      child: Text(label.tr, style: TextStyle(fontSize: 11, color: color)),
+    );
+
     return shadcn.Card(
       key: const ValueKey('firewall-status-card'),
       theme: shadcn.CardTheme(
@@ -255,89 +279,31 @@ class _FirewallPanelState
               ],
             ),
           ),
-          if (snapshot.serviceActions.isNotEmpty) ...[
+          if (actions.isNotEmpty) ...[
             const SizedBox(width: 6),
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (snapshot.serviceActions.contains(
-                  FirewallServiceAction.enable,
-                ))
-                  shadcn.TextButton(
-                    key: const ValueKey('firewall-service-enable'),
-                    size: shadcn.ButtonSize.small,
-                    density: shadcn.ButtonDensity.compact,
-                    onPressed: busy || _showingDialog
-                        ? null
-                        : () => unawaited(
-                            _openServiceAction(
-                              controller,
-                              snapshot.backend,
-                              FirewallServiceAction.enable,
-                            ),
-                          ),
-                    child: Text(
-                      '开启'.tr,
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: StatusColors.ready,
-                      ),
-                    ),
+                if (actions.contains(FirewallServiceAction.enable))
+                  serviceButton(
+                    FirewallServiceAction.enable,
+                    '开启',
+                    StatusColors.ready,
                   ),
-                if (snapshot.serviceActions.contains(
-                  FirewallServiceAction.disable,
-                ))
-                  shadcn.TextButton(
-                    key: const ValueKey('firewall-service-disable'),
-                    size: shadcn.ButtonSize.small,
-                    density: shadcn.ButtonDensity.compact,
-                    onPressed: busy || _showingDialog
-                        ? null
-                        : () => unawaited(
-                            _openServiceAction(
-                              controller,
-                              snapshot.backend,
-                              FirewallServiceAction.disable,
-                            ),
-                          ),
-                    child: Text(
-                      '停用'.tr,
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: StatusColors.failed,
-                      ),
-                    ),
+                if (actions.contains(FirewallServiceAction.disable))
+                  serviceButton(
+                    FirewallServiceAction.disable,
+                    '停用',
+                    StatusColors.failed,
                   ),
-                if (snapshot.serviceActions.contains(
-                  FirewallServiceAction.reload,
-                )) ...[
-                  if (snapshot.serviceActions.contains(
-                        FirewallServiceAction.enable,
-                      ) ||
-                      snapshot.serviceActions.contains(
-                        FirewallServiceAction.disable,
-                      ))
+                if (actions.contains(FirewallServiceAction.reload)) ...[
+                  if (actions.contains(FirewallServiceAction.enable) ||
+                      actions.contains(FirewallServiceAction.disable))
                     const SizedBox(width: 4),
-                  shadcn.TextButton(
-                    key: const ValueKey('firewall-service-reload'),
-                    size: shadcn.ButtonSize.small,
-                    density: shadcn.ButtonDensity.compact,
-                    onPressed: busy || _showingDialog
-                        ? null
-                        : () => unawaited(
-                            _openServiceAction(
-                              controller,
-                              snapshot.backend,
-                              FirewallServiceAction.reload,
-                            ),
-                          ),
-                    child: Text(
-                      '重载'.tr,
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: AppTheme.serverStatusMemoryColor,
-                      ),
-                    ),
+                  serviceButton(
+                    FirewallServiceAction.reload,
+                    '重载',
+                    AppTheme.serverStatusMemoryColor,
                   ),
                 ],
               ],
@@ -396,119 +362,95 @@ class _FirewallPanelState
     ),
   );
 
-  Widget _filterBar(
-    FirewallController controller,
-    int shownCount,
-  ) => LayoutBuilder(
-    builder: (_, constraints) {
-      final count = Text(
-        '@shown / @total 条规则'.trParams({
-          'shown': '$shownCount',
-          'total': '${controller.rules.length}',
-        }),
-        key: const ValueKey('firewall-rules-count'),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: panelSecondary,
-      );
-      final actionGroup = SizedBox(
-        width: 138,
-        child: shadcn.RadioGroup<FirewallActionFilter>(
-          value: controller.actionFilter.value,
-          onChanged: (value) => controller.actionFilter.value = value,
-          child: Row(
-            children: [
-              for (final item in FirewallActionFilter.values) ...[
-                if (item != FirewallActionFilter.all) const SizedBox(width: 3),
-                Expanded(
-                  child: shadcn.RadioCard<FirewallActionFilter>(
-                    key: ValueKey('firewall-filter-action-${item.name}'),
-                    value: item,
-                    theme: const shadcn.RadioCardTheme(
-                      padding: EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-                    ),
-                    child: Center(
-                      child: Text(
-                        switch (item) {
-                          FirewallActionFilter.all => '全部'.tr,
-                          FirewallActionFilter.allow => '允许'.tr,
-                          FirewallActionFilter.deny => '拒绝'.tr,
-                        },
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 10),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      );
-      final protoGroup = SizedBox(
-        width: 138,
-        child: shadcn.RadioGroup<FirewallProtocolFilter>(
-          value: controller.protocolFilter.value,
-          onChanged: (value) => controller.protocolFilter.value = value,
-          child: Row(
-            children: [
-              for (final item in FirewallProtocolFilter.values) ...[
-                if (item != FirewallProtocolFilter.all)
-                  const SizedBox(width: 3),
-                Expanded(
-                  child: shadcn.RadioCard<FirewallProtocolFilter>(
-                    key: ValueKey('firewall-filter-proto-${item.name}'),
-                    value: item,
-                    theme: const shadcn.RadioCardTheme(
-                      padding: EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-                    ),
-                    child: Center(
-                      child: Text(
-                        item == FirewallProtocolFilter.all
-                            ? '全部'.tr
-                            : item.name.toUpperCase(),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 10),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      );
-      if (constraints.maxWidth < 310) {
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            count,
-            const SizedBox(height: 5),
-            Wrap(
-              spacing: 6,
-              runSpacing: 5,
-              children: [actionGroup, protoGroup],
-            ),
-          ],
-        );
-      }
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+  Widget _filter<T extends Enum>(
+    String id,
+    Rx<T> filter,
+    List<T> options,
+    String Function(T) label,
+  ) => SizedBox(
+    width: 138,
+    child: shadcn.RadioGroup<T>(
+      value: filter.value,
+      onChanged: (value) => filter.value = value,
+      child: Row(
+        spacing: 3,
         children: [
-          Row(
+          for (final item in options)
+            Expanded(
+              child: shadcn.RadioCard<T>(
+                key: ValueKey('firewall-filter-$id-${item.name}'),
+                value: item,
+                theme: const shadcn.RadioCardTheme(padding: EdgeInsets.all(2)),
+                child: Center(
+                  child: Text(
+                    label(item),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 10),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _filterBar(FirewallController controller, int shownCount) =>
+      LayoutBuilder(
+        builder: (_, constraints) {
+          final count = Text(
+            '@shown / @total 条规则'.trParams({
+              'shown': '$shownCount',
+              'total': '${controller.rules.length}',
+            }),
+            key: const ValueKey('firewall-rules-count'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: panelSecondary,
+          );
+          final actionGroup = _filter(
+            'action',
+            controller.actionFilter,
+            FirewallActionFilter.values,
+            (item) => switch (item) {
+              FirewallActionFilter.all => '全部'.tr,
+              FirewallActionFilter.allow => '允许'.tr,
+              FirewallActionFilter.deny => '拒绝'.tr,
+            },
+          );
+          final protoGroup = _filter(
+            'proto',
+            controller.protocolFilter,
+            FirewallProtocolFilter.values,
+            (item) => item == FirewallProtocolFilter.all
+                ? '全部'.tr
+                : item.name.toUpperCase(),
+          );
+          if (constraints.maxWidth < 310) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                count,
+                const SizedBox(height: 5),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 5,
+                  children: [actionGroup, protoGroup],
+                ),
+              ],
+            );
+          }
+          return Row(
             children: [
               Expanded(child: count),
               actionGroup,
               const SizedBox(width: 6),
               protoGroup,
             ],
-          ),
-        ],
+          );
+        },
       );
-    },
-  );
 
   Widget _ruleCard(FirewallController controller, FirewallRule rule) {
     final allow = rule.action == FirewallAction.allow;
@@ -524,181 +466,128 @@ class _FirewallPanelState
         ? '${rule.source.isEmpty ? '0.0.0.0/0, ::/0' : rule.source} (${'任何位置'.tr})'
         : rule.source;
 
-    return Padding(
-      key: ValueKey('firewall-rule-${rule.id}'),
-      padding: const EdgeInsets.only(bottom: 6),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: AppTheme.terminalBackground,
-          border: Border.all(color: AppTheme.terminalBorder),
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  AppIcon(
-                    allow ? AppIcons.circleCheck : AppIcons.circleX,
-                    size: 13,
-                    color: actionColor,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    (allow ? '允许' : '拒绝').tr,
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                      color: actionColor,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    rule.protocol.label,
-                    style: panelSecondary.copyWith(color: protoColor),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      rule.port,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  if (rule.priority case final priority?) ...[
-                    const SizedBox(width: 4),
-                    shadcn.Tooltip(
-                      tooltip: (context) => AppTheme.tooltip(
-                        context,
-                        child: Text(
-                          '优先级 @priority'.trParams({'priority': '$priority'}),
-                        ),
-                      ),
-                      child: _pill(
-                        text: 'P:$priority',
-                        color: AppTheme.terminalMutedForeground,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(width: 4),
-                  SizedBox.square(
-                    dimension: 22,
-                    child: AppIconButton(
-                      key: ValueKey('firewall-rule-delete-${rule.id}'),
-                      semanticLabel: '删除规则'.tr,
-                      tooltip: '删除规则'.tr,
-                      density: shadcn.ButtonDensity.compact,
-                      icon: AppIcon(
-                        busy ? AppIcons.hourglass : AppIcons.trash2,
-                        size: 13,
-                        color: canMutate
-                            ? StatusColors.failed
-                            : AppTheme.terminalMutedForeground,
-                      ),
-                      onPressed: canMutate
-                          ? () => unawaited(_openDeleteDialog(controller, rule))
-                          : null,
-                    ),
-                  ),
-                ],
-              ),
-              Padding(
-                padding: const EdgeInsets.only(top: 5),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(
-                      width: 36,
-                      child: Text('IP'.tr, style: panelSecondary),
-                    ),
-                    const SizedBox(width: 4),
-                    Expanded(
-                      child: shadcn.SelectableText(
-                        sourceDisplay,
-                        style: panelSecondary.copyWith(
-                          color: AppTheme.terminalForeground,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (rule.usedProcesses.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 5),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      SizedBox(
-                        width: 36,
-                        child: Text('已使用'.tr, style: panelSecondary),
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(child: _usedProcesses(rule.usedProcesses)),
-                    ],
-                  ),
-                ),
-              if (rule.comment.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 5),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      SizedBox(
-                        width: 36,
-                        child: Text('描述'.tr, style: panelSecondary),
-                      ),
-                      const SizedBox(width: 4),
-                      Expanded(
-                        child: Text(
-                          rule.comment,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: panelSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              if (rule.chain.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Text(
-                    rule.chain,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: panelSecondary.copyWith(fontSize: 10),
-                  ),
-                ),
-            ],
+    return operationCard('firewall-rule-${rule.id}', [
+      Row(
+        children: [
+          AppIcon(
+            allow ? AppIcons.circleCheck : AppIcons.circleX,
+            size: 13,
+            color: actionColor,
           ),
+          const SizedBox(width: 4),
+          Text(
+            (allow ? '允许' : '拒绝').tr,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+              color: actionColor,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            rule.protocol.label,
+            style: panelSecondary.copyWith(color: protoColor),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              rule.port,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ),
+          if (rule.priority case final priority?) ...[
+            const SizedBox(width: 4),
+            shadcn.Tooltip(
+              tooltip: (context) => AppTheme.tooltip(
+                context,
+                child: Text(
+                  '优先级 @priority'.trParams({'priority': '$priority'}),
+                ),
+              ),
+              child: _pill(
+                text: 'P:$priority',
+                color: AppTheme.terminalMutedForeground,
+              ),
+            ),
+          ],
+          const SizedBox(width: 4),
+          operationCardButton(
+            'firewall-rule-delete-${rule.id}',
+            '删除规则'.tr,
+            busy ? AppIcons.hourglass : AppIcons.trash2,
+            canMutate
+                ? () => unawaited(_openDeleteDialog(controller, rule))
+                : null,
+            size: 13,
+            color: StatusColors.failed,
+          ),
+        ],
+      ),
+      _ruleField(
+        'IP'.tr,
+        shadcn.SelectableText(
+          sourceDisplay,
+          style: panelSecondary.copyWith(color: AppTheme.terminalForeground),
         ),
       ),
-    );
+      if (rule.usedProcesses.isNotEmpty)
+        _ruleField('已使用'.tr, _usedProcesses(rule.usedProcesses)),
+      if (rule.comment.isNotEmpty)
+        _ruleField(
+          '描述'.tr,
+          Text(
+            rule.comment,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: panelSecondary,
+          ),
+        ),
+      if (rule.chain.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Text(
+            rule.chain,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: panelSecondary.copyWith(fontSize: 10),
+          ),
+        ),
+    ]);
   }
 
+  Widget _ruleField(String label, Widget value) => Padding(
+    padding: const EdgeInsets.only(top: 5),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(width: 36, child: Text(label, style: panelSecondary)),
+        const SizedBox(width: 4),
+        Expanded(child: value),
+      ],
+    ),
+  );
+
+  Widget _processBadge(Widget label) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+    decoration: BoxDecoration(
+      color: AppTheme.terminalControlBackground,
+      border: Border.all(color: AppTheme.terminalBorder),
+      borderRadius: BorderRadius.circular(4),
+    ),
+    child: label,
+  );
+
   Widget _usedProcesses(List<FirewallUsedProcess> processes) {
-    final visible = processes.take(2).toList();
-    final overflow = processes.length - visible.length;
+    final overflow = processes.length - 2;
     return Wrap(
       spacing: 4,
       runSpacing: 4,
       children: [
-        for (final process in visible)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-            decoration: BoxDecoration(
-              color: AppTheme.terminalControlBackground,
-              border: Border.all(color: AppTheme.terminalBorder),
-              borderRadius: BorderRadius.circular(4),
-            ),
-            child: Text(
+        for (final process in processes.take(2))
+          _processBadge(
+            Text(
               process.label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -714,74 +603,42 @@ class _FirewallPanelState
               context,
               child: Text(processes.map((p) => p.label).join('\n')),
             ),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-              decoration: BoxDecoration(
-                color: AppTheme.terminalControlBackground,
-                border: Border.all(color: AppTheme.terminalBorder),
-                borderRadius: BorderRadius.circular(4),
-              ),
-              child: Text(
-                '+$overflow',
-                style: panelSecondary.copyWith(fontSize: 10),
-              ),
+            child: _processBadge(
+              Text('+$overflow', style: panelSecondary.copyWith(fontSize: 10)),
             ),
           ),
       ],
     );
   }
 
-  Future<void> _openCreateDialog(FirewallController controller) async {
-    final snapshot = controller.snapshot.value;
-    if (_showingDialog || snapshot == null || !widget.active) return;
+  Future<void> _showDialog(Widget dialog) async {
+    if (_showingDialog || !widget.active) return;
     setState(() => _showingDialog = true);
     try {
-      await AppNavigation.dialog<bool>(
-        FirewallRuleDialog(
-          backend: snapshot.backend,
-          onSubmit: controller.addRules,
-        ),
-      );
+      await AppNavigation.dialog<bool>(dialog);
     } finally {
       if (mounted) setState(() => _showingDialog = false);
     }
+  }
+
+  Future<void> _openCreateDialog(FirewallController controller) async {
+    final snapshot = controller.snapshot.value;
+    if (snapshot == null) return;
+    await _showDialog(
+      FirewallRuleDialog(
+        backend: snapshot.backend,
+        onSubmit: controller.addRules,
+      ),
+    );
   }
 
   Future<void> _openDeleteDialog(
     FirewallController controller,
     FirewallRule rule,
-  ) async {
-    if (_showingDialog || !widget.active) return;
-    setState(() => _showingDialog = true);
-    try {
-      await AppNavigation.dialog<bool>(
-        FirewallDeleteRuleDialog(
-          rule: rule,
-          onConfirm: () => controller.deleteRule(rule),
-        ),
-      );
-    } finally {
-      if (mounted) setState(() => _showingDialog = false);
-    }
-  }
-
-  Future<void> _openServiceAction(
-    FirewallController controller,
-    FirewallBackend backend,
-    FirewallServiceAction action,
-  ) async {
-    if (_showingDialog || !widget.active) return;
-    setState(() => _showingDialog = true);
-    try {
-      await AppNavigation.dialog<bool>(
-        FirewallServiceActionDialog(
-          backend: backend,
-          action: action,
-          onConfirm: () => controller.runServiceAction(action),
-        ),
-      );
-    } finally {
-      if (mounted) setState(() => _showingDialog = false);
-    }
-  }
+  ) => _showDialog(
+    FirewallDeleteRuleDialog(
+      rule: rule,
+      onConfirm: () => controller.deleteRule(rule),
+    ),
+  );
 }

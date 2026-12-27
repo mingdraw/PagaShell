@@ -769,9 +769,4 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   }
 }
 
-class _LinePicture {
-  const _LinePicture(this.version, this.picture);
-
-  final int version;
-  final Picture picture;
-}
+class const _LinePicture(final int version, final Picture picture);

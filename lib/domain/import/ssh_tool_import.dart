@@ -110,14 +110,7 @@ enum SshImportSource {
     _ => false,
   };
 
-  bool get supportsMultipleFiles => switch (this) {
-    SshImportSource.auto ||
-    SshImportSource.xshell ||
-    SshImportSource.finalShell ||
-    SshImportSource.secureCrt ||
-    SshImportSource.remmina => true,
-    _ => false,
-  };
+  bool get supportsMultipleFiles => supportsDirectory;
 
   List<String> get fileExtensions => switch (this) {
     SshImportSource.auto => const [
@@ -160,12 +153,10 @@ enum SshImportSource {
 }
 
 /// An in-memory representation of a selected file or directory entry.
-class ImportedConfigFile {
-  const ImportedConfigFile({required this.relativePath, required this.bytes});
-
-  final String relativePath;
-  final Uint8List bytes;
-
+class const ImportedConfigFile({
+  required final String relativePath,
+  required final Uint8List bytes,
+}) {
   String get fileName {
     final normalized = relativePath.replaceAll('\\', '/');
     final slash = normalized.lastIndexOf('/');
@@ -183,27 +174,17 @@ class ImportedConfigFile {
 enum ImportedServiceIssue { invalidEndpoint, unsupportedProxy }
 
 /// Validated SSH endpoint parsed from an external tool configuration.
-class ImportedEndpoint {
-  const ImportedEndpoint({
-    required this.alias,
-    required this.hostname,
-    required this.username,
-    required this.port,
-    this.identityFiles = const [],
-    this.inlinePrivateKey,
-    this.inlinePassphrase,
-  });
-
+class const ImportedEndpoint({
+  required final String alias,
+  required final String hostname,
+  required final String username,
+  required final int port,
+  final List<String> identityFiles = const [],
+  final String? inlinePrivateKey,
+  final String? inlinePassphrase,
+}) {
   static final RegExp _hostLiteral = RegExp(r'^[^\s\x00-\x1f\x7f@,/\\#*?!]+$');
   static final RegExp _userLiteral = RegExp(r'^[^\s\x00-\x1f\x7f]+$');
-
-  final String alias;
-  final String hostname;
-  final String username;
-  final int port;
-  final List<String> identityFiles;
-  final String? inlinePrivateKey;
-  final String? inlinePassphrase;
 
   String get address {
     final host = hostname.contains(':') ? '[$hostname]' : hostname;
@@ -238,12 +219,10 @@ class ImportedEndpoint {
         port > 65535) {
       return null;
     }
-    final cleanedFiles = <String>[];
-    for (final file in identityFiles) {
-      final trimmed = file.trim();
-      if (trimmed.isNotEmpty && !cleanedFiles.contains(trimmed)) {
-        cleanedFiles.add(trimmed);
-      }
+    final cleanedFiles = <String>{};
+    for (final path in identityFiles) {
+      final trimmed = path.trim();
+      if (trimmed.isNotEmpty) cleanedFiles.add(trimmed);
     }
     final trimmedKey = inlinePrivateKey?.trim();
     return ImportedEndpoint(
@@ -295,7 +274,7 @@ class ImportedServiceEntry {
   final List<ImportedEndpoint> jumps;
 
   /// Innermost jump host for single-hop backward compatibility.
-  ImportedEndpoint? get jump => jumps.isEmpty ? null : jumps.last;
+  ImportedEndpoint? get jump => jumps.lastOrNull;
 
   final List<String> folderPath;
   final String note;
@@ -306,23 +285,14 @@ class ImportedServiceEntry {
 }
 
 /// Preview bundle produced by any SSH tool configuration parser.
-class SshToolImportPreview {
-  const SshToolImportPreview({
-    required this.detectedSource,
-    required this.entries,
-    this.skippedNonSshCount = 0,
-    this.hasIgnoredOpenSshSections = false,
-    this.hasEncryptedCredentials = false,
-    this.hasEncryptedFiles = false,
-  });
-
-  final SshImportSource detectedSource;
-  final List<ImportedServiceEntry> entries;
-  final int skippedNonSshCount;
-  final bool hasIgnoredOpenSshSections;
-  final bool hasEncryptedCredentials;
-  final bool hasEncryptedFiles;
-
+class const SshToolImportPreview({
+  required final SshImportSource detectedSource,
+  required final List<ImportedServiceEntry> entries,
+  final int skippedNonSshCount = 0,
+  final bool hasIgnoredOpenSshSections = false,
+  final bool hasEncryptedCredentials = false,
+  final bool hasEncryptedFiles = false,
+}) {
   bool get hasFolderStructure =>
       entries.any((entry) => entry.folderPath.isNotEmpty);
 
@@ -334,8 +304,4 @@ class SshToolImportPreview {
   );
 }
 
-class EncryptedImportException implements Exception {
-  const EncryptedImportException(this.message);
-
-  final String message;
-}
+class const EncryptedImportException(final String message) implements Exception;

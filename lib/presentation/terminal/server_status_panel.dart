@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/session/server_status_controller.dart';
+import '../../domain/ssh/operation_format.dart';
 import '../../domain/ssh/server_status.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
@@ -16,16 +17,12 @@ import 'server_status_trend.dart';
 import 'server_system_logo.dart';
 
 /// 服务状态内容；宿主侧面板保留它的状态，仅可见时采样。
-class ServerStatusPanel extends OperationsPanel<ServerStatusSource> {
-  const ServerStatusPanel({
-    required super.source,
-    required super.active,
-    this.sourceUnavailableMessage,
-    super.key,
-  });
-
-  final String? sourceUnavailableMessage;
-
+class const ServerStatusPanel({
+  required super.source,
+  required super.active,
+  final String? sourceUnavailableMessage,
+  super.key,
+}) extends OperationsPanel<ServerStatusSource> {
   @override
   State<ServerStatusPanel> createState() => _ServerStatusPanelState();
 }
@@ -197,7 +194,7 @@ class _ServerStatusPanelState
                     status.memoryFraction,
                     color: AppTheme.serverStatusMemoryColor,
                     detail:
-                        '${_bytes(status.memoryUsed)} / ${_bytes(status.memoryTotal)}',
+                        '${formatBinaryBytes(status.memoryUsed)} / ${formatBinaryBytes(status.memoryTotal)}',
                   ),
                   AppTreeExpansion(
                     expanded: _memoryExpanded,
@@ -212,7 +209,7 @@ class _ServerStatusPanelState
                             ? '暂无可用数据'.tr
                             : status.swapTotal == 0
                             ? '未启用 Swap'.tr
-                            : '${_bytes(status.swapUsed!)} / ${_bytes(status.swapTotal!)}',
+                            : '${formatBinaryBytes(status.swapUsed!)} / ${formatBinaryBytes(status.swapTotal!)}',
                       ),
                     ],
                   ),
@@ -544,7 +541,7 @@ class _ServerStatusPanelState
           color: AppTheme.serverStatusDiskColor,
           detail: disk.used == null
               ? '未挂载或无法读取容量'.tr
-              : '${_bytes(disk.used!)} / ${_bytes(disk.total)}',
+              : '${formatBinaryBytes(disk.used!)} / ${formatBinaryBytes(disk.total)}',
           trailing: disk.filesystems.isEmpty
               ? null
               : _expandButton(
@@ -573,7 +570,8 @@ class _ServerStatusPanelState
                   fs.mount,
                   fs.fraction,
                   color: AppTheme.serverStatusDiskColor,
-                  detail: '${_bytes(fs.used)} / ${_bytes(fs.total)}',
+                  detail:
+                      '${formatBinaryBytes(fs.used)} / ${formatBinaryBytes(fs.total)}',
                 ),
               ),
           ],
@@ -815,7 +813,7 @@ class _ServerStatusPanelState
       );
 
   static String _speed(double? value) =>
-      value == null ? '—' : '${_bytes(value)}/s';
+      value == null ? '—' : '${formatBinaryBytes(value)}/s';
 
   static String _uptime(double seconds) {
     final minutes = seconds ~/ 60;
@@ -824,16 +822,5 @@ class _ServerStatusPanelState
       'hours': '${minutes ~/ 60 % 24}',
       'minutes': '${minutes % 60}',
     });
-  }
-
-  static String _bytes(num value) {
-    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-    var amount = value.toDouble();
-    var index = 0;
-    while (amount >= 1024 && index < units.length - 1) {
-      amount /= 1024;
-      index++;
-    }
-    return '${amount.toStringAsFixed(index == 0 ? 0 : 1)} ${units[index]}';
   }
 }

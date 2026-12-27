@@ -496,6 +496,45 @@ void main() {
     });
   }
 
+  testWidgets('等待远端确认时再次改变窗口大小，原请求的超时仍生效', (tester) async {
+    final session = await _panel(tester);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(session.resizes, hasLength(1));
+    tester.view.physicalSize = const Size(1300, 900);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 8));
+    await tester.pump();
+    expect(session.resizes, hasLength(1));
+    expect(find.text(_defaultNotice), findsOneWidget);
+    expect(find.byType(shadcn.CircularProgressIndicator), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await session.close();
+  });
+
+  testWidgets('实际帧先于发送应答到达，迟到的拒绝不能覆盖下一次调整', (tester) async {
+    final session = await _panel(tester);
+    final reply = Completer<bool>();
+    session.onResize = (_, _) => reply.future;
+    await tester.pump(const Duration(milliseconds: 350));
+    final (width, height) = session.resizes.single;
+    await _frame(tester, session, width, height);
+    session.onResize = null;
+    tester.view.physicalSize = const Size(1300, 900);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(session.resizes, hasLength(2));
+    reply.complete(false);
+    await tester.pump();
+    final target = session.resizes.last;
+    await _frame(tester, session, target.$1, target.$2);
+    await tester.pump(const Duration(seconds: 9));
+    expect(find.byKey(_fallbackKey), findsNothing);
+    expect(find.text('自适应窗口'), findsOneWidget);
+    expect(session.resizes, hasLength(2));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await session.close();
+  });
+
   testWidgets('窗口太小时保留连接的默认分辨率，不发送布局请求', (tester) async {
     final session = await _panel(tester, windowSize: const Size(1100, 190));
     await tester.pump(const Duration(milliseconds: 350));
@@ -1192,6 +1231,48 @@ void main() {
     await sessions.closeAll();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('原生窗口未发全屏事件时，三秒后按实际状态回退或确认', (tester) async {
+    final native = FakeAppWindow()..emitFullscreenEvents = false;
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.macOS,
+      appWindow: native,
+    );
+    final desktop = await _desktop(tester, sessions);
+    RdpDesktopPanel panel() =>
+        tester.widget<RdpDesktopPanel>(find.byType(RdpDesktopPanel));
+
+    // 窗口接受了调用，但没有进入全屏。
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pump();
+    native.fullscreen = false;
+    await tester.pump(const Duration(milliseconds: 2999));
+    expect(panel().fullscreenBusy, isTrue);
+    await tester.pump(const Duration(milliseconds: 1));
+    await tester.pumpAndSettle();
+    expect(panel().fullscreen, isFalse);
+    expect(panel().fullscreenBusy, isFalse);
+    expect(find.text('无法进入全屏，请重试'), findsOneWidget);
+    expect(sessions.activeSession?.desktopSession, same(desktop));
+
+    // 重试后原生状态已经改变，即使没收到通知也能继续关闭当前远程。
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(panel().fullscreen, isTrue);
+    expect(panel().fullscreenBusy, isFalse);
+    expect(native.requestClose(), isFalse);
+    await tester.pump();
+    expect(desktop.closes, 0);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(desktop.closes, 1);
+    expect(native.fullscreenRequests, [true, true, false]);
+    expect(native.visible, isTrue);
+    expect(sessions.sessions, isEmpty);
   });
 
   testWidgets('英文小窗口自适应分辨率跟随全屏进出且控件可见', (tester) async {

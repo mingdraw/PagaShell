@@ -7,20 +7,13 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../theme/app_theme.dart';
 
-class RdpFullscreenToolbar extends StatefulWidget {
-  const RdpFullscreenToolbar({
-    required this.controls,
-    required this.holdOpen,
-    required this.onRefocus,
-    this.notice,
-    super.key,
-  });
-
-  final List<Widget> controls;
-  final bool holdOpen;
-  final VoidCallback onRefocus;
-  final String? notice;
-
+class const RdpFullscreenToolbar({
+  required final List<Widget> controls,
+  required final bool holdOpen,
+  required final VoidCallback onRefocus,
+  final String? notice,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<RdpFullscreenToolbar> createState() => _RdpFullscreenToolbarState();
 }

@@ -20,20 +20,13 @@ Future<bool> copyAppText(String text) async {
 }
 
 /// 通用图标复制按钮，点击后短暂显示成功对勾与「已复制」提示。
-class AppCopyButton extends StatefulWidget {
-  const AppCopyButton({
-    required this.text,
-    this.size = 13,
-    this.semanticLabel,
-    this.resetOnTextChange = true,
-    super.key,
-  });
-
-  final String text;
-  final double size;
-  final String? semanticLabel;
-  final bool resetOnTextChange;
-
+class const AppCopyButton({
+  required final String text,
+  final double size = 13,
+  final String? semanticLabel,
+  final bool resetOnTextChange = true,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AppCopyButton> createState() => _AppCopyButtonState();
 }

@@ -3,15 +3,33 @@ import 'package:yaml/yaml.dart';
 import '../../gateways/gateway_chain.dart';
 import '../config_text_decoder.dart';
 import '../ssh_tool_import.dart';
+import 'import_batch.dart';
 import 'parser_helpers.dart';
 
 SshToolImportPreview parseTabbyImport(
   List<ImportedConfigFile> files, {
   required String localUsername,
 }) {
-  final groups = <String, ({String name, String? parent})>{};
+  final groups = <String, ({String name, String? parentId})>{};
   final rawProfiles = <_RawTabbyProfile>[];
-  var skippedNonSsh = 0;
+  final batch = ImportBatch(SshImportSource.tabby, localUsername);
+  void addProfiles(Object? raw, {required bool legacy}) {
+    for (final profile in jsonObjects(raw)) {
+      final type =
+          (readJsonString(profile, const ['type']) ?? (legacy ? 'ssh' : ''))
+              .toLowerCase();
+      if (type != 'ssh') {
+        if (type.isNotEmpty) batch.skippedNonSsh++;
+        continue;
+      }
+      final parsed = _extractTabbyProfile(
+        profile,
+        isLegacy: legacy,
+        batch: batch,
+      );
+      if (parsed != null) rawProfiles.add(parsed);
+    }
+  }
 
   for (final file in files) {
     final text = decodeConfigText(file.bytes).trim();
@@ -20,62 +38,18 @@ SshToolImportPreview parseTabbyImport(
     final root = asJsonMap(_yamlToDart(loaded));
     if (root == null) continue;
 
-    final groupsList = asJsonList(root['groups']);
-    if (groupsList != null) {
-      for (final item in groupsList) {
-        final groupMap = asJsonMap(item);
-        if (groupMap == null) continue;
-        final id = readJsonString(groupMap, const ['id']);
-        final name = readJsonString(groupMap, const ['name']);
-        if (id != null && name != null) {
-          groups[id] = (
-            name: sanitizeDisplayName(name, id),
-            parent: readJsonString(groupMap, const ['parent', 'parentId']),
-          );
-        }
-      }
-    }
-
-    final topProfiles = asJsonList(root['profiles']);
-    if (topProfiles != null) {
-      for (final item in topProfiles) {
-        final profile = asJsonMap(item);
-        if (profile == null) continue;
-        final type = (readJsonString(profile, const ['type']) ?? '')
-            .toLowerCase();
-        if (type != 'ssh') {
-          if (type.isNotEmpty) skippedNonSsh++;
-          continue;
-        }
-        final parsed = _extractTabbyProfile(
-          profile,
-          isLegacy: false,
-          localUsername: localUsername,
+    for (final groupMap in jsonObjects(root['groups'])) {
+      final id = readJsonString(groupMap, const ['id']);
+      final name = readJsonString(groupMap, const ['name']);
+      if (id != null && name != null) {
+        groups[id] = (
+          name: sanitizeDisplayName(name, id),
+          parentId: readJsonString(groupMap, const ['parent', 'parentId']),
         );
-        if (parsed != null) rawProfiles.add(parsed);
       }
     }
-
-    final sshSection = asJsonMap(root['ssh']);
-    final legacyProfiles = asJsonList(sshSection?['profiles']);
-    if (legacyProfiles != null) {
-      for (final item in legacyProfiles) {
-        final profile = asJsonMap(item);
-        if (profile == null) continue;
-        final type = (readJsonString(profile, const ['type']) ?? 'ssh')
-            .toLowerCase();
-        if (type != 'ssh') {
-          skippedNonSsh++;
-          continue;
-        }
-        final parsed = _extractTabbyProfile(
-          profile,
-          isLegacy: true,
-          localUsername: localUsername,
-        );
-        if (parsed != null) rawProfiles.add(parsed);
-      }
-    }
+    addProfiles(root['profiles'], legacy: false);
+    addProfiles(asJsonMap(root['ssh'])?['profiles'], legacy: true);
   }
 
   List<String> resolveGroupPath(String? rawGroup) {
@@ -84,23 +58,14 @@ SshToolImportPreview parseTabbyImport(
     if (!groups.containsKey(trimmed)) {
       return normalizeFolderSegments([trimmed]);
     }
-    final chain = <String>[];
-    final visited = <String>{};
-    String? current = trimmed;
-    while (current != null && current.isNotEmpty && visited.add(current)) {
-      final group = groups[current];
-      if (group == null) break;
-      chain.insert(0, group.name);
-      current = group.parent;
-    }
-    return List.unmodifiable(chain);
+    return importGroupPath(trimmed, (id) => groups[id]);
   }
 
   final byId = <String, _RawTabbyProfile>{};
   final byName = <String, _RawTabbyProfile>{};
   for (final profile in rawProfiles) {
     if (profile.id != null) byId[profile.id!.toLowerCase()] = profile;
-    byName.putIfAbsent(profile.name.toLowerCase(), () => profile);
+    byName.putIfAbsent(profile.target.name.toLowerCase(), () => profile);
   }
 
   List<ImportedEndpoint>? resolveTabbyJumps(_RawTabbyProfile start) {
@@ -110,142 +75,69 @@ SshToolImportPreview parseTabbyImport(
     while (currentRef != null && currentRef.isNotEmpty) {
       if (reversed.length >= maxGatewayChainLength) return null;
       final lowerRef = currentRef.toLowerCase();
-      final target = byId[lowerRef] ?? byName[lowerRef];
-      if (target != null) {
-        if (!visited.add(target) || target.endpoint == null) {
-          return null;
-        }
-        reversed.add(target.endpoint!);
-        currentRef = target.jumpHost?.trim();
+      final profile = byId[lowerRef] ?? byName[lowerRef];
+      if (profile != null) {
+        final endpoint = profile.target.endpoint;
+        if (!visited.add(profile) || endpoint == null) return null;
+        reversed.add(endpoint);
+        currentRef = profile.jumpHost?.trim();
       } else {
-        final parts = currentRef.split(',');
-        if (parts.length + reversed.length > maxGatewayChainLength) {
-          return null;
-        }
-        final inlineHops = <ImportedEndpoint>[];
-        for (final part in parts) {
-          final spec = parseHostSpec(part.trim());
-          final hop = spec == null
-              ? null
-              : ImportedEndpoint.tryCreate(
-                  alias: spec.host,
-                  hostname: spec.host,
-                  username: spec.user ?? localUsername,
-                  port: spec.port ?? 22,
-                );
-          if (hop == null) return null;
-          inlineHops.add(hop);
-        }
-        for (var i = inlineHops.length - 1; i >= 0; i--) {
-          reversed.add(inlineHops[i]);
-        }
+        final hops = importJumpHosts(
+          currentRef,
+          localUsername,
+          used: reversed.length,
+        );
+        if (hops == null) return null;
+        reversed.addAll(hops.reversed);
         break;
       }
     }
-    return List.unmodifiable(reversed.reversed);
+    return reversed.reversed.toList(growable: false);
   }
 
-  final entries = <ImportedServiceEntry>[];
   for (final profile in rawProfiles) {
-    enforceEntryCap(entries.length);
-    final folderPath = resolveGroupPath(profile.group);
-
-    var jumps = const <ImportedEndpoint>[];
-    ImportedServiceIssue? issue = profile.endpoint == null
-        ? ImportedServiceIssue.invalidEndpoint
-        : null;
-
-    final jumpRef = profile.jumpHost?.trim();
-    if (issue == null && jumpRef != null && jumpRef.isNotEmpty) {
-      final resolved = resolveTabbyJumps(profile);
-      if (resolved == null) {
-        issue = ImportedServiceIssue.unsupportedProxy;
-      } else {
-        jumps = resolved;
-      }
-    }
-
-    entries.add(
-      ImportedServiceEntry(
-        name: profile.name,
-        source: SshImportSource.tabby,
-        endpoint: profile.endpoint,
-        jumps: jumps,
-        folderPath: folderPath,
-        issue: issue,
-      ),
+    batch.add(
+      profile.target,
+      folderPath: resolveGroupPath(profile.group),
+      jumps: profile.jumpHost == null ? null : () => resolveTabbyJumps(profile),
     );
   }
-
-  return SshToolImportPreview(
-    detectedSource: SshImportSource.tabby,
-    entries: List.unmodifiable(entries),
-    skippedNonSshCount: skippedNonSsh,
-  );
+  return batch.preview();
 }
 
-class _RawTabbyProfile {
-  const _RawTabbyProfile({
-    required this.id,
-    required this.name,
-    required this.group,
-    required this.endpoint,
-    required this.jumpHost,
-  });
-
-  final String? id;
-  final String name;
-  final String? group;
-  final ImportedEndpoint? endpoint;
-  final String? jumpHost;
-}
+class const _RawTabbyProfile(
+  final ImportTarget target,
+  final String? id,
+  final String? group,
+  final String? jumpHost,
+);
 
 _RawTabbyProfile? _extractTabbyProfile(
   Map<String, Object?> profile, {
   required bool isLegacy,
-  required String localUsername,
+  required ImportBatch batch,
 }) {
   final options = asJsonMap(profile['options']) ?? (isLegacy ? profile : null);
   if (options == null) return null;
-  final id = readJsonString(profile, const ['id']);
-  final rawHost = readJsonString(options, const ['host', 'hostname']) ?? '';
-  final spec = parseHostSpec(rawHost);
-  final host = spec?.host ?? rawHost;
-  final rawName =
-      readJsonString(profile, const ['name']) ??
-      (host.isEmpty ? 'Tabby' : host);
-  final name = sanitizeDisplayName(rawName, host.isEmpty ? 'Tabby' : host);
-  final port = readJsonPort(options, const ['port']) ?? spec?.port ?? 22;
-  final user =
-      readJsonString(options, const ['user', 'username']) ??
-      spec?.user ??
-      localUsername;
-  final group = readJsonString(profile, const ['group']);
-  final jumpHost = readJsonString(options, const ['jumpHost']);
-
   final rawKeys = readJsonStringList(options, const [
     'privateKeys',
     'privateKey',
   ]);
-  final identityFiles = [
-    for (final rawKey in rawKeys)
-      if (looksLikeFilePath(rawKey)) normalizeKeyFilePath(rawKey),
-  ];
-
-  final endpoint = ImportedEndpoint.tryCreate(
-    alias: name,
-    hostname: host,
-    username: user,
-    port: port,
-    identityFiles: identityFiles,
-  );
-
   return _RawTabbyProfile(
-    id: id,
-    name: name,
-    group: group,
-    endpoint: endpoint,
-    jumpHost: jumpHost,
+    batch.target(
+      readJsonString(options, const ['host', 'hostname']) ?? '',
+      name: readJsonString(profile, const ['name']),
+      fallback: 'Tabby',
+      username: readJsonString(options, const ['user', 'username']),
+      port: readJsonPort(options, const ['port']),
+      identityFiles: [
+        for (final rawKey in rawKeys)
+          if (looksLikeFilePath(rawKey)) normalizeKeyFilePath(rawKey),
+      ],
+    ),
+    readJsonString(profile, const ['id']),
+    readJsonString(profile, const ['group']),
+    readJsonString(options, const ['jumpHost']),
   );
 }
 

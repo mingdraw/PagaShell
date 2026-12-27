@@ -143,17 +143,11 @@ Color _sampleColor(
     ? heatRamp[summary.latencyLevel(sample.durationMs)]
     : sample.outcome.color(accent);
 
-class _CallSeries extends StatelessWidget {
-  const _CallSeries({
-    required this.summary,
-    required this.agent,
-    required this.compact,
-  });
-
-  final CallSummary summary;
-  final bool agent;
-  final bool compact;
-
+class const _CallSeries({
+  required final CallSummary summary,
+  required final bool agent,
+  required final bool compact,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final source = agent ? 'agent' : 'mcp';
@@ -313,12 +307,10 @@ extension on CallOutcome {
   };
 }
 
-final class _HoveredCall {
-  const _HoveredCall({required this.sample, required this.color});
-
-  final CallSample sample;
-  final Color color;
-
+final class const _HoveredCall({
+  required final CallSample sample,
+  required final Color color,
+}) {
   @override
   bool operator ==(Object other) =>
       other is _HoveredCall && other.sample == sample && other.color == color;
@@ -328,20 +320,13 @@ final class _HoveredCall {
 }
 
 /// 右侧是最新一次。成功调用按对数耗时分四阶着色，悬停时在上方显示浮动详情卡。
-class _CallTracker extends StatefulWidget {
-  const _CallTracker({
-    required this.source,
-    required this.summary,
-    required this.accent,
-    required this.other,
-    super.key,
-  });
-
-  final String source;
-  final CallSummary summary;
-  final Color accent;
-  final CallOutcome other;
-
+class const _CallTracker({
+  required final String source,
+  required final CallSummary summary,
+  required final Color accent,
+  required final CallOutcome other,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<_CallTracker> createState() => _CallTrackerState();
 }
@@ -575,11 +560,9 @@ class _CallTrackerState extends State<_CallTracker> {
   }
 }
 
-class _CallHoverOverlay extends StatefulWidget {
-  const _CallHoverOverlay({required this.notifier});
-
-  final ValueNotifier<_HoveredCall?> notifier;
-
+class const _CallHoverOverlay({
+  required final ValueNotifier<_HoveredCall?> notifier,
+}) extends StatefulWidget {
   @override
   State<_CallHoverOverlay> createState() => _CallHoverOverlayState();
 }
@@ -602,11 +585,8 @@ class _CallHoverOverlayState extends State<_CallHoverOverlay> {
   );
 }
 
-class _CallHoverCard extends StatelessWidget {
-  const _CallHoverCard({required this.hovered});
-
-  final _HoveredCall hovered;
-
+class const _CallHoverCard({required final _HoveredCall hovered})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = shadcn.Theme.of(context);
@@ -688,23 +668,14 @@ class _CallHoverCard extends StatelessWidget {
   }
 }
 
-class _HeatmapTrackerPainter extends CustomPainter {
-  const _HeatmapTrackerPainter({
-    required this.summary,
-    required this.slots,
-    required this.accent,
-    required this.heatRamp,
-    required this.emptyColor,
-    required this.hovered,
-  });
-
-  final CallSummary summary;
-  final int slots;
-  final Color accent;
-  final List<Color> heatRamp;
-  final Color emptyColor;
-  final int? hovered;
-
+class const _HeatmapTrackerPainter({
+  required final CallSummary summary,
+  required final int slots,
+  required final Color accent,
+  required final List<Color> heatRamp,
+  required final Color emptyColor,
+  required final int? hovered,
+}) extends CustomPainter {
   static const _padH = 5.0;
   static const _padV = 5.0;
 

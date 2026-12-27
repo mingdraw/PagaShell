@@ -10,11 +10,7 @@ import 'package:pagashell/terminal/src/ui/terminal_text_style.dart';
 /// 粗体/斜体/下划线打包进一个 int（共 59 位），组合字符另以文本加样式为键，
 /// 因此不会出现哈希碰撞画错字形。背景色只在 inverse 时影响前景，调用方
 /// 传入的已是解析后的颜色，同一字符在不同背景下共用条目。
-class ParagraphCache {
-  ParagraphCache(this.maximumSize);
-
-  final int maximumSize;
-
+class ParagraphCache(final int maximumSize) {
   // 默认 Map 保持插入顺序：命中时移到末尾，首个键即最久未用。
   final Map<int, Paragraph> _glyphs = {};
   final Map<(String, int), Paragraph> _clusters = {};
@@ -137,9 +133,6 @@ class ParagraphCache {
   static int get sharedCount => _shared.length;
 }
 
-class _SharedCache {
-  _SharedCache(this.cache);
-
-  final ParagraphCache cache;
+class _SharedCache(final ParagraphCache cache) {
   int references = 0;
 }

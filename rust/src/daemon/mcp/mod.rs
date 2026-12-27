@@ -35,6 +35,29 @@ pub(crate) struct McpToolDefinition {
     pub annotations: McpToolAnnotations,
 }
 
+pub(super) fn object_schema(properties: Value, required: &[&str]) -> Value {
+    let mut schema = json!({"type": "object"});
+    schema["properties"] = properties;
+    if !required.is_empty() {
+        schema["required"] = json!(required);
+    }
+    schema["additionalProperties"] = Value::Bool(false);
+    schema
+}
+
+pub(super) fn object_array(properties: Value, required: &[&str], max: usize) -> Value {
+    let mut array = json!({"type": "array", "minItems": 1, "maxItems": max});
+    array["items"] = object_schema(properties, required);
+    array
+}
+
+pub(super) fn file_encoding_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["utf-8", "gb18030", "big5", "windows-1252"]
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct McpToolResult {
     pub text: String,

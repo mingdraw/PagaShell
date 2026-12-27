@@ -1,11 +1,7 @@
 import 'dart:math' as math;
 
 /// A single remote monitor, in pixels; matches MS-RDPEDISP and our image budget.
-class RdpResolution {
-  const RdpResolution(this.width, this.height);
-  final int width;
-  final int height;
-
+class const RdpResolution(final int width, final int height) {
   static const minimumDimension = 200;
 
   static const presets = [

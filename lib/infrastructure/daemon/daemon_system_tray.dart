@@ -4,12 +4,8 @@ import '../../domain/daemon/daemon_client.dart';
 import '../../domain/tray/system_tray.dart';
 
 /// 主窗口拥有原生托盘，进程内 Rust 服务按状态变化推送菜单。
-class DaemonSystemTray implements ExternallyManagedTray {
-  DaemonSystemTray(this._daemon, this._native);
-
-  final DaemonClient _daemon;
-  final SystemTray _native;
-
+class DaemonSystemTray(final DaemonClient _daemon, final SystemTray _native)
+    implements ExternallyManagedTray {
   void Function(String itemId)? _onMenuItemSelected;
   StreamSubscription<DaemonEvent>? _eventsSub;
   final _pendingActions = <String>[];

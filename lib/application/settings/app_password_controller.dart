@@ -3,21 +3,17 @@ import 'package:get/get.dart';
 import '../../domain/vault/secret_store.dart';
 
 /// A local startup gate. It never changes the existing vault encryption keys.
-class AppPasswordController extends GetxController {
-  AppPasswordController({
-    required this._store,
-    required this._derive,
-    required this._verify,
-  });
-
-  static const _key = 'pagashell-app-password-v1';
-  final SecretStore _store;
-  final Future<String> Function({required String password}) _derive;
-  final Future<bool> Function({
+class AppPasswordController({
+  required final SecretStore _store,
+  required final Future<String> Function({required String password}) _derive,
+  required final Future<bool> Function({
     required String password,
     required String verifier,
   })
-  _verify;
+  _verify,
+}) extends GetxController {
+  static const _key = 'pagashell-app-password-v1';
+
   final enabled = false.obs;
   bool _changing = false;
 

@@ -273,18 +273,10 @@ class Session {
 }
 
 /// 仅包含弹框所需的目标与错误信息，不含被拒绝的密码。
-class RdpPasswordRequest {
-  const RdpPasswordRequest({
-    required this.host,
-    required this.username,
-    required this.domain,
-    required this.error,
-    this.requiresUsername = false,
-  });
-
-  final Host host;
-  final String username;
-  final String domain;
-  final String error;
-  final bool requiresUsername;
-}
+class const RdpPasswordRequest({
+  required final Host host,
+  required final String username,
+  required final String domain,
+  required final String error,
+  final bool requiresUsername = false,
+});

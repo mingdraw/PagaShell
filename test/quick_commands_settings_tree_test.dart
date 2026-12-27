@@ -92,6 +92,11 @@ void main() {
     await tester.tap(last);
     await tester.pumpAndSettle();
     final input = find.byKey(const ValueKey('settings-quick-cmd-input'));
+    final editor = find.descendant(
+      of: input,
+      matching: find.byType(EditableText),
+    );
+    expect(tester.widget<EditableText>(editor).focusNode.hasFocus, isTrue);
     await tester.enterText(input, 'echo last ');
     await tester.tap(find.byKey(const ValueKey('settings-quick-cmd-save')));
     await tester.pumpAndSettle();

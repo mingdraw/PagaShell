@@ -2,11 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:pagashell/terminal/src/ui/terminal_theme.dart';
 import 'package:pagashell/terminal/src/utils/lookup_table.dart';
 
-class PaletteBuilder {
-  final TerminalTheme theme;
-
-  PaletteBuilder(this.theme);
-
+class PaletteBuilder(final TerminalTheme theme) {
   List<Color> build() {
     return List<Color>.generate(256, paletteColor, growable: false);
   }

@@ -9,20 +9,13 @@ import '../components/app_icon.dart';
 import '../components/app_list_row.dart';
 import '../theme/app_theme.dart';
 
-class SettingsPageLayout extends StatefulWidget {
-  const SettingsPageLayout({
-    required this.tab,
-    required this.onSelected,
-    required this.sliver,
-    this.trailingSliver,
-    super.key,
-  });
-
-  final SettingsTab tab;
-  final ValueChanged<SettingsTab>? onSelected;
-  final Widget sliver;
-  final Widget? trailingSliver;
-
+class const SettingsPageLayout({
+  required final SettingsTab tab,
+  required final ValueChanged<SettingsTab>? onSelected,
+  required final Widget sliver,
+  final Widget? trailingSliver,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<SettingsPageLayout> createState() => _SettingsPageLayoutState();
 }
@@ -255,12 +248,11 @@ class _SettingsPageLayoutState extends State<SettingsPageLayout> {
   );
 }
 
-class SettingsSectionCard extends StatelessWidget {
-  const SettingsSectionCard({required this.child, this.title, super.key});
-
-  final Widget child;
-  final String? title;
-
+class const SettingsSectionCard({
+  required final Widget child,
+  final String? title,
+  super.key,
+}) extends StatelessWidget {
   static List<Widget> heading(String title) => [
     Text(
       title.tr,

@@ -1,12 +1,10 @@
-use std::time::Duration;
-
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{mpsc, oneshot, watch},
 };
 
-use super::{run_frames, telnet::Telnet, LocalTerminal, Renderer, TerminalSize};
+use super::{telnet::Telnet, LocalTerminal, Renderer, TerminalSize};
 
 pub(super) async fn run(
     stream: TcpStream,
@@ -15,28 +13,11 @@ pub(super) async fn run(
     sizes: watch::Receiver<TerminalSize>,
     renderer: oneshot::Receiver<Renderer>,
 ) {
-    let renderer = tokio::select! {
-        _ = local.cancel.cancelled() => return,
-        result = tokio::time::timeout(Duration::from_secs(15), renderer) => match result {
-            Ok(Ok(renderer)) => renderer,
-            _ => return,
-        },
+    let Some(renderer) = local.wait_renderer(renderer).await else {
+        return;
     };
     let (output, mut packets) = mpsc::channel(8);
-    let (_alive, mut exited) = watch::channel(false);
-    #[cfg(unix)]
-    let initial = *sizes.borrow();
-    let frames = run_frames(
-        local,
-        renderer,
-        &mut packets,
-        sizes.clone(),
-        &mut exited,
-        #[cfg(unix)]
-        None,
-        #[cfg(unix)]
-        initial,
-    );
+    let frames = super::run_frames(local, renderer, &mut packets, sizes.clone(), None);
     tokio::pin!(frames);
     tokio::select! {
         _ = &mut frames => (),

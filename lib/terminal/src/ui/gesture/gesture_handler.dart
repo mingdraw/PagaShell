@@ -10,44 +10,20 @@ import 'package:pagashell/terminal/src/ui/gesture/gesture_detector.dart';
 import 'package:pagashell/terminal/src/ui/pointer_input.dart';
 import 'package:pagashell/terminal/src/ui/render.dart';
 
-class TerminalGestureHandler extends StatefulWidget {
-  const TerminalGestureHandler({
-    super.key,
-    required this.terminalView,
-    required this.terminalController,
-    this.child,
-    this.onTapUp,
-    this.onSingleTapUp,
-    this.onTapDown,
-    this.onSecondaryTapDown,
-    this.onSecondaryTapUp,
-    this.onTertiaryTapDown,
-    this.onTertiaryTapUp,
-    this.readOnly = false,
-  });
-
-  final TerminalViewState terminalView;
-
-  final TerminalController terminalController;
-
-  final Widget? child;
-
-  final GestureTapUpCallback? onTapUp;
-
-  final GestureTapUpCallback? onSingleTapUp;
-
-  final GestureTapDownCallback? onTapDown;
-
-  final GestureTapDownCallback? onSecondaryTapDown;
-
-  final GestureTapUpCallback? onSecondaryTapUp;
-
-  final GestureTapDownCallback? onTertiaryTapDown;
-
-  final GestureTapUpCallback? onTertiaryTapUp;
-
-  final bool readOnly;
-
+class const TerminalGestureHandler({
+  super.key,
+  required final TerminalViewState terminalView,
+  required final TerminalController terminalController,
+  final Widget? child,
+  final GestureTapUpCallback? onTapUp,
+  final GestureTapUpCallback? onSingleTapUp,
+  final GestureTapDownCallback? onTapDown,
+  final GestureTapDownCallback? onSecondaryTapDown,
+  final GestureTapUpCallback? onSecondaryTapUp,
+  final GestureTapDownCallback? onTertiaryTapDown,
+  final GestureTapUpCallback? onTertiaryTapUp,
+  final bool readOnly = false,
+}) extends StatefulWidget {
   @override
   State<TerminalGestureHandler> createState() => _TerminalGestureHandlerState();
 }

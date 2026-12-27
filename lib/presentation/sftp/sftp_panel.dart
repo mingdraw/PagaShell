@@ -23,11 +23,13 @@ import '../../domain/entities/host_tree_item.dart';
 import '../../domain/entities/local_file_entry.dart';
 import '../../domain/entities/small_text_file.dart';
 import '../../domain/repositories/local_file_repository.dart';
+import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
-import '../components/app_text_form_field.dart';
+import '../components/src/confirmation_dialog.dart';
+import '../components/src/name_dialog.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
@@ -50,21 +52,14 @@ typedef _FileConflictDecision = ({
 });
 
 /// 冲突策略只在当前批次中共享，新的传输操作重新询问。
-class _TransferBatch {
-  _TransferBatch(
-    this.sessionId,
-    this.right, {
-    this.source = FileBrowserSide.local,
-    this.peer,
-    this.passwordGrant,
-    this.relayOnly = false,
-  });
-  final String sessionId;
-  final _PeerView? right;
-  final FileBrowserSide source;
-  final _PeerView? peer;
-  final SftpPasswordGrant? passwordGrant;
-  final bool relayOnly;
+class _TransferBatch(
+  final String sessionId,
+  final _PeerView? right, {
+  final FileBrowserSide source = FileBrowserSide.local,
+  final _PeerView? peer,
+  final SftpPasswordGrant? passwordGrant,
+  final bool relayOnly = false,
+}) {
   late final controller = Get.find<TransferController>();
   DirectoryConflictAction? conflictAction;
   bool cancelled = false;
@@ -104,6 +99,7 @@ class _PeerView {
   final String tag;
   final showHidden = true.obs;
   TransferService get service => (id: host.id, name: host.name);
+  String get scope => TransferController.serviceScope(host.id);
   final route = Rxn<SftpCopyRoute>();
   (SshEngineSession, SshEngineSession)? endpoints;
   StreamSubscription<SftpCopyRoute>? subscription;
@@ -113,6 +109,12 @@ class _PeerView {
     unawaited(subscription?.cancel());
     subscription = null;
     route.value = null;
+  }
+
+  void dispose() {
+    loaded.dispose();
+    clearRoute();
+    Get.delete<SftpController>(tag: tag);
   }
 
   void prepare(SshEngineSession right, {bool refresh = false}) {
@@ -136,22 +138,14 @@ class _PeerView {
 
 /// 从服务打开时固定右栏，从顶栏打开时两栏都可选 SSH 服务。
 /// 传输任务交给 [TransferController]，底部传输条展示本会话的任务进度。
-class SftpPanel extends StatefulWidget {
-  const SftpPanel({
-    super.key,
-    required this.session,
-    required this.localFiles,
-    this.directoryPicker = getDirectoryPath,
-    this.active = true,
-    this.onReconnect,
-  });
-
-  final Session session;
-  final LocalFileRepository localFiles;
-  final LocalDirectoryPicker directoryPicker;
-  final bool active;
-  final Future<SshEngineSession> Function()? onReconnect;
-
+class const SftpPanel({
+  super.key,
+  required final Session session,
+  required final LocalFileRepository localFiles,
+  final LocalDirectoryPicker directoryPicker = getDirectoryPath,
+  final bool active = true,
+  final Future<SshEngineSession> Function()? onReconnect,
+}) extends StatefulWidget {
   @override
   State<SftpPanel> createState() => _SftpPanelState();
 }
@@ -183,7 +177,6 @@ class _SftpPanelState extends State<SftpPanel> {
     AppTheme.transferProgressDefaultHeight,
     collapsed: true,
   );
-  bool _transferExpanded = false;
   double _expandedTransferHeight = AppTheme.transferProgressDefaultHeight;
   bool _choosingLocalDirectory = false;
   final _deleting = <FileBrowserSide>{};
@@ -309,7 +302,6 @@ class _SftpPanelState extends State<SftpPanel> {
     if (!widget.active) _pendingPasswordGrant = null;
     if (oldWidget.session.id != widget.session.id) {
       _showRemoteHidden.value = true;
-      _transferExpanded = false;
       _expandedTransferHeight = AppTheme.transferProgressDefaultHeight;
       _transferPane.collapse();
     }
@@ -350,9 +342,7 @@ class _SftpPanelState extends State<SftpPanel> {
     _peer = null;
     _pendingPasswordGrant = null;
     for (final view in _peers.values) {
-      view.loaded.dispose();
-      view.clearRoute();
-      Get.delete<SftpController>(tag: view.tag);
+      view.dispose();
     }
     _peers.clear();
     _remoteRows.clear();
@@ -383,24 +373,9 @@ class _SftpPanelState extends State<SftpPanel> {
     super.dispose();
   }
 
-  void _toggleTransferExpanded() {
-    setState(() {
-      _transferExpanded = !_transferExpanded;
-      if (_transferExpanded) {
-        _transferPane.expand();
-      } else {
-        _transferPane.collapse();
-      }
-    });
-  }
-
-  void _resizeTransfer(double height) {
-    final expanded = !_transferPane.collapsed;
-    if (expanded) _expandedTransferHeight = height;
-    if (_transferExpanded != expanded) {
-      setState(() => _transferExpanded = expanded);
-    }
-  }
+  void _toggleTransferExpanded() => setState(
+    _transferPane.collapsed ? _transferPane.expand : _transferPane.collapse,
+  );
 
   bool _current(
     SftpController? browser,
@@ -484,14 +459,15 @@ class _SftpPanelState extends State<SftpPanel> {
         return;
       }
       final hosts = Get.find<HostController>();
+      Future<bool> review(HostKeyReview key) => current() && widget.active
+          ? showGatewayHostKeyReviewDialog(context, host, key)
+          : Future.value(false);
       final connection = await Get.find<SessionController>()
           .openFileTransferPeer(
             sessionId,
             host,
             prepare: () => prepareHostConnection(context, host, hosts),
-            review: (review) => current() && widget.active
-                ? showGatewayHostKeyReviewDialog(context, host, review)
-                : Future.value(false),
+            review: review,
           );
       if (connection == null || !current()) return;
       connection.checkService(hosts.byId(host.id));
@@ -506,12 +482,7 @@ class _SftpPanelState extends State<SftpPanel> {
               _peer?.clearRoute();
             }
             connection.checkService(hosts.byId(host.id));
-            return connection.connect(
-              (review) => current() && widget.active
-                  ? showGatewayHostKeyReviewDialog(context, host, review)
-                  : Future.value(false),
-              reconnect: true,
-            );
+            return connection.connect(review, reconnect: true);
           },
         ),
         tag: tag,
@@ -681,23 +652,15 @@ class _SftpPanelState extends State<SftpPanel> {
   }
 
   Future<void> _uploadDirectory() async {
-    if (_choosingLocalDirectory) return;
     final browser = _rightBrowser!;
     final batch = _TransferBatch(widget.session.id, _right);
     final local = _local;
     final directory = browser.cwd.value;
-    _choosingLocalDirectory = true;
-    String? path;
-    try {
-      path = await widget.directoryPicker(
-        initialDirectory: local.cwd.value,
-        confirmButtonText: '上传文件夹'.tr,
-      );
-    } on Object {
-      if (mounted) AppNotice.error('无法打开目录选择窗口，请重试'.tr);
-    } finally {
-      _choosingLocalDirectory = false;
-    }
+    final path = await _pickLocalDirectory(
+      local.cwd.value,
+      confirm: '上传文件夹'.tr,
+      current: () => mounted,
+    );
     if (path == null || !_current(browser, local)) return;
     late LocalFileEntry entry;
     try {
@@ -720,23 +683,34 @@ class _SftpPanelState extends State<SftpPanel> {
   }
 
   Future<void> _chooseLocalDirectory() async {
-    if (_choosingLocalDirectory) return;
     final local = _local;
     final revision = local.navigationRevision;
+    await _pickLocalDirectory(
+      local.cwd.value.isEmpty ? local.files.homeDirectory : local.cwd.value,
+      current: () => _isCurrentLocalNavigation(local, revision),
+      navigate: local.navigate,
+    );
+  }
+
+  Future<String?> _pickLocalDirectory(
+    String path, {
+    String? confirm,
+    required bool Function() current,
+    Future<void> Function(String)? navigate,
+  }) async {
+    if (_choosingLocalDirectory || !current()) return null;
     _choosingLocalDirectory = true;
     try {
-      final path = await widget.directoryPicker(
-        initialDirectory: local.cwd.value.isEmpty
-            ? local.files.homeDirectory
-            : local.cwd.value,
+      final selected = await widget.directoryPicker(
+        initialDirectory: path,
+        confirmButtonText: confirm,
       );
-      if (path != null && _isCurrentLocalNavigation(local, revision)) {
-        await local.navigate(path);
-      }
+      if (selected == null || !current()) return null;
+      if (navigate != null) await navigate(selected);
+      return selected;
     } on Object {
-      if (_isCurrentLocalNavigation(local, revision)) {
-        AppNotice.error('无法打开目录选择窗口，请重试'.tr);
-      }
+      if (current()) AppNotice.error('无法打开目录选择窗口，请重试'.tr);
+      return null;
     } finally {
       _choosingLocalDirectory = false;
     }
@@ -798,27 +772,11 @@ class _SftpPanelState extends State<SftpPanel> {
     LocalFileController local,
     String path,
     int revision,
-  ) async {
-    if (_choosingLocalDirectory ||
-        !_isCurrentLocalNavigation(local, revision)) {
-      return null;
-    }
-    _choosingLocalDirectory = true;
-    try {
-      final selected = await widget.directoryPicker(
-        initialDirectory: path,
-        confirmButtonText: '授权访问'.tr,
-      );
-      return _isCurrentLocalNavigation(local, revision) ? selected : null;
-    } on Object {
-      if (_isCurrentLocalNavigation(local, revision)) {
-        AppNotice.error('无法打开目录选择窗口，请重试'.tr);
-      }
-      return null;
-    } finally {
-      _choosingLocalDirectory = false;
-    }
-  }
+  ) => _pickLocalDirectory(
+    path,
+    confirm: '授权访问'.tr,
+    current: () => _isCurrentLocalNavigation(local, revision),
+  );
 
   Future<void> _transferFiles(
     Iterable<FileBrowserEntry> files,
@@ -845,12 +803,13 @@ class _SftpPanelState extends State<SftpPanel> {
     }
   }
 
+  bool _ownsDrag(FileTransferDrag data) =>
+      data.sessionId == widget.session.id &&
+      data.peerId == _peer?.host.id &&
+      data.rightId == _right?.host.id;
+
   Future<void> _dropFiles(FileTransferDrag data, String directory) async {
-    if (data.sessionId != widget.session.id ||
-        data.peerId != _peer?.host.id ||
-        data.rightId != _right?.host.id) {
-      return;
-    }
+    if (!_ownsDrag(data)) return;
     await _transferFiles(data.files, data.source, directory, peer: _peer);
   }
 
@@ -862,19 +821,12 @@ class _SftpPanelState extends State<SftpPanel> {
   }) => Get.find<TransferController>().pathBusy(
     local ? TransferPath.local : TransferPath.remote,
     path,
-    sessionId: peer == null
-        ? widget.session.id
-        : TransferController.serviceScope(peer.host.id),
+    sessionId: peer?.scope ?? widget.session.id,
     isDirectory: isDir,
   );
 
   Future<void> _moveFiles(FileTransferDrag data, String directory) async {
-    if (data.sessionId != widget.session.id ||
-        data.peerId != _peer?.host.id ||
-        data.rightId != _right?.host.id ||
-        !_fileMoves.add(data.source)) {
-      return;
-    }
+    if (!_ownsDrag(data) || !_fileMoves.add(data.source)) return;
     final peer = data.source == FileBrowserSide.local ? _peer : _right;
     final local = data.source == FileBrowserSide.local && peer == null;
     final paths = local ? p.context : p.posix;
@@ -1033,9 +985,7 @@ class _SftpPanelState extends State<SftpPanel> {
     final engine = browser.engine;
     final sessionId = widget.session.id;
     final right = batch.right;
-    final rightScope = right == null
-        ? sessionId
-        : TransferController.serviceScope(right.host.id);
+    final rightScope = right?.scope ?? sessionId;
     final upload = batch.source == FileBrowserSide.local;
     final peer = batch.peer;
     final peerBrowser = peer?.browser;
@@ -1077,19 +1027,11 @@ class _SftpPanelState extends State<SftpPanel> {
           : SftpController.join(directory, data.name);
       final target = upload ? remotePath : localPath;
       final targetEngine = upload ? engine : peerEngine;
-      final targetScope = upload
-          ? rightScope
-          : peer == null
-          ? null
-          : TransferController.serviceScope(peer.host.id);
+      final targetScope = upload ? rightScope : peer?.scope;
       bool transferConflict() {
         final busy = controller.transferBusy(
           sourcePath: data.path,
-          sourceScope: !upload
-              ? rightScope
-              : peer == null
-              ? null
-              : TransferController.serviceScope(peer.host.id),
+          sourceScope: upload ? peer?.scope : rightScope,
           destinationPath: target,
           destinationScope: targetScope,
           isDirectory: data.isDir,
@@ -1236,19 +1178,14 @@ class _SftpPanelState extends State<SftpPanel> {
       return !batch.cancelled && task.status.value != TransferStatus.cancelled;
     } on Object catch (e) {
       if (_current(browser, local)) {
-        AppNotice.error(
-          AppTranslations.error(
-            e is SshEngineException
-                ? e.message
-                : e is LocalDirectoryAccessDenied
-                ? '需要授权才能访问此文件夹'
-                : e is LocalDirectoryPermissionDenied
-                ? '没有访问此文件夹的权限'
-                : e is ArgumentError
-                ? '文件名包含当前系统不支持的字符'
-                : '无法开始文件传输，请重试',
-          ),
-        );
+        final message = switch (e) {
+          SshEngineException() => e.message,
+          LocalDirectoryAccessDenied() => '需要授权才能访问此文件夹',
+          LocalDirectoryPermissionDenied() => '没有访问此文件夹的权限',
+          ArgumentError() => '文件名包含当前系统不支持的字符',
+          _ => '无法开始文件传输，请重试',
+        };
+        AppNotice.error(AppTranslations.error(message));
       }
       return false;
     } finally {
@@ -1446,8 +1383,7 @@ class _SftpPanelState extends State<SftpPanel> {
     if (directory.isEmpty || local.loading.value || local.error.value != null) {
       return;
     }
-    await _promptName(
-      context,
+    await promptPathName(
       title: '新建目录',
       onCommit: (name) async {
         if (!mounted ||
@@ -1473,7 +1409,7 @@ class _SftpPanelState extends State<SftpPanel> {
 
   Future<void> _mkdir(SftpController browser) async {
     final directory = browser.cwd.value;
-    final name = await _promptName(context, title: '新建目录');
+    final name = await promptPathName(title: '新建目录');
     if (name == null ||
         name.isEmpty ||
         !mounted ||
@@ -1492,7 +1428,7 @@ class _SftpPanelState extends State<SftpPanel> {
     final browser = peer?.browser ?? _fixed;
     final localBrowser = _local;
     final directory = local ? localBrowser.cwd.value : browser!.cwd.value;
-    final name = await _promptName(context, title: '重命名', initial: entry.name);
+    final name = await promptPathName(title: '重命名', initial: entry.name);
     if (name == null ||
         name.isEmpty ||
         name == entry.name ||
@@ -1538,27 +1474,16 @@ class _SftpPanelState extends State<SftpPanel> {
     final hasDirectory = selected.any((entry) => entry.isDir);
     try {
       final ok = await AppNavigation.dialog<bool>(
-        AppDialog(
-          title: Text(
-            single
-                ? '删除「@name」？'.trParams({'name': selected.single.name})
-                : '删除选中的 @count 项？'.trParams({'count': '${selected.length}'}),
-          ),
+        confirmationDialog(
+          title: single
+              ? '删除「@name」？'.trParams({'name': selected.single.name})
+              : '删除选中的 @count 项？'.trParams({'count': '${selected.length}'}),
           content: Text(
             hasDirectory
                 ? (single ? '将递归删除该目录及其全部内容。' : '将递归删除所选目录及其全部内容，此操作不可撤销。').tr
                 : '该操作不可撤销。'.tr,
           ),
-          actions: [
-            shadcn.OutlineButton(
-              onPressed: () => AppNavigation.closeDialog(result: false),
-              child: Text('取消'.tr),
-            ),
-            shadcn.PrimaryButton(
-              onPressed: () => AppNavigation.closeDialog(result: true),
-              child: Text('删除'.tr),
-            ),
-          ],
+          action: '删除'.tr,
         ),
       );
       if (!(ok ?? false) ||
@@ -1648,8 +1573,8 @@ class _SftpPanelState extends State<SftpPanel> {
       ],
     );
     final approved = await AppNavigation.dialog<bool>(
-      AppDialog(
-        title: Text('允许下一批传输使用密码直连？'.tr),
+      confirmationDialog(
+        title: '允许下一批传输使用密码直连？'.tr,
         scrollable: true,
         content: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1688,17 +1613,9 @@ class _SftpPanelState extends State<SftpPanel> {
             ),
           ],
         ),
-        actions: [
-          shadcn.OutlineButton(
-            onPressed: () => AppNavigation.closeDialog(result: false),
-            child: Text('取消'.tr),
-          ),
-          shadcn.DestructiveButton(
-            key: const ValueKey('sftp-confirm-password-grant'),
-            onPressed: () => AppNavigation.closeDialog(result: true),
-            child: Text('仅授权下一批'.tr),
-          ),
-        ],
+        action: '仅授权下一批'.tr,
+        actionKey: const ValueKey('sftp-confirm-password-grant'),
+        destructive: true,
       ),
     );
     if (approved != true ||
@@ -1718,18 +1635,26 @@ class _SftpPanelState extends State<SftpPanel> {
     });
   }
 
-  Widget _remoteBrowser({_PeerView? left}) {
-    final endpoint = left ?? _right;
-    final browser = endpoint?.browser ?? _fixed!;
+  Widget _browser({required bool right}) {
     final peer = _peer;
-    final hidden = endpoint?.showHidden ?? _showRemoteHidden;
-    final side = left == null ? FileBrowserSide.remote : FileBrowserSide.local;
+    final endpoint = right ? _right : peer;
+    final browser = right ? _rightBrowser : peer?.browser;
+    final local = browser == null;
+    final side = right ? FileBrowserSide.remote : FileBrowserSide.local;
+    final hidden = local
+        ? _local.showHidden
+        : endpoint?.showHidden ?? _showRemoteHidden;
+    final cwd = (browser?.cwd ?? _local.cwd).value;
+    final error = browser?.error ?? _local.error;
+    final denied = local ? _local.permissionDeniedPath.value : null;
+    final navigate = browser?.navigate ?? _navigateLocalDirectory;
     final ownerName = _rightHost?.name;
-    final username = switch (browser.engine) {
+    final engine = browser?.engine;
+    final username = switch (engine) {
       RemoteCopySession(:final passwordUsername) => passwordUsername,
       _ => null,
     };
-    final other = left == null ? peer?.browser.engine : _rightBrowser?.engine;
+    final other = right ? peer?.browser.engine : _rightBrowser?.engine;
     final allowGrant =
         peer != null &&
         !_relayOnly &&
@@ -1741,65 +1666,87 @@ class _SftpPanelState extends State<SftpPanel> {
       sessionId: widget.session.id,
       peerId: peer?.host.id,
       rightId: _right?.host.id,
-      serviceName: endpoint?.host.name ?? (peer == null ? null : ownerName),
-      transferService: left == null ? peer?.host.name : ownerName,
+      serviceName: local
+          ? (_canChoosePeer ? '本机'.tr : null)
+          : endpoint?.host.name ?? (peer == null ? null : ownerName),
+      transferService: right
+          ? peer?.host.name
+          : local
+          ? null
+          : ownerName,
       transferEnabled: _transferEnabled,
-      endpointSelector: _selector(right: left == null),
+      endpointSelector: _selector(right: right),
       onPasswordGrant: allowGrant
-          ? () => _togglePasswordGrant(
-              peer,
-              fromLeft: left != null,
-              username: username,
-            )
+          ? () =>
+                _togglePasswordGrant(peer, fromLeft: !right, username: username)
           : null,
       passwordGranted:
+          engine != null &&
           other != null &&
-          (_pendingPasswordGrant?.permits(browser.engine, other) ?? false),
+          (_pendingPasswordGrant?.permits(engine, other) ?? false),
       side: side,
       active: widget.active,
-      focusOnActivate: left == null,
-      cwd: browser.cwd.value,
-      recentDirectories: browser.recentDirectories.toList(growable: false),
-      loading: browser.loading.value,
-      error: browser.error.value,
+      focusOnActivate: right,
+      roots: local ? _local.roots.toList(growable: false) : const [],
+      cwd: local && cwd.isEmpty ? _local.files.homeDirectory : cwd,
+      recentDirectories:
+          browser?.recentDirectories.toList(growable: false) ??
+          _settings?.recentLocalDirectories ??
+          const [],
+      loading: (browser?.loading ?? _local.loading).value,
+      error: error.value,
       onDismissError:
-          browser.cwd.value.isNotEmpty && !browser.needsReconnect.value
-          ? () => browser.error.value = null
+          cwd.isNotEmpty &&
+              denied == null &&
+              !(browser?.needsReconnect.value ?? false)
+          ? () => error.value = null
           : null,
-      entries: _remoteEntries(browser),
-      onNavigate: browser.navigate,
-      onPathSubmitted: (path) => browser.navigate(path, recordRecent: true),
-      onUp: browser.up,
-      onRefresh: browser.refreshDirectory,
-      onMkdir: () => _mkdir(browser),
-      onUpload: _localSelected ? _upload : null,
-      onUploadDirectory: _localSelected ? _uploadDirectory : null,
-      onOpen: (entry) => browser.enter(entry.name),
+      entries: local ? _local.allEntries : _remoteEntries(browser),
+      onNavigate: navigate,
+      onPathSubmitted: (path) => navigate(path, recordRecent: true),
+      onUp: browser?.up ?? _local.up,
+      onRefresh:
+          browser?.refreshDirectory ??
+          () => _completeLocalNavigation(_local, _local.refreshDirectory()),
+      onBrowse: local ? _chooseLocalDirectory : null,
+      onMkdir: local ? _mkdirLocal : () => _mkdir(browser),
+      onAuthorize: denied == null
+          ? null
+          : () => _authorizeLocalDirectory(
+              _local,
+              _local.permissionDeniedPath.value!,
+              _local.navigationRevision,
+            ),
+      onUpload: right && _localSelected ? _upload : null,
+      onUploadDirectory: right && _localSelected ? _uploadDirectory : null,
+      onOpen: (entry) => local
+          ? _navigateLocalDirectory(entry.path)
+          : browser.enter(entry.name),
       onTransfer: (entries) => _transferFiles(
         entries,
         side,
-        left != null
-            ? _rightBrowser?.cwd.value ?? ''
-            : peer?.browser.cwd.value ?? _local.cwd.value,
+        right
+            ? peer?.browser.cwd.value ?? _local.cwd.value
+            : _rightBrowser?.cwd.value ?? '',
         peer: peer,
       ),
       onDrop: _dropFiles,
-      onExternalDrop: left == null ? _uploadExternal : null,
-      onRename: (entry) => _rename(entry, peer: endpoint),
-      onMove: _moveFiles,
-      onEditText: browser.engine is SmallTextFileAccess
-          ? (entry) => unawaited(_editText(entry, local: false, peer: endpoint))
+      onExternalDrop: right ? _uploadExternal : null,
+      onRename: (entry) => _rename(entry, local: local, peer: endpoint),
+      onMove: !local || _local.files is LocalFileMover ? _moveFiles : null,
+      onEditText: (engine ?? _local.files) is SmallTextFileAccess
+          ? (entry) => unawaited(_editText(entry, local: local, peer: endpoint))
           : null,
-      onEditPermissions: browser.engine is SftpPermissionsSource
+      onEditPermissions: browser != null && engine is SftpPermissionsSource
           ? (entry) => unawaited(_editPermissions(entry, browser))
           : null,
-      onDelete: (entries) => _delete(entries, peer: endpoint),
+      onDelete: (entries) => _delete(entries, local: local, peer: endpoint),
       showHidden: hidden.value,
       onShowHiddenChanged: (value) => hidden.value = value,
     );
   }
 
-  Widget _endpointPane({required bool right, Widget Function()? local}) {
+  Widget _endpointPane({required bool right}) {
     final side = right ? FileBrowserSide.remote : FileBrowserSide.local;
     Widget content() {
       if (right ? _rightBrowser == null : _peer == null && !_localSelected) {
@@ -1826,13 +1773,7 @@ class _SftpPanelState extends State<SftpPanel> {
           ),
         );
       }
-      return Obx(
-        () => right
-            ? _remoteBrowser()
-            : _peer == null
-            ? local!()
-            : _remoteBrowser(left: _peer),
-      );
+      return Obx(() => _browser(right: right));
     }
 
     if (!_canChoosePeer || (right && !widget.session.isFileWorkspace)) {
@@ -1875,6 +1816,12 @@ class _SftpPanelState extends State<SftpPanel> {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
+        final expanded = !_transferPane.collapsed;
+        void resizeTransfer(double height) {
+          if (!_transferPane.collapsed) _expandedTransferHeight = height;
+          if (expanded == _transferPane.collapsed) setState(() {});
+        }
+
         final maxHeight = math.max(
           AppTheme.transferProgressCollapsedHeight,
           constraints.maxHeight - AppTheme.fileBrowserMinHeight,
@@ -1889,17 +1836,15 @@ class _SftpPanelState extends State<SftpPanel> {
         final fileHeight = math.max(
           0.0,
           constraints.maxHeight -
-              (_transferExpanded
-                  ? height
-                  : AppTheme.transferProgressCollapsedHeight),
+              (expanded ? height : AppTheme.transferProgressCollapsedHeight),
         );
         if (_filePane.value != fileHeight) _filePane.size = fileHeight;
         return shadcn.ResizablePanel.vertical(
           key: const ValueKey('sftp-transfer-resizable'),
           // 边框由传输条绘制，折叠时分隔区域必须为零，避免命中拖动光标。
           dividerBuilder: (_) => const SizedBox.shrink(),
-          draggerThickness: _transferExpanded ? null : 0,
-          draggerBuilder: (_) => _transferExpanded
+          draggerThickness: expanded ? null : 0,
+          draggerBuilder: (_) => expanded
               ? const shadcn.VerticalResizableDragger(
                   key: ValueKey('sftp-transfer-resize-handle'),
                 )
@@ -1923,83 +1868,15 @@ class _SftpPanelState extends State<SftpPanel> {
                   key: ValueKey('sftp-panes-resize-handle'),
                 ),
                 children: [
-                  shadcn.ResizablePane.controlled(
-                    controller: _localPane,
-                    minSize: math.min(
-                      180.0,
-                      math.max(0.0, (constraints.maxWidth - 8) / 2),
-                    ),
-                    child: _endpointPane(
-                      right: false,
-                      local: () => FileBrowserPane(
-                        sessionId: widget.session.id,
-                        rightId: _right?.host.id,
-                        transferEnabled: _transferEnabled,
-                        side: FileBrowserSide.local,
-                        endpointSelector: _selector(),
-                        serviceName: _canChoosePeer ? '本机'.tr : null,
-                        active: widget.active,
-                        roots: _local.roots.toList(growable: false),
-                        recentDirectories:
-                            _settings?.recentLocalDirectories ?? const [],
-                        cwd: _local.cwd.value.isEmpty
-                            ? _local.files.homeDirectory
-                            : _local.cwd.value,
-                        loading: _local.loading.value,
-                        error: _local.error.value,
-                        onDismissError:
-                            _local.cwd.value.isNotEmpty &&
-                                _local.permissionDeniedPath.value == null
-                            ? () => _local.error.value = null
-                            : null,
-                        entries: _local.allEntries,
-                        onNavigate: _navigateLocalDirectory,
-                        onPathSubmitted: (path) =>
-                            _navigateLocalDirectory(path, recordRecent: true),
-                        onUp: _local.up,
-                        onRefresh: () => _completeLocalNavigation(
-                          _local,
-                          _local.refreshDirectory(),
-                        ),
-                        onBrowse: _chooseLocalDirectory,
-                        onMkdir: _mkdirLocal,
-                        onAuthorize: _local.permissionDeniedPath.value == null
-                            ? null
-                            : () => _authorizeLocalDirectory(
-                                _local,
-                                _local.permissionDeniedPath.value!,
-                                _local.navigationRevision,
-                              ),
-                        onOpen: (entry) => _navigateLocalDirectory(entry.path),
-                        onTransfer: (entries) => _transferFiles(
-                          entries,
-                          FileBrowserSide.local,
-                          _rightBrowser?.cwd.value ?? '',
-                        ),
-                        onDrop: _dropFiles,
-                        onRename: (entry) => _rename(entry, local: true),
-                        onMove: _local.files is LocalFileMover
-                            ? _moveFiles
-                            : null,
-                        onEditText: _local.files is SmallTextFileAccess
-                            ? (entry) =>
-                                  unawaited(_editText(entry, local: true))
-                            : null,
-                        onDelete: (entry) => _delete(entry, local: true),
-                        showHidden: _local.showHidden.value,
-                        onShowHiddenChanged: (value) =>
-                            _local.showHidden.value = value,
+                  for (final right in [false, true])
+                    shadcn.ResizablePane.controlled(
+                      controller: right ? _remotePane : _localPane,
+                      minSize: math.min(
+                        180.0,
+                        math.max(0.0, (constraints.maxWidth - 8) / 2),
                       ),
+                      child: _endpointPane(right: right),
                     ),
-                  ),
-                  shadcn.ResizablePane.controlled(
-                    controller: _remotePane,
-                    minSize: math.min(
-                      180.0,
-                      math.max(0.0, (constraints.maxWidth - 8) / 2),
-                    ),
-                    child: _endpointPane(right: true),
-                  ),
                 ],
               ),
             ),
@@ -2007,11 +1884,11 @@ class _SftpPanelState extends State<SftpPanel> {
               controller: _transferPane,
               minSize: minHeight,
               collapsedSize: AppTheme.transferProgressCollapsedHeight,
-              onSizeChange: _resizeTransfer,
-              onSizeChangeCancel: _resizeTransfer,
+              onSizeChange: resizeTransfer,
+              onSizeChangeCancel: resizeTransfer,
               child: _TransferStrip(
                 sessionId: widget.session.id,
-                expanded: _transferExpanded,
+                expanded: expanded,
                 onToggle: _toggleTransferExpanded,
                 canRetry: _canRetryTransfer,
                 onRetry: (tasks) => unawaited(_retryTransfers(tasks)),
@@ -2024,11 +1901,8 @@ class _SftpPanelState extends State<SftpPanel> {
   }
 }
 
-class _FileConflictDialog extends StatefulWidget {
-  const _FileConflictDialog({required this.name});
-
-  final String name;
-
+class const _FileConflictDialog({required final String name})
+    extends StatefulWidget {
   @override
   State<_FileConflictDialog> createState() => _FileConflictDialogState();
 }
@@ -2087,21 +1961,13 @@ class _FileConflictDialogState extends State<_FileConflictDialog> {
 }
 
 /// 本会话的传输任务条，默认折叠。
-class _TransferStrip extends StatelessWidget {
-  const _TransferStrip({
-    required this.sessionId,
-    required this.expanded,
-    required this.onToggle,
-    required this.canRetry,
-    required this.onRetry,
-  });
-
-  final String sessionId;
-  final bool expanded;
-  final VoidCallback onToggle;
-  final bool Function(TransferTask) canRetry;
-  final ValueChanged<List<TransferTask>> onRetry;
-
+class const _TransferStrip({
+  required final String sessionId,
+  required final bool expanded,
+  required final VoidCallback onToggle,
+  required final bool Function(TransferTask) canRetry,
+  required final ValueChanged<List<TransferTask>> onRetry,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final controller = Get.find<TransferController>();
@@ -2319,18 +2185,12 @@ class _TransferStrip extends StatelessWidget {
   );
 }
 
-class _TransferRow extends StatelessWidget {
-  const _TransferRow({
-    required this.task,
-    required this.canRetry,
-    required this.onRetry,
-    super.key,
-  });
-
-  final TransferTask task;
-  final bool Function(TransferTask) canRetry;
-  final ValueChanged<TransferTask> onRetry;
-
+class const _TransferRow({
+  required final TransferTask task,
+  required final bool Function(TransferTask) canRetry,
+  required final ValueChanged<TransferTask> onRetry,
+  super.key,
+}) extends StatelessWidget {
   String _routeHint(SftpCopyRoute route) => switch (route) {
     SftpCopyRoute.directPush => '源服务通过 SFTP 推送到目标服务'.tr,
     SftpCopyRoute.directPull => '目标服务通过 SFTP 从源服务拉取'.tr,
@@ -2650,24 +2510,15 @@ class _TransferRow extends StatelessWidget {
   }
 }
 
-class _TransferStatusAction extends StatefulWidget {
-  const _TransferStatusAction({
-    required this.icon,
-    required this.hoverIcon,
-    required this.color,
-    required this.semanticLabel,
-    required this.onPressed,
-    this.loading = false,
-    super.key,
-  });
-
-  final AppIcons icon;
-  final AppIcons hoverIcon;
-  final Color color;
-  final String semanticLabel;
-  final VoidCallback? onPressed;
-  final bool loading;
-
+class const _TransferStatusAction({
+  required final AppIcons icon,
+  required final AppIcons hoverIcon,
+  required final Color color,
+  required final String semanticLabel,
+  required final VoidCallback? onPressed,
+  final bool loading = false,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<_TransferStatusAction> createState() => _TransferStatusActionState();
 }
@@ -2723,114 +2574,4 @@ String? formatTransferEta(int remainingBytes, double bytesPerSecond) {
   final hours = seconds ~/ 3600;
   final minutes = (seconds % 3600) ~/ 60;
   return minutes == 0 ? '${hours}h' : '${hours}h ${minutes}m';
-}
-
-Future<String?> _promptName(
-  BuildContext context, {
-  required String title,
-  String initial = '',
-  Future<String?> Function(String name)? onCommit,
-}) {
-  return AppNavigation.dialog<String>(
-    _NameDialog(title: title, initial: initial, onCommit: onCommit),
-  );
-}
-
-class _NameDialog extends StatefulWidget {
-  const _NameDialog({
-    required this.title,
-    required this.initial,
-    this.onCommit,
-  });
-
-  final String title;
-  final String initial;
-
-  /// Returns a translation key on failure so the name can be corrected.
-  final Future<String?> Function(String name)? onCommit;
-
-  @override
-  State<_NameDialog> createState() => _NameDialogState();
-}
-
-class _NameDialogState extends State<_NameDialog> {
-  final _formKey = GlobalKey<FormState>();
-  late final TextEditingController _controller = TextEditingController(
-    text: widget.initial,
-  );
-  bool _saving = false;
-  String? _error;
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit() async {
-    if (_saving || !_formKey.currentState!.validate()) return;
-    final name = _controller.text.trim();
-    if (widget.onCommit case final commit?) {
-      setState(() {
-        _saving = true;
-        _error = null;
-      });
-      final error = await commit(name);
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-      if (error != null) {
-        setState(() {
-          _saving = false;
-          _error = error;
-        });
-        return;
-      }
-    }
-    AppNavigation.closeDialog(result: name);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AppDialog(
-      title: Text(widget.title.tr),
-      maxWidth: AppTheme.folderDialogMaxWidth,
-      content: Form(
-        key: _formKey,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            AppTextFormField(
-              controller: _controller,
-              autofocus: true,
-              enabled: !_saving,
-              smartPunctuation: false,
-              autovalidateMode: AutovalidateMode.onUserInteraction,
-              decoration: AppInputDecoration(labelText: '名称'.tr),
-              validator: (value) =>
-                  (value ?? '').trim().isEmpty ? '必填'.tr : null,
-              onFieldSubmitted: (_) => _submit(),
-            ),
-          ],
-        ),
-      ),
-      feedback: _error == null
-          ? null
-          : Text(
-              _error!.tr,
-              style: TextStyle(
-                color: shadcn.Theme.of(context).colorScheme.destructive,
-              ),
-            ),
-      actions: [
-        shadcn.OutlineButton(
-          onPressed: _saving ? null : () => AppNavigation.closeDialog<void>(),
-          child: Text('取消'.tr),
-        ),
-        shadcn.PrimaryButton(
-          onPressed: _saving ? null : _submit,
-          child: Text('确定'.tr),
-        ),
-      ],
-    );
-  }
 }

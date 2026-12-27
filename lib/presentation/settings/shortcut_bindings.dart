@@ -14,11 +14,10 @@ AppShortcutBindings shortcutBindingsOf(BuildContext context) {
       : AppShortcutBindings(platform);
 }
 
-class ShortcutBindingBuilder extends StatelessWidget {
-  const ShortcutBindingBuilder({required this.builder, super.key});
-
-  final Widget Function(AppShortcutBindings bindings) builder;
-
+class const ShortcutBindingBuilder({
+  required final Widget Function(AppShortcutBindings bindings) builder,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Get.isRegistered<SettingsController>()
       ? Obx(() => builder(shortcutBindingsOf(context)))

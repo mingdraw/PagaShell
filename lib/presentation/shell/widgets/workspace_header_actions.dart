@@ -143,15 +143,11 @@ class WorkspaceHeaderTrailingActions extends StatelessWidget {
 }
 
 /// 窗口顶部按钮与主工作区重叠的宽度，随两侧栏实际占用的空间变化。
-class WorkspaceHeaderInsets extends InheritedWidget {
-  const WorkspaceHeaderInsets({
-    required this.insets,
-    required super.child,
-    super.key,
-  });
-
-  final EdgeInsets insets;
-
+class const WorkspaceHeaderInsets({
+  required final EdgeInsets insets,
+  required super.child,
+  super.key,
+}) extends InheritedWidget {
   static EdgeInsets? maybeOf(BuildContext context) => context
       .dependOnInheritedWidgetOfExactType<WorkspaceHeaderInsets>()
       ?.insets;

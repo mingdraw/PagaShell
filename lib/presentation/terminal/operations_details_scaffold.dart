@@ -13,28 +13,17 @@ typedef ShowOperationsDetails = void Function(
   OperationsDetailsBuilder build,
 );
 
-class OperationsDetailsScaffold extends StatelessWidget {
-  const OperationsDetailsScaffold({
-    required this.title,
-    required this.onBack,
-    required this.onRefresh,
-    required this.backKey,
-    required this.refreshKey,
-    required this.hasError,
-    required this.child,
-    this.actions = const [],
-    super.key,
-  });
-
-  final String title;
-  final VoidCallback onBack;
-  final VoidCallback? onRefresh;
-  final Key backKey;
-  final Key refreshKey;
-  final bool hasError;
-  final Widget child;
-  final List<Widget> actions;
-
+class const OperationsDetailsScaffold({
+  required final String title,
+  required final VoidCallback onBack,
+  required final VoidCallback? onRefresh,
+  required final Key backKey,
+  required final Key refreshKey,
+  required final bool hasError,
+  required final Widget child,
+  final List<Widget> actions = const [],
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -84,22 +73,14 @@ class OperationsDetailsScaffold extends StatelessWidget {
   );
 }
 
-class OperationsDetailField extends StatelessWidget {
-  const OperationsDetailField({
-    required this.label,
-    required this.value,
-    this.valueKey,
-    this.copyKey,
-    this.copyable = false,
-    super.key,
-  });
-
-  final String label;
-  final String value;
-  final Key? valueKey;
-  final Key? copyKey;
-  final bool copyable;
-
+class const OperationsDetailField({
+  required final String label,
+  required final String value,
+  final Key? valueKey,
+  final Key? copyKey,
+  final bool copyable = false,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;

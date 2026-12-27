@@ -12,11 +12,9 @@ enum McpAccessMode {
 }
 
 /// 无令牌接入使用独立的权限选择，旧 HTTP 配置不会自动授予同一账号下的程序写权限。
-class McpServerConfig {
-  const McpServerConfig({this.accessMode = McpAccessMode.readOnly});
-
-  final McpAccessMode accessMode;
-
+class const McpServerConfig({
+  final McpAccessMode accessMode = McpAccessMode.readOnly,
+}) {
   Map<String, Object?> toJson() => {'accessMode': accessMode.name};
 
   static McpServerConfig fromJson(Object? value) {
@@ -83,20 +81,11 @@ class McpCommand {
 enum McpAuditStatus { success, denied, error }
 
 /// 单次外部 MCP 工具调用的脱敏摘要，完整日志由本地服务滚动保存。
-class McpAuditEntry {
-  const McpAuditEntry({
-    required this.timestamp,
-    required this.toolName,
-    required this.status,
-    required this.durationMs,
-    this.target,
-    this.summary = '',
-  });
-
-  final DateTime timestamp;
-  final String toolName;
-  final String? target;
-  final McpAuditStatus status;
-  final int durationMs;
-  final String summary;
-}
+class const McpAuditEntry({
+  required final DateTime timestamp,
+  required final String toolName,
+  required final McpAuditStatus status,
+  required final int durationMs,
+  final String? target,
+  final String summary = '',
+});

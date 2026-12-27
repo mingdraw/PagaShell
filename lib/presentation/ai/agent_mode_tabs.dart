@@ -1,27 +1,16 @@
 part of 'agent_workspace.dart';
 
 /// 管理页与标准工作区使用同一个标签容器，左右工具栏只占用实际重叠的宽度。
-class _AiModeTabs extends StatelessWidget {
-  const _AiModeTabs({
-    required this.pages,
-    required this.selectedId,
-    required this.windowWidth,
-    required this.leadingWidth,
-    required this.trailingWidth,
-    required this.title,
-    required this.onChat,
-    required this.child,
-  });
-
-  final List<SessionTab> pages;
-  final String? selectedId;
-  final double windowWidth;
-  final double leadingWidth;
-  final double trailingWidth;
-  final Widget title;
-  final VoidCallback onChat;
-  final Widget child;
-
+class const _AiModeTabs({
+  required final List<SessionTab> pages,
+  required final String? selectedId,
+  required final double windowWidth,
+  required final double leadingWidth,
+  required final double trailingWidth,
+  required final Widget title,
+  required final VoidCallback onChat,
+  required final Widget child,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final controller = Get.find<SessionController>();
@@ -75,17 +64,11 @@ class _AiModeTabs extends StatelessWidget {
 }
 
 /// 标题只监听当前对话及历史摘要，命名完成和手动改名都不用重建消息列表。
-class _AiConversationTitle extends StatelessWidget {
-  const _AiConversationTitle({
-    required this.agent,
-    required this.floating,
-    required this.onNewChat,
-  });
-
-  final AgentController agent;
-  final bool floating;
-  final VoidCallback onNewChat;
-
+class const _AiConversationTitle({
+  required final AgentController agent,
+  required final bool floating,
+  required final VoidCallback onNewChat,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Obx(() {
     final id = agent.currentConversationId.value;

@@ -2,7 +2,6 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Weak},
-    time::Duration,
 };
 
 use anyhow::Result;
@@ -17,29 +16,18 @@ use crate::api::ssh::{
 };
 
 use super::{
-    ipc_server::DaemonHub,
+    ipc_server::{DaemonHub, SshTarget},
     ssh_connect::{
-        build_connect_chain_from_override, build_connect_chain_from_state, connect_chain,
-        ConnectChainRequest, ConnectError, ConnectedChain, HostKeyConfirmFn, HostKeyPolicy,
-        OverrideConnectChain,
+        build_connect_chain_from_override, connect_chain, ConnectChainRequest, ConnectError,
+        ConnectedChain, HostKeyPolicy, HostKeyReviewPrompt, OverrideConnectChain,
     },
-    state::{DaemonState, ForwardTrayEntry, SyncedKnownHost},
+    state::{DaemonState, ForwardTrayEntry},
 };
 
 const MAX_LISTED_SERVICES: usize = 10;
-const HOST_KEY_REVIEW_TIMEOUT: Duration = Duration::from_secs(120);
-const SECRET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn default_bind_host() -> String {
+fn default_loopback() -> String {
     "127.0.0.1".into()
-}
-
-fn default_target_host() -> String {
-    "127.0.0.1".into()
-}
-
-fn default_schema_version() -> u32 {
-    2
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -94,8 +82,8 @@ impl<'de> Deserialize<'de> for SyncedForwardPort {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map_or_else(default_bind_host, ToOwned::to_owned);
-        let target_host = raw.target_host.unwrap_or_else(default_target_host);
+            .map_or_else(default_loopback, ToOwned::to_owned);
+        let target_host = raw.target_host.unwrap_or_else(default_loopback);
         Ok(Self {
             direction,
             listen_port,
@@ -141,18 +129,16 @@ pub(crate) struct SyncedForwardServiceEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct SyncedGlobalPortForwardConfig {
-    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    #[serde(default)]
     pub services: Vec<SyncedForwardServiceEntry>,
 }
 
 impl Default for SyncedGlobalPortForwardConfig {
     fn default() -> Self {
         Self {
-            schema_version: default_schema_version(),
+            schema_version: 2,
             services: Vec::new(),
         }
     }
@@ -188,9 +174,85 @@ pub(crate) struct HostKeyRecordPayload {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct HostKeyFailurePayload {
+pub(crate) struct HostKeyReviewPayload {
     pub presented: HostKeyRecordPayload,
     pub trusted: Option<HostKeyRecordPayload>,
+}
+
+impl From<&HostKeyReviewPrompt> for HostKeyRecordPayload {
+    fn from(prompt: &HostKeyReviewPrompt) -> Self {
+        Self {
+            protocol: "ssh".into(),
+            hostname: prompt.hostname.clone(),
+            port: prompt.port,
+            key_type: prompt.key_type.clone(),
+            fingerprint: prompt.fingerprint.clone(),
+        }
+    }
+}
+
+impl HostKeyReviewPayload {
+    pub(super) fn from_error(err: &ConnectError) -> Option<Self> {
+        let ConnectError::HostKeyChanged {
+            prompt,
+            expected_key_type,
+            expected_fingerprint,
+        } = err
+        else {
+            return None;
+        };
+        let presented = HostKeyRecordPayload::from(prompt.as_ref());
+        let trusted = HostKeyRecordPayload {
+            protocol: "ssh".into(),
+            hostname: prompt.hostname.clone(),
+            port: prompt.port,
+            key_type: expected_key_type.clone(),
+            fingerprint: expected_fingerprint.clone(),
+        };
+        Some(Self {
+            presented,
+            trusted: Some(trusted),
+        })
+    }
+}
+
+pub(super) fn validate_forward_host(
+    state: &DaemonState,
+    host_id: &str,
+    chain: Option<&OverrideConnectChain>,
+) -> Result<(), String> {
+    let host = state
+        .hosts
+        .get(host_id)
+        .ok_or_else(|| "所选服务已不存在".to_owned())?;
+    if !host.supports_ssh_channels() {
+        return Err(if host.mosh_enabled {
+            "Mosh 模式不支持端口转发、X11 转发和文件传输。"
+        } else {
+            "远程桌面服务不支持 SSH 文件传输或端口转发"
+        }
+        .into());
+    }
+    if chain.is_some_and(|ov| ov.target.host_id != host_id) {
+        return Err("服务配置已变更，请重新连接".into());
+    }
+    Ok(())
+}
+
+/// Both forwarders show a safe explanation but return stable IPC codes for host key errors.
+pub(super) fn forwarding_failure(
+    err: ConnectError,
+) -> (String, Option<HostKeyReviewPayload>, String) {
+    let message = match err {
+        ConnectError::HostKeyChanged { .. } => "主机指纹已变化，请确认服务器身份后再连接",
+        ConnectError::HostKeyUntrusted(_) => "主机指纹未受信任，请先核验主机身份",
+        ConnectError::Other { message, .. } => return (message.clone(), None, message),
+    };
+    (
+        message.into(),
+        HostKeyReviewPayload::from_error(&err),
+        err.code().into(),
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -200,7 +262,7 @@ pub(crate) struct ForwardServiceRuntimeSnapshot {
     pub phase: String,
     pub error: Option<String>,
     pub port_errors: Vec<ForwardPortError>,
-    pub host_key_failure: Option<HostKeyFailurePayload>,
+    pub host_key_failure: Option<HostKeyReviewPayload>,
     pub active_ports: Vec<SyncedForwardPort>,
 }
 
@@ -340,7 +402,7 @@ struct ServiceRuntime {
     phase: Phase,
     error: Option<String>,
     port_errors: HashMap<(String, u16), String>,
-    host_key_failure: Option<HostKeyFailurePayload>,
+    host_key_failure: Option<HostKeyReviewPayload>,
     active_ports: Vec<SyncedForwardPort>,
     session_id: Option<u32>,
     cancel: CancellationToken,
@@ -408,10 +470,7 @@ impl PortForwardManager {
     }
 
     pub(crate) async fn sync_config(&self, config: SyncedGlobalPortForwardConfig) {
-        {
-            let mut inner = self.inner.write().await;
-            inner.config = config;
-        }
+        self.inner.write().await.config = config;
         self.refresh_tray_and_emit().await;
     }
 
@@ -420,21 +479,16 @@ impl PortForwardManager {
         hub: &DaemonHub,
         config: Option<SyncedGlobalPortForwardConfig>,
     ) {
-        let changed = if let Some(cfg) = config {
+        let changed = if let Some(config) = config {
             let mut inner = self.inner.write().await;
-            if inner.config == cfg {
-                false
-            } else {
-                inner.config = cfg;
-                true
-            }
+            std::mem::replace(&mut inner.config, config) != inner.config
         } else {
             false
         };
         self.update_tray_summary(hub).await;
         if changed {
-            let snap = self.status_snapshot().await;
-            hub.send_event_to_ui("forward.state", snap).await;
+            hub.send_event_to_ui("forward.state", self.status_snapshot().await)
+                .await;
         }
     }
 
@@ -447,14 +501,9 @@ impl PortForwardManager {
         let runtimes: serde_json::Map<String, Value> = inner
             .runtimes
             .iter()
+            .filter(|(_, rt)| rt.phase != Phase::Stopped)
             .filter_map(|(id, rt)| {
-                (rt.phase != Phase::Stopped)
-                    .then(|| {
-                        serde_json::to_value(rt.to_snapshot(id))
-                            .ok()
-                            .map(|v| (id.clone(), v))
-                    })
-                    .flatten()
+                Some((id.clone(), serde_json::to_value(rt.to_snapshot(id)).ok()?))
             })
             .collect();
         json!({ "runtimes": runtimes })
@@ -502,23 +551,7 @@ impl PortForwardManager {
             }
             let ports = override_ports.unwrap_or_else(|| inner.config.ports_for(host_id));
             validate_forward_ports(&ports, false)?;
-            let host = state
-                .hosts
-                .get(host_id)
-                .ok_or_else(|| "所选服务已不存在".to_owned())?;
-            if !host.supports_ssh_channels() {
-                return Err(if host.mosh_enabled {
-                    "Mosh 模式不支持端口转发、X11 转发和文件传输。"
-                } else {
-                    "远程桌面服务不支持 SSH 文件传输或端口转发"
-                }
-                .into());
-            }
-            if let Some(ref ov) = override_chain {
-                if ov.target.host_id != host_id {
-                    return Err("服务配置已变更，请重新连接".into());
-                }
-            }
+            validate_forward_host(&state, host_id, override_chain.as_ref())?;
             let enabled_ports: Vec<_> = ports.into_iter().filter(|p| p.enabled).collect();
             if enabled_ports.is_empty() {
                 return Err("请至少启用一组端口映射".into());
@@ -551,88 +584,27 @@ impl PortForwardManager {
         };
         self.refresh_tray_and_emit().await;
 
-        let use_synced_credentials = override_chain.is_none();
-        let mut chain_res = {
-            let state = hub.state.read().await;
-            if let Some(ov) = override_chain {
-                build_connect_chain_from_override(&state, ov)
-            } else {
-                build_connect_chain_from_state(&state, host_id, false).map(|(req, _)| req)
-            }
+        let target = SshTarget::Ports(host_id, command_id);
+        let chain = match override_chain {
+            Some(chain) => build_connect_chain_from_override(&*hub.state.read().await, chain),
+            None => hub
+                .synced_ssh_chain(target, &cancel)
+                .await
+                .map(|(request, _)| request),
         };
-
-        if use_synced_credentials {
-            if let Err(ConnectError::Other {
-                code: "ssh_credentials_unavailable" | "ssh_gateway_unavailable",
-                ..
-            }) = &chain_res
-            {
-                let ui_attached = hub.state.read().await.ui_attached;
-                if ui_attached {
-                    let resolve = hub.call_ui_callback(
-                        "ui.resolve_host_secrets",
-                        json!({ "hostId": host_id }),
-                        false,
-                        SECRET_RESOLVE_TIMEOUT,
-                    );
-                    if cancel.run_until_cancelled(resolve).await.is_none() {
-                        return Err("已取消端口转发启动".into());
-                    }
-                    let state = hub.state.read().await;
-                    chain_res =
-                        build_connect_chain_from_state(&state, host_id, false).map(|(req, _)| req);
-                }
-            }
-        }
-
-        let request = match chain_res {
+        let request = match chain {
             Ok(req) => req,
+            Err(ConnectError::Other {
+                code: "cancelled",
+                message,
+            }) => return Err(message),
             Err(err) => {
                 self.fail_if_current(host_id, gen, err.message(), None)
                     .await;
                 return Err(err.message());
             }
         };
-
-        let policy = if allow_host_key_prompt {
-            let hub_cb = hub.clone();
-            let hid = host_id.to_owned();
-            let confirm: HostKeyConfirmFn = Arc::new(move |prompt| {
-                let hub_inner = hub_cb.clone();
-                let hid_inner = hid.clone();
-                Box::pin(async move {
-                    match hub_inner
-                        .call_ui_callback(
-                            "ui.forward_host_key_review",
-                            json!({
-                                "hostId": hid_inner,
-                                "commandId": command_id,
-                                "endpointHostId": prompt.host_id,
-                                "hostname": prompt.hostname,
-                                "port": prompt.port,
-                                "keyType": prompt.key_type,
-                                "fingerprint": prompt.fingerprint,
-                            }),
-                            false,
-                            HOST_KEY_REVIEW_TIMEOUT,
-                        )
-                        .await
-                    {
-                        Ok(val) => Ok(val.get("approved") == Some(&Value::Bool(true))),
-                        Err(_) => Ok(false),
-                    }
-                })
-            });
-            HostKeyPolicy::Interactive(confirm)
-        } else {
-            HostKeyPolicy::StrictTrustedOnly
-        };
-
-        let timeout_dur = if allow_host_key_prompt {
-            HOST_KEY_REVIEW_TIMEOUT
-        } else {
-            Duration::from_secs(35)
-        };
+        let (policy, timeout_dur) = hub.ssh_policy(allow_host_key_prompt, target);
         let connect_fut = self.backend.connect(request, policy, cancel.clone());
         let connect_out = tokio::select! {
             biased;
@@ -653,74 +625,28 @@ impl PortForwardManager {
                 if cancel.is_cancelled() {
                     return Err("已取消端口转发启动".into());
                 }
-                let (msg, key_failure, err_ret) = match err {
-                    ConnectError::HostKeyChanged {
-                        prompt,
-                        expected_key_type,
-                        expected_fingerprint,
-                    } => {
-                        let failure = HostKeyFailurePayload {
-                            presented: HostKeyRecordPayload {
-                                protocol: "ssh".into(),
-                                hostname: prompt.hostname.clone(),
-                                port: prompt.port,
-                                key_type: prompt.key_type.clone(),
-                                fingerprint: prompt.fingerprint.clone(),
-                            },
-                            trusted: Some(HostKeyRecordPayload {
-                                protocol: "ssh".into(),
-                                hostname: prompt.hostname,
-                                port: prompt.port,
-                                key_type: expected_key_type,
-                                fingerprint: expected_fingerprint,
-                            }),
-                        };
-                        let m = "主机指纹已变化，请确认服务器身份后再连接".to_owned();
-                        (m, Some(failure), "ssh_host_key_changed".to_owned())
-                    }
-                    ConnectError::HostKeyUntrusted(_) => {
-                        let m = "主机指纹未受信任，请先核验主机身份".to_owned();
-                        (m, None, "ssh_host_key_untrusted".to_owned())
-                    }
-                    other => {
-                        let m = other.message();
-                        (m.clone(), None, m)
-                    }
-                };
+                let (msg, key_failure, err_ret) = forwarding_failure(err);
                 self.fail_if_current(host_id, gen, msg, key_failure).await;
                 return Err(err_ret);
             }
             Ok(Ok(c)) => c,
         };
 
-        if !connected.newly_trusted.is_empty() {
-            let mut state = hub.state.write().await;
-            for rec in connected.newly_trusted {
-                state.record_known_host(SyncedKnownHost {
-                    protocol: rec.protocol,
-                    hostname: rec.hostname,
-                    port: rec.port,
-                    key_type: rec.key_type,
-                    fingerprint: rec.fingerprint,
-                });
-            }
-        }
+        hub.record_known_hosts(connected.newly_trusted).await;
 
         let session_id = connected.session_id;
         {
             let mut inner = self.inner.write().await;
-            let still_valid = inner
+            let Some(rt) = inner
                 .runtimes
-                .get(host_id)
-                .is_some_and(|rt| rt.generation == gen && !cancel.is_cancelled());
-            if !still_valid {
+                .get_mut(host_id)
+                .filter(|rt| rt.generation == gen && !cancel.is_cancelled())
+            else {
                 drop(inner);
                 self.backend.disconnect(session_id).await;
                 return Err("已取消端口转发启动".into());
-            }
-            if let Some(rt) = inner.runtimes.get_mut(host_id) {
-                rt.session_id = Some(session_id);
-            }
+            };
+            rt.session_id = Some(session_id);
         }
 
         let specs: Vec<ForwardPortSpec> = enabled_ports
@@ -732,8 +658,7 @@ impl PortForwardManager {
 
         if let Err(err) = self.backend.start_forwards(session_id, specs, sink).await {
             let msg = format!("端口转发启动失败：{err}");
-            self.fail_and_disconnect_if_current(host_id, gen, session_id, msg.clone())
-                .await;
+            self.fail_if_current(host_id, gen, msg.clone(), None).await;
             return Err(msg);
         }
 
@@ -741,7 +666,7 @@ impl PortForwardManager {
         let hid = host_id.to_owned();
         tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
-                if !mgr.handle_forward_event(&hid, gen, session_id, ev).await {
+                if !mgr.handle_forward_event(&hid, gen, ev).await {
                     break;
                 }
             }
@@ -879,17 +804,12 @@ impl PortForwardManager {
         let _ = self.stop_all(None).await;
     }
 
-    async fn handle_forward_event(
-        &self,
-        host_id: &str,
-        gen: u64,
-        session_id: u32,
-        ev: PortForwardEvent,
-    ) -> bool {
-        let mut disconnect_after = false;
-        let mut changed = false;
-        let mut keep_going = true;
-
+    async fn handle_forward_event(&self, host_id: &str, gen: u64, ev: PortForwardEvent) -> bool {
+        if ev.kind == "closed" {
+            self.fail_if_current(host_id, gen, "端口转发已断开".into(), None)
+                .await;
+            return false;
+        }
         {
             let mut inner = self.inner.write().await;
             let Some(rt) = inner.runtimes.get_mut(host_id) else {
@@ -899,33 +819,23 @@ impl PortForwardManager {
                 return false;
             }
             match ev.kind.as_str() {
-                "ready" => {
-                    if rt.phase != Phase::Ready || rt.error.is_some() {
-                        rt.phase = Phase::Ready;
-                        rt.error = None;
-                        rt.host_key_failure = None;
-                        changed = true;
-                    }
+                "ready" if rt.phase != Phase::Ready || rt.error.is_some() => {
+                    rt.phase = Phase::Ready;
+                    rt.error = None;
+                    rt.host_key_failure = None;
                 }
-                "connectionRecovered" => {
-                    if let Some(listen_port) = ev.listen_port {
-                        let dir = match ev.direction {
-                            Some(ForwardPortDirection::Remote) => "remote",
-                            _ => "local",
-                        };
-                        if rt
-                            .port_errors
-                            .remove(&(dir.to_owned(), listen_port))
-                            .is_some()
-                        {
-                            changed = true;
+                "connectionRecovered" | "connectionError" => {
+                    let Some(listen_port) = ev.listen_port else {
+                        return true;
+                    };
+                    let is_remote = matches!(ev.direction, Some(ForwardPortDirection::Remote));
+                    let dir = if is_remote { "remote" } else { "local" };
+                    let key = (dir.to_owned(), listen_port);
+                    if ev.kind == "connectionRecovered" {
+                        if rt.port_errors.remove(&key).is_none() {
+                            return true;
                         }
-                    }
-                }
-                "connectionError" => {
-                    if let Some(listen_port) = ev.listen_port {
-                        let is_remote = matches!(ev.direction, Some(ForwardPortDirection::Remote));
-                        let dir = if is_remote { "remote" } else { "local" };
+                    } else {
                         let detail = ev
                             .message
                             .as_deref()
@@ -945,34 +855,17 @@ impl PortForwardManager {
                                 format!("本地端口 {listen_port} 的目标连接失败，请检查目标地址、端口和 SSH 转发权限")
                             }
                         };
-                        let key = (dir.to_owned(), listen_port);
-                        if rt.port_errors.get(&key) != Some(&message) {
-                            rt.port_errors.insert(key, message);
-                            changed = true;
+                        if rt.port_errors.get(&key) == Some(&message) {
+                            return true;
                         }
+                        rt.port_errors.insert(key, message);
                     }
                 }
-                "closed" => {
-                    rt.phase = Phase::Failed;
-                    rt.error = Some("端口转发已断开".into());
-                    rt.port_errors.clear();
-                    rt.active_ports.clear();
-                    rt.session_id = None;
-                    disconnect_after = true;
-                    changed = true;
-                    keep_going = false;
-                }
-                _ => {}
+                _ => return true,
             }
         }
-
-        if disconnect_after {
-            self.backend.disconnect(session_id).await;
-        }
-        if changed {
-            self.refresh_tray_and_emit().await;
-        }
-        keep_going
+        self.refresh_tray_and_emit().await;
+        true
     }
 
     async fn fail_if_current(
@@ -980,9 +873,11 @@ impl PortForwardManager {
         host_id: &str,
         gen: u64,
         message: String,
-        host_key_failure: Option<HostKeyFailurePayload>,
+        host_key_failure: Option<HostKeyReviewPayload>,
     ) {
-        {
+        // Before the SSH handshake completes there is no session to disconnect.
+        // Afterwards stop and failure compete for the same handle under the lock.
+        let session_id = {
             let mut inner = self.inner.write().await;
             let Some(rt) = inner.runtimes.get_mut(host_id) else {
                 return;
@@ -994,39 +889,15 @@ impl PortForwardManager {
             rt.error = Some(message);
             rt.port_errors.clear();
             rt.active_ports.clear();
-            rt.host_key_failure = host_key_failure;
-            rt.session_id = None;
+            if rt.session_id.is_none() {
+                rt.host_key_failure = host_key_failure;
+            }
+            rt.session_id.take()
+        };
+        if let Some(id) = session_id {
+            self.backend.disconnect(id).await;
         }
         self.refresh_tray_and_emit().await;
-    }
-
-    async fn fail_and_disconnect_if_current(
-        &self,
-        host_id: &str,
-        gen: u64,
-        session_id: u32,
-        message: String,
-    ) {
-        let should_disconnect = {
-            let mut inner = self.inner.write().await;
-            let Some(rt) = inner.runtimes.get_mut(host_id) else {
-                return;
-            };
-            if rt.generation != gen || rt.phase == Phase::Stopping {
-                false
-            } else {
-                rt.phase = Phase::Failed;
-                rt.error = Some(message);
-                rt.port_errors.clear();
-                rt.active_ports.clear();
-                rt.session_id = None;
-                true
-            }
-        };
-        if should_disconnect {
-            self.backend.disconnect(session_id).await;
-            self.refresh_tray_and_emit().await;
-        }
     }
 
     pub(crate) async fn refresh_tray_summary(&self) {
@@ -1109,82 +980,60 @@ fn compute_tray_summary(
     state: &DaemonState,
     inner: &ForwardInner,
 ) -> (usize, usize, Vec<ForwardTrayEntry>, usize) {
-    let configured: Vec<(&SyncedForwardServiceEntry, String)> = inner
-        .config
-        .services
-        .iter()
-        .filter_map(|entry| {
-            let host = state.hosts.get(&entry.host_id)?;
-            let alive = inner
-                .runtimes
-                .get(&entry.host_id)
-                .is_some_and(|rt| rt.phase.is_alive());
-            if host.supports_ssh_channels() || alive {
-                Some((entry, host.name.clone()))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let mut running = 0usize;
-    let mut busy = 0usize;
-    for (entry, _) in &configured {
-        if let Some(rt) = inner.runtimes.get(&entry.host_id) {
-            if rt.phase == Phase::Ready {
-                running += 1;
-            } else if rt.phase.is_busy() {
-                busy += 1;
-            }
+    let lang = super::tray_menu::Lang::from_code(&state.settings.language_code);
+    let mut entries = Vec::new();
+    let mut overflow = 0;
+    let mut running = 0;
+    let mut busy = 0;
+    for entry in &inner.config.services {
+        let Some(host) = state.hosts.get(&entry.host_id) else {
+            continue;
+        };
+        let rt = inner.runtimes.get(&entry.host_id);
+        if !host.supports_ssh_channels() && !rt.is_some_and(|rt| rt.phase.is_alive()) {
+            continue;
         }
+        let ready = rt.is_some_and(|rt| rt.phase == Phase::Ready);
+        if ready {
+            running += 1;
+        } else if rt.is_some_and(|rt| rt.phase.is_busy()) {
+            busy += 1;
+        }
+        if entries.len() == MAX_LISTED_SERVICES {
+            overflow += 1;
+            continue;
+        }
+        let base = match summarize_forward_ports(&entry.ports) {
+            Some(ports) => format!("{} ({ports})", host.name),
+            None => host.name.clone(),
+        };
+        let suffix = rt.and_then(|r| match r.phase {
+            Phase::Connecting => Some(lang.tr("连接中", "連線中", "Connecting")),
+            Phase::Stopping => Some(lang.tr("停止中", "停止中", "Stopping")),
+            Phase::Failed => Some(lang.tr("失败", "失敗", "Failed")),
+            Phase::Ready if !r.port_errors.is_empty() => Some(lang.tr("异常", "異常", "Error")),
+            _ => None,
+        });
+        let label = match suffix {
+            Some(s) => format!("{base} · {s}"),
+            None => base,
+        };
+        entries.push(ForwardTrayEntry {
+            host_id: entry.host_id.clone(),
+            label,
+            checked: ready,
+            enabled: rt.is_none_or(|r| r.phase != Phase::Stopping),
+        });
     }
-
-    let total = configured.len();
-    let overflow = total.saturating_sub(MAX_LISTED_SERVICES);
-    let lang = &state.settings.language_code;
-    let entries = configured
-        .into_iter()
-        .take(MAX_LISTED_SERVICES)
-        .map(|(entry, host_name)| {
-            let rt = inner.runtimes.get(&entry.host_id);
-            let ports = summarize_forward_ports(&entry.ports);
-            let base = match ports {
-                Some(p) => format!("{host_name} ({p})"),
-                None => host_name,
-            };
-            let suffix = rt.and_then(|r| match r.phase {
-                Phase::Connecting => Some(tr_lang(lang, "连接中", "連線中", "Connecting")),
-                Phase::Stopping => Some(tr_lang(lang, "停止中", "停止中", "Stopping")),
-                Phase::Failed => Some(tr_lang(lang, "失败", "失敗", "Failed")),
-                Phase::Ready if !r.port_errors.is_empty() => {
-                    Some(tr_lang(lang, "异常", "異常", "Error"))
-                }
-                _ => None,
-            });
-            let label = match suffix {
-                Some(s) => format!("{base} · {s}"),
-                None => base,
-            };
-            ForwardTrayEntry {
-                host_id: entry.host_id.clone(),
-                label,
-                checked: rt.is_some_and(|r| r.phase == Phase::Ready),
-                enabled: rt.is_none_or(|r| r.phase != Phase::Stopping),
-            }
-        })
-        .collect();
 
     (running, busy, entries, overflow)
 }
 
 fn summarize_forward_ports(ports: &[SyncedForwardPort]) -> Option<String> {
-    let active: Vec<&SyncedForwardPort> = ports.iter().filter(|p| p.enabled).collect();
-    if active.is_empty() {
-        return None;
-    }
-    let has_remote = active.iter().any(|p| p.is_remote());
+    let mut active = ports.iter().filter(|p| p.enabled);
+    let has_remote = active.clone().any(|p| p.is_remote());
     let shown: Vec<String> = active
-        .iter()
+        .by_ref()
         .take(3)
         .map(|p| {
             if has_remote {
@@ -1195,8 +1044,11 @@ fn summarize_forward_ports(ports: &[SyncedForwardPort]) -> Option<String> {
             }
         })
         .collect();
+    if shown.is_empty() {
+        return None;
+    }
     let joined = shown.join(", ");
-    let extra = active.len().saturating_sub(3);
+    let extra = active.count();
     Some(if extra > 0 {
         format!("{joined} +{extra}")
     } else {
@@ -1204,24 +1056,11 @@ fn summarize_forward_ports(ports: &[SyncedForwardPort]) -> Option<String> {
     })
 }
 
-fn tr_lang<'a>(code: &str, zh_cn: &'a str, zh_tw: &'a str, en: &'a str) -> &'a str {
-    let lower = code.trim().to_ascii_lowercase();
-    if lower.starts_with("en") {
-        en
-    } else if lower.contains("tw") || lower.contains("hant") || lower.contains("hk") {
-        zh_tw
-    } else {
-        zh_cn
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{
-        ssh_connect::HostKeyReviewPrompt,
-        state::{SyncedHost, SyncedSettings},
-    };
+    use crate::daemon::state::{SyncedHost, SyncedKnownHost, SyncedSettings};
+    use std::time::Duration;
     use tokio::sync::{oneshot, Mutex};
 
     struct FakeForwardBackend {
@@ -1289,6 +1128,13 @@ mod tests {
             _specs: Vec<ForwardPortSpec>,
             on_event: ForwardEventSink,
         ) -> BoxFuture<'static, Result<()>> {
+            if self
+                .connect_mode
+                .try_lock()
+                .is_ok_and(|m| m.as_str() == "listener-failed")
+            {
+                return Box::pin(async { anyhow::bail!("bind failed") });
+            }
             if let Ok(mut g) = self.sink.try_lock() {
                 *g = Some(on_event.clone());
             }
@@ -1412,6 +1258,42 @@ mod tests {
         })
         .await;
         (hub, backend, mgr)
+    }
+
+    #[tokio::test]
+    async fn failed_listener_and_closed_event_release_only_the_current_session() {
+        let (_hub, backend, mgr) = fixture().await;
+        *backend.connect_mode.lock().await = "listener-failed".into();
+        let error = mgr.start("h1", None, false, None, None).await.unwrap_err();
+        assert_eq!(error, "端口转发启动失败：bind failed");
+        let previous = mgr.inner.read().await.runtimes["h1"].generation;
+        assert_eq!(*backend.disconnected.lock().await, [700]);
+        *backend.connect_mode.lock().await = "ok".into();
+        mgr.start("h1", None, false, None, None).await.unwrap();
+        let current = mgr.inner.read().await.runtimes["h1"].generation;
+        let closed = || PortForwardEvent {
+            kind: "closed".into(),
+            direction: None,
+            listen_port: None,
+            message: None,
+        };
+        assert!(!mgr.handle_forward_event("h1", previous, closed()).await);
+        assert_eq!(*backend.disconnected.lock().await, [700]);
+        let sink = backend.sink.lock().await.clone().unwrap();
+        assert!(sink(closed()));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while backend.disconnected.lock().await.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let status = mgr.status_snapshot().await;
+        assert_eq!(status["runtimes"]["h1"]["error"], "端口转发已断开");
+        assert_eq!(status["runtimes"]["h1"]["activePorts"], json!([]));
+        assert_ne!(previous, current);
+        mgr.stop("h1", None).await;
+        assert_eq!(*backend.disconnected.lock().await, [700, 700]);
     }
 
     #[tokio::test]

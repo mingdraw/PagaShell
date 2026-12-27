@@ -52,23 +52,14 @@ class ServerStatusSample {
       : 0;
 }
 
-class FilesystemUsage {
-  const FilesystemUsage({
-    required this.mount,
-    this.name,
-    this.device,
-    required this.total,
-    required this.used,
-    required this.available,
-  });
-
-  final String mount;
-  final String? name;
-  final String? device;
-  final int total;
-  final int used;
-  final int available;
-
+class const FilesystemUsage({
+  required final String mount,
+  final String? name,
+  final String? device,
+  required final int total,
+  required final int used,
+  required final int available,
+}) {
   // df 的占用比例排除文件系统保留块。
   double get fraction => used + available > 0
       ? (used / (used + available)).clamp(0, 1).toDouble()
@@ -77,25 +68,15 @@ class FilesystemUsage {
 
 /// 按整盘或共享存储池归组；total 仅汇总已挂载文件系统/容器一次。
 /// 无挂载数据时保留设备容量，used/available 为空，不能视为零占用。
-class DiskUsage {
-  const DiskUsage({
-    required this.id,
-    required this.name,
-    required this.devices,
-    required this.total,
-    required this.used,
-    required this.available,
-    required this.filesystems,
-  });
-
-  final String id;
-  final String name;
-  final List<String> devices;
-  final int total;
-  final int? used;
-  final int? available;
-  final List<FilesystemUsage> filesystems;
-
+class const DiskUsage({
+  required final String id,
+  required final String name,
+  required final List<String> devices,
+  required final int total,
+  required final int? used,
+  required final int? available,
+  required final List<FilesystemUsage> filesystems,
+}) {
   double? get fraction => used == null || available == null
       ? null
       : used! + available! > 0
@@ -103,8 +84,4 @@ class DiskUsage {
       : 0;
 }
 
-class IoRate {
-  const IoRate(this.readPerSecond, this.writePerSecond);
-  final double? readPerSecond;
-  final double? writePerSecond;
-}
+class const IoRate(final double? readPerSecond, final double? writePerSecond);

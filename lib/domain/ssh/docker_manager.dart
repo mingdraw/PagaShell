@@ -24,10 +24,7 @@ enum DockerImageAction { delete, pruneUntagged, pruneUnused }
 
 enum DockerComposeAction { start, stop, rebuild, delete }
 
-class DockerActionResult {
-  const DockerActionResult({this.warning});
-  final String? warning;
-}
+class const DockerActionResult({final String? warning});
 
 /// 变更操作使用专用连接，生命周期不依赖面板的采集连接。
 abstract interface class DockerContainerActions {
@@ -63,12 +60,10 @@ abstract interface class DockerTerminalSource {
   });
 }
 
-class DockerTerminalTarget {
-  const DockerTerminalTarget({required this.id, required this.name});
-
-  final String id;
-  final String name;
-
+class const DockerTerminalTarget({
+  required final String id,
+  required final String name,
+}) {
   @override
   bool operator ==(Object other) =>
       other is DockerTerminalTarget && other.id == id && other.name == name;
@@ -156,8 +151,4 @@ class DockerResource {
 }
 
 /// 只在打开详情或手动刷新详情时读取。
-class DockerDetails {
-  const DockerDetails(this.resource);
-
-  final DockerResource resource;
-}
+class const DockerDetails(final DockerResource resource);

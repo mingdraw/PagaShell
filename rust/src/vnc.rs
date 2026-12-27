@@ -1,8 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use ::vnc::{
@@ -10,10 +8,9 @@ use ::vnc::{
     VncError, VncEvent, X11Event,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::time::{Instant, MissedTickBehavior};
+use tokio_util::io::InspectReader;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::desktop::{
@@ -47,58 +44,12 @@ const MAX_INPUT_BATCH: usize = 64;
 const MAX_CLIPBOARD_TEXT: usize = 1024 * 1024;
 static SESSIONS: LazyLock<Mutex<HashMap<u32, Arc<Session>>>> = LazyLock::new(Default::default);
 
-pub(crate) fn reserve_session_id() -> u32 {
-    crate::desktop_frame::reserve_desktop_session_id()
-}
-
 pub(crate) fn validate_desktop_size(width: u16, height: u16) -> Result<()> {
     let count = usize::from(width) * usize::from(height);
     if width == 0 || height == 0 || width > 8192 || height > 8192 || count > MAX_PIXELS {
         bail!("VNC 画面尺寸无效或过大");
     }
     Ok(())
-}
-
-struct MeteredTransport {
-    inner: Transport,
-    rx_bytes: Arc<AtomicU64>,
-}
-
-impl AsyncRead for MeteredTransport {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        let before = buf.filled().len();
-        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
-        if matches!(poll, Poll::Ready(Ok(()))) {
-            let read = buf.filled().len().saturating_sub(before);
-            if read > 0 {
-                this.rx_bytes.fetch_add(read as u64, Ordering::Relaxed);
-            }
-        }
-        poll
-    }
-}
-
-impl AsyncWrite for MeteredTransport {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
 }
 
 struct VncClipboard {
@@ -109,7 +60,6 @@ struct VncClipboard {
 #[derive(Default)]
 struct VncClipboardState {
     active: bool,
-    sequence: u32,
     last_text: Option<String>,
     local_text: Option<String>,
     capabilities: u32,
@@ -143,30 +93,39 @@ impl VncClipboard {
         }
     }
 
-    fn set_active(&self, active: bool) {
-        let mut state = self
-            .state
+    fn state(&self) -> std::sync::MutexGuard<'_, VncClipboardState> {
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // Called with the clipboard locked. The announced event's sequence is
+    // also its offer ID. A later Provide must carry that original ID.
+    fn event(&self, kind: u8, offer_id: u32, text: Option<String>) -> u32 {
+        let sequence = self.events.borrow().sequence.wrapping_add(1).max(1);
+        self.events.send_replace(DesktopClipboardEvent {
+            sequence,
+            kind,
+            offer_id: if kind == 5 { sequence } else { offer_id },
+            text,
+            error: (kind == 4).then(|| "无法读取远端剪贴板，请重新复制".into()),
+            ..Default::default()
+        });
+        sequence
+    }
+
+    fn set_active(&self, active: bool) {
+        let mut state = self.state();
         state.active = active;
         state.clear_remote();
         state.local_text = None;
         if active {
-            state.sequence = state.sequence.wrapping_add(1).max(1);
-            let sequence = state.sequence;
-            self.events.send_replace(DesktopClipboardEvent {
-                sequence,
-                kind: 0,
-                ..Default::default()
-            });
+            self.event(0, 0, None);
         }
     }
 
     fn announce_local(&self, text: Option<String>) -> Option<ExtendedClipboard> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state();
         if !state.active {
             return None;
         }
@@ -178,10 +137,7 @@ impl VncClipboard {
     }
 
     fn legacy_paste(&self) -> Option<String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state();
         if !state.active || state.can_notify() {
             return None;
         }
@@ -191,10 +147,7 @@ impl VncClipboard {
     }
 
     fn request(&self, offer_id: u32) -> Result<bool> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state();
         if !state.active || state.remote_offer != Some(offer_id) {
             bail!("远端剪贴板已变更，请重新复制");
         }
@@ -211,19 +164,12 @@ impl VncClipboard {
     }
 
     fn cancel(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.clear_remote();
+        self.state().clear_remote();
     }
 
     fn extended(&self, message: ExtendedClipboard) -> [Option<ExtendedClipboard>; 2] {
         use ExtendedClipboard as Clip;
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state();
         let reply = match message {
             Clip::Capabilities(flags) => {
                 state.capabilities = flags;
@@ -246,23 +192,10 @@ impl VncClipboard {
             Clip::Notify(has_text) if state.active => {
                 let had_offer = state.clear_remote();
                 if has_text && state.supports(Clip::TEXT | Clip::REQUEST) {
-                    state.sequence = state.sequence.wrapping_add(1).max(1);
-                    let offer_id = state.sequence;
-                    state.remote_offer = Some(offer_id);
+                    state.remote_offer = Some(self.event(5, 0, None));
                     state.local_text = None;
-                    self.events.send_replace(DesktopClipboardEvent {
-                        sequence: offer_id,
-                        kind: 5,
-                        offer_id,
-                        ..Default::default()
-                    });
                 } else if had_offer {
-                    state.sequence = state.sequence.wrapping_add(1).max(1);
-                    self.events.send_replace(DesktopClipboardEvent {
-                        sequence: state.sequence,
-                        kind: 7,
-                        ..Default::default()
-                    });
+                    self.event(7, 0, None);
                 }
                 None
             }
@@ -270,17 +203,7 @@ impl VncClipboard {
                 // There are no IDs in this protocol. Never assign an old reply to a new copy.
                 if let Some(offer_id) = state.requested_offer.take() {
                     if state.active && state.remote_offer == Some(offer_id) {
-                        state.sequence = state.sequence.wrapping_add(1).max(1);
-                        self.events.send_replace(DesktopClipboardEvent {
-                            sequence: state.sequence,
-                            offer_id,
-                            kind: if text.is_some() { 1 } else { 4 },
-                            error: text
-                                .is_none()
-                                .then(|| "无法读取远端剪贴板，请重新复制".into()),
-                            text,
-                            ..Default::default()
-                        });
+                        self.event(if text.is_some() { 1 } else { 4 }, offer_id, text);
                     }
                 }
                 let queued = state.queued_offer.take();
@@ -297,24 +220,14 @@ impl VncClipboard {
     }
 
     fn receive_remote(&self, text: String) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state();
         if !state.active || state.last_text.as_deref() == Some(text.as_str()) {
             return;
         }
         state.last_text = Some(text.clone());
         state.local_text = None;
         state.clear_remote();
-        state.sequence = state.sequence.wrapping_add(1).max(1);
-        let sequence = state.sequence;
-        self.events.send_replace(DesktopClipboardEvent {
-            sequence,
-            kind: 1,
-            text: Some(text),
-            ..Default::default()
-        });
+        self.event(1, 0, Some(text));
     }
 }
 
@@ -326,10 +239,19 @@ struct Session {
     inputs: mpsc::Sender<InputRequest>,
     network_stats: watch::Sender<DesktopNetworkStats>,
     quality_mode: watch::Sender<u8>,
-    clipboard: Arc<VncClipboard>,
+    clipboard: VncClipboard,
     probes: mpsc::Sender<oneshot::Sender<()>>,
     cancel: CancellationToken,
-    finished: watch::Sender<bool>,
+    finished: CancellationToken,
+}
+
+impl Session {
+    async fn closed(&self) {
+        tokio::select! {
+            _ = self.cancel.cancelled() => {}
+            _ = self.finished.cancelled() => {}
+        }
+    }
 }
 
 struct FrameReply {
@@ -994,26 +916,20 @@ pub(crate) async fn connect(
     page_gateway: Option<crate::api::page::PageGateway>,
 ) -> Result<u32> {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
-    connect_inner(username, password, audio_playback, deadline, async move {
-        if let Some(gateway) = page_gateway {
-            Ok(Transport::Page(Box::new(
-                crate::page::connect(gateway, &host, port, deadline).await?,
-            )))
-        } else if let Some(id) = ssh_gateway {
-            Ok(Transport::Ssh(
-                crate::api::ssh::desktop_tunnel(id, host, port).await?,
-            ))
-        } else {
-            let stream = TcpStream::connect((host.as_str(), port))
-                .await
-                .context("VNC TCP 连接失败")?;
-            stream.set_nodelay(true)?;
-            Ok(Transport::Direct {
-                stream,
-                probe: std::sync::Arc::new(crate::desktop_network::TcpInfoSampler::default()),
-            })
-        }
-    })
+    connect_inner(
+        username,
+        password,
+        audio_playback,
+        deadline,
+        Transport::connect(
+            &host,
+            port,
+            ssh_gateway,
+            page_gateway,
+            deadline,
+            "VNC TCP 连接失败",
+        ),
+    )
     .await
 }
 
@@ -1024,17 +940,20 @@ pub(crate) async fn connect_transport(
     stream: Transport,
 ) -> Result<u32> {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
-    connect_inner(username, password, audio_playback, deadline, async move {
-        Ok(stream)
-    })
+    connect_inner(
+        username,
+        password,
+        audio_playback,
+        deadline,
+        std::future::ready(Ok(stream)),
+    )
     .await
 }
 
 struct TelemetryContext {
-    transport_kind: u8,
+    tracker: DesktopNetworkTracker,
     tcp_probe: Option<Arc<TcpInfoSampler>>,
     rx_bytes: Arc<AtomicU64>,
-    handshake_rtt: Option<Duration>,
 }
 
 async fn connect_inner(
@@ -1049,103 +968,94 @@ async fn connect_inner(
     audio.set_enabled(audio_playback);
     let sink = audio.clone();
     let rx_bytes = Arc::new(AtomicU64::new(0));
-    let metered_rx = Arc::clone(&rx_bytes);
-    let (client, transport_kind, tcp_probe, handshake_rtt) =
-        tokio::time::timeout_at(deadline, async move {
-            let connect_started = Instant::now();
-            let stream = open_stream.await?;
-            let (transport_kind, tcp_probe) = match &stream {
-                Transport::Direct { probe, .. } => (TRANSPORT_TCP, Some(Arc::clone(probe))),
-                Transport::Ssh(_) | Transport::Page(_) | Transport::Pipe(_) => {
-                    (TRANSPORT_TUNNEL, None)
-                }
-            };
-            let handshake_started = Instant::now();
-            let metered = MeteredTransport {
-                inner: stream,
-                rx_bytes: metered_rx,
-            };
-            let initial = WireQuality::new(
+    let (client, telemetry) = tokio::time::timeout_at(deadline, async move {
+        let connect_started = Instant::now();
+        let stream = open_stream.await?;
+        let tcp_probe = stream.tcp_probe();
+        let handshake_started = Instant::now();
+        let metered_rx = Arc::clone(&rx_bytes);
+        let metered = InspectReader::new(stream, move |bytes| {
+            if !bytes.is_empty() {
+                metered_rx.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            }
+        });
+        let quality = |apple| {
+            WireQuality::new(
                 PixelFormat::rgba(),
-                false,
+                apple,
                 QualityTier::High,
                 QUALITY_MODE_AUTO,
                 false,
-            );
-            let apple_initial = WireQuality::new(
-                PixelFormat::rgba(),
-                true,
-                QualityTier::High,
-                QUALITY_MODE_AUTO,
-                false,
-            );
-            let state = VncConnector::new(metered)
-                .set_username(username)
-                .set_auth_method(async move { Ok(password) })
-                .set_pixel_format(PixelFormat::rgba())
-                .prefer_server_true_color_32(true)
-                .emit_frame_complete(true)
-                .emit_pixel_payload_start(128 * 128)
-                .emit_fills(true)
-                .measure_frame_bytes(crate::desktop_diagnostics::frame_metrics_enabled())
-                .set_audio_handler(move |event| match event {
-                    ::vnc::AudioEvent::Pcm(data) => sink.stereo_pcm(::vnc::QEMU_AUDIO_RATE, data),
-                    ::vnc::AudioEvent::End => sink.end(),
-                    ::vnc::AudioEvent::Bell => sink.bell(),
-                })
-                .output_channel_capacity(8)
-                .allow_shared(true)
-                .set_encodings(initial.encodings())
-                .set_apple_encodings(apple_initial.encodings())
-                .set_encoding_hints(initial.hints)
-                .build()
-                .map_err(|e| connect_error(e, used_ard_username))?;
-            let client = state
-                .try_start()
-                .await
-                .map_err(|e| connect_error(e, used_ard_username))?
-                .finish()
-                .map_err(|e| connect_error(e, used_ard_username))?;
-            let handshake_rtt = Some(if transport_kind == TRANSPORT_TCP {
-                handshake_started.saturating_duration_since(connect_started)
-            } else {
-                handshake_started.elapsed()
-            });
-            Ok::<_, anyhow::Error>((client, transport_kind, tcp_probe, handshake_rtt))
-        })
-        .await
-        .context("VNC 连接超时")??;
-    let initial_stats = DesktopNetworkTracker::new(transport_kind, handshake_rtt).snapshot();
+            )
+        };
+        let initial = quality(false);
+        let state = VncConnector::new(metered)
+            .set_username(username)
+            .set_auth_method(async move { Ok(password) })
+            .set_pixel_format(PixelFormat::rgba())
+            .prefer_server_true_color_32(true)
+            .emit_frame_complete(true)
+            .emit_pixel_payload_start(128 * 128)
+            .emit_fills(true)
+            .measure_frame_bytes(crate::desktop_diagnostics::frame_metrics_enabled())
+            .set_audio_handler(move |event| match event {
+                ::vnc::AudioEvent::Pcm(data) => sink.stereo_pcm(::vnc::QEMU_AUDIO_RATE, data),
+                ::vnc::AudioEvent::End => sink.end(),
+                ::vnc::AudioEvent::Bell => sink.bell(),
+            })
+            .output_channel_capacity(8)
+            .allow_shared(true)
+            .set_encodings(initial.encodings())
+            .set_apple_encodings(quality(true).encodings())
+            .set_encoding_hints(initial.hints)
+            .build()
+            .map_err(|e| connect_error(e, used_ard_username))?;
+        let client = state
+            .try_start()
+            .await
+            .map_err(|e| connect_error(e, used_ard_username))?
+            .finish()
+            .map_err(|e| connect_error(e, used_ard_username))?;
+        let (transport, rtt) = if tcp_probe.is_some() {
+            (
+                TRANSPORT_TCP,
+                handshake_started.saturating_duration_since(connect_started),
+            )
+        } else {
+            (TRANSPORT_TUNNEL, handshake_started.elapsed())
+        };
+        Ok::<_, anyhow::Error>((
+            client,
+            TelemetryContext {
+                tracker: DesktopNetworkTracker::new(transport, Some(rtt)),
+                tcp_probe,
+                rx_bytes,
+            },
+        ))
+    })
+    .await
+    .context("VNC 连接超时")??;
     let (frames, frame_rx) = mpsc::channel(4);
     let (inputs, input_rx) = mpsc::channel(64);
-    let (network_stats, _) = watch::channel(initial_stats);
-    let (quality_mode, _) = watch::channel(QUALITY_MODE_AUTO);
     let (probes, probe_rx) = mpsc::channel(4);
-    let (finished, _) = watch::channel(false);
     let session = Arc::new(Session {
-        client: client.clone(),
+        client,
         audio,
         audio_confirmed: Mutex::new(false),
         frames,
         inputs,
-        network_stats,
-        quality_mode,
-        clipboard: Arc::new(VncClipboard::new()),
+        network_stats: watch::channel(telemetry.tracker.snapshot()).0,
+        quality_mode: watch::channel(QUALITY_MODE_AUTO).0,
+        clipboard: VncClipboard::new(),
         probes,
         cancel: CancellationToken::new(),
-        finished,
+        finished: CancellationToken::new(),
     });
-    let telemetry = TelemetryContext {
-        transport_kind,
-        tcp_probe,
-        rx_bytes,
-        handshake_rtt,
-    };
     let id = crate::desktop_frame::reserve_desktop_session_id();
     let visibility = crate::desktop_frame_stream::watch_producer_visibility(id);
     SESSIONS.lock().await.insert(id, Arc::clone(&session));
     tokio::spawn(run(
-        session, client, telemetry, visibility, frame_rx, input_rx, probe_rx,
+        session, telemetry, visibility, frame_rx, input_rx, probe_rx,
     ));
     Ok(id)
 }
@@ -1169,14 +1079,6 @@ fn connect_error(error: VncError, used_ard_username: bool) -> anyhow::Error {
         // Do not expose arbitrary untrusted server error strings directly in UI.
         VncError::General(_) => anyhow!("VNC 认证或协议协商失败，请检查账号密码及服务器认证方式"),
         _ => anyhow!("VNC 连接失败，请检查地址、端口及服务器设置"),
-    }
-}
-
-fn quality_tier_from_u8(value: u8) -> QualityTier {
-    match value {
-        1 => QualityTier::Balanced,
-        2 => QualityTier::Low,
-        _ => QualityTier::High,
     }
 }
 
@@ -1444,13 +1346,13 @@ impl RefreshPipeline {
 
 async fn run(
     session: Arc<Session>,
-    client: VncClient,
     telemetry: TelemetryContext,
     mut visibility: ProducerVisibility,
     mut frames: mpsc::Receiver<FrameRequest>,
     mut inputs: mpsc::Receiver<InputRequest>,
     mut probes: mpsc::Receiver<oneshot::Sender<()>>,
 ) {
+    let client = &session.client;
     let mut image = Framebuffer::default();
     let mut lease = ImageLease::default();
     let mut held = HeldInputs::default();
@@ -1459,11 +1361,13 @@ async fn run(
 
     let native_pf = client.pixel_format();
     let apple = client.is_apple_server();
-    let mut mode = QUALITY_MODE_AUTO;
-    let mut tier = QualityTier::High;
+    let TelemetryContext {
+        mut tracker,
+        tcp_probe,
+        rx_bytes,
+    } = telemetry;
+    let (tier, mode) = tracker.quality();
     let mut active_quality = WireQuality::new(native_pf, apple, tier, mode, false);
-
-    let mut tracker = DesktopNetworkTracker::new(telemetry.transport_kind, telemetry.handshake_rtt);
     let mut published_first_frame = false;
     let mut quality_rx = session.quality_mode.subscribe();
     let mut telemetry_tick = tokio::time::interval_at(
@@ -1497,6 +1401,7 @@ async fn run(
                 refresh.push = PushUpdates::UnconfirmedStop;
                 refresh.next_refresh_at = now;
             }
+            let (tier, mode) = tracker.quality();
             let desired = WireQuality::new(native_pf, apple, tier, mode, refresh.observed_jpeg);
             let change_format = desired.format != active_quality.format;
             if refresh.push == PushUpdates::Active
@@ -1555,7 +1460,7 @@ async fn run(
                     let event = refresh.request(now);
                     tokio::select! {
                         _ = session.cancel.cancelled() => return Ok(()),
-                        result = send(&client, event) => result?,
+                        result = send(client, event) => result?,
                     }
                 }
                 refresh.next_refresh_at = next_refresh;
@@ -1578,7 +1483,7 @@ async fn run(
                         tracker.record_frame_delivered();
                         if !published_first_frame {
                             published_first_frame = true;
-                            let rx = telemetry.rx_bytes.swap(0, Ordering::Relaxed);
+                            let rx = rx_bytes.swap(0, Ordering::Relaxed);
                             tracker.record_rx_bytes(rx as usize);
                             session.network_stats.send_replace(tracker.snapshot());
                         }
@@ -1603,19 +1508,15 @@ async fn run(
                 }
                 changed = quality_rx.changed() => {
                     if changed.is_ok() {
-                        mode = *quality_rx.borrow_and_update();
-                        let outcome = tracker.set_quality_mode(mode);
-                        tier = quality_tier_from_u8(outcome.stats.quality_tier);
+                        let outcome = tracker.set_quality_mode(*quality_rx.borrow_and_update());
                         session.network_stats.send_replace(outcome.stats);
                     }
                 }
                 _ = telemetry_tick.tick() => {
-                    let rx = telemetry.rx_bytes.swap(0, Ordering::Relaxed);
+                    let rx = rx_bytes.swap(0, Ordering::Relaxed);
                     tracker.record_rx_bytes(rx as usize);
-                    if let Some(probe) = &telemetry.tcp_probe {
-                        if let Some(sample) = probe.latest() {
-                            tracker.observe_tcp_sample(sample);
-                        }
+                    if let Some(sample) = tcp_probe.as_deref().and_then(TcpInfoSampler::latest) {
+                        tracker.observe_tcp_sample(sample);
                     }
                     let frame_backlog = if let Some(sent) = refresh.pull.sent_at()
                         .filter(|_| viewer != Some(false) && pending.is_some())
@@ -1632,8 +1533,7 @@ async fn run(
                         0
                     };
                     let slow_active = refresh.activity.roll() && viewer != Some(false);
-                    let outcome = tracker.tick_vnc(Instant::now(), frame_backlog, slow_active);
-                    tier = quality_tier_from_u8(outcome.stats.quality_tier);
+                    let outcome = tracker.tick_with_activity(Instant::now(), frame_backlog, slow_active);
                     session.network_stats.send_replace(outcome.stats);
                 }
                 event = client.recv_event(), if !leased => {
@@ -1663,7 +1563,7 @@ async fn run(
                         let result = tokio::select! {
                             _ = session.cancel.cancelled() => return Ok(()),
                             _ = reply.closed() => None,
-                            result = apply_input_command(&client, &mut held, command) => Some(result),
+                            result = apply_input_command(client, &mut held, command) => Some(result),
                         };
                         if matches!(&result, Some(Ok(()))) {
                             if viewer == Some(true) && tier == QualityTier::High && !format_pending
@@ -1674,7 +1574,7 @@ async fn run(
                         } else {
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(200),
-                                held.release_transient(&client),
+                                held.release_transient(client),
                             )
                             .await;
                         }
@@ -1709,7 +1609,7 @@ async fn run(
     }
     session.audio.set_enabled(false);
     let _ = client.close().await;
-    session.finished.send_replace(true);
+    session.finished.cancel();
 }
 
 impl HeldInputs {
@@ -1869,11 +1769,7 @@ pub(crate) async fn is_session(id: u32) -> bool {
 
 pub(crate) async fn frame_stream_end(id: u32) -> anyhow::Error {
     if let Ok(session) = get(id).await {
-        let mut finished = session.finished.subscribe();
-        tokio::select! {
-            _ = finished.wait_for(|done| *done) => {}
-            _ = session.cancel.cancelled() => {}
-        }
+        session.closed().await;
     }
     anyhow!("VNC 连接已断开，请重新连接")
 }
@@ -1990,36 +1886,21 @@ pub(crate) async fn clipboard_cancel(id: u32) -> Result<()> {
 pub(crate) async fn clipboard_event(id: u32, after: u32) -> Result<Option<DesktopClipboardEvent>> {
     let session = get(id).await?;
     let mut events = session.clipboard.events.subscribe();
-    let mut finished = session.finished.subscribe();
+    let unseen = |event: &DesktopClipboardEvent| event.sequence != 0 && event.sequence != after;
     {
         let current = events.borrow();
-        if current.sequence != 0 && current.sequence != after {
+        if unseen(&current) {
             return Ok(Some(current.clone()));
         }
     }
-    if *finished.borrow() || session.cancel.is_cancelled() {
-        bail!("VNC 剪贴板已断开，请重新连接");
-    }
-    let wait = async {
-        loop {
-            tokio::select! {
-                _ = session.cancel.cancelled() => bail!("VNC 剪贴板已断开，请重新连接"),
-                _ = finished.wait_for(|done| *done) => bail!("VNC 剪贴板已断开，请重新连接"),
-                changed = events.changed() => {
-                    if changed.is_err() {
-                        bail!("VNC 剪贴板已断开，请重新连接");
-                    }
-                    let current = events.borrow_and_update();
-                    if current.sequence != 0 && current.sequence != after {
-                        return Ok(Some(current.clone()));
-                    }
-                }
-            }
+    tokio::select! {
+        _ = session.closed() => bail!("VNC 剪贴板已断开，请重新连接"),
+        result = tokio::time::timeout(Duration::from_millis(500), events.wait_for(unseen)) => match result {
+            Err(_) => Ok(None),
+            Ok(Ok(event)) => Ok(Some(event.clone())),
+            Ok(Err(_)) => bail!("VNC 剪贴板已断开，请重新连接"),
         }
-    };
-    tokio::time::timeout(Duration::from_millis(500), wait)
-        .await
-        .unwrap_or(Ok(None))
+    }
 }
 
 #[cfg(test)]
@@ -2334,25 +2215,17 @@ pub(crate) async fn probe(id: u32) -> Result<()> {
 }
 
 pub(crate) async fn disconnect(id: u32) {
-    let Some(session) = SESSIONS.lock().await.remove(&id) else {
-        return;
-    };
-    session.cancel.cancel();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        session.finished.subscribe().wait_for(|finished| *finished),
-    )
-    .await;
+    close(id, Duration::from_secs(2)).await;
 }
 
 pub(crate) async fn disconnect_worker(id: u32) {
+    close(id, Duration::from_millis(650)).await;
+}
+
+async fn close(id: u32, grace: Duration) {
     let Some(session) = SESSIONS.lock().await.remove(&id) else {
         return;
     };
     session.cancel.cancel();
-    let _ = tokio::time::timeout(
-        Duration::from_millis(650),
-        session.finished.subscribe().wait_for(|finished| *finished),
-    )
-    .await;
+    let _ = tokio::time::timeout(grace, session.finished.cancelled()).await;
 }

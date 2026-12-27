@@ -10,11 +10,10 @@ import '../components/app_text_form_field.dart';
 import '../navigation/app_notice.dart';
 import 'settings_page_layout.dart';
 
-class SshAgentSettingsSection extends StatefulWidget {
-  const SshAgentSettingsSection({required this.settings, super.key});
-
-  final SettingsController settings;
-
+class const SshAgentSettingsSection({
+  required final SettingsController settings,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<SshAgentSettingsSection> createState() =>
       _SshAgentSettingsSectionState();

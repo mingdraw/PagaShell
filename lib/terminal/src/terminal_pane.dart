@@ -10,50 +10,32 @@ import '../paga_terminal.dart';
 import 'ui/render.dart';
 
 /// 将拖选起点固定在缓冲区文本上，滚动视口时继续延伸选区。
-class TerminalPane extends StatefulWidget {
-  const TerminalPane(
-    this.terminal, {
-    required this.focusNode,
-    required this.active,
-    this.backgroundColor = const Color(0xff000000),
-    this.theme = TerminalThemes.defaultTheme,
-    this.textStyle = const TerminalStyle(fontSize: 13, fontFamily: 'monospace'),
-    this.cursorType = TerminalCursorType.block,
-    this.selectionEdgeExtent = 24,
-    this.selectionScrollInterval = const Duration(milliseconds: 40),
-    this.onPaste,
-    this.onSecondaryTapUp,
-    this.onTertiaryTapUp,
-    this.onPointerSignal,
-    this.onOpenLink,
-    this.onKeyEvent,
-    this.handleClipboard = true,
-    this.onUserInput,
-    this.onScrollPositionChanged,
-    this.showScrollbar = false,
-    super.key,
-  });
-
-  final Terminal terminal;
-  final FocusNode focusNode;
-  final bool active;
-  final Color backgroundColor;
-  final TerminalTheme theme;
-  final TerminalStyle textStyle;
-  final TerminalCursorType cursorType;
+class const TerminalPane(
+  final Terminal terminal, {
+  required final FocusNode focusNode,
+  required final bool active,
+  final Color backgroundColor = const Color(0xff000000),
+  final TerminalTheme theme = TerminalThemes.defaultTheme,
+  final TerminalStyle textStyle = const TerminalStyle(
+    fontSize: 13,
+    fontFamily: 'monospace',
+  ),
+  final TerminalCursorType cursorType = TerminalCursorType.block,
+  final double selectionEdgeExtent = 24,
+  final Duration selectionScrollInterval = const Duration(milliseconds: 40),
+  final Future<bool> Function(String text)? onPaste,
+  final void Function(TapUpDetails, CellOffset)? onSecondaryTapUp,
+  final void Function(TapUpDetails, CellOffset)? onTertiaryTapUp,
+  final void Function(PointerSignalEvent)? onPointerSignal,
+  final ValueChanged<Uri>? onOpenLink,
+  final FocusOnKeyEventCallback? onKeyEvent,
+  final bool handleClipboard = true,
+  final ValueChanged<void Function(Terminal)>? onUserInput,
+  final ValueChanged<bool>? onScrollPositionChanged,
+  final bool showScrollbar = false,
+  super.key,
+}) extends StatefulWidget {
   static const viewportPadding = EdgeInsets.fromLTRB(10, 8, 8, 8);
-  final double selectionEdgeExtent;
-  final Duration selectionScrollInterval;
-  final Future<bool> Function(String text)? onPaste;
-  final void Function(TapUpDetails, CellOffset)? onSecondaryTapUp;
-  final void Function(TapUpDetails, CellOffset)? onTertiaryTapUp;
-  final void Function(PointerSignalEvent)? onPointerSignal;
-  final ValueChanged<Uri>? onOpenLink;
-  final FocusOnKeyEventCallback? onKeyEvent;
-  final bool handleClipboard;
-  final ValueChanged<void Function(Terminal)>? onUserInput;
-  final ValueChanged<bool>? onScrollPositionChanged;
-  final bool showScrollbar;
 
   @override
   State<TerminalPane> createState() => TerminalPaneState();
@@ -484,17 +466,12 @@ class _TerminalScrollbarState extends RawScrollbarState<_TerminalScrollbar> {
   }
 }
 
-class _DragSelectionController extends TerminalController {
-  _DragSelectionController({
-    required super.onScrollLayout,
-    required this.extentAtPointer,
-    required this.anchorAt,
-    required this.onDragged,
-  });
-
-  final CellOffset Function() extentAtPointer;
-  final CellAnchor Function(CellOffset) anchorAt;
-  final VoidCallback onDragged;
+class _DragSelectionController({
+  required super.onScrollLayout,
+  required final CellOffset Function() extentAtPointer,
+  required final CellAnchor Function(CellOffset) anchorAt,
+  required final VoidCallback onDragged,
+}) extends TerminalController {
   CellAnchor? _start;
   bool _dragging = false;
 

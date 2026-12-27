@@ -1,14 +1,22 @@
-//! Synchronized non-UI domain snapshot and runtime summary owned by the daemon.
+//! Synchronized domain snapshot and runtime state owned by the daemon.
 use std::{
     borrow::{Borrow, Cow},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     hash::{Hash, Hasher},
+    sync::{Arc, Mutex},
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
+
+use super::{
+    protocol::{IpcError, IpcMessage},
+    proxy::{GlobalProxyPhase, TakeoverPhase},
+    tray_menu::TrayMenuState,
+};
 
 fn intern_known_str(raw: String) -> Cow<'static, str> {
     match raw.as_str() {
@@ -304,27 +312,17 @@ fn contains_unsafe_project_text(value: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct SyncedSettings {
-    #[serde(default = "default_language")]
     pub language_code: String,
-    #[serde(default)]
     pub minimize_to_tray_on_close: bool,
-    #[serde(default)]
     pub saving_minimize_to_tray_on_close: bool,
-    #[serde(default)]
     pub experimental_remote_code: bool,
-    #[serde(default)]
     pub ssh_agent_endpoint: Option<String>,
-    #[serde(default)]
     pub port_forward_config: Option<Value>,
-    #[serde(default)]
     pub dynamic_proxy_config: Option<Value>,
-    #[serde(default)]
     pub x11_service_ids: Vec<String>,
-    #[serde(default)]
     pub mcp_config: Option<Value>,
-    #[serde(default)]
     pub code_projects: Option<Value>,
 }
 
@@ -340,7 +338,7 @@ pub(crate) struct TrayPreferences {
 impl Default for SyncedSettings {
     fn default() -> Self {
         Self {
-            language_code: default_language(),
+            language_code: "zh_CN".into(),
             minimize_to_tray_on_close: false,
             saving_minimize_to_tray_on_close: false,
             experimental_remote_code: false,
@@ -355,19 +353,13 @@ impl Default for SyncedSettings {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct DaemonSnapshot {
-    #[serde(default)]
     pub settings: SyncedSettings,
-    #[serde(default)]
     pub hosts: Vec<SyncedHost>,
-    #[serde(default)]
     pub gateways: Vec<SyncedHost>,
-    #[serde(default)]
     pub identities: Vec<SyncedIdentity>,
-    #[serde(default)]
     pub known_hosts: Vec<SyncedKnownHost>,
-    #[serde(default)]
     pub ui_sessions: Vec<SyncedUiSession>,
 }
 
@@ -401,7 +393,7 @@ pub(crate) struct ProxyGatewayTrayEntry {
 
 /// Summary populated by the background service orchestrators (Milestones 2–4)
 /// and rendered immediately into the native tray menu.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunningServiceSummary {
     pub port_forward_configured: bool,
@@ -419,18 +411,14 @@ pub(crate) struct RunningServiceSummary {
     pub x11_overflow: usize,
 
     pub proxy_configured: bool,
-    pub proxy_phase: String,
-    pub proxy_needs_restore: bool,
+    pub proxy_phase: Option<GlobalProxyPhase>,
     pub proxy_system_supported: bool,
-    pub proxy_system_phase: String,
+    pub proxy_system_phase: Option<TakeoverPhase>,
     pub proxy_system_enabled: bool,
-    pub proxy_system_busy: bool,
     pub proxy_tun_supported: bool,
     pub proxy_tun_installed: bool,
-    pub proxy_tun_phase: String,
+    pub proxy_tun_phase: Option<TakeoverPhase>,
     pub proxy_tun_enabled: bool,
-    pub proxy_tun_busy: bool,
-    pub proxy_busy: bool,
     pub proxy_mode: String,
     pub proxy_http_port: Option<u16>,
     pub proxy_socks_port: Option<u16>,
@@ -438,6 +426,37 @@ pub(crate) struct RunningServiceSummary {
     pub proxy_gateways_failed: usize,
     pub proxy_gateways: Vec<ProxyGatewayTrayEntry>,
     pub proxy_gateways_overflow: usize,
+}
+
+impl RunningServiceSummary {
+    pub(super) fn proxy_needs_restore(&self) -> bool {
+        [self.proxy_system_phase, self.proxy_tun_phase]
+            .contains(&Some(TakeoverPhase::RestoreFailed))
+    }
+
+    pub(super) fn snapshot(&self) -> Value {
+        let mut value = serde_json::json!(self);
+        // daemon.status uses empty strings before the first tray update.
+        for key in ["proxyPhase", "proxySystemPhase", "proxyTunPhase"] {
+            if value[key].is_null() {
+                value[key] = "".into();
+            }
+        }
+        value["proxyNeedsRestore"] = self.proxy_needs_restore().into();
+        value["proxyBusy"] = self
+            .proxy_phase
+            .is_some_and(GlobalProxyPhase::is_busy)
+            .into();
+        value["proxySystemBusy"] = self
+            .proxy_system_phase
+            .is_some_and(TakeoverPhase::is_busy)
+            .into();
+        value["proxyTunBusy"] = self
+            .proxy_tun_phase
+            .is_some_and(TakeoverPhase::is_busy)
+            .into();
+        value
+    }
 }
 
 #[derive(Default)]
@@ -601,11 +620,22 @@ impl KnownHosts {
     }
 }
 
+pub(super) type UiReply = oneshot::Sender<Result<Value, IpcError>>;
+pub(super) type UiCallbacks = Mutex<HashMap<u64, UiReply>>;
+
+#[derive(Debug)]
+pub(crate) struct ActiveUiConnection {
+    pub(super) tx: mpsc::Sender<IpcMessage>,
+    pub(super) callbacks: Arc<UiCallbacks>,
+    pub(super) tray: Option<Arc<tokio::sync::Mutex<Option<TrayMenuState>>>>,
+    pub(super) visible: bool,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DaemonState {
     pub settings: SyncedSettings,
-    pub ui_attached: bool,
-    pub ui_visible: bool,
+    pub(crate) ui: Option<ActiveUiConnection>,
+    pub(super) pending_ui_commands: VecDeque<Value>,
     pub hosts: HashMap<String, SyncedHost>,
     pub gateways: HashMap<String, SyncedHost>,
     pub identities: HashMap<String, SyncedIdentity>,
@@ -616,6 +646,10 @@ pub(crate) struct DaemonState {
 }
 
 impl DaemonState {
+    pub(super) fn ui_visible(&self) -> bool {
+        self.ui.as_ref().is_some_and(|ui| ui.visible)
+    }
+
     // Full snapshots always replace the trust index together with hosts and
     // identities. A password rotation alone does not change the public catalog.
     pub(crate) fn catalog_revision(&self) -> (u64, u64) {
@@ -639,20 +673,14 @@ impl DaemonState {
     pub(crate) fn apply_snapshot(&mut self, snapshot: DaemonSnapshot) {
         self.settings = snapshot.settings;
         self.hosts.clear();
-        self.hosts.reserve(snapshot.hosts.len());
-        for h in snapshot.hosts {
-            self.hosts.insert(h.id.clone(), h);
-        }
+        self.hosts
+            .extend(snapshot.hosts.into_iter().map(|h| (h.id.clone(), h)));
         self.gateways.clear();
-        self.gateways.reserve(snapshot.gateways.len());
-        for g in snapshot.gateways {
-            self.gateways.insert(g.id.clone(), g);
-        }
+        self.gateways
+            .extend(snapshot.gateways.into_iter().map(|g| (g.id.clone(), g)));
         self.identities.clear();
-        self.identities.reserve(snapshot.identities.len());
-        for i in snapshot.identities {
-            self.identities.insert(i.id.clone(), i);
-        }
+        self.identities
+            .extend(snapshot.identities.into_iter().map(|i| (i.id.clone(), i)));
         self.known_hosts.records = snapshot.known_hosts;
         self.known_hosts.reindex();
         self.ui_sessions = snapshot.ui_sessions;
@@ -701,13 +729,44 @@ impl DaemonState {
     }
 }
 
-fn default_language() -> String {
-    "zh_CN".into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_settings_use_wire_defaults_but_invalid_values_still_fail() {
+        use crate::daemon::{
+            forward::SyncedGlobalPortForwardConfig as Forward,
+            proxy::SyncedGlobalDynamicProxyConfig as Proxy,
+        };
+        use serde_json::{from_value, json};
+        let snapshot = from_value::<DaemonSnapshot>(json!({"settings": {}})).unwrap();
+        assert_eq!(snapshot.settings.language_code, "zh_CN");
+        assert!(snapshot.hosts.is_empty() && !snapshot.settings.experimental_remote_code);
+        let proxy =
+            from_value::<Proxy>(json!({"httpEnabled": false, "gateways": [{"gatewayId":"gw"}]}))
+                .unwrap();
+        assert_eq!(
+            (proxy.schema_version, proxy.http_port, proxy.socks5_port),
+            (3, 18080, 1080)
+        );
+        assert!(!proxy.http_enabled && proxy.chain_system_proxy && proxy.gateways[0].enabled);
+        assert!(from_value::<Proxy>(json!({"httpEnabled": null})).is_err());
+        assert!(from_value::<Proxy>(json!({"gateways":[{}]})).is_err());
+        let forward = from_value::<Forward>(json!({"services":[{"hostId":"h", "ports":[{
+            "direction":"remote", "localPort":1, "listenPort":2, "remotePort":3, "targetPort":4
+        }]}]}))
+        .unwrap();
+        assert_eq!(
+            (
+                forward.schema_version,
+                forward.services[0].ports[0].listen_port
+            ),
+            (2, 3)
+        );
+        assert!(from_value::<Forward>(json!({"services":[{}]})).is_err());
+        assert!(from_value::<DaemonSnapshot>(json!({"hosts": null})).is_err());
+    }
 
     #[test]
     fn trust_index_keeps_first_match_and_never_crosses_protocol_or_port() {

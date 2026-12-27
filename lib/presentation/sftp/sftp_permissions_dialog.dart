@@ -6,16 +6,11 @@ import '../components/app_dialog.dart';
 import '../components/app_text_form_field.dart';
 import '../navigation/app_navigation.dart';
 
-class SftpPermissionsDialog extends StatefulWidget {
-  const SftpPermissionsDialog({
-    required this.path,
-    required this.mode,
-    super.key,
-  });
-
-  final String path;
-  final int mode;
-
+class const SftpPermissionsDialog({
+  required final String path,
+  required final int mode,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<SftpPermissionsDialog> createState() => _SftpPermissionsState();
 }

@@ -11,6 +11,7 @@ import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/repositories/settings_repository.dart';
 import '../../domain/ssh/agent_ops.dart';
 import '../../domain/ssh/host_key.dart';
+import '../../src/serial_queue.dart';
 import '../ai/ai_settings_controller.dart';
 import '../ai/ssh_ops_tools.dart';
 import '../forward/global_port_forward_controller.dart';
@@ -28,62 +29,38 @@ import 'host_secret_callback.dart';
 
 export 'daemon_secret_sync.dart';
 
+typedef _Sync = Future<void> Function();
+
 /// 在主进程内同步 Flutter 界面和 Rust 服务的工作区状态、凭据和托盘菜单。
-class DaemonSyncService extends GetxController {
-  DaemonSyncService({
-    required this._daemon,
-    required this._hostRepository,
-    required this._gatewayRepository,
-    required this._identityRepository,
-    required this._knownHosts,
-    required this._settingsRepository,
-    required this._secretSync,
-    required this._hosts,
-    required this._gateways,
-    required this._identities,
-    required this._settings,
-    required this._aiSettings,
-    required this._sessions,
-    required this._globalForward,
-    required this._globalProxy,
-    required this._x11,
-    required this._codeProjects,
-  });
-
-  final DaemonClient _daemon;
-  final HostRepository _hostRepository;
-  final HostRepository _gatewayRepository;
-  final IdentityRepository _identityRepository;
-  final KnownHostRepository _knownHosts;
-  final SettingsRepository _settingsRepository;
-  final DaemonSecretSync _secretSync;
-  final HostController _hosts;
-  final GatewayController _gateways;
-  final IdentityController _identities;
-  final SettingsController _settings;
-  final AiSettingsController _aiSettings;
-  final SessionController _sessions;
-  final GlobalPortForwardController _globalForward;
-  final GlobalDynamicProxyController _globalProxy;
-  final X11ForwardingController _x11;
-  final CodeProjectsController _codeProjects;
-
+class DaemonSyncService({
+  required final DaemonClient _daemon,
+  required final HostRepository _hostRepository,
+  required final HostRepository _gatewayRepository,
+  required final IdentityRepository _identityRepository,
+  required final KnownHostRepository _knownHosts,
+  required final SettingsRepository _settingsRepository,
+  required final DaemonSecretSync _secretSync,
+  required final HostController _hosts,
+  required final GatewayController _gateways,
+  required final IdentityController _identities,
+  required final SettingsController _settings,
+  required final AiSettingsController _aiSettings,
+  required final SessionController _sessions,
+  required final GlobalPortForwardController _globalForward,
+  required final GlobalDynamicProxyController _globalProxy,
+  required final X11ForwardingController _x11,
+  required final CodeProjectsController _codeProjects,
+}) extends GetxController {
   static const _syncDebounce = Duration(milliseconds: 50);
 
   late final Future<void> ready = _initialize();
   final _workers = <Worker>[];
-  StreamSubscription<void>? _trustSub;
-
-  StreamSubscription<DaemonEvent>? _eventsSub;
-  StreamSubscription<DaemonCallback>? _callbacksSub;
-  Timer? _snapshotTimer;
-  Timer? _sessionsTimer;
-  Future<void> _syncChain = Future<void>.value();
-  Future<void>? _queuedSnapshot;
-  Future<void>? _queuedSessions;
+  final _subscriptions = <StreamSubscription<Object?>>[];
+  final _timers = <_Sync, Timer>{};
+  final _queued = <_Sync, Future<void>>{};
+  final _syncQueue = SerialQueue();
   bool _started = false;
   bool _supportsUiDelta = false;
-  bool _deltaQueued = false;
   bool _preferencesChanged = false;
   bool _focusChanged = false;
   bool _applyingDaemonMinimizeToTray = false;
@@ -93,36 +70,35 @@ class DaemonSyncService extends GetxController {
   @override
   void onInit() {
     super.onInit();
-    _eventsSub = _daemon.events.listen(_handleDaemonEvent);
-    _callbacksSub = _daemon.callbacks.listen(
-      (callback) => unawaited(_handleDaemonCallback(callback)),
-    );
+    _subscriptions.add(_daemon.events.listen(_handleDaemonEvent));
+    _subscriptions.add(_daemon.callbacks.listen(_handleDaemonCallback));
     if (_knownHosts case final KnownHostChangeSource source) {
-      _trustSub = source.changes.listen((_) => _scheduleSnapshotSync());
+      _subscriptions.add(source.changes.listen((_) => _scheduleSnapshotSync()));
     }
     var lastMcp = _aiSettings.state.value.mcp;
     _workers.addAll([
-      ever(_hosts.hosts, (_) => _scheduleSnapshotSync()),
-      ever(_gateways.hosts, (_) => _scheduleSnapshotSync()),
-      ever(_identities.identities, (_) => _scheduleSnapshotSync()),
-      ever(_settings.languageCode, (_) => _scheduleUiDelta(preferences: true)),
+      everAll([
+        _hosts.hosts,
+        _gateways.hosts,
+        _identities.identities,
+        _settings.sshAgentEndpointRevision,
+        _settings.experimentalRemoteCode,
+        _globalForward.config,
+        _globalProxy.config,
+        _codeProjects.projects,
+      ], (_) => _scheduleSnapshotSync()),
+      everAll([
+        _settings.languageCode,
+        _settings.savingMinimizeToTrayOnClose,
+      ], (_) => _scheduleUiDelta(preferences: true)),
       ever(_settings.minimizeToTrayOnClose, (_) {
         if (!_applyingDaemonMinimizeToTray) _scheduleUiDelta(preferences: true);
       }),
-      ever(
-        _settings.savingMinimizeToTrayOnClose,
-        (_) => _scheduleUiDelta(preferences: true),
-      ),
-      ever(_settings.sshAgentEndpointRevision, (_) => _scheduleSnapshotSync()),
-      ever(_settings.experimentalRemoteCode, (_) => _scheduleSnapshotSync()),
       ever(_aiSettings.state, (value) {
         if (lastMcp == value.mcp) return;
         lastMcp = value.mcp;
         _scheduleSnapshotSync();
       }),
-      ever(_globalForward.config, (_) => _scheduleSnapshotSync()),
-      ever(_globalProxy.config, (_) => _scheduleSnapshotSync()),
-      ever(_codeProjects.projects, (_) => _scheduleSnapshotSync()),
       _x11.watchServiceIds(_scheduleSnapshotSync),
       ever(_sessions.sessions, (_) => _scheduleUiSessionsSync()),
       ever(_sessions.activeSessionId, (_) => _scheduleUiDelta(focus: true)),
@@ -132,26 +108,15 @@ class DaemonSyncService extends GetxController {
 
   @override
   void onClose() {
-    _disposed = true;
-    _secretSync.dispose();
-    unawaited(_trustSub?.cancel());
-    _trustSub = null;
-    _snapshotTimer?.cancel();
-    _snapshotTimer = null;
-    _sessionsTimer?.cancel();
-    _sessionsTimer = null;
+    _stopSync();
     for (final worker in _workers) {
       worker.dispose();
     }
     _workers.clear();
-    if (_eventsSub?.cancel() case final Future<void> cancel) {
-      unawaited(cancel);
+    for (final subscription in _subscriptions) {
+      unawaited(subscription.cancel());
     }
-    _eventsSub = null;
-    if (_callbacksSub?.cancel() case final Future<void> cancel) {
-      unawaited(cancel);
-    }
-    _callbacksSub = null;
+    _subscriptions.clear();
     unawaited(_disposeDaemonQuietly());
     super.onClose();
   }
@@ -209,25 +174,37 @@ class DaemonSyncService extends GetxController {
     }
   }
 
-  void _scheduleSnapshotSync() {
-    if (_disposed || !_started || _queuedSnapshot != null) return;
-    _snapshotTimer?.cancel();
-    _snapshotTimer = Timer(_syncDebounce, () {
-      _snapshotTimer = null;
-      if (!_disposed) unawaited(syncSnapshotNow());
+  void _scheduleSnapshotSync() => _schedule(_sendSnapshot, syncSnapshotNow);
+
+  void _scheduleUiSessionsSync() =>
+      _schedule(_sendUiSessions, syncUiSessionsNow);
+
+  void _schedule(_Sync send, _Sync syncNow) {
+    if (_disposed || !_started || _queued.containsKey(send)) return;
+    _timers[send]?.cancel();
+    _timers[send] = Timer(_syncDebounce, () {
+      _timers.remove(send);
+      if (!_disposed) unawaited(syncNow());
     });
   }
 
-  void _scheduleUiSessionsSync() {
-    if (_disposed || !_started || _queuedSessions != null) return;
-    _sessionsTimer?.cancel();
-    _sessionsTimer = Timer(_syncDebounce, () {
-      _sessionsTimer = null;
-      if (!_disposed) unawaited(syncUiSessionsNow());
-    });
+  // 同一个实例方法的 tear-off 相等，等待中的同类同步共享 Future。
+  // 开始发送前移出队列，允许慢请求期间再排一次，轮到时读取最新值。
+  Future<void> _enqueue(_Sync send) {
+    _timers.remove(send)?.cancel();
+    return _queued.putIfAbsent(
+      send,
+      () => _syncQueue.run(() async {
+        unawaited(_queued.remove(send));
+        if (!_disposed) await send();
+      }),
+    );
   }
 
-  // 合并同一轮 UI 的变化。慢请求执行期间至多再排队一次，发送时读取最新值。
+  Future<void> syncSnapshotNow() => _enqueue(_sendSnapshot);
+
+  Future<void> syncUiSessionsNow() => _enqueue(_sendUiSessions);
+
   void _scheduleUiDelta({bool preferences = false, bool focus = false}) {
     if (_disposed || !_started) return;
     if (!_supportsUiDelta) {
@@ -237,61 +214,44 @@ class DaemonSyncService extends GetxController {
     }
     _preferencesChanged |= preferences;
     _focusChanged |= focus;
-    if (_deltaQueued) return;
-    _deltaQueued = true;
-    unawaited(
-      _runSerialized(() async {
-        _deltaQueued = false;
-        final sendPreferences = _preferencesChanged;
-        final sendFocus = _focusChanged;
-        _preferencesChanged = _focusChanged = false;
-        try {
-          final result = await _daemon.request('sync.ui_delta', {
-            if (sendPreferences) 'preferences': _trayPreferences(),
-            if (sendFocus) 'activeSessionId': _sessions.activeSessionId.value,
-          });
-          if (result['ok'] == true) return;
-        } on DaemonException catch (error) {
-          if (error.code == 'method_not_found') _supportsUiDelta = false;
-        } on Object {
-          // 连接已更换时用兼容路径补发，不能丢掉最后一次修改。
-        }
-        if (sendPreferences) {
-          _scheduleSnapshotSync();
-        } else if (sendFocus) {
-          _scheduleUiSessionsSync();
-        }
-      }),
-    );
+    unawaited(_enqueue(_sendUiDelta));
   }
 
-  Future<void> syncSnapshotNow() {
-    _snapshotTimer?.cancel();
-    _snapshotTimer = null;
-    return _queuedSnapshot ??= _runSerialized(() async {
-      _queuedSnapshot = null;
-      await _sendSnapshotLocked();
-    });
+  Future<void> _sendUiDelta() async {
+    final preferences = _preferencesChanged;
+    final focus = _focusChanged;
+    _preferencesChanged = _focusChanged = false;
+    try {
+      final result = await _daemon.request('sync.ui_delta', {
+        if (preferences) 'preferences': _trayPreferences(),
+        if (focus) 'activeSessionId': _sessions.activeSessionId.value,
+      });
+      if (result['ok'] == true) return;
+    } on DaemonException catch (error) {
+      if (error.code == 'method_not_found') _supportsUiDelta = false;
+    } on Object {
+      // 连接已更换时用兼容路径补发，不能丢掉最后一次修改。
+    }
+    if (preferences) {
+      _scheduleSnapshotSync();
+    } else if (focus) {
+      _scheduleUiSessionsSync();
+    }
   }
 
-  Future<void> syncUiSessionsNow() {
-    _sessionsTimer?.cancel();
-    _sessionsTimer = null;
-    return _queuedSessions ??= _runSerialized(() async {
-      _queuedSessions = null;
-      await _sendUiSessionsLocked();
-    });
+  void _stopSync() {
+    _disposed = true;
+    _secretSync.dispose();
+    for (final timer in _timers.values) {
+      timer.cancel();
+    }
+    _timers.clear();
   }
 
   /// 仅在应用退出时停止进程内服务，并释放 MCP 和单实例端点。
   Future<void> shutdownDaemonForExit() async {
     // 在等待服务清理前拦住已排队的同步，避免退出时再次读凭据或提交快照。
-    _disposed = true;
-    _secretSync.dispose();
-    _snapshotTimer?.cancel();
-    _snapshotTimer = null;
-    _sessionsTimer?.cancel();
-    _sessionsTimer = null;
+    _stopSync();
     try {
       await _daemon
           .request('daemon.shutdown')
@@ -307,23 +267,13 @@ class DaemonSyncService extends GetxController {
     }
   }
 
-  Future<void> _runSerialized(Future<void> Function() task) {
-    final next = _syncChain.then((_) async {
-      if (_disposed) return;
-      await task();
-    });
-    _syncChain = next.catchError((Object _) {});
-    return next;
-  }
-
   Map<String, Object?> _trayPreferences() => {
     'languageCode': _resolveLanguageCode(_settings.languageCode.value),
     'minimizeToTrayOnClose': _settings.minimizeToTrayOnClose.value,
     'savingMinimizeToTrayOnClose': _settings.savingMinimizeToTrayOnClose.value,
   };
 
-  Future<void> _sendSnapshotLocked() async {
-    if (_disposed) return;
+  Future<void> _sendSnapshot() async {
     final (hosts, gateways, identities, knownHosts, sshAgentEndpoint) = await (
       _hostRepository.getAll(),
       _gatewayRepository.getAll(),
@@ -386,8 +336,7 @@ class DaemonSyncService extends GetxController {
     }
   }
 
-  Future<void> _sendUiSessionsLocked() async {
-    if (_disposed) return;
+  Future<void> _sendUiSessions() async {
     try {
       await _daemon.request('sync.ui_sessions', {
         'sessions': _encodeUiSessions(),

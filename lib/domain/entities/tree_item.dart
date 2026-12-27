@@ -16,17 +16,11 @@ abstract interface class TreeNode<I extends TreeItem, T> {
 }
 
 /// 无锚点时追加到父级末尾；有锚点时插入该同级项之前或之后。
-class TreePlacement<I extends TreeItem> {
-  const TreePlacement({
-    required this.parentId,
-    this.anchor,
-    this.after = false,
-  });
-
-  final String? parentId;
-  final I? anchor;
-  final bool after;
-
+class const TreePlacement<I extends TreeItem>({
+  required final String? parentId,
+  final I? anchor,
+  final bool after = false,
+}) {
   @override
   bool operator ==(Object other) =>
       other is TreePlacement<I> &&

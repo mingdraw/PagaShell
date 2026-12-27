@@ -9,10 +9,7 @@ import 'host.dart';
 import 'identity.dart';
 import 'proxy_config.dart';
 
-class ConfigurationException implements Exception {
-  const ConfigurationException(this.message);
-  final String message;
-
+class const ConfigurationException(final String message) implements Exception {
   @override
   String toString() => message;
 }
@@ -46,10 +43,8 @@ final class AllConfigurationScope extends ConfigurationExportScope {
   int get hashCode => runtimeType.hashCode;
 }
 
-sealed class _ItemScope extends ConfigurationExportScope {
-  const _ItemScope(this.id);
-  final String id;
-
+sealed class const _ItemScope(final String id)
+    extends ConfigurationExportScope {
   @override
   bool operator ==(Object other) =>
       other is _ItemScope && other.runtimeType == runtimeType && other.id == id;

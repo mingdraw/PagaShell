@@ -574,21 +574,14 @@ impl Clipboard {
 
     pub(crate) async fn next(&self, after: u32) -> Option<DesktopClipboardEvent> {
         let mut events = self.inner.events.subscribe();
-        let wait = async {
-            loop {
-                let event = events.borrow_and_update().clone();
-                if event.sequence != after {
-                    return Some(event);
-                }
-                if events.changed().await.is_err() {
-                    return None;
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_millis(500), wait)
-            .await
-            .ok()
-            .flatten()
+        let event = tokio::time::timeout(
+            Duration::from_millis(500),
+            events.wait_for(|event| event.sequence != after),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some(event.clone())
     }
 
     pub(crate) fn process(

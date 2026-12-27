@@ -1055,6 +1055,52 @@ void main() {
     expect(Uri.parse(connect.requests.last.url!).path, '/proxy/v1/models');
   });
 
+  test('并行目录共用一次请求，缺少上限的迟到详情保留已知上限', () async {
+    final detailStarted = Completer<void>();
+    final detail = Completer<Response<dynamic>>();
+    var listings = 0;
+    final connect = FakeAiConnect(
+      (_) => anthropicReply([
+        {'type': 'text', 'text': 'OK'},
+      ]),
+      getHandler: (request) {
+        if (Uri.parse(request.url!).path.endsWith('/custom-model')) {
+          detailStarted.complete();
+          return detail.future;
+        }
+        if (++listings > 1) return const Response<dynamic>(statusCode: 404);
+        return const Response<dynamic>(
+          statusCode: 200,
+          body: {
+            'data': [
+              {'id': 'custom-model', 'max_tokens': 48000},
+            ],
+          },
+        );
+      },
+    );
+    final app = await setup(connect, format: AiApiFormat.anthropic);
+    final sending = app.agent.send('Hello');
+    await detailStarted.future;
+    final catalogs = await Future.wait([
+      app.agent.ensureCachedModels(),
+      app.agent.ensureCachedModels(),
+    ]);
+    expect(catalogs.first, catalogs.last);
+    expect(listings, 1);
+    expect(app.agent.loadingModels.value, isFalse);
+    detail.complete(
+      const Response<dynamic>(statusCode: 200, body: {'id': 'custom-model'}),
+    );
+    await sending;
+    expect(app.agent.error.value, isNull);
+    expect(listings, 2);
+    expect(connect.requests.last.body['max_tokens'], 48000);
+    await app.agent.send('Again');
+    expect(connect.requests.last.body['max_tokens'], 48000);
+    expect(listings, 2);
+  });
+
   test('模型列表校验发生在请求前，获取错误不会泄露 Key 或服务端原文', () async {
     final connect = FakeAiConnect(
       (_) => openAiReply('OK'),

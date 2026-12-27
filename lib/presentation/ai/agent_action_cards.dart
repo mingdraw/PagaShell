@@ -10,9 +10,9 @@ import '../../application/session/session_controller.dart';
 import '../../domain/ai/agent_conversation.dart';
 import '../../domain/ai/command_classifier.dart';
 import '../components/app_copy_button.dart';
-import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
+import '../components/src/confirmation_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../shell/agent_sidebar_scope.dart';
@@ -63,16 +63,11 @@ bool _insert(
   return result == TerminalInsertResult.inserted;
 }
 
-class AgentCommandCard extends StatefulWidget {
-  const AgentCommandCard({
-    required this.proposal,
-    required this.agent,
-    super.key,
-  });
-
-  final AgentCommandProposal proposal;
-  final AgentController agent;
-
+class const AgentCommandCard({
+  required final AgentCommandProposal proposal,
+  required final AgentController agent,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AgentCommandCard> createState() => _AgentCommandCardState();
 }
@@ -116,8 +111,8 @@ class _AgentCommandCardState extends State<AgentCommandCard> {
       _confirming = true;
       try {
         final confirmed = await AppNavigation.dialog<bool>(
-          AppDialog(
-            title: Text('确认发送命令'.tr),
+          confirmationDialog(
+            title: '确认发送命令'.tr,
             scrollable: true,
             content: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -134,17 +129,9 @@ class _AgentCommandCardState extends State<AgentCommandCard> {
                 ),
               ],
             ),
-            actions: [
-              shadcn.OutlineButton(
-                onPressed: () => AppNavigation.closeDialog(result: false),
-                child: Text('取消'.tr),
-              ),
-              shadcn.DestructiveButton(
-                key: const ValueKey('agent-confirm-command'),
-                onPressed: () => AppNavigation.closeDialog(result: true),
-                child: Text((_exec ? '确认执行' : '确认发送').tr),
-              ),
-            ],
+            action: (_exec ? '确认执行' : '确认发送').tr,
+            actionKey: const ValueKey('agent-confirm-command'),
+            destructive: true,
           ),
         );
         if (!mounted || confirmed != true) return;
@@ -310,10 +297,8 @@ class _AgentCommandCardState extends State<AgentCommandCard> {
 
 /// Isolates high-frequency duration and streaming output updates so the outer
 /// command card and code block do not rebuild every 150 ms.
-class _RunningExecStatus extends StatelessWidget {
-  const _RunningExecStatus({required this.proposal});
-  final AgentCommandProposal proposal;
-
+class const _RunningExecStatus({required final AgentCommandProposal proposal})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -356,16 +341,11 @@ class _RunningExecStatus extends StatelessWidget {
   );
 }
 
-class _CompletedExecResult extends StatelessWidget {
-  const _CompletedExecResult({
-    required this.proposal,
-    required this.agent,
-    required this.onTerminalFallback,
-  });
-  final AgentCommandProposal proposal;
-  final AgentController agent;
-  final VoidCallback onTerminalFallback;
-
+class const _CompletedExecResult({
+  required final AgentCommandProposal proposal,
+  required final AgentController agent,
+  required final VoidCallback onTerminalFallback,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Obx(() {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -422,15 +402,11 @@ class _CompletedExecResult extends StatelessWidget {
   });
 }
 
-class AgentFileChangeCard extends StatefulWidget {
-  const AgentFileChangeCard({
-    required this.proposal,
-    required this.agent,
-    super.key,
-  });
-  final AgentFileChangeProposal proposal;
-  final AgentController agent;
-
+class const AgentFileChangeCard({
+  required final AgentFileChangeProposal proposal,
+  required final AgentController agent,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AgentFileChangeCard> createState() => _AgentFileChangeCardState();
 }
@@ -444,25 +420,17 @@ class _AgentFileChangeCardState extends State<AgentFileChangeCard> {
     _confirming = true;
     try {
       final confirmed = await AppNavigation.dialog<bool>(
-        AppDialog(
-          title: Text('回滚文件更改？'.tr),
+        confirmationDialog(
+          title: '回滚文件更改？'.tr,
           content: Text(
             (proposal.createsFile
                     ? '将删除本次新建且未被外部修改的文件。运行中的服务不会自动重载。'
                     : '将从本次备份恢复文件。如果文件已被外部修改，回滚将停止。运行中的服务不会自动重载。')
                 .tr,
           ),
-          actions: [
-            shadcn.OutlineButton(
-              onPressed: () => AppNavigation.closeDialog(result: false),
-              child: Text('取消'.tr),
-            ),
-            shadcn.DestructiveButton(
-              key: const ValueKey('agent-file-confirm-rollback'),
-              onPressed: () => AppNavigation.closeDialog(result: true),
-              child: Text('确认回滚'.tr),
-            ),
-          ],
+          action: '确认回滚'.tr,
+          actionKey: const ValueKey('agent-file-confirm-rollback'),
+          destructive: true,
         ),
       );
       if (mounted && confirmed == true) {
@@ -639,40 +607,23 @@ class _UnifiedDiffViewState extends State<UnifiedDiffView> {
   bool _expanded = false;
   final _vertical = ScrollController();
   final _horizontal = ScrollController();
-  List<String> _rows = const [];
-  int _maxChars = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    _parseDiff(widget.diffText);
-  }
+  late var _diff = _parseDiff();
 
   @override
   void didUpdateWidget(covariant UnifiedDiffView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.diffText != widget.diffText) {
-      _parseDiff(widget.diffText);
-    }
+    if (oldWidget.diffText != widget.diffText) _diff = _parseDiff();
   }
 
-  void _parseDiff(String diffText) {
-    if (diffText.isEmpty) {
-      _rows = const [];
-      _maxChars = 0;
-      return;
-    }
+  (List<String>, int) _parseDiff() {
+    final diffText = widget.diffText;
+    if (diffText.isEmpty) return (const <String>[], 0);
     final rows =
         (widget.code
                 ? diffText.replaceFirst(RegExp(r'\r?\n$'), '')
                 : diffText.trimRight())
             .split('\n');
-    var largest = 0;
-    for (final row in rows) {
-      if (row.length > largest) largest = row.length;
-    }
-    _rows = rows;
-    _maxChars = largest;
+    return (rows, rows.fold<int>(0, (n, row) => max(n, row.length)));
   }
 
   @override
@@ -684,10 +635,9 @@ class _UnifiedDiffViewState extends State<UnifiedDiffView> {
 
   @override
   Widget build(BuildContext context) {
-    if (_rows.isEmpty) return const SizedBox.shrink();
-    final rows = _rows;
+    final (rows, chars) = _diff;
+    if (rows.isEmpty) return const SizedBox.shrink();
     final colors = shadcn.Theme.of(context).colorScheme;
-    final chars = _maxChars;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -735,25 +685,17 @@ class _UnifiedDiffViewState extends State<UnifiedDiffView> {
                         itemExtent: widget.code ? null : 18,
                         itemBuilder: (context, index) {
                           final line = rows[index];
-                          final added = line.startsWith('+') && index > 1;
-                          final removed = line.startsWith('-') && index > 1;
+                          final prefix = index > 1 && line.isNotEmpty
+                              ? line[0]
+                              : '';
+                          final (kind, color, alpha) = switch (prefix) {
+                            '+' => ('added', StatusColors.ready, 0.16),
+                            '-' => ('removed', colors.destructive, 0.16),
+                            _ => ('context', colors.mutedForeground, 0.07),
+                          };
                           return ColoredBox(
-                            key: ValueKey(
-                              added
-                                  ? 'agent-diff-added-$index'
-                                  : removed
-                                  ? 'agent-diff-removed-$index'
-                                  : 'agent-diff-context-$index',
-                            ),
-                            color:
-                                (added
-                                        ? StatusColors.ready
-                                        : removed
-                                        ? colors.destructive
-                                        : colors.mutedForeground)
-                                    .withValues(
-                                      alpha: added || removed ? 0.16 : 0.07,
-                                    ),
+                            key: ValueKey('agent-diff-$kind-$index'),
+                            color: color.withValues(alpha: alpha),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 6,
@@ -842,11 +784,10 @@ class _OutputSectionState extends State<_OutputSection> {
   );
 }
 
-class _ActionFrame extends StatelessWidget {
-  const _ActionFrame({required this.children, this.highlight});
-  final List<Widget> children;
-  final Color? highlight;
-
+class const _ActionFrame({
+  required final List<Widget> children,
+  final Color? highlight,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     margin: const EdgeInsets.symmetric(vertical: 8),
@@ -865,11 +806,8 @@ class _ActionFrame extends StatelessWidget {
   );
 }
 
-class _Target extends StatelessWidget {
-  const _Target({required this.title, this.trailing});
-  final String title;
-  final Widget? trailing;
-
+class const _Target({required final String title, final Widget? trailing})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Row(
     children: [
@@ -889,11 +827,8 @@ class _Target extends StatelessWidget {
   );
 }
 
-class _PathRow extends StatelessWidget {
-  const _PathRow(this.path, {this.label});
-  final String path;
-  final String? label;
-
+class const _PathRow(final String path, {final String? label})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Row(
     children: [

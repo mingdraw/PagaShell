@@ -15,56 +15,43 @@ import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
 
 /// 从文件、剪贴板或本地密钥生成器载入私钥；只在表单控制器中保存内容。
-class PrivateKeyFields extends StatefulWidget {
-  const PrivateKeyFields({
-    required this.privateKey,
-    required this.passphrase,
-    this.preserveExisting = false,
-    this.enabled = true,
-    this.pickFile,
-    this.loadPrivateKey,
-    this.allowExport = true,
-    this.exportName = 'id_pagashell',
-    this.saveFile = saveExportFile,
-    this.onGenerateKeyPair,
-    this.generating = false,
-    super.key,
-  });
-
-  final TextEditingController privateKey;
-  final TextEditingController passphrase;
-  final bool preserveExisting;
-  final bool enabled;
-  final Future<XFile?> Function()? pickFile;
-  final Future<String?> Function()? loadPrivateKey;
-  final bool allowExport;
-  final String exportName;
-  final Future<bool> Function(Uint8List, String) saveFile;
-  final VoidCallback? onGenerateKeyPair;
-  final bool generating;
-
+class const PrivateKeyFields({
+  required final TextEditingController privateKey,
+  required final TextEditingController passphrase,
+  final bool preserveExisting = false,
+  final bool enabled = true,
+  final Future<XFile?> Function()? pickFile,
+  final Future<String?> Function()? loadPrivateKey,
+  final bool allowExport = true,
+  final String exportName = 'id_pagashell',
+  final Future<bool> Function(Uint8List, String) saveFile = saveExportFile,
+  final VoidCallback? onGenerateKeyPair,
+  final bool generating = false,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<PrivateKeyFields> createState() => _PrivateKeyFieldsState();
+}
+
+enum _KeyAction {
+  paste('无法读取剪贴板文本'),
+  importKey('无法读取私钥，请选择 OpenSSH、PEM 或 PPK 文本文件'),
+  exportKey('私钥导出失败，请检查钥匙串和文件写入权限');
+
+  const _KeyAction(this.failure);
+  final String failure;
 }
 
 class _PrivateKeyFieldsState extends State<PrivateKeyFields> {
   static const _maxBytes = 1024 * 1024;
   final _keyField = GlobalKey<FormFieldState<void>>();
-  bool _importing = false;
-  bool _pasting = false;
-  bool _exporting = false;
+  _KeyAction? _action;
   bool _obscurePassphrase = true;
-  bool _updatingInternally = false;
   late String _lastPrivateKeyText;
   String? _filename;
   String? _error;
 
-  bool get _enabled =>
-      widget.enabled &&
-      !widget.generating &&
-      !_importing &&
-      !_pasting &&
-      !_exporting;
+  bool get _enabled => widget.enabled && !widget.generating && _action == null;
 
   @override
   void initState() {
@@ -93,7 +80,6 @@ class _PrivateKeyFieldsState extends State<PrivateKeyFields> {
     final current = widget.privateKey.text;
     if (current == _lastPrivateKeyText) return;
     _lastPrivateKeyText = current;
-    if (_updatingInternally) return;
     if (_filename != null || _error != null) {
       setState(() {
         _filename = null;
@@ -106,13 +92,9 @@ class _PrivateKeyFieldsState extends State<PrivateKeyFields> {
   }
 
   void _replaceKey(String contents, {String? filename}) {
-    _updatingInternally = true;
-    try {
-      widget.privateKey.text = contents;
-      _lastPrivateKeyText = contents;
-    } finally {
-      _updatingInternally = false;
-    }
+    // 先记录值，内部写入的同步通知不会再清空文件名或触发二次校验。
+    _lastPrivateKeyText = contents;
+    widget.privateKey.text = contents;
     setState(() {
       _filename = filename;
       _error = null;
@@ -122,97 +104,89 @@ class _PrivateKeyFieldsState extends State<PrivateKeyFields> {
     }
   }
 
-  Future<void> _paste() async {
+  Future<void> _perform(_KeyAction action) async {
     if (!_enabled) return;
     setState(() {
-      _pasting = true;
+      _action = action;
       _error = null;
     });
     try {
-      final contents = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+      if (action == _KeyAction.exportKey) {
+        await _export();
+        return;
+      }
+      String? contents;
+      XFile? file;
+      if (action == _KeyAction.paste) {
+        contents = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+      } else {
+        file = await (widget.pickFile?.call() ?? openFile());
+        if (file == null) return;
+        if (await file.length() > _maxBytes) {
+          if (mounted) _error = '私钥文件不能超过 1 MiB';
+          return;
+        }
+        contents = await file.readAsString();
+      }
       if (!mounted) return;
       if (contents == null || contents.trim().isEmpty) {
-        setState(() => _error = '剪贴板中没有可粘贴的私钥文本');
+        _error = action == _KeyAction.paste ? '剪贴板中没有可粘贴的私钥文本' : '私钥文件为空';
       } else if (utf8.encode(contents).length > _maxBytes) {
-        setState(() => _error = '私钥内容不能超过 1 MiB');
+        _error = action == _KeyAction.paste
+            ? '私钥内容不能超过 1 MiB'
+            : '私钥文件不能超过 1 MiB';
       } else {
-        _replaceKey(contents);
+        _replaceKey(contents, filename: file?.name);
       }
     } on Object {
-      if (mounted) setState(() => _error = '无法读取剪贴板文本');
+      if (mounted) _error = action.failure;
     } finally {
-      if (mounted) setState(() => _pasting = false);
-    }
-  }
-
-  Future<void> _import() async {
-    if (!_enabled) return;
-    setState(() {
-      _importing = true;
-      _error = null;
-    });
-    try {
-      final file = await (widget.pickFile?.call() ?? openFile());
-      if (file == null) return;
-      if (await file.length() > _maxBytes) {
-        if (mounted) setState(() => _error = '私钥文件不能超过 1 MiB');
-        return;
-      }
-      final contents = await file.readAsString();
-      if (!mounted) return;
-      if (utf8.encode(contents).length > _maxBytes) {
-        setState(() => _error = '私钥文件不能超过 1 MiB');
-        return;
-      }
-      _replaceKey(contents, filename: file.name);
-    } on Object {
-      if (mounted) setState(() => _error = '无法读取私钥，请选择 OpenSSH、PEM 或 PPK 文本文件');
-    } finally {
-      if (mounted) setState(() => _importing = false);
+      if (mounted) setState(() => _action = null);
     }
   }
 
   Future<void> _export() async {
-    if (!_enabled) return;
-    setState(() {
-      _exporting = true;
-      _error = null;
-    });
-    try {
-      final key = widget.privateKey.text.trim().isNotEmpty
-          ? widget.privateKey.text
-          : await widget.loadPrivateKey?.call();
-      if (!mounted) return;
-      if (key == null || key.trim().isEmpty) {
-        setState(() => _error = '没有可导出的私钥，请先导入或保存私钥');
-        return;
-      }
-      final bytes = Uint8List.fromList(utf8.encode(key));
-      if (bytes.length > _maxBytes) {
-        setState(() => _error = '私钥内容不能超过 1 MiB');
-        return;
-      }
-      final name = widget.exportName.replaceAll(
-        RegExp(r'[^\p{L}\p{N}_.-]', unicode: true),
-        '_',
-      );
-      final extension = key.startsWith('PuTTY-User-Key-File-') ? 'ppk' : 'key';
-      final saved = await widget.saveFile(
-        bytes,
-        '${name.isEmpty ? 'id_pagashell' : name}.$extension',
-      );
-      if (saved && mounted) AppNotice.success('私钥文件已导出'.tr);
-    } on Object {
-      if (mounted) setState(() => _error = '私钥导出失败，请检查钥匙串和文件写入权限');
-    } finally {
-      if (mounted) setState(() => _exporting = false);
+    final key = widget.privateKey.text.trim().isNotEmpty
+        ? widget.privateKey.text
+        : await widget.loadPrivateKey?.call();
+    if (!mounted) return;
+    if (key == null || key.trim().isEmpty) {
+      _error = '没有可导出的私钥，请先导入或保存私钥';
+      return;
     }
+    final bytes = Uint8List.fromList(utf8.encode(key));
+    if (bytes.length > _maxBytes) {
+      _error = '私钥内容不能超过 1 MiB';
+      return;
+    }
+    final name = widget.exportName.replaceAll(
+      RegExp(r'[^\p{L}\p{N}_.-]', unicode: true),
+      '_',
+    );
+    final extension = key.startsWith('PuTTY-User-Key-File-') ? 'ppk' : 'key';
+    final saved = await widget.saveFile(
+      bytes,
+      '${name.isEmpty ? 'id_pagashell' : name}.$extension',
+    );
+    if (saved && mounted) AppNotice.success('私钥文件已导出'.tr);
   }
 
   @override
   Widget build(BuildContext context) {
     final enabled = _enabled;
     final colors = shadcn.Theme.of(context).colorScheme;
+    Widget button(
+      String key,
+      String label,
+      AppIcons icon,
+      VoidCallback? onPressed,
+    ) => shadcn.OutlineButton(
+      key: ValueKey(key),
+      size: shadcn.ButtonSize.small,
+      onPressed: enabled ? onPressed : null,
+      leading: AppIcon(icon, size: 13),
+      child: Text(label.tr),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -301,76 +275,52 @@ class _PrivateKeyFieldsState extends State<PrivateKeyFields> {
                         const SizedBox(height: 10),
                         CallbackShortcuts(
                           bindings: {
-                            const SingleActivator(
-                              LogicalKeyboardKey.keyV,
-                              meta: true,
-                              includeRepeats: false,
-                            ): () =>
-                                unawaited(_paste()),
-                            const SingleActivator(
-                              LogicalKeyboardKey.keyV,
-                              control: true,
-                              includeRepeats: false,
-                            ): () =>
-                                unawaited(_paste()),
+                            for (final mac in [true, false])
+                              SingleActivator(
+                                LogicalKeyboardKey.keyV,
+                                meta: mac,
+                                control: !mac,
+                                includeRepeats: false,
+                              ): () =>
+                                  unawaited(_perform(_KeyAction.paste)),
                           },
                           child: Wrap(
                             spacing: 8,
                             runSpacing: 8,
                             children: [
                               if (widget.onGenerateKeyPair != null)
-                                shadcn.OutlineButton(
-                                  key: const ValueKey('generate-private-key'),
-                                  size: shadcn.ButtonSize.small,
-                                  onPressed: enabled
-                                      ? widget.onGenerateKeyPair
-                                      : null,
-                                  leading: const AppIcon(
-                                    AppIcons.keyPlus,
-                                    size: 13,
-                                  ),
-                                  child: Text(
-                                    widget.generating ? '生成中…'.tr : '生成密钥对'.tr,
-                                  ),
+                                button(
+                                  'generate-private-key',
+                                  widget.generating ? '生成中…' : '生成密钥对',
+                                  AppIcons.keyPlus,
+                                  widget.onGenerateKeyPair,
                                 ),
-                              shadcn.OutlineButton(
-                                key: const ValueKey('paste-private-key'),
-                                size: shadcn.ButtonSize.small,
-                                onPressed: enabled ? _paste : null,
-                                leading: const AppIcon(
-                                  AppIcons.clipboardPaste,
-                                  size: 13,
-                                ),
-                                child: Text('粘贴私钥'.tr),
+                              button(
+                                'paste-private-key',
+                                '粘贴私钥',
+                                AppIcons.clipboardPaste,
+                                () => _perform(_KeyAction.paste),
                               ),
                               Wrap(
                                 spacing: 8,
                                 runSpacing: 8,
                                 children: [
-                                  shadcn.OutlineButton(
-                                    key: const ValueKey('import-private-key'),
-                                    size: shadcn.ButtonSize.small,
-                                    onPressed: enabled ? _import : null,
-                                    leading: const AppIcon(
-                                      AppIcons.fileImport,
-                                      size: 13,
-                                    ),
-                                    child: Text(
-                                      _importing ? '读取中…'.tr : '导入私钥文件'.tr,
-                                    ),
+                                  button(
+                                    'import-private-key',
+                                    _action == _KeyAction.importKey
+                                        ? '读取中…'
+                                        : '导入私钥文件',
+                                    AppIcons.fileImport,
+                                    () => _perform(_KeyAction.importKey),
                                   ),
                                   if (canExport)
-                                    shadcn.OutlineButton(
-                                      key: const ValueKey('export-private-key'),
-                                      size: shadcn.ButtonSize.small,
-                                      onPressed: enabled ? _export : null,
-                                      leading: const AppIcon(
-                                        AppIcons.fileExport,
-                                        size: 13,
-                                      ),
-                                      child: Text(
-                                        _exporting ? '导出中…'.tr : '导出私钥文件'.tr,
-                                      ),
+                                    button(
+                                      'export-private-key',
+                                      _action == _KeyAction.exportKey
+                                          ? '导出中…'
+                                          : '导出私钥文件',
+                                      AppIcons.fileExport,
+                                      () => _perform(_KeyAction.exportKey),
                                     ),
                                 ],
                               ),

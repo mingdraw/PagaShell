@@ -3,6 +3,58 @@ use crate::frb_generated::RustOpaque;
 
 pub const OPERATION_PAGE_SIZE: u32 = 64;
 
+/// Trim and classify once per filter, not once per row or port owner.
+pub(super) struct RowQuery {
+    term: String,
+    ascii: bool,
+    numeric: bool,
+}
+
+impl RowQuery {
+    pub(super) fn new(term: &str) -> Self {
+        let term = term.trim().to_lowercase();
+        Self {
+            ascii: term.is_ascii(),
+            numeric: term.bytes().all(|b| b.is_ascii_digit()),
+            term,
+        }
+    }
+
+    pub(super) fn matches_text(&self, text: &str) -> bool {
+        if !self.ascii {
+            return text.to_lowercase().contains(&self.term);
+        }
+        let query = self.term.as_bytes();
+        query.is_empty()
+            || text.as_bytes().windows(query.len()).any(|part| {
+                part[0].to_ascii_lowercase() == query[0] && part.eq_ignore_ascii_case(query)
+            })
+    }
+
+    pub(super) fn matches_number(&self, mut value: u32) -> bool {
+        if self.term.is_empty() {
+            return true;
+        }
+        if !self.numeric {
+            return false;
+        }
+        // PID and port searches match decimal substrings, without allocating per row.
+        let mut digits = [0; 10];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        digits[start..]
+            .windows(self.term.len())
+            .any(|part| part == self.term.as_bytes())
+    }
+}
+
 pub struct RowIndexes(Vec<u32>);
 
 pub struct RowSelection {

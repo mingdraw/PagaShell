@@ -8,16 +8,11 @@ import '../../domain/repositories/local_file_repository.dart';
 import 'directory_listing.dart';
 
 /// 每个文件传输标签独立的本地浏览状态。
-class LocalFileController extends GetxController {
-  LocalFileController({
-    required this.files,
-    this.onRecordDirectory,
-    this.loadOnInit = true,
-  });
-
-  final LocalFileRepository files;
-  final bool loadOnInit;
-  final void Function(String path)? onRecordDirectory;
+class LocalFileController({
+  required final LocalFileRepository files,
+  final void Function(String path)? onRecordDirectory,
+  final bool loadOnInit = true,
+}) extends GetxController {
   final cwd = ''.obs;
   final roots = <String>[].obs;
   final _listing = DirectoryListing<LocalFileEntry>(const []).obs;

@@ -43,15 +43,37 @@ Widget _treeDropTarget<I extends TreeItem>({
   );
 }
 
-class _TreeRow {
-  const _TreeRow(this.key, this.build, {this.from = 1, this.visible = true});
-  final Key key;
-  final Widget Function() build;
-  final double from;
-  final bool visible;
-
+class const _TreeRow(
+  final Key key,
+  final Widget Function() build, {
+  final double from = 1,
+  final bool visible = true,
+}) {
   double sizeAt(double progress) =>
       visible ? from + (1 - from) * progress : from * (1 - progress);
+}
+
+extension on SidebarSection {
+  String get label => switch (this) {
+    SidebarSection.services => '服务',
+    SidebarSection.identities => '凭证',
+    SidebarSection.gateways => '网关',
+  };
+
+  String get addAction => switch (this) {
+    SidebarSection.services => 'new-host',
+    SidebarSection.identities => 'new-identity',
+    SidebarSection.gateways => 'new-gateway',
+  };
+
+  Future<void> createEntry(BuildContext context, [String? folderId]) =>
+      this == SidebarSection.identities
+      ? showIdentityEditDialog(context, initialFolderId: folderId)
+      : showHostEditDialog(
+          context,
+          initialFolderId: folderId,
+          gateway: this == SidebarSection.gateways,
+        );
 }
 
 extension _SidebarTree on SidebarStateView {
@@ -69,14 +91,32 @@ extension _SidebarTree on SidebarStateView {
       ),
       slivers: [
         const SliverToBoxAdapter(child: SizedBox(height: 4)),
-        _hostHeader(hosts, SidebarSection.services, _dragAnchor),
+        _header(
+          SidebarSection.services,
+          hosts,
+          hosts.folders,
+          hosts.hosts.hosts,
+          _dragAnchor,
+        ),
         _hostRows(hosts, SidebarSection.services, _dragAnchor),
         const SliverToBoxAdapter(child: SizedBox(height: 4)),
-        _identityHeader(identities),
+        _header(
+          SidebarSection.identities,
+          identities,
+          identities.folders,
+          identities.identities.identities,
+          _identityDragAnchor,
+        ),
         _identityRows(identities),
         if (gateways != null) ...[
           const SliverToBoxAdapter(child: SizedBox(height: 4)),
-          _hostHeader(gateways, SidebarSection.gateways, _gatewayDragAnchor),
+          _header(
+            SidebarSection.gateways,
+            gateways,
+            gateways.folders,
+            gateways.hosts.hosts,
+            _gatewayDragAnchor,
+          ),
           _hostRows(gateways, SidebarSection.gateways, _gatewayDragAnchor),
         ],
         const SliverToBoxAdapter(child: SizedBox(height: 4)),
@@ -84,75 +124,37 @@ extension _SidebarTree on SidebarStateView {
     );
   }
 
-  Widget _hostHeader(
-    HostTreeController tree,
+  Widget _header<I extends TreeItem>(
     SidebarSection section,
+    TreeMover<I> tree,
+    TreeFolderController folders,
+    List<Object> entries,
     TreeDragAnchor dragAnchor,
   ) => SliverToBoxAdapter(
     child: Obx(() {
       final expanded = _settings.isSidebarSectionExpanded(section);
-      final count = tree.hosts.hosts.length;
-      final gateway = section == SidebarSection.gateways;
-      const placement = HostTreePlacement(parentId: null);
-      return _RootDropTarget<HostTreeItem>(
-        canDrop: (item) => tree.canMove(item, placement),
-        onDrop: (item) {
+      final count = entries.length;
+      final placement = TreePlacement<I>(parentId: null);
+      return DragTarget<I>(
+        onWillAcceptWithDetails: (details) =>
+            tree.canMove(details.data, placement),
+        onAcceptWithDetails: (details) {
           if (dragAnchor.scrolledSinceMove) return;
           _setGroupExpanded(section, true);
-          unawaited(_moveTreeItem(tree, item, placement));
+          unawaited(_moveTreeItem(tree, details.data, placement));
         },
-        child: _SectionHeader(
-          icon: gateway ? AppIcons.network : AppIcons.server,
-          title: (gateway ? '网关' : '服务').tr,
-          count: count,
-          expanded: expanded,
-          onToggle: () => _setGroupExpanded(section, !expanded),
-          menuSemanticLabel: (gateway ? '网关组操作' : '服务组操作').tr,
-          actions: [
-            if (gateway)
-              ('new-gateway', '新建网关'.tr)
-            else
-              ('new-host', '新建服务'.tr),
-            ('new-folder', '新建文件夹'.tr),
-          ],
-          onAction: gateway
-              ? (action) {
-                  if (action == 'new-gateway') {
-                    unawaited(showHostEditDialog(context, gateway: true));
-                  } else if (action == 'new-folder') {
-                    unawaited(
-                      showFolderDialog(context, folderController: tree.folders),
-                    );
-                  }
-                }
-              : _onHostsGroupAction,
-        ),
-      );
-    }),
-  );
-
-  Widget _identityHeader(IdentityTreeController tree) => SliverToBoxAdapter(
-    child: Obx(() {
-      const section = SidebarSection.identities;
-      final expanded = _settings.isSidebarSectionExpanded(section);
-      final count = tree.identities.identities.length;
-      const placement = IdentityTreePlacement(parentId: null);
-      return _RootDropTarget<IdentityTreeItem>(
-        canDrop: (item) => tree.canMove(item, placement),
-        onDrop: (item) {
-          if (_identityDragAnchor.scrolledSinceMove) return;
-          _setGroupExpanded(section, true);
-          unawaited(_moveTreeItem(tree, item, placement));
-        },
-        child: _SectionHeader(
-          icon: AppIcons.bookKey,
-          title: '凭证'.tr,
-          count: count,
-          expanded: expanded,
-          onToggle: () => _setGroupExpanded(section, !expanded),
-          menuSemanticLabel: '凭证组操作'.tr,
-          actions: [('new-identity', '新建凭证'.tr), ('new-folder', '新建文件夹'.tr)],
-          onAction: _onIdentitiesGroupAction,
+        builder: (context, candidates, _) => ColoredBox(
+          color: candidates.isEmpty
+              ? shadcn.Colors.transparent
+              : shadcn.Theme.of(context).colorScheme.primary
+                    .withValues(alpha: 0.12),
+          child: _SectionHeader(
+            section: section,
+            count: count,
+            expanded: expanded,
+            folders: folders,
+            onToggle: () => _setGroupExpanded(section, !expanded),
+          ),
         ),
       );
     }),
@@ -164,15 +166,17 @@ extension _SidebarTree on SidebarStateView {
     TreeDragAnchor dragAnchor,
   ) => Obx(() {
     final gateway = section == SidebarSection.gateways;
-    final filtering = !gateway && _hasActiveFilters;
+    final filters = gateway ? _noFilters : _filters.value;
+    final filtering = filters.active;
     return _treeRows<HostTreeNode>(
       key: gateway ? _gatewayRows : _serviceRows,
       tree: tree,
       section: section,
       dragAnchor: dragAnchor,
       isExpanded: tree.folders.isExpanded,
-      filter: filtering ? (node) => _hostMatchesFilters(node.host!) : null,
-      leaf: (node, depth) => _hostRow(node.host!, depth, gateway, dragAnchor),
+      filter: filtering ? (node) => filters.matches(node.host!) : null,
+      leaf: (node, depth) =>
+          _hostRow(node.host!, depth, gateway, dragAnchor, filters.tags),
       hint: gateway
           ? '还没有网关，可通过组菜单新建'
           : filtering && tree.hosts.hosts.isNotEmpty
@@ -187,6 +191,7 @@ extension _SidebarTree on SidebarStateView {
     int depth,
     bool gateway,
     TreeDragAnchor dragAnchor,
+    Set<String> selectedTags,
   ) => ValueListenableBuilder(
     valueListenable: _locatedHost,
     builder: (context, target, child) {
@@ -228,7 +233,7 @@ extension _SidebarTree on SidebarStateView {
       depth: depth,
       gateway: gateway,
       dragAnchor: dragAnchor,
-      activeFilterTags: _selectedFilterTags,
+      activeFilterTags: selectedTags,
     ),
   );
 
@@ -279,8 +284,7 @@ extension _SidebarTree on SidebarStateView {
             ValueKey(node.item),
             () => _FolderTile(
               folder: folder,
-              containsGateways: section == SidebarSection.gateways,
-              containsIdentities: section == SidebarSection.identities,
+              section: section,
               depth: depth,
               expanded: open,
               childCount: snapshot.childCount(folder.id),
@@ -307,36 +311,8 @@ extension _SidebarTree on SidebarStateView {
   }
 }
 
-class _RootDropTarget<T extends Object> extends StatelessWidget {
-  const _RootDropTarget({
-    required this.canDrop,
-    required this.onDrop,
-    required this.child,
-  });
-
-  final bool Function(T) canDrop;
-  final ValueChanged<T> onDrop;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => DragTarget<T>(
-    onWillAcceptWithDetails: (details) => canDrop(details.data),
-    onAcceptWithDetails: (details) => onDrop(details.data),
-    builder: (context, candidates, _) => ColoredBox(
-      color: candidates.isEmpty
-          ? shadcn.Colors.transparent
-          : shadcn.Theme.of(context).colorScheme.primary
-                .withValues(alpha: 0.12),
-      child: child,
-    ),
-  );
-}
-
-class _EmptyTreeHint extends StatelessWidget {
-  const _EmptyTreeHint({required this.label});
-
-  final String label;
-
+class const _EmptyTreeHint({required final String label})
+    extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.fromLTRB(28, 8, 12, 8),
@@ -350,16 +326,11 @@ class _EmptyTreeHint extends StatelessWidget {
   );
 }
 
-class _SidebarTreeSliver extends StatefulWidget {
-  const _SidebarTreeSliver({
-    required this.source,
-    required this.rows,
-    super.key,
-  });
-
-  final Object? source;
-  final List<_TreeRow> rows;
-
+class const _SidebarTreeSliver({
+  required final Object? source,
+  required final List<_TreeRow> rows,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<_SidebarTreeSliver> createState() => _SidebarTreeSliverState();
 }

@@ -3,11 +3,10 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../theme/app_theme.dart';
 
-class AppSelectOption<T> {
-  const AppSelectOption({required this.value, required this.child});
-  final T value;
-  final Widget child;
-}
+class const AppSelectOption<T>({
+  required final T value,
+  required final Widget child,
+});
 
 /// shadcn Select 与 Flutter 核心 Form 校验互通。
 /// 父组件通过 initialValue 提供当前已接受的值。

@@ -55,11 +55,12 @@ Future<void> _waitForWindow(
     final panel = tester.widget<RdpDesktopPanel>(find.byType(RdpDesktopPanel));
     if (window.isFullScreen == fullscreen &&
         panel.fullscreen == fullscreen &&
-        !panel.fullscreenBusy) {
+        !panel.fullscreenBusy &&
+        find.byKey(const ValueKey('rdp-desktop-image')).evaluate().isNotEmpty) {
       return;
     }
   }
-  fail('Native full screen state was not confirmed: $fullscreen');
+  fail('Expected full screen = $fullscreen with a displayed desktop frame');
 }
 
 void main() {
@@ -70,6 +71,9 @@ void main() {
     final originalFullscreen = window.isFullScreen;
     final originalSize = window.size.toSize();
     final desktop = FakeRdpSession();
+    // AppKit may briefly hide the window during a Space transition. Like the
+    // native stream, start each new subscription with a complete frame.
+    desktop.output.onListen = () => desktop.output.add(_frame(1280, 800));
     SessionController? sessions;
     try {
       window.titleBarStyle = TitleBarStyle.hidden;
@@ -102,7 +106,6 @@ void main() {
       );
       sessions.activate('desktop-fixture');
       await tester.pump();
-      desktop.output.add(_frame(1280, 800));
       for (var attempt = 0; attempt < 50; attempt++) {
         await tester.pump(const Duration(milliseconds: 100));
         if (find

@@ -5,14 +5,10 @@ import 'package:pagashell/terminal/src/core/input/keytab/qt_keyname.dart';
 
 class ParseError {}
 
-class TokensReader {
-  TokensReader(this.tokens);
-
-  final List<KeytabToken> tokens;
-
+class TokensReader(final List<KeytabToken> tokens) {
   var _pos = 0;
 
-  bool get done => _pos > tokens.length - 1;
+  bool get done => _pos >= tokens.length;
 
   KeytabToken? take() {
     final result = peek();
@@ -20,167 +16,85 @@ class TokensReader {
     return result;
   }
 
-  KeytabToken? peek() {
-    if (done) return null;
-    return tokens[_pos];
-  }
+  KeytabToken? peek() => done ? null : tokens[_pos];
 }
 
 class KeytabParser {
   String? _name;
   final _records = <KeytabRecord>[];
 
+  Keytab get result => Keytab(name: _name, records: _records);
+
   void addTokens(List<KeytabToken> tokens) {
     final reader = TokensReader(tokens);
-
     while (!reader.done) {
-      if (reader.peek()!.type == KeytabTokenType.keyboard) {
-        _parseName(reader);
-        continue;
+      switch (reader.take()!.type) {
+        case KeytabTokenType.keyboard:
+          _name = _read(reader, .input);
+        case KeytabTokenType.keyDefine:
+          _records.add(_readRule(reader));
+        default:
+          throw ParseError();
       }
-
-      if (reader.peek()!.type == KeytabTokenType.keyDefine) {
-        _parseKeyDefine(reader);
-        continue;
-      }
-
-      throw ParseError();
     }
   }
 
-  Keytab get result {
-    return Keytab(name: _name, records: _records);
+  static String _read(TokensReader reader, KeytabTokenType type) {
+    final token = reader.take()!;
+    if (token.type != type) throw ParseError();
+    return token.value;
   }
 
-  void _parseName(TokensReader reader) {
-    if (reader.take()!.type != KeytabTokenType.keyboard) {
-      throw ParseError();
-    }
-
-    final name = reader.take()!;
-    if (name.type != KeytabTokenType.input) {
-      throw ParseError();
-    }
-
-    _name = name.value;
-  }
-
-  void _parseKeyDefine(TokensReader reader) {
-    if (reader.take()!.type != KeytabTokenType.keyDefine) {
-      throw ParseError();
-    }
-
-    final keyName = reader.take()!;
-
-    if (keyName.type != KeytabTokenType.keyName) {
-      throw ParseError();
-    }
-
-    final key = qtKeynameMap[keyName.value];
-    if (key == null) {
-      throw ParseError();
-    }
-
-    bool? alt;
-    bool? ctrl;
-    bool? shift;
-    bool? anyModifier;
-    bool? ansi;
-    bool? appScreen;
-    bool? keyPad;
-    bool? appCursorKeys;
-    bool? appKeyPad;
-    bool? newLine;
-    bool? mac;
-
+  static KeytabRecord _readRule(TokensReader reader) {
+    final name = _read(reader, .keyName);
+    final key = qtKeynameMap[name] ?? (throw ParseError());
+    final modes = <String, bool>{};
     while (reader.peek()!.type == KeytabTokenType.modeStatus) {
-      bool modeStatus;
-      switch (reader.take()!.value) {
-        case '+':
-          modeStatus = true;
-          break;
-        case '-':
-          modeStatus = false;
-          break;
-        default:
-          throw ParseError();
-      }
-
-      final mode = reader.take();
-      if (mode!.type != KeytabTokenType.mode) {
-        throw ParseError();
-      }
-
-      switch (mode.value) {
-        case 'Alt':
-          alt = modeStatus;
-          break;
-        case 'Control':
-          ctrl = modeStatus;
-          break;
-        case 'Shift':
-          shift = modeStatus;
-          break;
-        case 'AnyMod':
-          anyModifier = modeStatus;
-          break;
-        case 'Ansi':
-          ansi = modeStatus;
-          break;
-        case 'AppScreen':
-          appScreen = modeStatus;
-          break;
-        case 'KeyPad':
-          keyPad = modeStatus;
-          break;
-        case 'AppCuKeys':
-          appCursorKeys = modeStatus;
-          break;
-        case 'AppKeyPad':
-          appKeyPad = modeStatus;
-          break;
-        case 'NewLine':
-          newLine = modeStatus;
-          break;
-        case 'Mac':
-          mac = modeStatus;
-          break;
-        default:
-          throw ParseError();
-      }
+      final enabled = switch (reader.take()!.value) {
+        '+' => true,
+        '-' => false,
+        _ => throw ParseError(),
+      };
+      final mode = _read(reader, .mode);
+      if (!_knownModes.contains(mode)) throw ParseError();
+      modes[mode] = enabled;
     }
-
-    if (reader.take()!.type != KeytabTokenType.colon) {
-      throw ParseError();
-    }
-
-    final actionToken = reader.take()!;
-    KeytabAction action;
-    if (actionToken.type == KeytabTokenType.input) {
-      action = KeytabAction(KeytabActionType.input, actionToken.value);
-    } else if (actionToken.type == KeytabTokenType.shortcut) {
-      action = KeytabAction(KeytabActionType.shortcut, actionToken.value);
-    } else {
-      throw ParseError();
-    }
-
-    final record = KeytabRecord(
-      qtKeyName: keyName.value,
+    _read(reader, .colon);
+    final token = reader.take()!;
+    final action = switch (token.type) {
+      KeytabTokenType.input => KeytabActionType.input,
+      KeytabTokenType.shortcut => KeytabActionType.shortcut,
+      _ => throw ParseError(),
+    };
+    return KeytabRecord(
+      qtKeyName: name,
       key: key,
-      action: action,
-      alt: alt,
-      ctrl: ctrl,
-      shift: shift,
-      anyModifier: anyModifier,
-      ansi: ansi,
-      appScreen: appScreen,
-      keyPad: keyPad,
-      appCursorKeys: appCursorKeys,
-      appKeyPad: appKeyPad,
-      newLine: newLine,
-      macos: mac,
+      action: KeytabAction(action, token.value),
+      alt: modes['Alt'],
+      ctrl: modes['Control'],
+      shift: modes['Shift'],
+      anyModifier: modes['AnyMod'],
+      ansi: modes['Ansi'],
+      appScreen: modes['AppScreen'],
+      keyPad: modes['KeyPad'],
+      appCursorKeys: modes['AppCuKeys'],
+      appKeyPad: modes['AppKeyPad'],
+      newLine: modes['NewLine'],
+      macos: modes['Mac'],
     );
-
-    _records.add(record);
   }
+
+  static const _knownModes = {
+    'Alt',
+    'Control',
+    'Shift',
+    'AnyMod',
+    'Ansi',
+    'AppScreen',
+    'KeyPad',
+    'AppCuKeys',
+    'AppKeyPad',
+    'NewLine',
+    'Mac',
+  };
 }

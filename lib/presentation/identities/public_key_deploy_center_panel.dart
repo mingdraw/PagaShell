@@ -18,7 +18,6 @@ import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/ssh_public_key.dart';
-import '../../domain/vault/secret_store.dart';
 import '../components/app_copy_button.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
@@ -32,26 +31,23 @@ import '../navigation/app_notice.dart';
 import '../shell/session_presentation.dart';
 import '../theme/app_theme.dart';
 import 'identity_edit_dialog.dart';
+import 'key_generation_state.dart';
 import 'public_key_deploy_dialog.dart';
 import 'ssh_key_generate_dialog.dart';
+
+typedef _LocalKey = ({String identityId, SshPublicKeyInfo info});
 
 /// 全局唯一「免密部署」工作区面板。
 ///
 /// 与「端口转发」「动态代理」共享一致的桌面视觉语言：顶部固定标题栏与主操作区、
 /// 紧凑模式切换工具条、自适应左右双栏布局（宽屏左侧来源与策略、右侧目标服务与实时状态融合列表；
 /// 窄屏自动折叠为单列滚动）。部署运行态托管于 [PublicKeyDeployController]，切换或重开页签不丢失。
-class PublicKeyDeployCenterPanel extends StatefulWidget {
-  const PublicKeyDeployCenterPanel({
-    this.initialIdentity,
-    this.initialSourceHost,
-    this.saveFile = saveExportFile,
-    super.key,
-  });
-
-  final Identity? initialIdentity;
-  final Host? initialSourceHost;
-  final Future<bool> Function(Uint8List, String) saveFile;
-
+class const PublicKeyDeployCenterPanel({
+  final Identity? initialIdentity,
+  final Host? initialSourceHost,
+  final Future<bool> Function(Uint8List, String) saveFile = saveExportFile,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<PublicKeyDeployCenterPanel> createState() =>
       _PublicKeyDeployCenterPanelState();
@@ -74,22 +70,18 @@ class _PublicKeyDeployCenterPanelState
   String? _selectedIdentityId;
   String? _selectedSourceHostId;
 
-  // Mode 1: derived public key for selected local private-key identity.
-  SshPublicKeyInfo? _localPublicKey;
-  String? _localKeyLoadedForIdentityId;
-  bool _loadingLocalKey = false;
-  String? _localKeyError;
-  int _localKeyRequestId = 0;
+  var _localKey = const AsyncSnapshot<_LocalKey>.nothing();
+  bool get _loadingLocalKey =>
+      _localKey.connectionState == ConnectionState.waiting;
 
   // Mode 2: remote ~/.ssh/*.pub keys on selected source SSH service.
   List<RemotePublicKeyEntry> _remoteKeys = const [];
   RemotePublicKeyEntry? _selectedRemoteKey;
-  bool _loadingRemoteKeys = false;
   bool _generatingRemoteKey = false;
   String? _remoteError;
   String? _remoteKeysLoadedForHostId;
-  int _remoteKeyRequestId = 0;
-  Completer<void>? _remoteCancelCompleter;
+  Completer<void>? _remoteRequest;
+  bool get _loadingRemoteKeys => _remoteRequest != null;
 
   // Mode 1 options.
   bool _verifyKeyLogin = true;
@@ -97,9 +89,7 @@ class _PublicKeyDeployCenterPanelState
 
   String? _deployError;
   String _query = '';
-  bool _notifyDroppedPresetOnInit = false;
-  bool _clearMismatchedRunOnInit = false;
-  Worker? _presetWorker;
+  late final Worker _presetWorker;
 
   IdentityController get _identityController => Get.find<IdentityController>();
   HostController get _hostController => Get.find<HostController>();
@@ -110,139 +100,88 @@ class _PublicKeyDeployCenterPanelState
   void initState() {
     super.initState();
     _targetSearch.addListener(_onSearchChanged);
-    _initializeSelection();
+    final afterFrame = _initializeSelection();
     _presetWorker = ever(_deployController.presetVersion, (_) {
       if (mounted) _consumePendingPreset();
     });
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      if (_clearMismatchedRunOnInit) {
-        _clearMismatchedRunOnInit = false;
-        _deployController.clearActiveRunResults();
-      }
-      if (_notifyDroppedPresetOnInit) {
-        _notifyDroppedPresetOnInit = false;
-        AppNotice.error('已有正在进行的免密部署任务，请等待完成或先取消'.tr);
-      }
-      _loadInitialSource();
+      afterFrame?.call();
+      _loadSelectedSource();
     });
   }
 
-  void _restoreActiveRunSelection() {
-    _mode =
-        _deployController.activeRunMode.value ??
-        PublicKeySourceMode.localIdentity;
-    _selectedIdentityId = _deployController.activeRunIdentityId.value;
-    _selectedSourceHostId = _deployController.activeRunSourceHostId.value;
-    _selectedTargetIds.addAll(_deployController.activeRunTargetIds);
-    if (_mode == PublicKeySourceMode.localIdentity &&
-        _selectedIdentityId == null) {
-      _selectedIdentityId = _localPrivateKeyIdentities().firstOrNull?.id;
-    }
-    if (_mode == PublicKeySourceMode.remoteHost &&
-        _selectedSourceHostId != null) {
-      _selectedTargetIds.remove(_selectedSourceHostId);
-    }
+  (PublicKeySourceMode, String)? _sourceOf(PublicKeyDeployPreset? preset) {
+    if (preset == null || preset.mode == null) return null;
+    final mode = preset.mode!;
+    final id = mode == PublicKeySourceMode.remoteHost
+        ? preset.sourceHostId
+        : preset.identityId;
+    return id == null ? null : (mode, id);
   }
 
-  void _syncInitialRunResults({
-    required PublicKeySourceMode mode,
-    String? identityId,
-    String? sourceHostId,
-  }) {
-    if (_deployController.matchesActiveRun(
-      mode: mode,
-      identityId: identityId,
-      sourceHostId: sourceHostId,
-    )) {
-      _selectedTargetIds.addAll(_deployController.activeRunTargetIds);
-      if (mode == PublicKeySourceMode.remoteHost && sourceHostId != null) {
-        _selectedTargetIds.remove(sourceHostId);
-      }
-    } else if (_deployController.hasActiveRunResults) {
-      _clearMismatchedRunOnInit = true;
-    }
-  }
+  void _notifyBusy() => AppNotice.error('已有正在进行的免密部署任务，请等待完成或先取消'.tr);
 
-  void _initializeSelection() {
-    final initialIdentity = widget.initialIdentity;
-    final initialHost = widget.initialSourceHost;
-    final preset = (initialIdentity == null && initialHost == null)
-        ? _deployController.consumeActivePreset()
+  // 优先采用显式参数。任务运行时保留原选择，空闲时才接纳新预设。
+  VoidCallback? _initializeSelection() {
+    final controller = _deployController;
+    final deploying = controller.isDeploying.value;
+    final identity = widget.initialIdentity;
+    final host = widget.initialSourceHost;
+    final preset = identity == null && host == null
+        ? controller.consumeActivePreset()
         : null;
-
-    if (initialHost != null &&
-        initialHost.supportsSshChannels &&
-        initialIdentity == null) {
-      _mode = PublicKeySourceMode.remoteHost;
-      _selectedSourceHostId = initialHost.id;
-      if (!_deployController.isDeploying.value) {
-        _syncInitialRunResults(
-          mode: PublicKeySourceMode.remoteHost,
-          sourceHostId: initialHost.id,
-        );
+    final source = switch ((identity, host)) {
+      (
+        Identity(
+          serviceType: ServiceType.ssh,
+          authType: AuthType.privateKey,
+          :final id,
+        ),
+        _,
+      ) =>
+        (PublicKeySourceMode.localIdentity, id),
+      (null, Host(supportsSshChannels: true, :final id)) => (
+        PublicKeySourceMode.remoteHost,
+        id,
+      ),
+      _ => deploying ? null : _sourceOf(preset),
+    };
+    if (source != null) {
+      final (mode, id) = source;
+      _mode = mode;
+      if (mode == PublicKeySourceMode.remoteHost) {
+        _selectedSourceHostId = id;
+      } else {
+        _selectedIdentityId = id;
       }
-      return;
-    }
-    if (initialIdentity != null &&
-        initialIdentity.serviceType == ServiceType.ssh &&
-        initialIdentity.authType == AuthType.privateKey) {
+      if (deploying || !controller.hasActiveRunResults) return null;
+      if (!controller.matchesActiveRun(
+        mode: mode,
+        identityId: _selectedIdentityId,
+        sourceHostId: _selectedSourceHostId,
+      )) {
+        return controller.clearActiveRunResults;
+      }
+    } else if (deploying || controller.hasActiveRunResults) {
+      _mode =
+          controller.activeRunMode.value ?? PublicKeySourceMode.localIdentity;
+      _selectedIdentityId = controller.activeRunIdentityId.value;
+      _selectedSourceHostId = controller.activeRunSourceHostId.value;
+    } else {
       _mode = PublicKeySourceMode.localIdentity;
-      _selectedIdentityId = initialIdentity.id;
-      if (!_deployController.isDeploying.value) {
-        _syncInitialRunResults(
-          mode: PublicKeySourceMode.localIdentity,
-          identityId: initialIdentity.id,
-        );
-      }
-      return;
     }
-
-    if (_deployController.isDeploying.value) {
-      _restoreActiveRunSelection();
-      if (preset != null) {
-        _notifyDroppedPresetOnInit = true;
-      }
-      return;
+    _selectedTargetIds.addAll(controller.activeRunTargetIds);
+    if (_mode == PublicKeySourceMode.remoteHost) {
+      _selectedTargetIds.remove(_selectedSourceHostId);
+    } else {
+      _selectedIdentityId ??= _localPrivateKeyIdentities().firstOrNull?.id;
     }
-
-    if (preset != null) {
-      if (preset.mode == PublicKeySourceMode.remoteHost &&
-          preset.sourceHostId != null) {
-        _mode = PublicKeySourceMode.remoteHost;
-        _selectedSourceHostId = preset.sourceHostId;
-        _syncInitialRunResults(
-          mode: PublicKeySourceMode.remoteHost,
-          sourceHostId: preset.sourceHostId,
-        );
-        return;
-      }
-      if (preset.mode == PublicKeySourceMode.localIdentity &&
-          preset.identityId != null) {
-        _mode = PublicKeySourceMode.localIdentity;
-        _selectedIdentityId = preset.identityId;
-        _syncInitialRunResults(
-          mode: PublicKeySourceMode.localIdentity,
-          identityId: preset.identityId,
-        );
-        return;
-      }
-    }
-
-    if (_deployController.hasActiveRunResults) {
-      _restoreActiveRunSelection();
-      return;
-    }
-
-    _mode = PublicKeySourceMode.localIdentity;
-    final available = _localPrivateKeyIdentities();
-    if (available.isNotEmpty) {
-      _selectedIdentityId = available.first.id;
-    }
+    return deploying && preset != null ? _notifyBusy : null;
   }
 
-  void _loadInitialSource() {
+  void _loadSelectedSource() {
     if (_mode == PublicKeySourceMode.localIdentity) {
       final identity = _selectedLocalIdentity();
       if (identity != null) {
@@ -259,75 +198,44 @@ class _PublicKeyDeployCenterPanelState
   void _consumePendingPreset() {
     final preset = _deployController.consumeActivePreset();
     if (preset == null) return;
-    if (_deployController.isDeploying.value) {
-      AppNotice.error('已有正在进行的免密部署任务，请等待完成或先取消'.tr);
-      return;
+    if (_deployController.isDeploying.value) return _notifyBusy();
+    final source = _sourceOf(preset);
+    if (source == null) return;
+    final (mode, id) = source;
+    final remote = mode == PublicKeySourceMode.remoteHost;
+    final changed =
+        _mode != mode ||
+        id != (remote ? _selectedSourceHostId : _selectedIdentityId);
+    if (!_deployController.matchesActiveRun(
+      mode: mode,
+      sourceHostId: remote ? id : null,
+      identityId: remote ? null : id,
+    )) {
+      _deployController.clearActiveRunResults();
     }
-    if (preset.mode == PublicKeySourceMode.remoteHost &&
-        preset.sourceHostId != null) {
-      final targetHostId = preset.sourceHostId!;
-      final hostChanged =
-          _mode != PublicKeySourceMode.remoteHost ||
-          _selectedSourceHostId != targetHostId;
-      if (!_deployController.matchesActiveRun(
-        mode: PublicKeySourceMode.remoteHost,
-        sourceHostId: targetHostId,
-      )) {
-        _deployController.clearActiveRunResults();
-      }
-      setState(() {
-        _mode = PublicKeySourceMode.remoteHost;
-        _selectedSourceHostId = targetHostId;
-        _selectedTargetIds.remove(targetHostId);
-        _deployError = null;
-        if (hostChanged) {
-          _remoteKeys = const [];
-          _selectedRemoteKey = null;
-          _remoteError = null;
-          _remoteKeysLoadedForHostId = null;
+    setState(() {
+      _mode = mode;
+      _deployError = null;
+      if (remote) {
+        _selectedSourceHostId = id;
+        _selectedTargetIds.remove(id);
+        if (changed) _clearRemoteKeys();
+      } else {
+        _selectedIdentityId = id;
+        if (changed && !_loadingLocalKey) {
+          _localKey = const AsyncSnapshot.nothing();
         }
-      });
-      final sourceHost = _selectedSourceHost();
-      if (sourceHost != null &&
-          (hostChanged || _remoteKeysLoadedForHostId != sourceHost.id)) {
-        unawaited(_loadRemotePublicKeys(sourceHost));
       }
-      return;
-    }
-
-    if (preset.mode == PublicKeySourceMode.localIdentity &&
-        preset.identityId != null) {
-      final targetIdentityId = preset.identityId!;
-      final identityChanged =
-          _mode != PublicKeySourceMode.localIdentity ||
-          _selectedIdentityId != targetIdentityId;
-      if (!_deployController.matchesActiveRun(
-        mode: PublicKeySourceMode.localIdentity,
-        identityId: targetIdentityId,
-      )) {
-        _deployController.clearActiveRunResults();
-      }
-      setState(() {
-        _mode = PublicKeySourceMode.localIdentity;
-        _selectedIdentityId = targetIdentityId;
-        _deployError = null;
-        if (identityChanged) {
-          _localPublicKey = null;
-          _localKeyLoadedForIdentityId = null;
-          _localKeyError = null;
-        }
-      });
-      final identity = _selectedLocalIdentity();
-      if (identity != null && (identityChanged || _localPublicKey == null)) {
-        unawaited(_loadLocalPublicKey(identity));
-      }
+    });
+    if (remote ? _remoteKeysLoadedForHostId != id : !_localKey.hasData) {
+      _loadSelectedSource();
     }
   }
 
   @override
   void dispose() {
-    _presetWorker?.dispose();
-    _cancelIfPending(_remoteCancelCompleter);
+    _presetWorker.dispose();
+    _remoteRequest?.complete();
     _targetSearch.removeListener(_onSearchChanged);
     _targetSearch.dispose();
     _leftScroll.dispose();
@@ -345,10 +253,11 @@ class _PublicKeyDeployCenterPanelState
     });
   }
 
-  void _cancelIfPending(Completer<void>? completer) {
-    if (completer != null && !completer.isCompleted) {
-      completer.complete();
-    }
+  void _clearRemoteKeys() {
+    _remoteKeys = const [];
+    _selectedRemoteKey = null;
+    _remoteError = null;
+    _remoteKeysLoadedForHostId = null;
   }
 
   void _clearLastRunState() {
@@ -397,8 +306,8 @@ class _PublicKeyDeployCenterPanelState
   String? _activePublicKeyOpenSsh() => switch (_mode) {
     PublicKeySourceMode.localIdentity =>
       _selectedLocalIdentity() != null &&
-              _localKeyLoadedForIdentityId == _selectedIdentityId
-          ? _localPublicKey?.publicKeyOpenSsh
+              _localKey.data?.identityId == _selectedIdentityId
+          ? _localKey.data?.info.publicKeyOpenSsh
           : null,
     PublicKeySourceMode.remoteHost =>
       _selectedSourceHost() != null &&
@@ -408,34 +317,24 @@ class _PublicKeyDeployCenterPanelState
   };
 
   Future<void> _loadLocalPublicKey(Identity identity) async {
-    final requestId = ++_localKeyRequestId;
-    setState(() {
-      _loadingLocalKey = true;
-      _localPublicKey = null;
-      _localKeyLoadedForIdentityId = null;
-      _localKeyError = null;
-    });
+    // 每次读取使用独立快照，迟到的结果不覆盖后一次选择。
+    final pending = AsyncSnapshot<_LocalKey>.waiting();
+    setState(() => _localKey = pending);
+    AsyncSnapshot<_LocalKey> next;
     try {
       final info = await _identityController.derivePublicKeyOf(identity);
-      if (!mounted || requestId != _localKeyRequestId) return;
-      setState(() {
-        _localPublicKey = info;
-        _localKeyLoadedForIdentityId = identity.id;
-      });
-    } on SshEngineException catch (e) {
-      if (!mounted || requestId != _localKeyRequestId) return;
-      setState(() => _localKeyError = e.message);
-    } on SecretStoreException catch (e) {
-      if (!mounted || requestId != _localKeyRequestId) return;
-      setState(() => _localKeyError = e.message);
-    } on Object {
-      if (!mounted || requestId != _localKeyRequestId) return;
-      setState(() => _localKeyError = '解析公钥失败，请检查私钥凭证');
-    } finally {
-      if (mounted && requestId == _localKeyRequestId) {
-        setState(() => _loadingLocalKey = false);
-      }
+      next = AsyncSnapshot.withData(ConnectionState.done, (
+        identityId: identity.id,
+        info: info,
+      ));
+    } on Object catch (error) {
+      next = AsyncSnapshot.withError(
+        ConnectionState.done,
+        keyOperationError(error, '解析公钥失败，请检查私钥凭证'),
+      );
     }
+    if (!mounted || !identical(_localKey, pending)) return;
+    setState(() => _localKey = next);
   }
 
   Future<void> _createNewPrivateKeyIdentity() async {
@@ -459,12 +358,10 @@ class _PublicKeyDeployCenterPanelState
 
   Future<void> _loadRemotePublicKeys(Host sourceHost) async {
     if (_deployController.isDeploying.value || _generatingRemoteKey) return;
-    _cancelIfPending(_remoteCancelCompleter);
-    final cancelCompleter = Completer<void>();
-    _remoteCancelCompleter = cancelCompleter;
-    final requestId = ++_remoteKeyRequestId;
+    _remoteRequest?.complete();
+    final request = Completer<void>();
     setState(() {
-      _loadingRemoteKeys = true;
+      _remoteRequest = request;
       _remoteError = null;
     });
     try {
@@ -472,58 +369,35 @@ class _PublicKeyDeployCenterPanelState
         sourceHost,
         confirmHostKey: _confirmHostKey,
         promptCredentials: _promptCredentials,
-        cancelled: cancelCompleter.future,
+        cancelled: request.future,
       );
-      if (!mounted || requestId != _remoteKeyRequestId) return;
+      if (!mounted || _remoteRequest != request) return;
       setState(() {
         _remoteKeys = entries;
         _remoteKeysLoadedForHostId = sourceHost.id;
-        final previous = _selectedRemoteKey;
+        final previousFileName = _selectedRemoteKey?.fileName;
         final activeFileName =
             _deployController.activeRunSourceHostId.value == sourceHost.id
             ? _deployController.activeRunRemoteKeyFileName.value
             : null;
-        if (previous != null &&
-            entries.any((e) => e.fileName == previous.fileName)) {
-          _selectedRemoteKey = entries.firstWhere(
-            (e) => e.fileName == previous.fileName,
-          );
-        } else if (activeFileName != null &&
-            entries.any((e) => e.fileName == activeFileName)) {
-          _selectedRemoteKey = entries.firstWhere(
-            (e) => e.fileName == activeFileName,
-          );
-        } else {
-          _selectedRemoteKey = entries.isNotEmpty ? entries.first : null;
-        }
+        RemotePublicKeyEntry? byName(String? name) => name == null
+            ? null
+            : entries.firstWhereOrNull((e) => e.fileName == name);
+        _selectedRemoteKey =
+            byName(previousFileName) ??
+            byName(activeFileName) ??
+            entries.firstOrNull;
       });
-    } on SshEngineException catch (e) {
-      if (!mounted || requestId != _remoteKeyRequestId) return;
+    } on Object catch (error) {
+      if (!mounted || _remoteRequest != request) return;
       setState(() {
-        _remoteError = e.message;
-        _remoteKeys = const [];
-        _selectedRemoteKey = null;
-      });
-    } on SecretStoreException catch (e) {
-      if (!mounted || requestId != _remoteKeyRequestId) return;
-      setState(() {
-        _remoteError = e.message;
-        _remoteKeys = const [];
-        _selectedRemoteKey = null;
-      });
-    } on Object {
-      if (!mounted || requestId != _remoteKeyRequestId) return;
-      setState(() {
-        _remoteError = '读取远端公钥失败，请检查网络连接和登录凭据';
+        _remoteError = keyOperationError(error, '读取远端公钥失败，请检查网络连接和登录凭据');
         _remoteKeys = const [];
         _selectedRemoteKey = null;
       });
     } finally {
-      if (mounted && requestId == _remoteKeyRequestId) {
-        setState(() => _loadingRemoteKeys = false);
-      }
-      if (identical(_remoteCancelCompleter, cancelCompleter)) {
-        _remoteCancelCompleter = null;
+      if (mounted && _remoteRequest == request) {
+        setState(() => _remoteRequest = null);
       }
     }
   }
@@ -586,30 +460,15 @@ class _PublicKeyDeployCenterPanelState
       _mode = nextMode;
       _clearLastRunState();
       if (nextMode == PublicKeySourceMode.remoteHost) {
-        if (_selectedSourceHostId != null) {
-          _selectedTargetIds.remove(_selectedSourceHostId);
-        }
+        _selectedTargetIds.remove(_selectedSourceHostId);
       } else {
-        if (_selectedIdentityId == null) {
-          final available = _localPrivateKeyIdentities();
-          if (available.isNotEmpty) {
-            _selectedIdentityId = available.first.id;
-          }
-        }
+        _selectedIdentityId ??= _localPrivateKeyIdentities().firstOrNull?.id;
       }
     });
-    if (nextMode == PublicKeySourceMode.localIdentity) {
-      final identity = _selectedLocalIdentity();
-      if (identity != null && _localPublicKey == null && !_loadingLocalKey) {
-        unawaited(_loadLocalPublicKey(identity));
-      }
-    } else {
-      final sourceHost = _selectedSourceHost();
-      if (sourceHost != null &&
-          _remoteKeysLoadedForHostId != sourceHost.id &&
-          !_loadingRemoteKeys) {
-        unawaited(_loadRemotePublicKeys(sourceHost));
-      }
+    if (nextMode == PublicKeySourceMode.localIdentity
+        ? !_localKey.hasData && !_loadingLocalKey
+        : _remoteKeysLoadedForHostId != _selectedSourceHostId) {
+      _loadSelectedSource();
     }
   }
 
@@ -622,10 +481,7 @@ class _PublicKeyDeployCenterPanelState
     setState(() {
       _selectedSourceHostId = hostId;
       _selectedTargetIds.remove(hostId);
-      _remoteKeys = const [];
-      _selectedRemoteKey = null;
-      _remoteError = null;
-      _remoteKeysLoadedForHostId = null;
+      _clearRemoteKeys();
       _clearLastRunState();
     });
     final sourceHost = _selectedSourceHost();
@@ -642,12 +498,12 @@ class _PublicKeyDeployCenterPanelState
     final publicKey = _activePublicKeyOpenSsh();
     if (publicKey == null || publicKey.trim().isEmpty) return;
 
-    final allTargets = _availableTargets(_sshHosts());
     final runTargets =
         targetsOverride ??
-        allTargets
-            .where((host) => _selectedTargetIds.contains(host.id))
-            .toList(growable: false);
+        [
+          for (final host in _availableTargets(_sshHosts()))
+            if (_selectedTargetIds.contains(host.id)) host,
+        ];
     if (runTargets.isEmpty) return;
 
     final isLocalMode = _mode == PublicKeySourceMode.localIdentity;
@@ -672,17 +528,11 @@ class _PublicKeyDeployCenterPanelState
         confirmHostKey: _confirmHostKey,
         promptCredentials: _promptCredentials,
       );
-    } on SshEngineException catch (e) {
-      if (mounted) setState(() => _deployError = e.message);
-    } on SecretStoreException catch (e) {
-      if (mounted) setState(() => _deployError = e.message);
-    } on Object {
-      if (mounted) setState(() => _deployError = '免密部署失败');
+    } on Object catch (error) {
+      if (mounted) {
+        setState(() => _deployError = keyOperationError(error, '免密部署失败'));
+      }
     }
-  }
-
-  void _cancelDeploy() {
-    _deployController.cancelActiveDeploy();
   }
 
   List<Host> _availableTargets(List<Host> hosts) {
@@ -800,18 +650,11 @@ class _PublicKeyDeployCenterPanelState
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
     return Obx(() {
-      _identityController.identities.length;
-      _hostController.hosts.length;
       if (Get.isRegistered<GatewayController>()) {
         Get.find<GatewayController>().hosts.length;
       }
 
       final deploying = _deployController.isDeploying.value;
-      _deployController.activeRunMode.value;
-      _deployController.activeRunPublicKey.value;
-      _deployController.activeRunIdentityId.value;
-      _deployController.activeRunSourceHostId.value;
-      _deployController.activeRunRemoteKeyFileName.value;
 
       final localIdentities = _localPrivateKeyIdentities();
       final selectedIdentity = _selectedLocalIdentity();
@@ -850,18 +693,14 @@ class _PublicKeyDeployCenterPanelState
       final totalRunCount = runResults.length;
 
       final retryTargets =
-          (!deploying &&
+          !deploying &&
               matchesCurrentRun &&
-              _deployController.retryableRunTargetCount > 0)
+              _deployController.retryableRunTargetCount > 0
           ? [
-              for (final MapEntry(key: id, value: result) in runResults.entries)
-                if (result.needsRetry &&
-                    (_mode != PublicKeySourceMode.remoteHost ||
-                        id != _selectedSourceHostId))
-                  ?availableById[id],
+              for (final result in runResults.values)
+                if (result.needsRetry) ?availableById[result.host.id],
             ]
           : const <Host>[];
-
       final hasPublicKey = activePublicKey?.isNotEmpty == true;
       final canStartDeploy =
           !deploying &&
@@ -936,15 +775,21 @@ class _PublicKeyDeployCenterPanelState
               child: LayoutBuilder(
                 builder: (context, constraints) {
                   final isWide = constraints.maxWidth >= _twoPaneBreakpoint;
-                  final sourceCard = _buildSourceCard(
-                    context,
-                    colors: colors,
-                    deploying: deploying,
-                    localIdentities: localIdentities,
-                    selectedIdentity: selectedIdentity,
-                    sshHosts: sshHosts,
-                    selectedSourceHost: selectedSourceHost,
-                  );
+                  final sourceCard = _mode == PublicKeySourceMode.localIdentity
+                      ? _buildLocalSourceContent(
+                          context,
+                          colors: colors,
+                          deploying: deploying,
+                          localIdentities: localIdentities,
+                          selectedIdentity: selectedIdentity,
+                        )
+                      : _buildRemoteSourceContent(
+                          context,
+                          colors: colors,
+                          deploying: deploying,
+                          sshHosts: sshHosts,
+                          selectedSourceHost: selectedSourceHost,
+                        );
                   final policyCard = _buildPolicyCard(
                     context,
                     colors: colors,
@@ -958,17 +803,11 @@ class _PublicKeyDeployCenterPanelState
                     deploying: deploying,
                     expandList: isWide,
                     targetTree: targetTree,
-                    selectedTargets: selectedTargets,
+                    selectedCount: selectedTargets.length,
                     showRunResults: showRunResults,
                     runResults: runResults,
                     runMode: runMode,
                     runRemoteFileName: runRemoteFileName,
-                    deployedCount: _deployController.deployedRunTargetCount,
-                    existingCount: _deployController.existingRunTargetCount,
-                    failedCount: failedCount,
-                    // 验证失败后取消的目标已归入失败，徽标不重复计数。
-                    cancelledCount:
-                        _deployController.retryableRunTargetCount - failedCount,
                   );
 
                   if (isWide) {
@@ -1050,7 +889,7 @@ class _PublicKeyDeployCenterPanelState
                   key: const ValueKey('deploy-cancel'),
                   size: shadcn.ButtonSize.small,
                   leading: const AppIcon(AppIcons.square, size: 13),
-                  onPressed: _cancelDeploy,
+                  onPressed: _deployController.cancelActiveDeploy,
                   child: Text('取消部署'.tr),
                 ),
               if (!deploying && retryTargets.isNotEmpty)
@@ -1059,11 +898,9 @@ class _PublicKeyDeployCenterPanelState
                   size: shadcn.ButtonSize.small,
                   leading: const AppIcon(AppIcons.rotateCw, size: 13),
                   onPressed: hasPublicKey
-                      ? () => unawaited(
-                          _startDeploy(
-                            targetsOverride: retryTargets,
-                            retainPreviousResults: true,
-                          ),
+                      ? () => _startDeploy(
+                          targetsOverride: retryTargets,
+                          retainPreviousResults: true,
                         )
                       : null,
                   child: Text('重试失败项'.tr),
@@ -1072,9 +909,7 @@ class _PublicKeyDeployCenterPanelState
                 key: const ValueKey('deploy-start'),
                 size: shadcn.ButtonSize.small,
                 leading: const AppIcon(AppIcons.upload, size: 13),
-                onPressed: canStartDeploy
-                    ? () => unawaited(_startDeploy())
-                    : null,
+                onPressed: canStartDeploy ? _startDeploy : null,
                 child: Text(
                   deploying
                       ? '部署中…'.tr
@@ -1150,39 +985,63 @@ class _PublicKeyDeployCenterPanelState
     );
   }
 
-  Widget _buildSourceCard(
-    BuildContext context, {
-    required shadcn.ColorScheme colors,
-    required bool deploying,
-    required List<Identity> localIdentities,
-    required Identity? selectedIdentity,
-    required List<Host> sshHosts,
-    required Host? selectedSourceHost,
-  }) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: AppTheme.surface(context),
-        border: Border.all(color: AppTheme.border(context)),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: _mode == PublicKeySourceMode.localIdentity
-          ? _buildLocalSourceContent(
-              context,
-              colors: colors,
-              deploying: deploying,
-              localIdentities: localIdentities,
-              selectedIdentity: selectedIdentity,
-            )
-          : _buildRemoteSourceContent(
-              context,
-              colors: colors,
-              deploying: deploying,
-              sshHosts: sshHosts,
-              selectedSourceHost: selectedSourceHost,
+  Widget _section(
+    BuildContext context,
+    AppIcons icon,
+    String title,
+    List<Widget> children, {
+    Widget? action,
+    double gap = 10,
+  }) => Container(
+    padding: const EdgeInsets.all(14),
+    decoration: BoxDecoration(
+      color: AppTheme.surface(context),
+      border: Border.all(color: AppTheme.border(context)),
+      borderRadius: BorderRadius.circular(10),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            AppIcon(
+              icon,
+              size: 15,
+              color: shadcn.Theme.of(context).colorScheme.primary,
             ),
-    );
-  }
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            ?action,
+          ],
+        ),
+        SizedBox(height: gap),
+        ...children,
+      ],
+    ),
+  );
+
+  Widget _emptySource(
+    BuildContext context,
+    Widget child, {
+    double vertical = 16,
+  }) => Container(
+    padding: EdgeInsets.symmetric(horizontal: 14, vertical: vertical),
+    decoration: BoxDecoration(
+      color: AppTheme.insetSurface(context),
+      border: Border.all(color: AppTheme.border(context)),
+      borderRadius: BorderRadius.circular(8),
+    ),
+    child: child,
+  );
 
   Widget _buildLocalSourceContent(
     BuildContext context, {
@@ -1200,35 +1059,26 @@ class _PublicKeyDeployCenterPanelState
       overflow: TextOverflow.ellipsis,
     );
 
-    if (localIdentities.isEmpty) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              AppIcon(AppIcons.fileKey, size: 15, color: colors.primary),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '选择本地私钥凭证'.tr,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
-            decoration: BoxDecoration(
-              color: AppTheme.insetSurface(context),
-              border: Border.all(color: AppTheme.border(context)),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Column(
+    final empty = localIdentities.isEmpty;
+    final create = shadcn.OutlineButton(
+      key: const ValueKey('deploy-create-identity'),
+      size: shadcn.ButtonSize.small,
+      onPressed: deploying
+          ? null
+          : () => unawaited(_createNewPrivateKeyIdentity()),
+      leading: const AppIcon(AppIcons.plus, size: 13),
+      child: Text((empty ? '新建私钥凭证' : '新建').tr),
+    );
+
+    return _section(
+      context,
+      AppIcons.fileKey,
+      '选择本地私钥凭证'.tr,
+      [
+        if (empty)
+          _emptySource(
+            context,
+            Column(
               mainAxisSize: MainAxisSize.min,
               spacing: 10,
               children: [
@@ -1242,122 +1092,86 @@ class _PublicKeyDeployCenterPanelState
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 12, color: colors.mutedForeground),
                 ),
-                shadcn.OutlineButton(
-                  key: const ValueKey('deploy-create-identity'),
-                  size: shadcn.ButtonSize.small,
-                  onPressed: deploying
-                      ? null
-                      : () => unawaited(_createNewPrivateKeyIdentity()),
-                  leading: const AppIcon(AppIcons.plus, size: 13),
-                  child: Text('新建私钥凭证'.tr),
-                ),
+                create,
               ],
             ),
-          ),
-        ],
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
-          children: [
-            AppIcon(AppIcons.fileKey, size: 15, color: colors.primary),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                '选择本地私钥凭证'.tr,
-                style: const TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
+            vertical: 18,
+          )
+        else ...[
+          AppSelectField<String>(
+            key: const ValueKey('deploy-local-identity-select'),
+            label: '本地私钥凭证'.tr,
+            showLabel: false,
+            initialValue: selectedIdentity?.id,
+            items: [
+              if (selectedIdentity != null)
+                AppSelectOption(
+                  value: selectedIdentity.id,
+                  child: identityLabel(selectedIdentity),
                 ),
-              ),
+            ],
+            popupBuilder: (_) => ConnectionTreeSelectPopup.identities(
+              keyPrefix: 'deploy-local-identity',
+              serviceType: ServiceType.ssh,
+              authTypes: const {AuthType.privateKey},
+              itemBuilder: identityLabel,
+              selectedId: selectedIdentity?.id,
             ),
-            shadcn.OutlineButton(
-              key: const ValueKey('deploy-create-identity'),
-              size: shadcn.ButtonSize.small,
-              onPressed: deploying
-                  ? null
-                  : () => unawaited(_createNewPrivateKeyIdentity()),
-              leading: const AppIcon(AppIcons.plus, size: 13),
-              child: Text('新建'.tr),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        AppSelectField<String>(
-          key: const ValueKey('deploy-local-identity-select'),
-          label: '本地私钥凭证'.tr,
-          showLabel: false,
-          initialValue: selectedIdentity?.id,
-          items: [
-            if (selectedIdentity != null)
-              AppSelectOption(
-                value: selectedIdentity.id,
-                child: identityLabel(selectedIdentity),
-              ),
-          ],
-          popupBuilder: (_) => ConnectionTreeSelectPopup.identities(
-            keyPrefix: 'deploy-local-identity',
-            serviceType: ServiceType.ssh,
-            authTypes: const {AuthType.privateKey},
-            itemBuilder: identityLabel,
-            selectedId: selectedIdentity?.id,
+            onChanged: deploying
+                ? null
+                : (id) {
+                    if (id == null || id == _selectedIdentityId) return;
+                    final next = localIdentities.firstWhereOrNull(
+                      (identity) => identity.id == id,
+                    );
+                    setState(() {
+                      _selectedIdentityId = id;
+                      _clearLastRunState();
+                    });
+                    if (next != null) {
+                      unawaited(_loadLocalPublicKey(next));
+                    }
+                  },
           ),
-          onChanged: deploying
-              ? null
-              : (id) {
-                  if (id == null || id == _selectedIdentityId) return;
-                  final next = localIdentities.firstWhereOrNull(
-                    (identity) => identity.id == id,
-                  );
-                  setState(() {
-                    _selectedIdentityId = id;
-                    _clearLastRunState();
-                  });
-                  if (next != null) {
-                    unawaited(_loadLocalPublicKey(next));
-                  }
-                },
-        ),
-        if (selectedIdentity != null) ...[
-          const SizedBox(height: 12),
-          if (_loadingLocalKey)
-            Text(
-              '正在解析公钥…'.tr,
-              style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-            )
-          else if (_localKeyError != null)
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    AppTranslations.error(_localKeyError!),
-                    style: TextStyle(fontSize: 12, color: colors.destructive),
+          if (selectedIdentity != null) ...[
+            const SizedBox(height: 12),
+            if (_loadingLocalKey)
+              Text(
+                '正在解析公钥…'.tr,
+                style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+              )
+            else if (_localKey.error case final String error)
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      AppTranslations.error(error),
+                      style: TextStyle(fontSize: 12, color: colors.destructive),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                shadcn.OutlineButton(
-                  size: shadcn.ButtonSize.small,
-                  density: shadcn.ButtonDensity.compact,
-                  onPressed: () =>
-                      unawaited(_loadLocalPublicKey(selectedIdentity)),
-                  child: Text('重试'.tr),
-                ),
-              ],
-            )
-          else if (_localPublicKey != null &&
-              _localKeyLoadedForIdentityId == selectedIdentity.id)
-            SshPublicKeyPreviewCard(
-              key: const ValueKey('deploy-local-public-key-card'),
-              publicKey: _localPublicKey!,
-              exportName: selectedIdentity.name,
-              saveFile: widget.saveFile,
-            ),
+                  const SizedBox(width: 8),
+                  shadcn.OutlineButton(
+                    size: shadcn.ButtonSize.small,
+                    density: shadcn.ButtonDensity.compact,
+                    onPressed: () =>
+                        unawaited(_loadLocalPublicKey(selectedIdentity)),
+                    child: Text('重试'.tr),
+                  ),
+                ],
+              )
+            else if (_localKey.data case final key?
+                when key.identityId == selectedIdentity.id)
+              SshPublicKeyPreviewCard(
+                key: const ValueKey('deploy-local-public-key-card'),
+                publicKey: key.info,
+                exportName: selectedIdentity.name,
+                saveFile: widget.saveFile,
+              ),
+          ],
         ],
       ],
+      action: empty ? null : create,
+      gap: empty ? 12 : 10,
     );
   }
 
@@ -1375,168 +1189,139 @@ class _PublicKeyDeployCenterPanelState
       overflow: TextOverflow.ellipsis,
     );
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
-          children: [
-            AppIcon(AppIcons.server, size: 15, color: colors.primary),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                '选择源 SSH 服务'.tr,
-                style: const TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                ),
+    final loaded =
+        selectedSourceHost != null &&
+        _remoteKeysLoadedForHostId == selectedSourceHost.id;
+    final selectedKey = _selectedRemoteKey;
+    return _section(context, AppIcons.server, '选择源 SSH 服务'.tr, [
+      if (sshHosts.isEmpty)
+        _emptySource(
+          context,
+          Text(
+            '暂无可用的 SSH 服务，请先在侧边栏新建 SSH 服务。'.tr,
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+          ),
+        )
+      else ...[
+        AppSelectField<String>(
+          key: const ValueKey('deploy-source-host-select'),
+          label: '源 SSH 服务'.tr,
+          showLabel: false,
+          initialValue: selectedSourceHost?.id,
+          items: [
+            if (selectedSourceHost != null)
+              AppSelectOption(
+                value: selectedSourceHost.id,
+                child: sourceLabel(selectedSourceHost),
               ),
+          ],
+          popupBuilder: (_) => ConnectionTreeSelectPopup.sshServices(
+            keyPrefix: 'deploy-source-host',
+            itemBuilder: sourceLabel,
+            selectedId: selectedSourceHost?.id,
+          ),
+          onChanged: busy ? null : _selectSourceHost,
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            shadcn.OutlineButton(
+              key: const ValueKey('deploy-load-remote-keys'),
+              size: shadcn.ButtonSize.small,
+              onPressed: selectedSourceHost != null && !busy
+                  ? () => unawaited(_loadRemotePublicKeys(selectedSourceHost))
+                  : null,
+              leading: const AppIcon(AppIcons.refreshCw, size: 13),
+              child: Text(_loadingRemoteKeys ? '读取中…'.tr : '读取公钥'.tr),
+            ),
+            shadcn.OutlineButton(
+              key: const ValueKey('deploy-generate-remote-key'),
+              size: shadcn.ButtonSize.small,
+              onPressed: selectedSourceHost != null && !busy
+                  ? () => unawaited(_generateRemoteKeyPair(selectedSourceHost))
+                  : null,
+              leading: const AppIcon(AppIcons.keyPlus, size: 13),
+              child: Text(_generatingRemoteKey ? '生成中…'.tr : '生成密钥'.tr),
             ),
           ],
         ),
         const SizedBox(height: 10),
-        if (sshHosts.isEmpty)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
-            decoration: BoxDecoration(
-              color: AppTheme.insetSurface(context),
-              border: Border.all(color: AppTheme.border(context)),
-              borderRadius: BorderRadius.circular(8),
+        _NoticeBanner(
+          icon: AppIcons.shieldCheck,
+          accent: colors.primary,
+          tinted: true,
+          text: '仅读取或生成源服务 ~/.ssh/*.pub 公钥，私钥始终留在源服务器，不会离开源服务器'.tr,
+        ),
+        if (selectedSourceHost != null && _remoteError != null) ...[
+          const SizedBox(height: 10),
+          Text(
+            AppTranslations.error(_remoteError!),
+            style: TextStyle(fontSize: 12, color: colors.destructive),
+          ),
+        ],
+        if (!_loadingRemoteKeys &&
+            _remoteError == null &&
+            loaded &&
+            _remoteKeys.isEmpty) ...[
+          const SizedBox(height: 10),
+          Text(
+            '源服务 ~/.ssh/ 中未找到可用公钥（.pub），可点击「生成密钥」创建。'.tr,
+            style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+          ),
+        ],
+        if (loaded && _remoteKeys.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Text(
+            '选择源服务公钥'.tr,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: colors.mutedForeground,
             ),
-            child: Text(
-              '暂无可用的 SSH 服务，请先在侧边栏新建 SSH 服务。'.tr,
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-            ),
-          )
-        else ...[
-          AppSelectField<String>(
-            key: const ValueKey('deploy-source-host-select'),
-            label: '源 SSH 服务'.tr,
-            showLabel: false,
-            initialValue: selectedSourceHost?.id,
-            items: [
-              if (selectedSourceHost != null)
-                AppSelectOption(
-                  value: selectedSourceHost.id,
-                  child: sourceLabel(selectedSourceHost),
+          ),
+          const SizedBox(height: 6),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 6,
+            children: [
+              for (final entry in _remoteKeys)
+                _RemotePublicKeyTile(
+                  key: ValueKey('remote-key-${entry.fileName}'),
+                  entry: entry,
+                  selected: _selectedRemoteKey == entry,
+                  enabled: !deploying,
+                  onTap: () {
+                    if (_selectedRemoteKey != entry) {
+                      setState(() {
+                        _selectedRemoteKey = entry;
+                        _clearLastRunState();
+                      });
+                    }
+                  },
                 ),
             ],
-            popupBuilder: (_) => ConnectionTreeSelectPopup.sshServices(
-              keyPrefix: 'deploy-source-host',
-              itemBuilder: sourceLabel,
-              selectedId: selectedSourceHost?.id,
-            ),
-            onChanged: busy ? null : _selectSourceHost,
           ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              shadcn.OutlineButton(
-                key: const ValueKey('deploy-load-remote-keys'),
-                size: shadcn.ButtonSize.small,
-                onPressed: selectedSourceHost != null && !busy
-                    ? () => unawaited(_loadRemotePublicKeys(selectedSourceHost))
-                    : null,
-                leading: const AppIcon(AppIcons.refreshCw, size: 13),
-                child: Text(_loadingRemoteKeys ? '读取中…'.tr : '读取公钥'.tr),
-              ),
-              shadcn.OutlineButton(
-                key: const ValueKey('deploy-generate-remote-key'),
-                size: shadcn.ButtonSize.small,
-                onPressed: selectedSourceHost != null && !busy
-                    ? () =>
-                          unawaited(_generateRemoteKeyPair(selectedSourceHost))
-                    : null,
-                leading: const AppIcon(AppIcons.keyPlus, size: 13),
-                child: Text(_generatingRemoteKey ? '生成中…'.tr : '生成密钥'.tr),
-              ),
-            ],
+        ],
+        if (loaded && selectedKey != null) ...[
+          const SizedBox(height: 12),
+          SshPublicKeyPreviewCard(
+            key: const ValueKey('deploy-remote-public-key-card'),
+            title: '已选远端公钥：@file'.trParams({'file': selectedKey.fileName}),
+            publicKey: SshPublicKeyInfo(
+              publicKeyOpenSsh: selectedKey.publicKeyOpenSsh,
+              fingerprintSha256: selectedKey.fingerprintSha256,
+              algorithm: selectedKey.algorithm,
+              comment: selectedKey.comment,
+            ),
+            exportName: selectedKey.fileName,
+            saveFile: widget.saveFile,
           ),
-          const SizedBox(height: 10),
-          _NoticeBanner(
-            icon: AppIcons.shieldCheck,
-            accent: colors.primary,
-            tinted: true,
-            text: '仅读取或生成源服务 ~/.ssh/*.pub 公钥，私钥始终留在源服务器，不会离开源服务器'.tr,
-          ),
-          if (selectedSourceHost != null && _remoteError != null) ...[
-            const SizedBox(height: 10),
-            Text(
-              AppTranslations.error(_remoteError!),
-              style: TextStyle(fontSize: 12, color: colors.destructive),
-            ),
-          ],
-          if (!_loadingRemoteKeys &&
-              _remoteError == null &&
-              selectedSourceHost != null &&
-              _remoteKeysLoadedForHostId == selectedSourceHost.id &&
-              _remoteKeys.isEmpty) ...[
-            const SizedBox(height: 10),
-            Text(
-              '源服务 ~/.ssh/ 中未找到可用公钥（.pub），可点击「生成密钥」创建。'.tr,
-              style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-            ),
-          ],
-          if (selectedSourceHost != null &&
-              _remoteKeysLoadedForHostId == selectedSourceHost.id &&
-              _remoteKeys.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Text(
-              '选择源服务公钥'.tr,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                color: colors.mutedForeground,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 6,
-              children: [
-                for (final entry in _remoteKeys)
-                  _RemotePublicKeyTile(
-                    key: ValueKey('remote-key-${entry.fileName}'),
-                    entry: entry,
-                    selected: _selectedRemoteKey == entry,
-                    enabled: !deploying,
-                    onTap: () {
-                      if (_selectedRemoteKey != entry) {
-                        setState(() {
-                          _selectedRemoteKey = entry;
-                          _clearLastRunState();
-                        });
-                      }
-                    },
-                  ),
-              ],
-            ),
-          ],
-          if (selectedSourceHost != null &&
-              _remoteKeysLoadedForHostId == selectedSourceHost.id &&
-              _selectedRemoteKey != null) ...[
-            const SizedBox(height: 12),
-            SshPublicKeyPreviewCard(
-              key: const ValueKey('deploy-remote-public-key-card'),
-              title: '已选远端公钥：@file'.trParams({
-                'file': _selectedRemoteKey!.fileName,
-              }),
-              publicKey: SshPublicKeyInfo(
-                publicKeyOpenSsh: _selectedRemoteKey!.publicKeyOpenSsh,
-                fingerprintSha256: _selectedRemoteKey!.fingerprintSha256,
-                algorithm: _selectedRemoteKey!.algorithm,
-                comment: _selectedRemoteKey!.comment,
-              ),
-              exportName: _selectedRemoteKey!.fileName,
-              saveFile: widget.saveFile,
-            ),
-          ],
         ],
       ],
-    );
+    ]);
   }
 
   Widget _buildPolicyCard(
@@ -1560,81 +1345,52 @@ class _PublicKeyDeployCenterPanelState
               .toList(growable: false)
         : const <Host>[];
 
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: AppTheme.surface(context),
-        border: Border.all(color: AppTheme.border(context)),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              AppIcon(AppIcons.shieldCheck, size: 15, color: colors.primary),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '部署策略与安全边界'.tr,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
+    return _section(context, AppIcons.shieldCheck, '部署策略与安全边界'.tr, [
+      if (_mode == PublicKeySourceMode.remoteHost)
+        _NoticeBanner(
+          icon: AppIcons.shieldCheck,
+          accent: colors.primary,
+          tinted: true,
+          text: '仅追加源服务公钥到目标服务 ~/.ssh/authorized_keys（chmod 700/600），不会修改源服务 known_hosts 或跳过主机指纹校验。'
+              .tr,
+        )
+      else ...[
+        _PolicyOptionRow(
+          key: const ValueKey('deploy-option-verify'),
+          checked: _verifyKeyLogin,
+          enabled: !deploying,
+          title: '部署后验证免密登录'.tr,
+          description: '部署完成后立即使用此私钥尝试连接，确认免密生效'.tr,
+          onToggle: () => setState(() => _verifyKeyLogin = !_verifyKeyLogin),
+        ),
+        const SizedBox(height: 8),
+        _PolicyOptionRow(
+          key: const ValueKey('deploy-option-switch'),
+          checked: _switchTargetToIdentity,
+          enabled: !deploying,
+          title: '部署成功后将目标服务切换为此私钥凭证'.tr,
+          description: '仅在部署与验证均通过后绑定此凭证，并清除旧主机密码'.tr,
+          onToggle: () => setState(
+            () => _switchTargetToIdentity = !_switchTargetToIdentity,
           ),
+        ),
+        if (mismatchedTargets.isNotEmpty) ...[
           const SizedBox(height: 10),
-          if (_mode == PublicKeySourceMode.remoteHost)
-            _NoticeBanner(
-              icon: AppIcons.shieldCheck,
-              accent: colors.primary,
-              tinted: true,
-              text: '仅追加源服务公钥到目标服务 ~/.ssh/authorized_keys（chmod 700/600），不会修改源服务 known_hosts 或跳过主机指纹校验。'
-                  .tr,
-            )
-          else ...[
-            _PolicyOptionRow(
-              key: const ValueKey('deploy-option-verify'),
-              checked: _verifyKeyLogin,
-              enabled: !deploying,
-              title: '部署后验证免密登录'.tr,
-              description: '部署完成后立即使用此私钥尝试连接，确认免密生效'.tr,
-              onToggle: () =>
-                  setState(() => _verifyKeyLogin = !_verifyKeyLogin),
-            ),
-            const SizedBox(height: 8),
-            _PolicyOptionRow(
-              key: const ValueKey('deploy-option-switch'),
-              checked: _switchTargetToIdentity,
-              enabled: !deploying,
-              title: '部署成功后将目标服务切换为此私钥凭证'.tr,
-              description: '仅在部署与验证均通过后绑定此凭证，并清除旧主机密码'.tr,
-              onToggle: () => setState(
-                () => _switchTargetToIdentity = !_switchTargetToIdentity,
-              ),
-            ),
-            if (mismatchedTargets.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              _NoticeBanner(
-                key: const ValueKey('deploy-username-mismatch-warning'),
-                icon: AppIcons.triangleAlert,
-                accent: StatusColors.connecting,
-                tinted: true,
-                text: '所选目标服务中有 @count 台的当前登录用户名与凭证用户名（@username）不一致（@hosts）。公钥将部署到目标当前用户，但切换凭证后将以 @username 登录，请先确认目标服务器用户配置。'
-                    .trParams({
-                      'count': '${mismatchedTargets.length}',
-                      'username': identityUsername,
-                      'hosts': mismatchedTargets.map((h) => h.name).join('、'),
-                    }),
-              ),
-            ],
-          ],
+          _NoticeBanner(
+            key: const ValueKey('deploy-username-mismatch-warning'),
+            icon: AppIcons.triangleAlert,
+            accent: StatusColors.connecting,
+            tinted: true,
+            text: '所选目标服务中有 @count 台的当前登录用户名与凭证用户名（@username）不一致（@hosts）。公钥将部署到目标当前用户，但切换凭证后将以 @username 登录，请先确认目标服务器用户配置。'
+                .trParams({
+                  'count': '${mismatchedTargets.length}',
+                  'username': identityUsername,
+                  'hosts': mismatchedTargets.map((h) => h.name).join('、'),
+                }),
+          ),
         ],
-      ),
-    );
+      ],
+    ]);
   }
 
   Widget _buildTargetsCard(
@@ -1643,16 +1399,14 @@ class _PublicKeyDeployCenterPanelState
     required bool deploying,
     required bool expandList,
     required _TargetTree targetTree,
-    required List<Host> selectedTargets,
+    required int selectedCount,
     required bool showRunResults,
     required Map<String, TargetDeployResult> runResults,
     required PublicKeySourceMode runMode,
     required String? runRemoteFileName,
-    required int deployedCount,
-    required int existingCount,
-    required int failedCount,
-    required int cancelledCount,
   }) {
+    final controller = _deployController;
+    final failedCount = controller.failedRunTargetCount;
     final Widget listBody;
     final empty = targetTree.matchingTargetIds.isEmpty;
     if (empty) {
@@ -1783,48 +1537,41 @@ class _PublicKeyDeployCenterPanelState
                   ),
                   shadcn.OutlineBadge(
                     child: Text(
-                      '已选 @count 台'.trParams({
-                        'count': '${selectedTargets.length}',
-                      }),
+                      '已选 @count 台'.trParams({'count': '$selectedCount'}),
                       style: const TextStyle(fontSize: 11),
                     ),
                   ),
                   if (showRunResults) ...[
-                    if (deployedCount > 0)
-                      _ResultCountPill(
-                        color: StatusColors.ready,
-                        label: '已部署 @count'.trParams({
-                          'count': '$deployedCount',
-                        }),
+                    // 验证失败后取消的目标只计入失败。
+                    for (final (count, label, color) in [
+                      (
+                        controller.deployedRunTargetCount,
+                        '已部署 @count',
+                        StatusColors.ready,
                       ),
-                    if (existingCount > 0)
-                      _ResultCountPill(
-                        color: StatusColors.ready,
-                        label: '已存在 @count'.trParams({
-                          'count': '$existingCount',
-                        }),
+                      (
+                        controller.existingRunTargetCount,
+                        '已存在 @count',
+                        StatusColors.ready,
                       ),
-                    if (failedCount > 0)
-                      _ResultCountPill(
-                        color: StatusColors.failed,
-                        label: '失败 @count'.trParams({'count': '$failedCount'}),
+                      (failedCount, '失败 @count', StatusColors.failed),
+                      (
+                        controller.retryableRunTargetCount - failedCount,
+                        '已取消 @count',
+                        StatusColors.closed,
                       ),
-                    if (cancelledCount > 0)
-                      _ResultCountPill(
-                        color: StatusColors.closed,
-                        label: '已取消 @count'.trParams({
-                          'count': '$cancelledCount',
-                        }),
-                      ),
+                    ])
+                      if (count > 0)
+                        _ResultCountPill(
+                          color: color,
+                          label: label.trParams({'count': '$count'}),
+                        ),
                     if (!deploying)
                       shadcn.GhostButton(
                         key: const ValueKey('deploy-clear-results'),
                         size: shadcn.ButtonSize.small,
                         density: shadcn.ButtonDensity.compact,
-                        onPressed: () {
-                          _deployController.clearActiveRunResults();
-                          setState(() => _deployError = null);
-                        },
+                        onPressed: () => setState(_clearLastRunState),
                         child: Text(
                           '清空结果'.tr,
                           style: TextStyle(
@@ -1977,22 +1724,14 @@ class _TargetTreeFolder extends _TargetTreeEntry {
   int get targetCount => endTarget - firstTarget;
 }
 
-class _ModePillButton extends StatelessWidget {
-  const _ModePillButton({
-    required this.icon,
-    required this.label,
-    required this.selected,
-    required this.enabled,
-    required this.onTap,
-    super.key,
-  });
-
-  final AppIcons icon;
-  final String label;
-  final bool selected;
-  final bool enabled;
-  final VoidCallback onTap;
-
+class const _ModePillButton({
+  required final AppIcons icon,
+  required final String label,
+  required final bool selected,
+  required final bool enabled,
+  required final VoidCallback onTap,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -2044,20 +1783,13 @@ class _ModePillButton extends StatelessWidget {
   }
 }
 
-class _RemotePublicKeyTile extends StatelessWidget {
-  const _RemotePublicKeyTile({
-    required this.entry,
-    required this.selected,
-    required this.enabled,
-    required this.onTap,
-    super.key,
-  });
-
-  final RemotePublicKeyEntry entry;
-  final bool selected;
-  final bool enabled;
-  final VoidCallback onTap;
-
+class const _RemotePublicKeyTile({
+  required final RemotePublicKeyEntry entry,
+  required final bool selected,
+  required final bool enabled,
+  required final VoidCallback onTap,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -2135,22 +1867,14 @@ class _RemotePublicKeyTile extends StatelessWidget {
   }
 }
 
-class _PolicyOptionRow extends StatelessWidget {
-  const _PolicyOptionRow({
-    required this.checked,
-    required this.enabled,
-    required this.title,
-    required this.description,
-    required this.onToggle,
-    super.key,
-  });
-
-  final bool checked;
-  final bool enabled;
-  final String title;
-  final String description;
-  final VoidCallback onToggle;
-
+class const _PolicyOptionRow({
+  required final bool checked,
+  required final bool enabled,
+  required final String title,
+  required final String description,
+  required final VoidCallback onToggle,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -2213,18 +1937,12 @@ class _PolicyOptionRow extends StatelessWidget {
   }
 }
 
-class _TargetFolderRow extends StatelessWidget {
-  const _TargetFolderRow({
-    required this.folder,
-    required this.onToggleExpanded,
-    required this.onToggleSelection,
-    super.key,
-  });
-
-  final _TargetTreeFolder folder;
-  final VoidCallback onToggleExpanded;
-  final VoidCallback? onToggleSelection;
-
+class const _TargetFolderRow({
+  required final _TargetTreeFolder folder,
+  required final VoidCallback onToggleExpanded,
+  required final VoidCallback? onToggleSelection,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -2306,32 +2024,19 @@ class _TargetFolderRow extends StatelessWidget {
   }
 }
 
-class _TargetDeployRow extends StatelessWidget {
-  const _TargetDeployRow({
-    required this.host,
-    required this.indent,
-    required this.effectiveUsername,
-    required this.gatewayLabel,
-    required this.checked,
-    required this.deploying,
-    required this.result,
-    required this.runMode,
-    required this.verifyCommand,
-    required this.onToggle,
-    super.key,
-  });
-
-  final Host host;
-  final double indent;
-  final String effectiveUsername;
-  final String? gatewayLabel;
-  final bool checked;
-  final bool deploying;
-  final TargetDeployResult? result;
-  final PublicKeySourceMode runMode;
-  final String? verifyCommand;
-  final VoidCallback onToggle;
-
+class const _TargetDeployRow({
+  required final Host host,
+  required final double indent,
+  required final String effectiveUsername,
+  required final String? gatewayLabel,
+  required final bool checked,
+  required final bool deploying,
+  required final TargetDeployResult? result,
+  required final PublicKeySourceMode runMode,
+  required final String? verifyCommand,
+  required final VoidCallback onToggle,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -2557,11 +2262,10 @@ class _TargetDeployRow extends StatelessWidget {
   }
 }
 
-class _PhaseStatusPill extends StatelessWidget {
-  const _PhaseStatusPill({required this.result, super.key});
-
-  final TargetDeployResult result;
-
+class const _PhaseStatusPill({
+  required final TargetDeployResult result,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
@@ -2620,12 +2324,10 @@ class _PhaseStatusPill extends StatelessWidget {
   }
 }
 
-class _ResultCountPill extends StatelessWidget {
-  const _ResultCountPill({required this.color, required this.label});
-
-  final Color color;
-  final String label;
-
+class const _ResultCountPill({
+  required final Color color,
+  required final String label,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
@@ -2655,20 +2357,13 @@ class _ResultCountPill extends StatelessWidget {
   );
 }
 
-class _NoticeBanner extends StatelessWidget {
-  const _NoticeBanner({
-    required this.icon,
-    required this.accent,
-    required this.text,
-    this.tinted = false,
-    super.key,
-  });
-
-  final AppIcons icon;
-  final Color accent;
-  final String text;
-  final bool tinted;
-
+class const _NoticeBanner({
+  required final AppIcons icon,
+  required final Color accent,
+  required final String text,
+  final bool tinted = false,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -2701,12 +2396,10 @@ class _NoticeBanner extends StatelessWidget {
   );
 }
 
-class _StatusTag extends StatelessWidget {
-  const _StatusTag({required this.label, required this.color});
-
-  final String label;
-  final Color color;
-
+class const _StatusTag({
+  required final String label,
+  required final Color color,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),

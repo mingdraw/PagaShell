@@ -12,11 +12,10 @@ import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
 import 'proxy_export_code.dart';
 
-class ClashExtensionDialog extends StatefulWidget {
-  const ClashExtensionDialog({required this.script, super.key});
-
-  final ClashExtensionScript script;
-
+class const ClashExtensionDialog({
+  required final ClashExtensionScript script,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<ClashExtensionDialog> createState() => _ClashExtensionDialogState();
 }

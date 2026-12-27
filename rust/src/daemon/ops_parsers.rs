@@ -114,254 +114,129 @@ fn is_word_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn has_word(lower: &str, needle: &str) -> bool {
-    let bytes = lower.as_bytes();
-    let mut from = 0usize;
-    while let Some(pos) = lower[from..].find(needle) {
-        let start = from + pos;
-        let end = start + needle.len();
-        let left_ok = start == 0 || !is_word_char(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_word_char(bytes[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        from = start + 1;
-    }
-    false
+fn starts_with_word(text: &str, word: &str) -> bool {
+    text.starts_with(word)
+        && text
+            .as_bytes()
+            .get(word.len())
+            .is_none_or(|b| !is_word_char(*b))
 }
 
-fn find_word_spans(lower: &str, needle: &str) -> Vec<usize> {
-    let bytes = lower.as_bytes();
-    let mut out = Vec::new();
-    let mut from = 0usize;
-    while let Some(pos) = lower[from..].find(needle) {
-        let start = from + pos;
-        let end = start + needle.len();
-        let left_ok = start == 0 || !is_word_char(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_word_char(bytes[end]);
-        if left_ok && right_ok {
-            out.push(end);
-        }
-        from = start + 1;
-    }
-    out
+// Use ASCII word boundaries even in otherwise Unicode text. All needles are
+// fixed command names or variable names, so overlapping hits cannot be words.
+fn word_ends<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let bytes = text.as_bytes();
+    text.match_indices(word).filter_map(move |(start, _)| {
+        let end = start + word.len();
+        let left = start == 0 || !is_word_char(bytes[start - 1]);
+        let right = bytes.get(end).is_none_or(|b| !is_word_char(*b));
+        (left && right).then_some(end)
+    })
+}
+
+fn arguments<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    word_ends(text, word)
+        .map(|end| &text[end..])
+        .filter(|tail| tail.starts_with(char::is_whitespace))
+}
+
+fn segments<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    arguments(text, word).map(|tail| tail.split([';', '\n', '|']).next().unwrap_or_default())
+}
+
+fn has_dash_word(segment: &str, name: &str) -> bool {
+    segment
+        .match_indices('-')
+        .any(|(i, _)| starts_with_word(&segment[i + 1..], name))
+}
+
+fn piped_to_shell(tail: &str) -> bool {
+    let line = tail.split([';', '\n']).next().unwrap_or_default();
+    let Some((_, rhs)) = line.split_once('|') else {
+        return false;
+    };
+    let rhs = rhs.trim_start();
+    // Only consume a complete "sudo -n" prefix, with whitespace after each token.
+    let shell = rhs
+        .strip_prefix("sudo")
+        .filter(|s| s.starts_with(char::is_whitespace))
+        .and_then(|s| s.trim_start().strip_prefix("-n"))
+        .filter(|s| s.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+        .unwrap_or(rhs);
+    let shell = shell.strip_prefix("/bin/").unwrap_or(shell);
+    starts_with_word(shell, "bash") || starts_with_word(shell, "sh")
 }
 
 fn is_high_risk(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
+    // The dot in mkfs.<type> is itself a word boundary.
     const SIMPLE_WORDS: &[&str] = &[
         "rm", "dd", "wipefs", "fdisk", "parted", "reboot", "shutdown", "poweroff", "halt",
-        "killall", "pkill", "truncate", "flushall", "flushdb",
+        "killall", "pkill", "truncate", "flushall", "flushdb", "mkfs",
     ];
-    if SIMPLE_WORDS.iter().any(|w| has_word(&lower, w)) {
+    if SIMPLE_WORDS
+        .iter()
+        .any(|w| word_ends(&lower, w).next().is_some())
+    {
         return true;
     }
 
-    // \bmkfs(?:\.[\w-]+)?\b
-    let mut from = 0usize;
-    while let Some(pos) = lower[from..].find("mkfs") {
-        let start = from + pos;
-        let bytes = lower.as_bytes();
-        let left_ok = start == 0 || !is_word_char(bytes[start - 1]);
-        if left_ok {
-            let mut end = start + 4;
-            if bytes.get(end) == Some(&b'.')
-                && end + 1 < bytes.len()
-                && (is_word_char(bytes[end + 1]) || bytes[end + 1] == b'-')
-            {
-                end += 1;
-                while end < bytes.len() && (is_word_char(bytes[end]) || bytes[end] == b'-') {
-                    end += 1;
-                }
-            }
-            if end == bytes.len() || !is_word_char(bytes[end]) {
-                return true;
-            }
-        }
-        from = start + 4;
-    }
-
-    // \binit\s+[06]\b
-    for end in find_word_spans(&lower, "init") {
-        let rest = &lower[end..];
-        let trimmed = rest.trim_start_matches(char::is_whitespace);
-        if trimmed.len() < rest.len() {
-            if let Some(first) = trimmed.as_bytes().first() {
-                if (*first == b'0' || *first == b'6')
-                    && trimmed.as_bytes().get(1).is_none_or(|b| !is_word_char(*b))
-                {
-                    return true;
-                }
-            }
+    // These pairs accept any whitespace between words, including newlines.
+    for (cmd, arg) in [
+        ("init", "0"),
+        ("init", "6"),
+        ("ufw", "disable"),
+        ("drop", "database"),
+        ("drop", "table"),
+    ] {
+        if arguments(&lower, cmd).any(|tail| starts_with_word(tail.trim_start(), arg)) {
+            return true;
         }
     }
 
-    // \bkill\s+[^;\n|]*-(?:9|KILL)\b
-    for end in find_word_spans(&lower, "kill") {
-        let rest = &lower[end..];
-        let segment = rest.split([';', '\n', '|']).next().unwrap_or("");
-        if rest.starts_with(char::is_whitespace)
-            && (has_word_prefixed_dash(segment, "9") || has_word_prefixed_dash(segment, "kill"))
+    if segments(&lower, "kill").any(|s| has_dash_word(s, "9") || has_dash_word(s, "kill")) {
+        return true;
+    }
+    for cmd in ["chmod", "chown"] {
+        if segments(&lower, cmd).any(|s| {
+            s.split_whitespace()
+                .any(|arg| arg.starts_with('-') && arg.contains('r'))
+        }) {
+            return true;
+        }
+    }
+    for cmd in ["iptables", "ip6tables"] {
+        if segments(&lower, cmd)
+            .any(|s| has_dash_word(s, "f") || s.split_whitespace().any(|arg| arg == "--flush"))
         {
             return true;
         }
     }
-
-    // \b(?:chmod|chown)\s+[^;\n|]*-[^\s;\n|]*R\b
-    for cmd in ["chmod", "chown"] {
-        for end in find_word_spans(&lower, cmd) {
-            let rest = &lower[end..];
-            if !rest.starts_with(char::is_whitespace) {
-                continue;
-            }
-            let segment = rest.split([';', '\n', '|']).next().unwrap_or("");
-            for tok in segment.split_whitespace() {
-                if tok.starts_with('-') && tok[1..].contains('r') {
-                    return true;
-                }
-            }
-        }
-    }
-
-    // \b(?:iptables|ip6tables)\s+[^;\n|]*(?:-F\b|--flush\b)
-    for cmd in ["iptables", "ip6tables"] {
-        for end in find_word_spans(&lower, cmd) {
-            let rest = &lower[end..];
-            if !rest.starts_with(char::is_whitespace) {
-                continue;
-            }
-            let segment = rest.split([';', '\n', '|']).next().unwrap_or("");
-            if has_word_prefixed_dash(segment, "f")
-                || segment.split_whitespace().any(|t| t == "--flush")
-            {
-                return true;
-            }
-        }
-    }
-
-    // \bufw\s+disable\b
-    for end in find_word_spans(&lower, "ufw") {
-        let rest = &lower[end..];
-        if rest.starts_with(char::is_whitespace) {
-            let trimmed = rest.trim_start_matches(char::is_whitespace);
-            if trimmed.starts_with("disable")
-                && trimmed.as_bytes().get(7).is_none_or(|b| !is_word_char(*b))
-            {
-                return true;
-            }
-        }
-    }
-
-    // \bsystemctl\s+(?:stop|disable|mask)\s+[^;\n|]*\bssh
-    for end in find_word_spans(&lower, "systemctl") {
-        let rest = &lower[end..];
-        if !rest.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let segment = rest.split([';', '\n', '|']).next().unwrap_or("");
-        let mut parts = segment.split_whitespace();
-        if let Some(action) = parts.next() {
-            if matches!(action, "stop" | "disable" | "mask") {
-                let tail = segment.split_once(action).map(|x| x.1).unwrap_or("");
-                if tail
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .any(|w| w.starts_with("ssh"))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-
-    // DROP DATABASE / DROP TABLE
-    for end in find_word_spans(&lower, "drop") {
-        let rest = &lower[end..];
-        if rest.starts_with(char::is_whitespace) {
-            let trimmed = rest.trim_start_matches(char::is_whitespace);
-            for target in ["database", "table"] {
-                if trimmed.starts_with(target)
-                    && trimmed
-                        .as_bytes()
-                        .get(target.len())
-                        .is_none_or(|b| !is_word_char(*b))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-
-    // (curl|wget) ... | (sudo -n)? (/bin/)?(ba)?sh
-    for cmd in ["curl", "wget"] {
-        for end in find_word_spans(&lower, cmd) {
-            let rest = &lower[end..];
-            let line_seg = rest.split([';', '\n']).next().unwrap_or("");
-            if let Some((_, rhs)) = line_seg.split_once('|') {
-                let mut rhs_trimmed = rhs.trim_start();
-                if let Some(after_sudo) = rhs_trimmed.strip_prefix("sudo") {
-                    if after_sudo.starts_with(char::is_whitespace) {
-                        let a = after_sudo.trim_start();
-                        if let Some(after_n) = a.strip_prefix("-n") {
-                            if after_n.starts_with(char::is_whitespace) {
-                                rhs_trimmed = after_n.trim_start();
-                            }
-                        }
-                    }
-                }
-                let rhs_no_bin = rhs_trimmed.strip_prefix("/bin/").unwrap_or(rhs_trimmed);
-                for shell in ["bash", "sh"] {
-                    if rhs_no_bin.starts_with(shell)
-                        && rhs_no_bin
-                            .as_bytes()
-                            .get(shell.len())
-                            .is_none_or(|b| !is_word_char(*b))
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-
-    // >+ /dev/(sd|hd|vd|nvme)
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'>' {
-            while i < bytes.len() && bytes[i] == b'>' {
-                i += 1;
-            }
-            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-                i += 1;
-            }
-            let rest = &lower[i..];
-            if rest.starts_with("/dev/sd")
-                || rest.starts_with("/dev/hd")
-                || rest.starts_with("/dev/vd")
-                || rest.starts_with("/dev/nvme")
-            {
-                return true;
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    false
-}
-
-fn has_word_prefixed_dash(segment: &str, name: &str) -> bool {
-    let target = format!("-{name}");
-    let bytes = segment.as_bytes();
-    let mut from = 0;
-    while let Some(pos) = segment[from..].find(&target) {
-        let end = from + pos + target.len();
-        if end == bytes.len() || !is_word_char(bytes[end]) {
+    for segment in segments(&lower, "systemctl") {
+        if matches!(
+            segment.split_whitespace().next(),
+            Some("stop" | "disable" | "mask")
+        ) && segment
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|w| w.starts_with("ssh"))
+        {
             return true;
         }
-        from += pos + 1;
     }
-    false
+    for cmd in ["curl", "wget"] {
+        if word_ends(&lower, cmd).any(|end| piped_to_shell(&lower[end..])) {
+            return true;
+        }
+    }
+
+    // As in the byte-oriented scanner, only ASCII whitespace may follow '>'.
+    lower.split('>').skip(1).any(|tail| {
+        let rest = tail.trim_start_matches(|c: char| c.is_ascii() && c.is_whitespace());
+        ["/dev/sd", "/dev/hd", "/dev/vd", "/dev/nvme"]
+            .iter()
+            .any(|prefix| rest.starts_with(prefix))
+    })
 }
 
 pub(crate) fn classify_shell_command(command: &str) -> AgentCommandRisk {
@@ -1018,66 +893,47 @@ pub(crate) fn is_valid_agent_command(command: &str) -> bool {
 }
 
 fn has_unsafe_command_credentials(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    if has_word(command, "sshpass")
+    if word_ends(command, "sshpass").next().is_some()
         || command.contains("PGPASSWORD=")
         || command.contains("MYSQL_PWD=")
         || command.contains("REDISCLI_AUTH=")
     {
         return true;
     }
-    // Check PGPASSWORD = etc. with whitespace around =
     for var in ["PGPASSWORD", "MYSQL_PWD", "REDISCLI_AUTH"] {
-        for end in find_word_spans(command, var) {
-            if command[end..].trim_start().starts_with('=') {
-                return true;
-            }
-        }
-    }
-    // sudo -S / --stdin
-    for end in find_word_spans(&lower, "sudo") {
-        let rest = &command[end..];
-        if !rest.starts_with(char::is_whitespace) {
-            continue;
-        }
-        for tok in rest.split_whitespace() {
-            if !tok.starts_with('-') {
-                break;
-            }
-            if tok == "--stdin" || (!tok.starts_with("--") && tok[1..].contains('S')) {
-                return true;
-            }
-        }
-    }
-    // mysql / mariadb --password or -p<nonspace>
-    for cmd in ["mysql", "mariadb"] {
-        for end in find_word_spans(&lower, cmd) {
-            let rest = &lower[end..];
-            if !rest.starts_with(char::is_whitespace) {
-                continue;
-            }
-            for tok in rest.split_whitespace() {
-                if tok == "--password"
-                    || tok.starts_with("--password=")
-                    || (tok.starts_with("-p") && tok.len() > 2)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    // redis-cli -a / --pass
-    for end in find_word_spans(&lower, "redis-cli") {
-        let rest = &lower[end..];
-        if !rest.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let tokens: Vec<_> = rest.split_whitespace().collect();
-        if tokens.iter().any(|&t| t == "-a" || t == "--pass") {
+        if word_ends(command, var).any(|end| command[end..].trim_start().starts_with('=')) {
             return true;
         }
     }
-    false
+    let lower = command.to_ascii_lowercase();
+    for end in word_ends(&lower, "sudo") {
+        // sudo -S is case sensitive, unlike the command name.
+        let rest = &command[end..];
+        if rest.starts_with(char::is_whitespace)
+            && rest
+                .split_whitespace()
+                .take_while(|arg| arg.starts_with('-'))
+                .any(|arg| arg == "--stdin" || (!arg.starts_with("--") && arg.contains('S')))
+        {
+            return true;
+        }
+    }
+    for cmd in ["mysql", "mariadb"] {
+        if arguments(&lower, cmd).any(|tail| {
+            tail.split_whitespace().any(|arg| {
+                arg == "--password"
+                    || arg.starts_with("--password=")
+                    || (arg.starts_with("-p") && arg.len() > 2)
+            })
+        }) {
+            return true;
+        }
+    }
+    let mut redis = arguments(&lower, "redis-cli");
+    redis.any(|tail| {
+        tail.split_whitespace()
+            .any(|arg| matches!(arg, "-a" | "--pass"))
+    })
 }
 
 pub(crate) fn is_valid_agent_path(value: &str, directory: bool) -> bool {
@@ -1197,32 +1053,24 @@ pub(crate) fn utf16_len(s: &str) -> usize {
 
 pub(crate) fn prefix_safe_utf16(text: &str, max_units: usize) -> &str {
     let mut units = 0usize;
-    let mut end = 0usize;
     for (idx, ch) in text.char_indices() {
-        let need = ch.len_utf16();
-        if units + need > max_units {
-            return &text[..end];
+        units += ch.len_utf16();
+        if units > max_units {
+            return &text[..idx];
         }
-        units += need;
-        end = idx + ch.len_utf8();
     }
     text
 }
 
 pub(crate) fn tail_safe_utf16(text: &str, max_units: usize) -> &str {
-    let total = utf16_len(text);
-    if total <= max_units {
-        return text;
-    }
-    let skip = total - max_units;
     let mut units = 0usize;
-    for (idx, ch) in text.char_indices() {
-        if units >= skip {
-            return &text[idx..];
-        }
+    for (idx, ch) in text.char_indices().rev() {
         units += ch.len_utf16();
+        if units > max_units {
+            return &text[idx + ch.len_utf8()..];
+        }
     }
-    ""
+    text
 }
 
 pub(crate) fn truncate_tool_output(text: &str, max_chars: usize) -> String {
@@ -1542,6 +1390,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn utf16_truncation_keeps_complete_code_points_at_both_ends() {
+        for text in ["", "😀", "😀𐀀", "a中😀b𐀀e\u{301}\n"] {
+            let utf16 = text.encode_utf16().collect::<Vec<_>>();
+            for size in 0..=utf16.len() + 1 {
+                let prefix = &utf16[..size.min(utf16.len())];
+                let tail = &utf16[utf16.len().saturating_sub(size)..];
+                let whole = |s: &[u16]| {
+                    char::decode_utf16(s.iter().copied())
+                        .flatten()
+                        .collect::<String>()
+                };
+                assert_eq!(prefix_safe_utf16(text, size), whole(prefix));
+                assert_eq!(tail_safe_utf16(text, size), whole(tail));
+            }
+        }
+    }
+
+    #[test]
     fn command_classifier_matches_dart_rules() {
         assert_eq!(
             classify_shell_command("sudo -n systemctl status nginx"),
@@ -1582,6 +1448,42 @@ mod tests {
         assert!(is_agent_validation_command("sudo -n nginx -t"));
         assert!(is_agent_validation_command("mysqld --validate-config"));
         assert!(!is_agent_validation_command("nginx -t; id"));
+    }
+
+    #[test]
+    fn command_boundaries_and_option_case_match_the_existing_policy() {
+        for sample in [
+            "mkfs.ext4",
+            "中dd",
+            "init\n6",
+            "ufw\tdisable",
+            "systemctl mask ssh.service",
+            "kill -KILL",
+            "chmod -R",
+            "iptables --flush",
+            "DROP\u{a0}TABLE",
+            ">> \t/dev/nvme",
+        ] {
+            assert!(is_high_risk(sample), "{sample:?}");
+        }
+        for sample in [
+            "xmkfs.ext4",
+            "_dd",
+            "init 60",
+            "drop tables",
+            "systemctl stop app_sshd",
+            "kill -9x",
+            "chmod x-r",
+            "iptables --flushed",
+            ">>\u{a0}/dev/nvme",
+        ] {
+            assert!(!is_high_risk(sample), "{sample:?}");
+        }
+        assert!(has_unsafe_command_credentials("SUDO -nS"));
+        assert!(!has_unsafe_command_credentials("sudo -ns"));
+        assert!(!has_unsafe_command_credentials("sudo program -S"));
+        assert!(has_unsafe_command_credentials("redis-cli --pass"));
+        assert!(has_unsafe_command_credentials("MYSQL_PWD \t="));
     }
 
     #[test]

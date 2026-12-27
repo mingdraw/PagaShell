@@ -18,7 +18,57 @@ class _FailingProxySaveRepository extends InMemorySettingsRepository {
   }
 }
 
+class _FailAfterPut extends InMemorySecretStore {
+  bool fail = true;
+
+  @override
+  Future<void> put(String ref, String secret) async {
+    await super.put(ref, secret);
+    if (fail) throw StateError('put failed');
+  }
+
+  @override
+  Future<void> delete(String ref) async {
+    if (fail) throw StateError('delete failed');
+    await super.delete(ref);
+  }
+}
+
 void main() {
+  test('代理密码写入后报错且回滚失败，重载只清理未被引用的密文', () async {
+    final store = _FailAfterPut();
+    final repository = InMemorySettingsRepository();
+    final controller = SettingsController(
+      repository: repository,
+      secretStore: store,
+    );
+    store.fail = false;
+    await controller.saveProxySettings(
+      mode: AppProxyMode.manual,
+      address: 'localhost:8080',
+      password: 'old',
+    );
+    final active = repository.proxySettings.passwordSecretRef;
+    store.fail = true;
+    await expectLater(
+      controller.saveProxySettings(mode: AppProxyMode.manual, password: 'next'),
+      throwsA(isA<ProxySettingsException>()),
+    );
+    final orphan = repository.proxySettings.pendingSecretDeletes.single;
+    expect(await store.read(orphan), 'next');
+    expect(await controller.readProxyPassword(), 'old');
+    await repository.saveProxySettings(
+      repository.proxySettings.copyWith(
+        pendingSecretDeletes: [orphan, active, orphan],
+      ),
+    );
+    store.fail = false;
+    await controller.reloadProxySettings();
+    expect(await store.read(orphan), isNull);
+    expect(await controller.readProxyPassword(), 'old');
+    expect(repository.proxySettings.pendingSecretDeletes, isEmpty);
+  });
+
   test('代理模式切换保留手动配置，密码写入 SecretStore 并可更新与清除', () async {
     final repository = InMemorySettingsRepository();
     final secretStore = InMemorySecretStore();

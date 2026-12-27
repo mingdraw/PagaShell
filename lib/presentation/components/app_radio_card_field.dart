@@ -4,17 +4,11 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../theme/app_theme.dart';
 import 'app_icon.dart';
 
-class AppRadioCardOption<T> {
-  const AppRadioCardOption({
-    required this.value,
-    required this.child,
-    this.icon,
-  });
-
-  final T value;
-  final Widget child;
-  final AppIcons? icon;
-}
+class const AppRadioCardOption<T>({
+  required final T value,
+  required final Widget child,
+  final AppIcons? icon,
+});
 
 /// 等宽的 shadcn Radio Card 选项，与 Flutter 核心 Form 校验互通。
 /// 父组件通过 initialValue 提供当前已接受的值。

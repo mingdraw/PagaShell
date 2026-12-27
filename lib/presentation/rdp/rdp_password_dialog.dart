@@ -12,16 +12,11 @@ import '../theme/app_theme.dart';
 
 typedef DesktopPasswordDecision = ({String password, String? username});
 
-class RdpPasswordDialog extends StatefulWidget {
-  const RdpPasswordDialog({
-    required this.request,
-    required this.onDecision,
-    super.key,
-  });
-
-  final RdpPasswordRequest request;
-  final ValueChanged<DesktopPasswordDecision?> onDecision;
-
+class const RdpPasswordDialog({
+  required final RdpPasswordRequest request,
+  required final ValueChanged<DesktopPasswordDecision?> onDecision,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<RdpPasswordDialog> createState() => _RdpPasswordDialogState();
 }

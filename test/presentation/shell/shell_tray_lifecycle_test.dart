@@ -9,6 +9,7 @@ import 'package:pagashell/application/tray/system_tray_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/infrastructure/daemon/daemon_system_tray.dart';
 import 'package:pagashell/presentation/shell/widgets/workspace.dart';
+import 'package:pagashell/presentation/shell/workspace_visibility.dart';
 
 import '../../support/fake_app_window.dart';
 import '../../support/fake_system_tray.dart';
@@ -202,6 +203,35 @@ void main() {
       findsNothing,
     );
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('应用、最小化和托盘分别恢复后才重新采样，隐藏状态下无需等待绘制', (tester) async {
+    final env = await mountApp(tester);
+    final visible = tester
+        .widget<WorkspaceVisibility>(find.byType(WorkspaceVisibility))
+        .notifier;
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    addTearDown(() => lifecycle(AppLifecycleState.resumed));
+    expect(visible.value, isTrue);
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.hidden);
+    expect(visible.value, isFalse);
+    env.window.emitMinimized(true);
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    expect(visible.value, isFalse);
+    env.window.emitMinimized(false);
+    expect(visible.value, isTrue);
+
+    await Get.find<SystemTrayController>().onHideWindow!();
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.hidden);
+    await Get.find<SystemTrayController>().onShowWindow!();
+    expect(visible.value, isFalse);
+    lifecycle(AppLifecycleState.inactive);
+    expect(visible.value, isTrue);
+    lifecycle(AppLifecycleState.resumed);
+    await settle(tester);
   });
 
   testWidgets('隐藏到托盘时暂停工作区 Ticker 并在恢复后继续', (tester) async {

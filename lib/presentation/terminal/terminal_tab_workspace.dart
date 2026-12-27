@@ -24,6 +24,7 @@ import '../navigation/app_notice.dart';
 import '../settings/shortcut_bindings.dart';
 import '../shell/connect_flow.dart';
 import '../shell/widgets/host_tree_drag.dart';
+import '../src/find_optional.dart';
 import '../theme/app_theme.dart';
 import 'crontab_panel.dart';
 import 'docker_manager_panel.dart';
@@ -50,23 +51,15 @@ typedef _InspectorSelection = ({
 });
 
 /// 终端标签内的工具栏、窗格树与页签独立的侧面板。
-class TerminalTabWorkspace extends StatefulWidget {
-  const TerminalTabWorkspace({
-    required this.tab,
-    required this.sessions,
-    required this.active,
-    required this.paneBuilder,
-    this.onFocusSession,
-    super.key,
-  });
-
-  final SessionTab tab;
-  final List<Session> sessions;
-  final bool active;
-  final Widget Function(Session session, bool selected, bool zoomed)
-  paneBuilder;
-  final void Function(String sessionId, {bool reveal})? onFocusSession;
-
+class const TerminalTabWorkspace({
+  required final SessionTab tab,
+  required final List<Session> sessions,
+  required final bool active,
+  required final Widget Function(Session session, bool selected, bool zoomed)
+  paneBuilder,
+  final void Function(String sessionId, {bool reveal})? onFocusSession,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<TerminalTabWorkspace> createState() => _TerminalTabWorkspaceState();
 }
@@ -75,16 +68,15 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   final _splitKeys = <String, GlobalKey>{};
   final _mountedPanels = <(String, TerminalSidePanelKind), FocusNode>{};
   final _sidePanelKey = GlobalKey<TerminalSidePanelState>();
-  final _historySearchFocus = FocusNode(debugLabel: 'Terminal history search');
+  FocusNode? _historySearchFocus;
   final _quickSearchFocus = FocusNode(debugLabel: 'Quick commands search');
-  bool _historyMounted = false;
   String? _zoomed;
   bool _quickCommandsExpanded = false;
   _InspectorSelection? _inspector;
 
   @override
   void dispose() {
-    _historySearchFocus.dispose();
+    _historySearchFocus?.dispose();
     _quickSearchFocus.dispose();
     for (final node in _mountedPanels.values) {
       node.dispose();
@@ -410,10 +402,10 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
 
   @override
   Widget build(BuildContext context) {
-    if (!Get.isRegistered<SettingsController>()) {
+    final settings = findOptional<SettingsController>();
+    if (settings == null) {
       return _buildSurface(context, TerminalColorSchemeId.pagaDark);
     }
-    final settings = Get.find<SettingsController>();
     return Obx(
       () => _buildSurface(
         context,
@@ -548,13 +540,21 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
             'index': '${widget.sessions.indexOf(selected) + 1}',
             'total': '${widget.sessions.length}',
           });
-    bool canActOnSelected() {
+    void insert(String command, {bool execute = false}) {
       final active = controller.activeSession;
-      return widget.active &&
+      if (widget.active &&
           visible &&
           active?.id == selected.id &&
           identical(active?.terminal, selected.terminal) &&
-          identical(controller.terminalHistorySource(selected.id), source);
+          identical(controller.terminalHistorySource(selected.id), source)) {
+        _insertTerminalText(
+          controller,
+          selected,
+          command,
+          syncInput: !execute,
+          execute: execute,
+        );
+      }
     }
 
     return Obx(
@@ -562,26 +562,12 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
         source: source,
         active: widget.active && visible,
         inputSyncEnabled: controller.isInputSyncEnabled(widget.tab.id),
-        searchFocusNode: _historySearchFocus,
+        searchFocusNode: _historySearchFocus!,
         targetLabel: paneLabel == null
             ? null
             : '${_displayTitle(selected)} · $paneLabel',
-        onSelectCommand: (command) {
-          if (canActOnSelected()) {
-            _insertTerminalText(controller, selected, command, syncInput: true);
-          }
-        },
-        onExecuteCommand: (command) {
-          if (canActOnSelected()) {
-            _insertTerminalText(
-              controller,
-              selected,
-              command,
-              syncInput: false,
-              execute: true,
-            );
-          }
-        },
+        onSelectCommand: insert,
+        onExecuteCommand: (command) => insert(command, execute: true),
         onFocusTerminal: () => widget.onFocusSession?.call(selected.id),
         onTogglePanel: () =>
             _togglePanel(selected, TerminalSidePanelKind.history),
@@ -617,8 +603,8 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   );
 
   void _savePanelSize(double size, {required bool bottom}) {
-    if (!Get.isRegistered<SettingsController>()) return;
-    final settings = Get.find<SettingsController>();
+    final settings = findOptional<SettingsController>();
+    if (settings == null) return;
     final save = bottom
         ? settings.setTerminalBottomPanelHeight(size)
         : settings.setTerminalSidePanelWidth(size);
@@ -768,32 +754,22 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     }
 
     return [
-      TerminalTool(
-        AppShortcut.splitHorizontal,
-        'split-horizontal',
-        AppIcons.columns2,
-        canSplit
-            ? () => unawaited(
-                controller.splitTerminal(
-                  selected.id,
-                  SessionSplitAxis.horizontal,
-                ),
-              )
-            : null,
-      ),
-      TerminalTool(
-        AppShortcut.splitVertical,
-        'split-vertical',
-        AppIcons.rows2,
-        canSplit
-            ? () => unawaited(
-                controller.splitTerminal(
-                  selected.id,
-                  SessionSplitAxis.vertical,
-                ),
-              )
-            : null,
-      ),
+      for (final axis in [
+        SessionSplitAxis.horizontal,
+        SessionSplitAxis.vertical,
+      ])
+        TerminalTool(
+          axis == SessionSplitAxis.horizontal
+              ? AppShortcut.splitHorizontal
+              : AppShortcut.splitVertical,
+          'split-${axis.name}',
+          axis == SessionSplitAxis.horizontal
+              ? AppIcons.columns2
+              : AppIcons.rows2,
+          canSplit
+              ? () => unawaited(controller.splitTerminal(selected.id, axis))
+              : null,
+        ),
       if (widget.sessions.length > 1)
         TerminalTool(
           AppShortcut.inputSync,
@@ -923,58 +899,86 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
     TerminalSidePanelKind panel,
     bool visible,
   ) {
+    // 历史按登录会话切换。运维工具按主机复用，只挂载实际打开过的面板。
     final historySelected = panel == TerminalSidePanelKind.history;
-    if (historySelected) _historyMounted = true;
-    final history = _historyMounted
-        ? ExcludeFocus(
+    if (historySelected) {
+      _historySearchFocus ??= FocusNode(debugLabel: 'Terminal history search');
+    } else if (visible && !selected.usesStandaloneTerminal) {
+      _mountedPanels.putIfAbsent((
+        selected.host.id,
+        panel,
+      ), () => FocusNode(debugLabel: panel.name));
+    }
+    final history = _historySearchFocus == null
+        ? const SizedBox.shrink()
+        : ExcludeFocus(
             excluding: !(widget.active && visible && historySelected),
             child: _terminalHistoryPanel(
               controller,
               selected,
               visible: visible && historySelected,
             ),
-          )
-        : const SizedBox.shrink();
-    if (selected.usesStandaloneTerminal) {
-      return history;
-    }
+          );
+    if (selected.usesStandaloneTerminal) return history;
+    final byHost = {
+      for (final session in widget.sessions) session.host.id: session,
+      selected.host.id: selected,
+    };
     return IndexedStack(
       index: historySelected ? 1 : 0,
       sizing: StackFit.expand,
       children: [
-        _monitoringPanels(
-          controller,
-          selected,
-          historySelected ? null : panel,
-          visible && !historySelected,
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (byHost.length > 1)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 7, 12, 0),
+                child: shadcn.Tooltip(
+                  tooltip: (context) =>
+                      AppTheme.tooltip(context, child: Text(selected.address)),
+                  child: Text(
+                    '运维目标：@name'.trParams({'name': selected.host.name}),
+                    key: const ValueKey('terminal-monitoring-target'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: AppTheme.terminalMutedForeground,
+                    ),
+                  ),
+                ),
+              ),
+            Expanded(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  for (final MapEntry(key: (hostId, kind), value: focus)
+                      in _mountedPanels.entries)
+                    Visibility(
+                      key: ObjectKey(focus),
+                      visible: hostId == selected.host.id && panel == kind,
+                      maintainState: true,
+                      maintainAnimation: true,
+                      child: _hostPanel(
+                        controller,
+                        byHost[hostId]!,
+                        kind,
+                        focus,
+                        selectedHost: hostId == selected.host.id,
+                        enabled:
+                            widget.active &&
+                            visible &&
+                            hostId == selected.host.id &&
+                            panel == kind,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
         ),
         history,
-      ],
-    );
-  }
-
-  Widget _monitoringPanels(
-    SessionController controller,
-    Session selected,
-    TerminalSidePanelKind? panel,
-    bool visible,
-  ) {
-    final byHost = <String, Session>{
-      for (final session in widget.sessions) session.host.id: session,
-    }..[selected.host.id] = selected;
-    return IndexedStack(
-      index: byHost.keys.toList().indexOf(selected.host.id),
-      sizing: StackFit.expand,
-      children: [
-        for (final host in byHost.values)
-          _hostPanel(
-            controller,
-            host,
-            panel,
-            visible: visible && host.id == selected.id,
-            selectedHost: host.host.id == selected.host.id,
-            showTarget: byHost.length > 1,
-          ),
       ],
     );
   }
@@ -982,125 +986,75 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   Widget _hostPanel(
     SessionController controller,
     Session session,
-    TerminalSidePanelKind? panel, {
-    required bool visible,
+    TerminalSidePanelKind kind,
+    FocusNode focus, {
     required bool selectedHost,
-    required bool showTarget,
+    required bool enabled,
   }) {
     final tabId = widget.tab.id;
     final hostId = session.host.id;
-    final active = widget.active && visible;
-    if (visible && panel != null) {
-      _mountedPanels.putIfAbsent((
-        hostId,
-        panel,
-      ), () => FocusNode(debugLabel: panel.name));
-    }
-    Widget buildPanel(TerminalSidePanelKind kind) {
-      final focus = _mountedPanels[(hostId, kind)];
-      if (focus == null) return const SizedBox.shrink();
-      final enabled = active && panel == kind;
-      void inspect(Object source, OperationsDetailsBuilder build) =>
-          _showDetails(hostId, kind, source, build);
+    void inspect(Object source, OperationsDetailsBuilder build) =>
+        _showDetails(hostId, kind, source, build);
 
-      final child = switch (kind) {
-        TerminalSidePanelKind.status => ServerStatusPanel(
-          source: controller.serverStatusSource(tabId, hostId: hostId),
-          sourceUnavailableMessage: session.phase == SessionPhase.ready
-              ? null
-              : (session.phase.isBusy ? '连接建立后将显示服务状态' : '连接未就绪，暂无服务状态').tr,
-          active: enabled,
-        ),
-        TerminalSidePanelKind.processes => ProcessManagerPanel(
-          selectedHost: selectedHost,
-          onShowDetails: inspect,
-          source: controller.processManagerSource(tabId, hostId: hostId),
-          active: enabled,
-        ),
-        TerminalSidePanelKind.docker => DockerManagerPanel(
-          selectedHost: selectedHost,
-          onShowDetails: inspect,
-          source: controller.dockerManagerSource(tabId, hostId: hostId),
-          // A retained inspector may build before this list on reactivation.
-          onOpenLogs: controller.canOpenDockerLogs(session.id)
-              ? (resource) async {
-                  await controller.openDockerLogs(session.id, resource);
-                }
-              : null,
-          onOpenTerminal: controller.canOpenDockerTerminal(session.id)
-              ? (resource) async {
-                  await controller.openDockerTerminal(session.id, resource);
-                }
-              : null,
-          active: enabled,
-        ),
-        TerminalSidePanelKind.networkPorts => NetworkPortsPanel(
-          selectedHost: selectedHost,
-          onShowDetails: inspect,
-          source: controller.networkPortsSource(tabId, hostId: hostId),
-          hostname: session.host.hostname,
-          active: enabled,
-        ),
-        TerminalSidePanelKind.firewall => FirewallPanel(
-          source: controller.firewallSource(tabId, hostId: hostId),
-          active: enabled,
-        ),
-        TerminalSidePanelKind.crontab => CrontabPanel(
-          key: ObjectKey(session.engineSession),
-          source: _crontabSource(session),
-          hostname: session.host.copyWith(username: '').address,
-          active: enabled,
-          isCurrent: () =>
-              controller.boundSession(session) != null &&
-              controller.activeSessionId.value == session.id,
-        ),
-        // History is per login session, outside this per-host stack.
-        TerminalSidePanelKind.history => const SizedBox.shrink(),
-      };
-      return TerminalToolScope(
-        searchFocus: focus,
-        onClose: () => _togglePanel(session, kind),
-        onFocusTerminal: () => widget.onFocusSession?.call(session.id),
-        child: ExcludeFocus(excluding: !enabled, child: child),
-      );
-    }
-
-    return ExcludeFocus(
-      key: ValueKey(hostId),
-      excluding: !active,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (showTarget)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 7, 12, 0),
-              child: shadcn.Tooltip(
-                tooltip: (context) =>
-                    AppTheme.tooltip(context, child: Text(session.address)),
-                child: Text(
-                  '运维目标：@name'.trParams({'name': session.host.name}),
-                  key: const ValueKey('terminal-monitoring-target'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: AppTheme.terminalMutedForeground,
-                  ),
-                ),
-              ),
-            ),
-          Expanded(
-            child: IndexedStack(
-              index: panel?.index,
-              sizing: StackFit.expand,
-              children: [
-                for (final kind in TerminalSidePanelKind.values)
-                  buildPanel(kind),
-              ],
-            ),
-          ),
-        ],
+    final child = switch (kind) {
+      TerminalSidePanelKind.status => ServerStatusPanel(
+        source: controller.serverStatusSource(tabId, hostId: hostId),
+        sourceUnavailableMessage: session.phase == SessionPhase.ready
+            ? null
+            : (session.phase.isBusy ? '连接建立后将显示服务状态' : '连接未就绪，暂无服务状态').tr,
+        active: enabled,
       ),
+      TerminalSidePanelKind.processes => ProcessManagerPanel(
+        selectedHost: selectedHost,
+        onShowDetails: inspect,
+        source: controller.processManagerSource(tabId, hostId: hostId),
+        active: enabled,
+      ),
+      TerminalSidePanelKind.docker => DockerManagerPanel(
+        selectedHost: selectedHost,
+        onShowDetails: inspect,
+        source: controller.dockerManagerSource(tabId, hostId: hostId),
+        // A retained inspector may build before this list on reactivation.
+        onOpenLogs: controller.canOpenDockerLogs(session.id)
+            ? (resource) async {
+                await controller.openDockerLogs(session.id, resource);
+              }
+            : null,
+        onOpenTerminal: controller.canOpenDockerTerminal(session.id)
+            ? (resource) async {
+                await controller.openDockerTerminal(session.id, resource);
+              }
+            : null,
+        active: enabled,
+      ),
+      TerminalSidePanelKind.networkPorts => NetworkPortsPanel(
+        selectedHost: selectedHost,
+        onShowDetails: inspect,
+        source: controller.networkPortsSource(tabId, hostId: hostId),
+        hostname: session.host.hostname,
+        active: enabled,
+      ),
+      TerminalSidePanelKind.firewall => FirewallPanel(
+        source: controller.firewallSource(tabId, hostId: hostId),
+        active: enabled,
+      ),
+      TerminalSidePanelKind.crontab => CrontabPanel(
+        key: ObjectKey(session.engineSession),
+        source: _crontabSource(session),
+        hostname: session.host.copyWith(username: '').address,
+        active: enabled,
+        isCurrent: () =>
+            controller.boundSession(session) != null &&
+            controller.activeSessionId.value == session.id,
+      ),
+      // History is per login session, outside this per-host stack.
+      TerminalSidePanelKind.history => const SizedBox.shrink(),
+    };
+    return TerminalToolScope(
+      searchFocus: focus,
+      onClose: () => _togglePanel(session, kind),
+      onFocusTerminal: () => widget.onFocusSession?.call(session.id),
+      child: ExcludeFocus(excluding: !enabled, child: child),
     );
   }
 
@@ -1301,17 +1255,12 @@ class _TerminalTabWorkspaceState extends State<TerminalTabWorkspace> {
   }
 }
 
-class _ResizableTerminalSplit extends StatefulWidget {
-  const _ResizableTerminalSplit({
-    required this.axis,
-    required this.first,
-    required this.second,
-    super.key,
-  });
-  final SessionSplitAxis axis;
-  final Widget first;
-  final Widget second;
-
+class const _ResizableTerminalSplit({
+  required final SessionSplitAxis axis,
+  required final Widget first,
+  required final Widget second,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<_ResizableTerminalSplit> createState() =>
       _ResizableTerminalSplitState();

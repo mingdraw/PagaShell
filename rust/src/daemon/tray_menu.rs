@@ -1,7 +1,10 @@
 //! Localized tray menu state for the desktop window's native tray.
 use serde::{Deserialize, Serialize};
 
-use super::state::DaemonState;
+use super::{
+    proxy::{GlobalProxyPhase, TakeoverPhase},
+    state::DaemonState,
+};
 
 pub(crate) const ACTION_SHOW_WINDOW: &str = "window.show";
 pub(crate) const ACTION_HIDE_WINDOW: &str = "window.hide";
@@ -118,14 +121,14 @@ pub(crate) struct TrayMenuState {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Lang {
+pub(super) enum Lang {
     ZhCn,
     ZhTw,
     EnUs,
 }
 
 impl Lang {
-    fn from_code(code: &str) -> Self {
+    pub(super) fn from_code(code: &str) -> Self {
         let lower = code.trim().to_ascii_lowercase();
         if lower.starts_with("en") {
             Self::EnUs
@@ -136,7 +139,7 @@ impl Lang {
         }
     }
 
-    fn tr<'a>(self, zh_cn: &'a str, zh_tw: &'a str, en: &'a str) -> &'a str {
+    pub(super) fn tr<'a>(self, zh_cn: &'a str, zh_tw: &'a str, en: &'a str) -> &'a str {
         match self {
             Self::ZhCn => zh_cn,
             Self::ZhTw => zh_tw,
@@ -179,7 +182,8 @@ pub(crate) fn build_tray_menu(state: &DaemonState) -> TrayMenuState {
     let x11_count = services.x11_running.max(session_x11_count);
     let forward_running = services.port_forward_running;
     let use_global_proxy = services.proxy_configured && active_proxies.is_empty();
-    let global_proxy_running = use_global_proxy && services.proxy_phase == "running";
+    let global_proxy_running =
+        use_global_proxy && services.proxy_phase == Some(GlobalProxyPhase::Running);
 
     let mut tooltip_parts = Vec::new();
     if forward_running > 0 {
@@ -226,7 +230,7 @@ pub(crate) fn build_tray_menu(state: &DaemonState) -> TrayMenuState {
         ));
     }
 
-    let hidden_or_detached = !state.ui_attached || !state.ui_visible;
+    let hidden_or_detached = !state.ui_visible();
     let tooltip = if !tooltip_parts.is_empty() {
         format!("PagaShell · {}", tooltip_parts.join(" · "))
     } else if hidden_or_detached {
@@ -479,7 +483,11 @@ fn build_x11_menu(
 }
 
 fn build_global_proxy_menu(lang: Lang, s: &super::state::RunningServiceSummary) -> TrayMenuItem {
-    let header = if s.proxy_needs_restore {
+    let phase = s.proxy_phase.unwrap_or_default();
+    let system = s.proxy_system_phase.unwrap_or_default();
+    let tun = s.proxy_tun_phase.unwrap_or_default();
+    let needs_restore = s.proxy_needs_restore();
+    let header = if needs_restore {
         lang.tr(
             "动态代理（待恢复）",
             "動態代理（待恢復）",
@@ -487,22 +495,22 @@ fn build_global_proxy_menu(lang: Lang, s: &super::state::RunningServiceSummary) 
         )
         .to_owned()
     } else {
-        match s.proxy_phase.as_str() {
-            "starting" => lang
+        match phase {
+            GlobalProxyPhase::Starting => lang
                 .tr(
                     "动态代理（启动中）",
                     "動態代理（啟動中）",
                     "Dynamic Proxy (Starting)",
                 )
                 .to_owned(),
-            "stopping" => lang
+            GlobalProxyPhase::Stopping => lang
                 .tr(
                     "动态代理（停止中）",
                     "動態代理（停止中）",
                     "Dynamic Proxy (Stopping)",
                 )
                 .to_owned(),
-            "running" => {
+            GlobalProxyPhase::Running => {
                 if s.proxy_gateways_failed > 0 {
                     lang.count_str(
                         "动态代理（运行中 · @count 异常）",
@@ -543,7 +551,7 @@ fn build_global_proxy_menu(lang: Lang, s: &super::state::RunningServiceSummary) 
     if let Some(p) = s.proxy_socks_port {
         ports.push(format!("SOCKS5 :{p}"));
     }
-    let status_line = if s.proxy_needs_restore {
+    let status_line = if needs_restore {
         lang.tr(
             "状态：系统代理或虚拟网卡待恢复",
             "狀態：系統代理或虛擬網路卡待恢復",
@@ -551,14 +559,14 @@ fn build_global_proxy_menu(lang: Lang, s: &super::state::RunningServiceSummary) 
         )
         .to_owned()
     } else {
-        match s.proxy_phase.as_str() {
-            "starting" => lang
+        match phase {
+            GlobalProxyPhase::Starting => lang
                 .tr("状态：正在启动…", "狀態：正在啟動…", "Status: Starting…")
                 .to_owned(),
-            "stopping" => lang
+            GlobalProxyPhase::Stopping => lang
                 .tr("状态：正在停止…", "狀態：正在停止…", "Status: Stopping…")
                 .to_owned(),
-            "running" => {
+            GlobalProxyPhase::Running => {
                 let base = lang.tr("状态：运行中", "狀態：執行中", "Status: Running");
                 if ports.is_empty() {
                     base.to_owned()
@@ -572,50 +580,50 @@ fn build_global_proxy_menu(lang: Lang, s: &super::state::RunningServiceSummary) 
         }
     };
 
-    let sys_label = match s.proxy_system_phase.as_str() {
-        "active" => lang.tr(
+    let sys_label = match system {
+        TakeoverPhase::Active => lang.tr(
             "系统代理：已启用",
             "系統代理：已啟用",
             "System Proxy: Enabled",
         ),
-        "enabling" => lang.tr(
+        TakeoverPhase::Enabling => lang.tr(
             "系统代理：启用中",
             "系統代理：啟用中",
             "System Proxy: Enabling",
         ),
-        "disabling" => lang.tr(
+        TakeoverPhase::Disabling => lang.tr(
             "系统代理：关闭中",
             "系統代理：關閉中",
             "System Proxy: Disabling",
         ),
-        "restoreFailed" => lang.tr(
+        TakeoverPhase::RestoreFailed => lang.tr(
             "系统代理：恢复失败",
             "系統代理：恢復失敗",
             "System Proxy: Restore Failed",
         ),
-        _ if s.proxy_phase == "running" => {
+        _ if phase == GlobalProxyPhase::Running => {
             lang.tr("系统代理：未启用", "系統代理：未啟用", "System Proxy: Off")
         }
         _ => lang.tr("系统代理", "系統代理", "System Proxy"),
     };
 
-    let tun_label = match s.proxy_tun_phase.as_str() {
-        "active" => lang.tr(
+    let tun_label = match tun {
+        TakeoverPhase::Active => lang.tr(
             "虚拟网卡模式：已启用",
             "虛擬網路卡模式：已啟用",
             "Virtual Adapter Mode: Enabled",
         ),
-        "enabling" => lang.tr(
+        TakeoverPhase::Enabling => lang.tr(
             "虚拟网卡模式：启用中",
             "虛擬網路卡模式：啟用中",
             "Virtual Adapter Mode: Enabling",
         ),
-        "disabling" => lang.tr(
+        TakeoverPhase::Disabling => lang.tr(
             "虚拟网卡模式：关闭中",
             "虛擬網路卡模式：關閉中",
             "Virtual Adapter Mode: Disabling",
         ),
-        "restoreFailed" => lang.tr(
+        TakeoverPhase::RestoreFailed => lang.tr(
             "虚拟网卡模式：恢复失败",
             "虛擬網路卡模式：恢復失敗",
             "Virtual Adapter Mode: Restore Failed",
@@ -625,7 +633,7 @@ fn build_global_proxy_menu(lang: Lang, s: &super::state::RunningServiceSummary) 
             "虛擬網路卡模式：未安裝",
             "Virtual Adapter Mode: Not Installed",
         ),
-        _ if s.proxy_phase == "running" => lang.tr(
+        _ if phase == GlobalProxyPhase::Running => lang.tr(
             "虚拟网卡模式：未启用",
             "虛擬網路卡模式：未啟用",
             "Virtual Adapter Mode: Off",
@@ -637,17 +645,19 @@ fn build_global_proxy_menu(lang: Lang, s: &super::state::RunningServiceSummary) 
         ),
     };
 
-    let toggle_label = if s.proxy_needs_restore {
+    let toggle_label = if needs_restore {
         lang.tr(
             "重试停止动态代理",
             "重試停止動態代理",
             "Retry Stop Dynamic Proxy",
         )
     } else {
-        match s.proxy_phase.as_str() {
-            "running" => lang.tr("停止动态代理", "停止動態代理", "Stop dynamic proxy"),
-            "starting" => lang.tr("取消启动", "取消啟動", "Cancel Start"),
-            "stopping" => lang.tr("正在停止…", "正在停止…", "Stopping…"),
+        match phase {
+            GlobalProxyPhase::Running => {
+                lang.tr("停止动态代理", "停止動態代理", "Stop dynamic proxy")
+            }
+            GlobalProxyPhase::Starting => lang.tr("取消启动", "取消啟動", "Cancel Start"),
+            GlobalProxyPhase::Stopping => lang.tr("正在停止…", "正在停止…", "Stopping…"),
             _ => lang.tr("启动动态代理", "啟動動態代理", "Start Dynamic Proxy"),
         }
     };
@@ -659,15 +669,15 @@ fn build_global_proxy_menu(lang: Lang, s: &super::state::RunningServiceSummary) 
             ACTION_GLOBAL_PROXY_TOGGLE_SYSTEM_PROXY,
             sys_label,
             s.proxy_system_enabled,
-            s.proxy_system_supported && !s.proxy_system_busy && !s.proxy_busy,
+            s.proxy_system_supported && !system.is_busy() && !phase.is_busy(),
         ),
         TrayMenuItem::checkbox(
             ACTION_GLOBAL_PROXY_TOGGLE_TUN,
             tun_label,
             s.proxy_tun_enabled,
             s.proxy_tun_supported
-                && !s.proxy_tun_busy
-                && !s.proxy_busy
+                && !tun.is_busy()
+                && !phase.is_busy()
                 && (s.proxy_tun_enabled || (s.proxy_tun_installed && s.proxy_http_port.is_some())),
         ),
     ];
@@ -701,7 +711,7 @@ fn build_global_proxy_menu(lang: Lang, s: &super::state::RunningServiceSummary) 
     children.push(TrayMenuItem::action(
         ACTION_GLOBAL_PROXY_TOGGLE,
         toggle_label,
-        s.proxy_phase != "stopping",
+        phase != GlobalProxyPhase::Stopping,
     ));
     TrayMenuItem::submenu(header, children)
 }
@@ -835,8 +845,12 @@ mod tests {
         assert_eq!(hidden_menu.items[0].label, "Show PagaShell");
         assert!(!hidden_menu.tooltip.contains("MCP"));
 
-        state.ui_attached = true;
-        state.ui_visible = true;
+        state.ui = Some(super::super::state::ActiveUiConnection {
+            tx: tokio::sync::mpsc::channel(1).0,
+            callbacks: Default::default(),
+            tray: None,
+            visible: true,
+        });
         let visible_menu = build_tray_menu(&state);
         assert_eq!(
             visible_menu.items[0].id.as_deref(),

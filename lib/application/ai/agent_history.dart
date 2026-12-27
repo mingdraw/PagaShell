@@ -10,17 +10,17 @@ class _AgentHistoryState {
   final historyLoadFailed = false.obs;
   final historyError = RxnString();
   Future<void>? loading;
-  Future<void> persistence = Future<void>.value();
+  final persistence = SerialQueue();
   final unsaved = <String, AgentConversation>{};
   final deleting = <String>{};
   final deleted = <String>{};
   bool needsTitle = false;
   final naming = <String>{};
   String? failedDeleteId;
+  bool get hasPendingWrites => unsaved.isNotEmpty || failedDeleteId != null;
   String? openingId;
   int openRevision = 0;
   Timer? saveDebounce;
-  bool savePending = false;
   final turnWeights = Map<AgentTurn, int>.identity();
   List<Map<String, dynamic>>? serializedTurns;
 }
@@ -45,9 +45,7 @@ extension _AgentHistoryOperations on AgentController {
         conversations.value = merged.values.toList()
           ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
         historyLoadFailed.value = false;
-        if (_storage.unsaved.isEmpty && _storage.failedDeleteId == null) {
-          historyError.value = null;
-        }
+        if (!_storage.hasPendingWrites) historyError.value = null;
       } on Object {
         if (!isClosed) {
           historyLoadFailed.value = true;
@@ -59,32 +57,26 @@ extension _AgentHistoryOperations on AgentController {
     })();
   }
 
-  Future<bool> _persist(Future<void> Function() action) {
-    final done = Completer<bool>();
-    _storage.persistence = _storage.persistence.then((_) async {
-      try {
-        await action();
-        done.complete(true);
-      } on Object {
-        if (!isClosed) {
-          historyError.value = '历史对话保存或删除失败，请重试';
+  Future<bool> _persist(Future<void> Function() action) =>
+      _storage.persistence.run(() async {
+        try {
+          await action();
+          return true;
+        } on Object {
+          if (!isClosed) historyError.value = '历史对话保存或删除失败，请重试';
+          return false;
         }
-        done.complete(false);
-      }
-    });
-    return done.future;
-  }
+      });
 
   void _addEntry(AgentEntry entry, {bool persist = true}) {
     // 排队的用户消息位于末尾，工具和回复一次插到首条排队消息之前。
-    final pending = _queue.pending.value;
-    final nextUser = entry.kind == AgentEntryKind.user || pending.isEmpty
-        ? -1
-        : entries.lastIndexOf(pending.first.entry);
-    if (nextUser < 0) {
+    final index = entry.kind == AgentEntryKind.user
+        ? entries.length
+        : _activeTailIndex();
+    if (index == entries.length) {
       entries.add(entry);
     } else {
-      entries.insertAll(nextUser, [entry]);
+      entries.insertAll(index, [entry]);
     }
     if (persist) _saveConversation();
   }
@@ -97,11 +89,10 @@ extension _AgentHistoryOperations on AgentController {
   void _cancelPendingSave() {
     _storage.saveDebounce?.cancel();
     _storage.saveDebounce = null;
-    _storage.savePending = false;
   }
 
   void _flushPendingSave() {
-    if (!_storage.savePending) return;
+    if (_storage.saveDebounce == null) return;
     _cancelPendingSave();
     _saveConversationNow();
   }
@@ -109,13 +100,9 @@ extension _AgentHistoryOperations on AgentController {
   void _saveConversation({bool deferred = false}) {
     if (project != null || entries.isEmpty || isClosed) return;
     if (deferred) {
-      _storage.savePending = true;
-      _storage.saveDebounce ??= Timer(const Duration(milliseconds: 2000), () {
+      _storage.saveDebounce ??= Timer(const Duration(seconds: 2), () {
         _storage.saveDebounce = null;
-        if (!isClosed && _storage.savePending) {
-          _storage.savePending = false;
-          _saveConversationNow();
-        }
+        if (!isClosed) _saveConversationNow();
       });
       return;
     }
@@ -182,11 +169,7 @@ extension _AgentHistoryOperations on AgentController {
         _storage.unsaved.remove(id);
       }
     }
-    if (!isClosed &&
-        _storage.unsaved.isEmpty &&
-        _storage.failedDeleteId == null) {
-      historyError.value = null;
-    }
+    if (!isClosed && !_storage.hasPendingWrites) historyError.value = null;
   }
 
   Future<void> _retryHistory() async {
@@ -207,13 +190,9 @@ extension _AgentHistoryOperations on AgentController {
     await modesSaved;
     if (_modesDirty) await retryModes();
     await historySaved;
-    if (_storage.unsaved.isNotEmpty || _storage.failedDeleteId != null) {
-      await retryHistory();
-    }
+    if (_storage.hasPendingWrites) await retryHistory();
     await _flushModelCalls?.call();
-    return !_modesDirty &&
-        _storage.unsaved.isEmpty &&
-        _storage.failedDeleteId == null;
+    return !_modesDirty && !_storage.hasPendingWrites;
   }
 
   void _cancelHistoryOpen() {

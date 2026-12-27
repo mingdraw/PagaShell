@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:collection/collection.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -15,6 +15,7 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_menu.dart';
 import '../components/app_text_form_field.dart';
+import '../components/indexed_selection_state.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
 import '../settings/shortcut_bindings.dart';
@@ -24,50 +25,53 @@ import 'terminal_tool_header.dart';
 
 enum TerminalHistorySort { recent, frequent }
 
-class _HistoryCache {
-  const _HistoryCache(this.snapshot, this.updatedAt);
+typedef _History = ({TerminalHistorySnapshot snapshot, DateTime updatedAt});
 
-  final TerminalHistorySnapshot snapshot;
-  final DateTime updatedAt;
+class _HistoryCache {
+  _History? latest;
+  Future<_History>? _pending;
+
+  Future<_History> read(TerminalHistorySource source) =>
+      _pending ??= Future.sync(source.readTerminalHistory)
+          .timeout(const Duration(seconds: 5))
+          .then(
+            (snapshot) =>
+                latest = (snapshot: snapshot, updatedAt: DateTime.now()),
+          )
+          .whenComplete(() => _pending = null);
 }
 
-typedef _IndexedHistoryEntry = ({
-  TerminalHistoryEntry entry,
-  String lower,
-  int recencyOrder,
-});
+class _Command(final TerminalHistoryEntry entry) {
+  late final lower = entry.command.toLowerCase();
+}
 
-class TerminalHistoryPanel extends StatefulWidget {
-  const TerminalHistoryPanel({
-    required this.source,
-    required this.active,
-    required this.inputSyncEnabled,
-    required this.searchFocusNode,
-    required this.onSelectCommand,
-    this.onExecuteCommand,
-    this.onFocusTerminal,
-    this.onTogglePanel,
-    this.targetLabel,
-    super.key,
-  });
+class _Commands(List<TerminalHistoryEntry> entries) {
+  final recent = entries.map(_Command.new).toList(growable: false);
+  // sortedByCompare 使用稳定归并排序，次数相同的命令保持原顺序。
+  late final frequent = recent.sortedByCompare<int>(
+    (command) => command.entry.count,
+    (a, b) => b.compareTo(a),
+  );
+}
 
-  final TerminalHistorySource? source;
-  final bool active;
-  final bool inputSyncEnabled;
-  final FocusNode searchFocusNode;
-  final ValueChanged<String> onSelectCommand;
-  final ValueChanged<String>? onExecuteCommand;
-  final VoidCallback? onFocusTerminal;
-  final VoidCallback? onTogglePanel;
-  final String? targetLabel;
-
+class const TerminalHistoryPanel({
+  required final TerminalHistorySource? source,
+  required final bool active,
+  required final bool inputSyncEnabled,
+  required final FocusNode searchFocusNode,
+  required final ValueChanged<String> onSelectCommand,
+  final ValueChanged<String>? onExecuteCommand,
+  final VoidCallback? onFocusTerminal,
+  final VoidCallback? onTogglePanel,
+  final String? targetLabel,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<TerminalHistoryPanel> createState() => _TerminalHistoryPanelState();
 }
 
 class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   static final _cache = Expando<_HistoryCache>();
-  static final _pending = Expando<Future<TerminalHistorySnapshot>>();
   static final _whitespace = RegExp(r'\s+');
   static const _pageStep = 8;
 
@@ -77,17 +81,14 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   final _expandedCommands = <String>{};
   final _rowContexts = <int, BuildContext>{};
 
-  TerminalHistorySnapshot? _snapshot;
-  DateTime? _updatedAt;
-  bool _loading = false;
-  Object? _error;
-  int _requestId = 0;
+  _History? _history;
+  AsyncSnapshot<void> _request = const AsyncSnapshot.nothing();
+  bool get _loading => _request.connectionState == ConnectionState.waiting;
 
   TerminalHistorySort _sort = TerminalHistorySort.recent;
   List<String> _tokens = const [];
-  List<_IndexedHistoryEntry> _indexedEntries = const [];
-  List<_IndexedHistoryEntry>? _frequent;
-  List<TerminalHistoryEntry> _filtered = const [];
+  late _Commands _commands;
+  late List<_Command> _filtered;
   ({PhysicalKeyboardKey key, bool execute})? _pendingEnter;
   bool _savingDialog = false;
 
@@ -105,7 +106,6 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
     if (sourceChanged) {
       _pendingEnter = null;
       _expandedCommands.clear();
-      _selectedIndex.value = null;
       if (_scroll.hasClients) _scroll.jumpTo(0);
       _restoreFromSource();
     }
@@ -116,112 +116,54 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
 
   void _restoreFromSource() {
     final source = widget.source;
-    final cached = source == null ? null : _cache[source];
-    _snapshot = cached?.snapshot;
-    _updatedAt = cached?.updatedAt;
-    _loading = false;
-    _error = null;
-    _rebuildIndex(resetSelection: true);
+    _request = const AsyncSnapshot.nothing();
+    _apply(
+      source == null ? null : _cache[source]?.latest,
+      resetSelection: true,
+    );
   }
 
   Future<void> _load({bool fromLifecycle = false}) async {
-    if (_loading) return;
     final source = widget.source;
-    final requestId = ++_requestId;
-    if (source == null) {
-      void clear() {
-        _loading = false;
-        _error = null;
-        _snapshot = null;
-        _updatedAt = null;
-        _rebuildIndex(resetSelection: true);
-      }
-
-      if (fromLifecycle) {
-        clear();
-      } else if (mounted) {
-        setState(clear);
-      }
-      return;
-    }
-    void start() {
-      _loading = true;
-      _error = null;
-    }
-
-    if (fromLifecycle) {
-      start();
-    } else {
-      setState(start);
-    }
+    if (_loading || source == null) return;
+    final waiting = AsyncSnapshot<void>.waiting();
+    _request = waiting;
+    if (!fromLifecycle) setState(() {});
     try {
-      final snapshot = await (_pending[source] ??=
-          Future.sync(source.readTerminalHistory)
-              .timeout(const Duration(seconds: 5))
-              .whenComplete(() => _pending[source] = null));
-      final now = DateTime.now();
-      _cache[source] = _HistoryCache(snapshot, now);
-      if (!mounted ||
-          requestId != _requestId ||
-          !identical(source, widget.source)) {
-        return;
-      }
+      final data = await (_cache[source] ??= _HistoryCache()).read(source);
+      if (!mounted || !identical(_request, waiting)) return;
       setState(() {
-        _snapshot = snapshot;
-        _updatedAt = now;
-        _loading = false;
-        _error = null;
-        _rebuildIndex(resetSelection: false);
+        _request = const AsyncSnapshot.nothing();
+        _apply(data, resetSelection: false);
       });
     } on Object catch (error) {
-      if (!mounted ||
-          requestId != _requestId ||
-          !identical(source, widget.source)) {
-        return;
-      }
-      setState(() {
-        _loading = false;
-        _error = error;
-      });
+      if (!mounted || !identical(_request, waiting)) return;
+      setState(
+        () => _request = AsyncSnapshot.withError(ConnectionState.done, error),
+      );
     }
   }
 
   void _refresh() {
-    if (!widget.active || widget.source == null || _loading) return;
-    unawaited(_load());
+    if (widget.active) unawaited(_load());
   }
 
-  void _rebuildIndex({required bool resetSelection}) {
-    _frequent = null;
-    final entries = _snapshot?.entries ?? const <TerminalHistoryEntry>[];
-    _indexedEntries = [
-      for (var i = 0; i < entries.length; i++)
-        (
-          entry: entries[i],
-          lower: entries[i].command.toLowerCase(),
-          recencyOrder: i,
-        ),
-    ];
+  void _apply(_History? history, {required bool resetSelection}) {
+    _history = history;
+    _commands = _Commands(history?.snapshot.entries ?? const []);
     _recomputeFiltered(resetSelection: resetSelection);
   }
 
   void _recomputeFiltered({required bool resetSelection}) {
-    if (_sort == TerminalHistorySort.frequent && _frequent == null) {
-      _frequent = [..._indexedEntries]
-        ..sort((a, b) {
-          final countCompare = b.entry.count.compareTo(a.entry.count);
-          return countCompare != 0
-              ? countCompare
-              : a.recencyOrder.compareTo(b.recencyOrder);
-        });
-    }
     final ordered = _sort == TerminalHistorySort.frequent
-        ? _frequent!
-        : _indexedEntries;
-    _filtered = [
-      for (final item in ordered)
-        if (_tokens.isEmpty || _tokens.every(item.lower.contains)) item.entry,
-    ];
+        ? _commands.frequent
+        : _commands.recent;
+    _filtered = _tokens.isEmpty
+        ? ordered
+        : [
+            for (final item in ordered)
+              if (_tokens.every(item.lower.contains)) item,
+          ];
     if (_filtered.isEmpty || resetSelection) {
       _selectedIndex.value = null;
     } else if (_selectedIndex.value case final current?) {
@@ -230,17 +172,14 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   }
 
   void _onSearchChanged(String value) {
-    final nextTokens = value
-        .trim()
-        .toLowerCase()
-        .split(_whitespace)
-        .where((token) => token.isNotEmpty)
-        .toList(growable: false);
+    final text = value.trim().toLowerCase();
+    _tokens = text.isEmpty ? const [] : text.split(_whitespace);
+    _resetFilter();
+  }
+
+  void _resetFilter() {
     if (_scroll.hasClients) _scroll.jumpTo(0);
-    setState(() {
-      _tokens = nextTokens;
-      _recomputeFiltered(resetSelection: true);
-    });
+    setState(() => _recomputeFiltered(resetSelection: true));
   }
 
   void _clearSearch() {
@@ -251,11 +190,8 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
 
   void _setSort(TerminalHistorySort sort) {
     if (_sort == sort) return;
-    if (_scroll.hasClients) _scroll.jumpTo(0);
-    setState(() {
-      _sort = sort;
-      _recomputeFiltered(resetSelection: true);
-    });
+    _sort = sort;
+    _resetFilter();
   }
 
   void _toggleExpanded(String command) {
@@ -332,7 +268,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   void _activateSelected({required bool execute}) {
     if (_filtered.isEmpty) return;
     final index = (_selectedIndex.value ?? 0).clamp(0, _filtered.length - 1);
-    final entry = _filtered[index];
+    final entry = _filtered[index].entry;
     if (execute) {
       _executeEntry(entry);
     } else {
@@ -404,10 +340,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
       return KeyEventResult.ignored;
     }
     if (isEnter && event is KeyDownEvent) _pendingEnter = null;
-    if (event is KeyDownEvent &&
-        shortcutBindingsOf(context)
-            .accepts(AppShortcut.terminalHistory, event)) {
-      widget.onTogglePanel?.call();
+    if (_onPanelKeyEvent(node, event) == KeyEventResult.handled) {
       return KeyEventResult.handled;
     }
     if (!_search.value.composing.isCollapsed) {
@@ -430,30 +363,20 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
           }
         }
         return KeyEventResult.handled;
+      case LogicalKeyboardKey.keyN when ctrlOnly:
       case LogicalKeyboardKey.arrowDown:
         _moveSelection(1, wrap: true);
-        return KeyEventResult.handled;
+      case LogicalKeyboardKey.keyP when ctrlOnly:
       case LogicalKeyboardKey.arrowUp:
         _moveSelection(-1, wrap: true);
-        return KeyEventResult.handled;
-      case LogicalKeyboardKey.keyN when ctrlOnly:
-        _moveSelection(1, wrap: true);
-        return KeyEventResult.handled;
-      case LogicalKeyboardKey.keyP when ctrlOnly:
-        _moveSelection(-1, wrap: true);
-        return KeyEventResult.handled;
       case LogicalKeyboardKey.pageDown:
         _moveSelection(_pageStep, wrap: false);
-        return KeyEventResult.handled;
       case LogicalKeyboardKey.pageUp:
         _moveSelection(-_pageStep, wrap: false);
-        return KeyEventResult.handled;
       case LogicalKeyboardKey.home:
-        if (_filtered.isNotEmpty) _jumpSelection(0);
-        return KeyEventResult.handled;
+        _jumpSelection(0);
       case LogicalKeyboardKey.end:
-        if (_filtered.isNotEmpty) _jumpSelection(_filtered.length - 1);
-        return KeyEventResult.handled;
+        _jumpSelection(_filtered.length - 1);
       case LogicalKeyboardKey.enter:
       case LogicalKeyboardKey.numpadEnter:
         if (event is KeyRepeatEvent || _filtered.isEmpty) {
@@ -464,10 +387,10 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
           key: event.physicalKey,
           execute: keyboard.isShiftPressed,
         );
-        return KeyEventResult.handled;
       default:
         return KeyEventResult.ignored;
     }
+    return KeyEventResult.handled;
   }
 
   @override
@@ -482,7 +405,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   @override
   Widget build(BuildContext context) {
     final hasSource = widget.source != null;
-    final snapshot = _snapshot;
+    final snapshot = _history?.snapshot;
     return Focus(
       skipTraversal: true,
       onKeyEvent: _onPanelKeyEvent,
@@ -592,7 +515,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
                 snapshot.supported &&
                 snapshot.entries.isNotEmpty)
               _filterBar(snapshot.entries.length),
-            if (_error != null && snapshot != null) _refreshErrorBanner(),
+            if (_request.hasError && snapshot != null) _refreshErrorBanner(),
             if (!(hasSource &&
                 snapshot != null &&
                 snapshot.supported &&
@@ -617,7 +540,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
     heading: LayoutBuilder(
       builder: (_, constraints) {
         final shell = snapshot?.shell;
-        final updated = _updatedAt;
+        final updated = _history?.updatedAt;
         final showShell =
             shell != null && shell.isNotEmpty && constraints.maxWidth >= 120;
         final showUpdated = updated != null && constraints.maxWidth >= 190;
@@ -801,11 +724,11 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
     if (widget.source == null) {
       return _emptyState(icon: AppIcons.terminal, title: '当前终端未就绪，无法填入指令'.tr);
     }
-    final snapshot = _snapshot;
+    final snapshot = _history?.snapshot;
     if (snapshot == null && _loading) {
       return _emptyState(title: '正在读取命令历史…'.tr);
     }
-    if (snapshot == null && _error != null) {
+    if (snapshot == null && _request.hasError) {
       return _emptyState(
         icon: AppIcons.circleAlert,
         iconColor: StatusColors.failed,
@@ -857,7 +780,7 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
       padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
       itemCount: _filtered.length,
       itemBuilder: (context, index) {
-        final entry = _filtered[index];
+        final entry = _filtered[index].entry;
         final expanded = _expandedCommands.contains(entry.command);
         final canRun =
             !entry.isMultiline &&
@@ -867,38 +790,29 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
             canSaveQuick && QuickCommand.validateCommand(entry.command) == null;
         return Padding(
           padding: const EdgeInsets.only(bottom: 4),
-          child: _NullableIndexedSelection(
+          child: _HistoryCommandRow(
             selection: _selectedIndex,
             index: index,
-            builder: (context, selected) => _HistoryCommandRow(
-              index: index,
-              entry: entry,
-              selected: selected,
-              expanded: expanded,
-              tokens: _tokens,
-              monoStyle: monoStyle,
-              highlightCount: _sort == TerminalHistorySort.frequent,
-              canRun: canRun,
-              canSaveQuick: canSave,
-              rowContexts: _rowContexts,
-              onHover: () {
-                if (_selectedIndex.value != null) _selectedIndex.value = null;
-              },
-              onSelect: () {
-                _selectedIndex.value = null;
-                widget.onSelectCommand(entry.command);
-              },
-              onRun: canRun
-                  ? () {
-                      _selectedIndex.value = null;
-                      _executeEntry(entry);
-                    }
-                  : null,
-              onToggleExpand: () => _toggleExpanded(entry.command),
-              onSaveQuick: canSave
-                  ? () => unawaited(_saveToQuickCommands(entry))
-                  : null,
-            ),
+            entry: entry,
+            expanded: expanded,
+            tokens: _tokens,
+            monoStyle: monoStyle,
+            highlightCount: _sort == TerminalHistorySort.frequent,
+            rowContexts: _rowContexts,
+            onSelect: () {
+              _selectedIndex.value = null;
+              widget.onSelectCommand(entry.command);
+            },
+            onRun: canRun
+                ? () {
+                    _selectedIndex.value = null;
+                    _executeEntry(entry);
+                  }
+                : null,
+            onToggleExpand: () => _toggleExpanded(entry.command),
+            onSaveQuick: canSave
+                ? () => unawaited(_saveToQuickCommands(entry))
+                : null,
           ),
         );
       },
@@ -978,99 +892,37 @@ class _TerminalHistoryPanelState extends State<TerminalHistoryPanel> {
   );
 }
 
-class _NullableIndexedSelection extends StatefulWidget {
-  const _NullableIndexedSelection({
-    required this.selection,
-    required this.index,
-    required this.builder,
-  });
-
-  final ValueListenable<int?> selection;
-  final int index;
-  final Widget Function(BuildContext, bool) builder;
-
-  @override
-  State<_NullableIndexedSelection> createState() =>
-      _NullableIndexedSelectionState();
-}
-
-class _NullableIndexedSelectionState extends State<_NullableIndexedSelection> {
-  bool get _matches => widget.selection.value == widget.index;
-  late bool _selected;
-
-  @override
-  void initState() {
-    super.initState();
-    _selected = _matches;
-    widget.selection.addListener(_onSelection);
-  }
-
-  @override
-  void didUpdateWidget(covariant _NullableIndexedSelection oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.selection != widget.selection) {
-      oldWidget.selection.removeListener(_onSelection);
-      widget.selection.addListener(_onSelection);
-    }
-    _selected = _matches;
-  }
-
-  void _onSelection() {
-    final selected = _matches;
-    if (_selected != selected) setState(() => _selected = selected);
-  }
-
-  @override
-  void dispose() {
-    widget.selection.removeListener(_onSelection);
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => widget.builder(context, _selected);
-}
-
-class _HistoryCommandRow extends StatefulWidget {
-  const _HistoryCommandRow({
-    required this.index,
-    required this.entry,
-    required this.selected,
-    required this.expanded,
-    required this.tokens,
-    required this.monoStyle,
-    required this.highlightCount,
-    required this.canRun,
-    required this.canSaveQuick,
-    required this.rowContexts,
-    required this.onSelect,
-    required this.onToggleExpand,
-    this.onHover,
-    this.onRun,
-    this.onSaveQuick,
-  });
-
-  final int index;
-  final TerminalHistoryEntry entry;
-  final bool selected;
-  final bool expanded;
-  final List<String> tokens;
-  final TextStyle monoStyle;
-  final bool highlightCount;
-  final bool canRun;
-  final bool canSaveQuick;
-  final Map<int, BuildContext> rowContexts;
-  final VoidCallback onSelect;
-  final VoidCallback onToggleExpand;
-  final VoidCallback? onHover;
-  final VoidCallback? onRun;
-  final VoidCallback? onSaveQuick;
-
+class const _HistoryCommandRow({
+  required final int index,
+  required final TerminalHistoryEntry entry,
+  required final ValueNotifier<int?> selection,
+  required final bool expanded,
+  required final List<String> tokens,
+  required final TextStyle monoStyle,
+  required final bool highlightCount,
+  required final Map<int, BuildContext> rowContexts,
+  required final VoidCallback onSelect,
+  required final VoidCallback onToggleExpand,
+  final VoidCallback? onRun,
+  final VoidCallback? onSaveQuick,
+}) extends StatefulWidget {
   @override
   State<_HistoryCommandRow> createState() => _HistoryCommandRowState();
 }
 
-class _HistoryCommandRowState extends State<_HistoryCommandRow> {
+class _HistoryCommandRowState
+    extends IndexedSelectionState<_HistoryCommandRow> {
   bool _hovered = false;
+
+  @override
+  Listenable selectionOf(_HistoryCommandRow row) => row.selection;
+
+  @override
+  bool get matchesSelection => widget.selection.value == widget.index;
+
+  String get _expandLabel => (widget.expanded ? '收起完整命令' : '展开完整命令').tr;
+  AppIcons get _expandIcon =>
+      widget.expanded ? AppIcons.chevronUp : AppIcons.chevronDown;
 
   bool get _isExpandable =>
       widget.entry.isMultiline || widget.entry.command.length > 56;
@@ -1105,18 +957,15 @@ class _HistoryCommandRowState extends State<_HistoryCommandRow> {
       ('insert', '填入终端'.tr),
       ('run', '填入并执行'.tr),
       ('copy', '复制命令'.tr),
-      if (_isExpandable)
-        ('toggle-expand', (widget.expanded ? '收起完整命令' : '展开完整命令').tr),
-      if (widget.canSaveQuick) ('save-quick', '添加到常用指令…'.tr),
+      if (_isExpandable) ('toggle-expand', _expandLabel),
+      if (widget.onSaveQuick != null) ('save-quick', '添加到常用指令…'.tr),
     ];
-    final disabled = <String>{if (!widget.canRun) 'run'};
+    final disabled = <String>{if (widget.onRun == null) 'run'};
     final icons = <String, AppIcons>{
       'insert': AppIcons.terminal,
       'run': AppIcons.play,
       'copy': AppIcons.copy,
-      'toggle-expand': widget.expanded
-          ? AppIcons.chevronUp
-          : AppIcons.chevronDown,
+      'toggle-expand': _expandIcon,
       'save-quick': AppIcons.quickCommands,
     };
     shadcn.showDropdown<void>(
@@ -1156,7 +1005,7 @@ class _HistoryCommandRowState extends State<_HistoryCommandRow> {
     final entry = widget.entry;
     final hasMetadata =
         entry.executedAt != null || entry.count > 1 || entry.isMultiline;
-    final showActions = _hovered || widget.selected;
+    final showActions = _hovered || selected;
     final commandWidget = _commandDisplay();
     final content = !widget.expanded && _isExpandable
         ? shadcn.Tooltip(
@@ -1188,7 +1037,7 @@ class _HistoryCommandRowState extends State<_HistoryCommandRow> {
     return MouseRegion(
       onEnter: (_) {
         setState(() => _hovered = true);
-        widget.onHover?.call();
+        widget.selection.value = null;
       },
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
@@ -1374,6 +1223,24 @@ class _HistoryCommandRowState extends State<_HistoryCommandRow> {
     ),
   );
 
+  Widget _action(
+    String name,
+    String label,
+    AppIcons icon,
+    VoidCallback onPressed, {
+    Color? color,
+  }) => SizedBox.square(
+    dimension: 22,
+    child: AppIconButton(
+      key: ValueKey('terminal-history-$name-${widget.index}'),
+      semanticLabel: label,
+      tooltip: label,
+      density: shadcn.ButtonDensity.compact,
+      icon: AppIcon(icon, size: 12, color: color),
+      onPressed: onPressed,
+    ),
+  );
+
   Widget _floatingActions(TerminalHistoryEntry entry) => Row(
     mainAxisSize: MainAxisSize.min,
     children: [
@@ -1405,35 +1272,19 @@ class _HistoryCommandRowState extends State<_HistoryCommandRow> {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (_isExpandable)
-              SizedBox.square(
-                dimension: 22,
-                child: AppIconButton(
-                  key: ValueKey('terminal-history-expand-${widget.index}'),
-                  semanticLabel: (widget.expanded ? '收起完整命令' : '展开完整命令').tr,
-                  tooltip: (widget.expanded ? '收起完整命令' : '展开完整命令').tr,
-                  density: shadcn.ButtonDensity.compact,
-                  icon: AppIcon(
-                    widget.expanded ? AppIcons.chevronUp : AppIcons.chevronDown,
-                    size: 12,
-                  ),
-                  onPressed: widget.onToggleExpand,
-                ),
+              _action(
+                'expand',
+                _expandLabel,
+                _expandIcon,
+                widget.onToggleExpand,
               ),
-            if (widget.canRun && widget.onRun != null)
-              SizedBox.square(
-                dimension: 22,
-                child: AppIconButton(
-                  key: ValueKey('terminal-history-run-${widget.index}'),
-                  semanticLabel: '填入并执行'.tr,
-                  tooltip: '填入并执行'.tr,
-                  density: shadcn.ButtonDensity.compact,
-                  icon: const AppIcon(
-                    AppIcons.play,
-                    size: 12,
-                    color: AppTheme.serverStatusCpuColor,
-                  ),
-                  onPressed: widget.onRun,
-                ),
+            if (widget.onRun case final run?)
+              _action(
+                'run',
+                '填入并执行'.tr,
+                AppIcons.play,
+                run,
+                color: AppTheme.serverStatusCpuColor,
               ),
             SizedBox.square(
               dimension: 22,
@@ -1444,18 +1295,8 @@ class _HistoryCommandRowState extends State<_HistoryCommandRow> {
                 semanticLabel: '复制命令'.tr,
               ),
             ),
-            if (widget.canSaveQuick && widget.onSaveQuick != null)
-              SizedBox.square(
-                dimension: 22,
-                child: AppIconButton(
-                  key: ValueKey('terminal-history-save-${widget.index}'),
-                  semanticLabel: '添加到常用指令'.tr,
-                  tooltip: '添加到常用指令'.tr,
-                  density: shadcn.ButtonDensity.compact,
-                  icon: const AppIcon(AppIcons.quickCommands, size: 12),
-                  onPressed: widget.onSaveQuick,
-                ),
-              ),
+            if (widget.onSaveQuick case final save?)
+              _action('save', '添加到常用指令'.tr, AppIcons.quickCommands, save),
           ],
         ),
       ),

@@ -63,10 +63,8 @@ ProcessDetails rustProcessDetails(native.ProcessInformation details) =>
       executablePath: details.executablePath,
     );
 
-class RustProcessSnapshot implements IndexedProcessSnapshot {
-  RustProcessSnapshot(this.sample);
-  final native.ProcessSample sample;
-
+class RustProcessSnapshot(final native.ProcessSample sample)
+    implements IndexedProcessSnapshot {
   @override
   double get sampledAtSeconds => sample.sampledAtSeconds;
   @override

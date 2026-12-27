@@ -18,27 +18,16 @@ Future<void> _save(SettingsController settings, GlassStyle style) async {
   }
 }
 
-class _GlassSlider extends StatefulWidget {
-  const _GlassSlider({
-    required this.settings,
-    required this.id,
-    required this.label,
-    required this.value,
-    required this.max,
-    required this.update,
-    this.min = 0,
-    this.suffix = '',
-  });
-
-  final SettingsController settings;
-  final String id;
-  final String label;
-  final int value;
-  final int min;
-  final int max;
-  final String suffix;
-  final GlassStyle Function(int) update;
-
+class const _GlassSlider({
+  required final SettingsController settings,
+  required final String id,
+  required final String label,
+  required final int value,
+  required final int max,
+  required final GlassStyle Function(int) update,
+  final int min = 0,
+  final String suffix = '',
+}) extends StatefulWidget {
   @override
   State<_GlassSlider> createState() => _GlassSliderState();
 }
@@ -179,11 +168,10 @@ class _GlassSliderState extends State<_GlassSlider> {
   }
 }
 
-class GlassStyleSettings extends StatelessWidget {
-  const GlassStyleSettings({required this.settings, super.key});
-
-  final SettingsController settings;
-
+class const GlassStyleSettings({
+  required final SettingsController settings,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Obx(() {
     final style = settings.glassStyle.value;

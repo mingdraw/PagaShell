@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../../domain/entities/proxy_config.dart';
 import '../../domain/proxy/proxy_tun.dart';
 import '../../domain/proxy/system_proxy.dart';
+import '../../domain/proxy/upstream_proxy_decoder.dart';
 import 'desktop_proxy_tun.dart';
 import 'linux_system_proxy.dart';
 import 'mac_network_session.dart';
@@ -129,12 +130,9 @@ class _DesktopProxyLease implements TunAwareSystemProxyLease {
   }
 }
 
-class NativeSystemProxy implements SystemProxyBackend {
-  const NativeSystemProxy({
-    this._channel = const MethodChannel('pagashell/system_proxy'),
-  });
-  final MethodChannel _channel;
-
+class const NativeSystemProxy({
+  final MethodChannel _channel = const MethodChannel('pagashell/system_proxy'),
+}) implements SystemProxyBackend {
   Future<void> _verifyReleased(ProxyConfig config) async {
     final released = await _channel.invokeMethod<bool>(
       'verifyReleased',
@@ -157,48 +155,8 @@ class NativeSystemProxy implements SystemProxyBackend {
         _ => '自动设置系统代理失败，请检查系统设置或取消自动设置',
       });
 
-  static UpstreamProxyEndpoint? _parseEndpoint(Object? raw) {
-    if (raw is! Map<Object?, Object?>) return null;
-    final protocolName = raw['protocol'];
-    final host = raw['host'];
-    final port = raw['port'];
-    if (protocolName is! String || host is! String || port is! int) return null;
-    final trimmedHost = host.trim();
-    if (trimmedHost.isEmpty || port < 1 || port > 65535) return null;
-    final protocol = switch (protocolName.toLowerCase()) {
-      'http' || 'https' => UpstreamProxyProtocol.http,
-      'socks' || 'socks5' => UpstreamProxyProtocol.socks5,
-      _ => null,
-    };
-    if (protocol == null) return null;
-    return UpstreamProxyEndpoint(
-      protocol: protocol,
-      host: trimmedHost,
-      port: port,
-    );
-  }
-
-  static UpstreamProxyConfig? parseUpstreamResult(Object? raw) {
-    if (raw is! Map<Object?, Object?>) return null;
-    final http = _parseEndpoint(raw['http']);
-    final https = _parseEndpoint(raw['https']);
-    final socks5 = _parseEndpoint(raw['socks5']);
-    if (http == null && https == null && socks5 == null) return null;
-    final rawBypass = raw['bypass'];
-    final bypass = <String>[
-      if (rawBypass is List<Object?>)
-        for (final item in rawBypass)
-          if (item is String && item.trim().isNotEmpty) item.trim(),
-    ];
-    final excludeSimple = raw['excludeSimpleHostnames'] == true;
-    return UpstreamProxyConfig(
-      http: http,
-      https: https,
-      socks5: socks5,
-      bypass: List.unmodifiable(bypass),
-      excludeSimpleHostnames: excludeSimple,
-    );
-  }
+  static UpstreamProxyConfig? parseUpstreamResult(Object? raw) =>
+      decodeUpstreamProxy(raw, fromDaemon: false);
 
   Map<String, Object> _portArgs(ProxyConfig config) => {
     'httpPort': config.httpEnabled ? config.httpPort : 0,

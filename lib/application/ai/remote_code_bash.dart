@@ -2,11 +2,7 @@ part of 'remote_code_tools.dart';
 
 const _buildLogLimit = 256 * 1024;
 
-class _BuildLog {
-  _BuildLog(this.cwd, this.result);
-  final String cwd;
-  final SshExecCollectedResult result;
-
+class _BuildLog(final String cwd, final SshExecCollectedResult result) {
   int get length => result.stdout.length + result.stderr.length;
 
   // The cursor addresses stdout followed by stderr. Never rerun a command to

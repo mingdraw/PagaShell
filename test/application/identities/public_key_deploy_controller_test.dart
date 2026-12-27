@@ -946,6 +946,70 @@ void main() {
       expect(confirms, 1);
     });
 
+    test('源服务首次确认期间其他连接保存了不同指纹，拒绝读取并保留已保存的记录', () async {
+      const source = Host(
+        id: 'source',
+        name: 'Source',
+        hostname: 'source.example',
+      );
+      await hosts.savePassword(source.id, 'pw');
+      await expectLater(
+        controller.listRemotePublicKeys(
+          source,
+          confirmHostKey: (review) async {
+            expect(review.trusted, isNull);
+            await trustHost(source, fingerprint: 'SHA256:other');
+            return true;
+          },
+        ),
+        throwsA(isA<HostKeyChangedException>()),
+      );
+      expect(engine.connects, isEmpty);
+      expect((await knownHosts.listAll()).single.fingerprint, 'SHA256:other');
+    });
+
+    test('验证连接返回前取消，保留部署状态并关闭两个会话，不记录验证成功或切换凭证', () async {
+      const target = Host(
+        id: 'verify',
+        name: 'Verify',
+        hostname: 'verify.example',
+      );
+      await hosts.save(target);
+      await hosts.savePassword(target.id, 'pw');
+      final identity = await identities.saveWithPrivateKey(
+        name: 'key',
+        username: 'user',
+        privateKey: 'PRIVATE_KEY',
+      );
+      final first = _FakeDeploySession();
+      final second = _FakeBaseSession();
+      engine.onConnect = (_, credentials, _, _, _) async {
+        if (credentials.authType != AuthType.privateKey) return first;
+        controller.cancelActiveDeploy();
+        return second;
+      };
+      final phases = <TargetDeployPhase>[];
+      final result = (await controller.deployPublicKey(
+        publicKeyOpenSsh: samplePublicKey,
+        targets: [target],
+        localIdentityToBind: identity,
+        verifyKeyLogin: true,
+        switchTargetToIdentity: true,
+        onTargetUpdate: (update) => phases.add(update.phase),
+      )).single;
+      expect(phases, [
+        TargetDeployPhase.connecting,
+        TargetDeployPhase.deploying,
+        TargetDeployPhase.verifying,
+        TargetDeployPhase.cancelled,
+      ]);
+      expect(result.deployStatus, PublicKeyDeployStatus.deployed);
+      expect(result.verificationPassed, isNull);
+      expect(result.switchedToIdentity, isFalse);
+      expect(await hosts.passwordOf(target.id), 'pw');
+      expect(first.closed && second.closed, isTrue);
+    });
+
     test('支持在部署途中取消：已完成目标保留结果，未开始目标标记为 cancelled 且不再建连', () async {
       const h1 = Host(id: 'c1', name: 'C1', hostname: '10.5.0.1');
       const h2 = Host(id: 'c2', name: 'C2', hostname: '10.5.0.2');

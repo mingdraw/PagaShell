@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../../domain/ssh/docker_manager.dart';
+import '../../domain/ssh/operation_format.dart';
 import '../../domain/ssh/ssh_engine.dart';
 
 final _hexId = RegExp(r'^[a-fA-F0-9]{12,64}$');
@@ -158,7 +159,7 @@ DockerDetails parseDockerDetails(String raw, DockerResource requested) {
         fields[DockerField.tags] = tags.join('\n');
         fields[DockerField.digests] = _texts(data['digests']).join('\n');
         if (data['size'] case final Object size) {
-          fields[DockerField.size] = _bytes(_number(size));
+          fields[DockerField.size] = formatBinaryBytes(_number(size));
         }
         _strings(data, fields, const {
           DockerField.platform: 'platform',
@@ -398,17 +399,6 @@ String _containers(Object? value) {
         ].where((value) => value.isNotEmpty).join(' · ');
       })
       .join('\n');
-}
-
-String _bytes(int value) {
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  var amount = value.toDouble();
-  var index = 0;
-  while (amount >= 1024 && index < units.length - 1) {
-    amount /= 1024;
-    index++;
-  }
-  return '${amount.toStringAsFixed(index == 0 ? 0 : 1)} ${units[index]}';
 }
 
 Never _invalid() => throw const FormatException('Invalid Docker data');

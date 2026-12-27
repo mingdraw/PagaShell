@@ -33,23 +33,14 @@ showHostColorPickerDialog(
   );
 }
 
-class _HostColorPickerDialog extends StatefulWidget {
-  const _HostColorPickerDialog({
-    required this.initialColor,
-    required this.showSaveToCatalogOption,
-    required this.initialSaveToCatalog,
-    required this.affectedHostsCount,
-    required this.initialSyncExistingHosts,
-    this.title,
-  });
-
-  final int initialColor;
-  final String? title;
-  final bool showSaveToCatalogOption;
-  final bool initialSaveToCatalog;
-  final int affectedHostsCount;
-  final bool initialSyncExistingHosts;
-
+class const _HostColorPickerDialog({
+  required final int initialColor,
+  required final bool showSaveToCatalogOption,
+  required final bool initialSaveToCatalog,
+  required final int affectedHostsCount,
+  required final bool initialSyncExistingHosts,
+  final String? title,
+}) extends StatefulWidget {
   @override
   State<_HostColorPickerDialog> createState() => _HostColorPickerDialogState();
 }
@@ -188,26 +179,16 @@ class _HostColorPickerDialogState extends State<_HostColorPickerDialog> {
 /// 当 [allowCustomPicker] 为 true（如服务色标编辑与右键快改）时，末尾显示调色盘按钮
 /// 以通过 `ColorPicker` 选择任意自定义颜色；当为 false（如通用设置中为单个标签选淡色）
 /// 时，严格限定仅从「无色」与当前色标库中选择。
-class HostColorSwatchPicker extends StatelessWidget {
-  const HostColorSwatchPicker({
-    required this.selectedColor,
-    required this.paletteColors,
-    required this.onSelected,
-    this.label,
-    this.enabled = true,
-    this.allowCustomPicker = false,
-    this.onSaveCustomColor,
-    super.key,
-  });
-
-  final int? selectedColor;
-  final List<int> paletteColors;
-  final ValueChanged<int?> onSelected;
-  final String? label;
-  final bool enabled;
-  final bool allowCustomPicker;
-  final Future<void> Function(int colorValue)? onSaveCustomColor;
-
+class const HostColorSwatchPicker({
+  required final int? selectedColor,
+  required final List<int> paletteColors,
+  required final ValueChanged<int?> onSelected,
+  final String? label,
+  final bool enabled = true,
+  final bool allowCustomPicker = false,
+  final Future<void> Function(int colorValue)? onSaveCustomColor,
+  super.key,
+}) extends StatelessWidget {
   String _tooltipForColor(int argb) {
     final preset = AppTheme.hostColorPresets[argb];
     if (preset != null) return preset.tr;
@@ -319,22 +300,14 @@ class HostColorSwatchPicker extends StatelessWidget {
   }
 }
 
-class _SwatchCircle extends StatelessWidget {
-  const _SwatchCircle({
-    required this.tooltip,
-    required this.selected,
-    required this.enabled,
-    required this.fillColor,
-    required this.onTap,
-    super.key,
-  });
-
-  final String tooltip;
-  final bool selected;
-  final bool enabled;
-  final Color? fillColor;
-  final VoidCallback onTap;
-
+class const _SwatchCircle({
+  required final String tooltip,
+  required final bool selected,
+  required final bool enabled,
+  required final Color? fillColor,
+  required final VoidCallback onTap,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;

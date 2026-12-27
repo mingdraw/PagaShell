@@ -8,17 +8,11 @@ typedef ScrollCallback = void Function(double offset);
 
 /// A [Scrollable] that can be scrolled infinitely in both directions. When
 /// scroll happens, the [onScroll] callback is called with the new offset.
-class InfiniteScrollView extends StatelessWidget {
-  const InfiniteScrollView({
-    super.key,
-    required this.onScroll,
-    required this.child,
-  });
-
-  final ScrollCallback onScroll;
-
-  final Widget child;
-
+class const InfiniteScrollView({
+  super.key,
+  required final ScrollCallback onScroll,
+  required final Widget child,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scrollable(
@@ -33,18 +27,12 @@ class InfiniteScrollView extends StatelessWidget {
   }
 }
 
-class _InfiniteScrollView extends SingleChildRenderObjectWidget {
-  const _InfiniteScrollView({
-    // super.key,
-    super.child,
-    required this.position,
-    required this.onScroll,
-  });
-
-  final ViewportOffset position;
-
-  final ScrollCallback onScroll;
-
+class const _InfiniteScrollView({
+  // super.key,
+  super.child,
+  required final ViewportOffset position,
+  required final ScrollCallback onScroll,
+}) extends SingleChildRenderObjectWidget {
   @override
   RenderObject createRenderObject(BuildContext context) {
     return _RenderInfiniteScrollView(position: position, onScroll: onScroll);

@@ -164,9 +164,7 @@ class DesktopTunPlan {
   }
 }
 
-class _Network {
-  _Network(this.bytes, this.bits);
-
+class _Network(final Uint8List bytes, final int bits) {
   factory _Network.parse(String cidr) {
     final pieces = cidr.split('/');
     final bytes = InternetAddress(pieces.first).rawAddress;
@@ -176,9 +174,6 @@ class _Network {
     }
     return _Network(bytes, bits);
   }
-
-  final Uint8List bytes;
-  final int bits;
 
   String get cidr => '${InternetAddress.fromRawAddress(bytes).address}/$bits';
 

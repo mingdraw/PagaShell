@@ -1,19 +1,11 @@
 import 'package:flutter/widgets.dart';
 
-class KeyboardVisibilty extends StatefulWidget {
-  const KeyboardVisibilty({
-    super.key,
-    required this.child,
-    this.onKeyboardShow,
-    this.onKeyboardHide,
-  });
-
-  final Widget child;
-
-  final VoidCallback? onKeyboardShow;
-
-  final VoidCallback? onKeyboardHide;
-
+class const KeyboardVisibilty({
+  super.key,
+  required final Widget child,
+  final VoidCallback? onKeyboardShow,
+  final VoidCallback? onKeyboardHide,
+}) extends StatefulWidget {
   @override
   KeyboardVisibiltyState createState() => KeyboardVisibiltyState();
 }

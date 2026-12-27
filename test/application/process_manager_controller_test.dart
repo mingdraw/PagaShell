@@ -39,6 +39,30 @@ class _Source implements ProcessManagerSource {
 }
 
 void main() {
+  test('复用搜索函数仍按提交区分任务，失败回调可以立即提交下一次', () async {
+    final search = PanelSearch<int>();
+    final first = Completer<List<int>>();
+    final errors = <Object>[];
+    var calls = 0;
+    Future<List<int>> lookup() => switch (++calls) {
+      1 => first.future,
+      2 => Future.error(StateError('current')),
+      _ => Future.value([calls]),
+    };
+    search.update(lookup, errors.add);
+    await Future<void>.delayed(Duration.zero);
+    search.update(lookup, (error) {
+      errors.add(error);
+      search.update(lookup, errors.add);
+    });
+    first.completeError(StateError('stale'));
+    await search.ready;
+    expect((errors.single as StateError).message, 'current');
+    expect(search.pending, isFalse);
+    expect(search.rows, [3]);
+    search.dispose();
+  });
+
   test('异步筛选只执行在途和最后一次，清空与关闭后不显示过期结果', () async {
     final search = PanelSearch<int>();
     final errors = <Object>[];

@@ -6,21 +6,19 @@ import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/forward/global_port_forward_controller.dart';
-import '../../application/gateways/gateway_controller.dart';
 import '../../domain/entities/forward_port.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/forward/port_forward_conflict.dart';
-import '../../domain/gateways/gateway_chain.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../components/app_copy_button.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_select_field.dart';
 import '../components/app_text_form_field.dart';
-import '../components/connection_tree_select_popup.dart';
 import '../localization/app_translations.dart';
 import '../navigation/app_notice.dart';
 import '../shell/session_presentation.dart';
+import '../shell/widgets/host_card_panel.dart';
 import '../shell/widgets/reorderable_host_card.dart';
 import '../ssh/host_key_confirmation.dart';
 import '../theme/app_theme.dart';
@@ -38,46 +36,37 @@ class PortForwardCenterPanel extends StatefulWidget {
 
 enum _ForwardDirectionFilter { all, local, remote }
 
-class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
-  late final GlobalPortForwardController _controller;
-  final _scroll = ScrollController();
+class _PortForwardCenterPanelState
+    extends HostCardPanelState<PortForwardCenterPanel> {
+  _PortForwardCenterPanelState() : super(HostCardGroup.forward);
+
+  late final _controller = Get.find<GlobalPortForwardController>();
   final _search = TextEditingController();
-  final _addServicePopover = shadcn.OverlayController();
   final _expandedServices = <String>{};
-  final _cardKeys = <String, GlobalKey>{};
   String _query = '';
   _ForwardDirectionFilter _directionFilter = _ForwardDirectionFilter.all;
   String? _revealedHostId;
-  String? _draggingHostId;
-  Worker? _focusWorker;
+
+  @override
+  List<Host> get availableHosts => _controller.availableServicesToAdd;
 
   @override
   void initState() {
     super.initState();
-    _controller = Get.find<GlobalPortForwardController>();
     _search.addListener(_onSearchChanged);
     final initialFocus = _controller.focusedHostId.value;
     if (initialFocus != null) {
       _expandedServices.add(initialFocus);
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _scrollToService(initialFocus),
-      );
+      scrollToHost(initialFocus);
     } else if (_controller.orderedServices.length == 1) {
       _expandedServices.add(_controller.orderedServices.first.id);
     }
-    _focusWorker = ever(_controller.focusedHostId, (String? id) {
-      if (id == null || !mounted) return;
-      _revealService(id);
-    });
+    listenForFocus(_controller.focusedHostId, _revealService);
   }
 
   @override
   void dispose() {
-    _focusWorker?.dispose();
-    _addServicePopover.close();
-    _search.removeListener(_onSearchChanged);
     _search.dispose();
-    _scroll.dispose();
     super.dispose();
   }
 
@@ -95,20 +84,7 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
       _revealedHostId = id;
       _expandedServices.add(id);
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToService(id));
-  }
-
-  void _scrollToService(String id) {
-    final targetContext = _cardKeys[id]?.currentContext;
-    if (targetContext == null) return;
-    unawaited(
-      Scrollable.ensureVisible(
-        targetContext,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOut,
-        alignment: 0.1,
-      ),
-    );
+    scrollToHost(id);
   }
 
   Future<bool> _runAction(Future<void> Function() action) async {
@@ -127,7 +103,8 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
     _ => '$err',
   };
 
-  void _handleAddService(String hostId, {int? insertAt}) {
+  @override
+  void addHost(String hostId, {int? insertAt}) {
     unawaited(
       _runAction(() async {
         await _controller.addService(hostId, insertAt: insertAt);
@@ -149,44 +126,6 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
         if (_revealedHostId == host.id) _revealedHostId = null;
       });
     });
-  }
-
-  void _moveService(String draggedId, String targetId, {required bool after}) {
-    final next = reorderedHostIds(
-      _controller.orderedServices,
-      draggedId,
-      targetId,
-      after: after,
-    );
-    if (next != null) {
-      unawaited(_runAction(() => _controller.reorderServices(next)));
-    }
-  }
-
-  Future<void> _toggleAddServiceMenu(BuildContext anchorContext) async {
-    final id = await toggleConnectionTreeMenu(
-      anchorContext,
-      controller: _addServicePopover,
-      popupKey: const ValueKey('global-forward-add-service-popover'),
-      popup: ConnectionTreeSelectPopup.sshServices(
-        keyPrefix: 'global-forward-add-service',
-        optionKeyPrefix: 'global-forward-pick-svc',
-        candidates: () => _controller.availableServicesToAdd,
-      ),
-    );
-    if (mounted && id != null) _handleAddService(id);
-  }
-
-  String? _jumpGatewayLabel(Host host) {
-    final gatewayId = host.gatewayId;
-    if (gatewayId == null || !Get.isRegistered<GatewayController>()) {
-      return null;
-    }
-    final chain = describeGatewayChainById(
-      gatewayId,
-      Get.find<GatewayController>().entriesById,
-    );
-    return chain.error?.tr ?? '经 @gateway'.trParams({'gateway': chain.label});
   }
 
   bool _matchesDirectionFilter(ForwardPortDirection direction) =>
@@ -233,7 +172,6 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
     final colors = shadcn.Theme.of(context).colorScheme;
     return Obx(() {
       final services = _controller.configuredServices;
-      final availableServices = _controller.availableServicesToAdd;
       final conflicts = _controller.portConflicts;
       final conflictingPortCount = countConflictingLocalPorts(conflicts);
       final conflictsByHost = <String, Map<int, PortForwardConflict>>{};
@@ -271,7 +209,6 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
             !_matchesPorts(ports, hostMatchedName ? '' : lowerQuery)) {
           continue;
         }
-        final cardKey = _cardKeys.putIfAbsent(host.id, GlobalKey.new);
         final expanded =
             _expandedServices.contains(host.id) ||
             _directionFilter != _ForwardDirectionFilter.all ||
@@ -279,9 +216,16 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
         cards.add(
           _ServiceForwardCard(
             key: ValueKey(host.id),
-            cardKey: cardKey,
+            drag: dragFor(
+              host.id,
+              realIndex,
+              order: () => _controller.orderedServices,
+              save: (next) => unawaited(
+                _runAction(() => _controller.reorderServices(next)),
+              ),
+            ),
             host: host,
-            jumpGatewayLabel: _jumpGatewayLabel(host),
+            jumpGatewayLabel: serviceGatewayLabel(host),
             ports: ports,
             runtime: _controller.runtimeOf(host.id),
             conflicts: conflictsByHost[host.id] ?? const {},
@@ -290,7 +234,6 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
                 : lowerQuery,
             directionFilter: _directionFilter,
             expanded: expanded,
-            dragging: _draggingHostId == host.id,
             canReorder: lowerQuery.isEmpty,
             canAcceptSidebarService: _controller.canAddService,
             onToggleExpand: () => setState(() {
@@ -305,19 +248,6 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
             onClearHostKeyAndRetry: () =>
                 _runAction(() => _controller.clearHostKeyAndRetry(host.id)),
             onRemove: () => unawaited(_handleRemoveService(host)),
-            onDragStarted: () => setState(() => _draggingHostId = host.id),
-            onDragEnded: () {
-              if (mounted && _draggingHostId == host.id) {
-                setState(() => _draggingHostId = null);
-              }
-            },
-            onAcceptDrop: (draggedId, {required after}) =>
-                _moveService(draggedId, host.id, after: after),
-            onAcceptSidebarDrop: (hostId, {required after}) =>
-                _handleAddService(
-                  hostId,
-                  insertAt: after ? realIndex + 1 : realIndex,
-                ),
             onPortsChanged: (updatedPorts) => _runAction(
               () => _controller.updateServicePorts(host.id, updatedPorts),
             ),
@@ -325,38 +255,25 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
         );
       }
 
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _buildHeader(
-              colors: colors,
-              statusLabel: statusLabel,
-              statusColor: statusColor,
-              runningMappings: summary.mappings,
-              hasActive: summary.running + summary.busy > 0,
-            ),
-            const SizedBox(height: 12),
-            _buildToolbar(
-              colors: colors,
-              serviceCount: services.length,
-              availableServices: availableServices,
-              conflictingPortCount: conflictingPortCount,
-              query: query,
-            ),
-            const SizedBox(height: 8),
-            Expanded(
-              child: HostCardList(
-                controller: _scroll,
-                canAcceptService: _controller.canAddService,
-                onDrop: _handleAddService,
-                filteredEmpty: services.isNotEmpty && cards.isEmpty,
-                cards: cards,
-              ),
-            ),
-          ],
-        ),
+      return panel(
+        cards: cards,
+        canAcceptService: _controller.canAddService,
+        filteredEmpty: services.isNotEmpty && cards.isEmpty,
+        header: [
+          _buildHeader(
+            colors: colors,
+            statusLabel: statusLabel,
+            statusColor: statusColor,
+            runningMappings: summary.mappings,
+            hasActive: summary.running + summary.busy > 0,
+          ),
+          const SizedBox(height: 12),
+          _buildToolbar(
+            colors: colors,
+            serviceCount: services.length,
+            conflictingPortCount: conflictingPortCount,
+          ),
+        ],
       );
     });
   }
@@ -411,43 +328,14 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
   Widget _buildToolbar({
     required shadcn.ColorScheme colors,
     required int serviceCount,
-    required List<Host> availableServices,
     required int conflictingPortCount,
-    required String query,
   }) => Wrap(
     spacing: 8,
     runSpacing: 6,
     crossAxisAlignment: WrapCrossAlignment.center,
     children: [
       if (serviceCount > 0) ...[
-        SizedBox(
-          width: 224,
-          height: AppTheme.inputCompactMinHeight,
-          child: shadcn.TextField(
-            key: const ValueKey('global-forward-search'),
-            controller: _search,
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-            placeholder: Text(
-              '搜索端口、目标、备注或服务'.tr,
-              style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
-            ),
-            style: const TextStyle(fontSize: AppTheme.inputCompactFontSize),
-            features: [
-              const shadcn.InputFeature.leading(
-                AppIcon(AppIcons.search, size: 13),
-              ),
-              if (query.isNotEmpty)
-                shadcn.InputFeature.trailing(
-                  AppIconButton(
-                    icon: const AppIcon(AppIcons.x, size: 12),
-                    semanticLabel: '清空搜索'.tr,
-                    density: shadcn.ButtonDensity.compact,
-                    onPressed: _search.clear,
-                  ),
-                ),
-            ],
-          ),
-        ),
+        serviceSearch(_search, '搜索端口、目标、备注或服务'.tr),
         SizedBox(
           width: 176,
           child: shadcn.RadioGroup<_ForwardDirectionFilter>(
@@ -491,94 +379,42 @@ class _PortForwardCenterPanelState extends State<PortForwardCenterPanel> {
           ),
         ),
       ],
-      if (availableServices.isNotEmpty)
-        Builder(
-          builder: (anchorContext) => shadcn.OutlineButton(
-            key: const ValueKey('global-forward-add-service'),
-            size: shadcn.ButtonSize.small,
-            onPressed: () => unawaited(_toggleAddServiceMenu(anchorContext)),
-            leading: const AppIcon(AppIcons.plus, size: 13),
-            child: Text('添加服务'.tr),
-          ),
-        ),
+      if (availableHosts.isNotEmpty) addHostButton(),
       if (serviceCount > 0)
         Text(
           '已加入 @count 个服务'.trParams({'count': '$serviceCount'}),
           style: TextStyle(fontSize: 12, color: colors.mutedForeground),
         ),
       if (conflictingPortCount > 0)
-        Container(
+        hostConflictBadge(
+          '@count 处跨服务端口冲突'.trParams({'count': '$conflictingPortCount'}),
           key: const ValueKey('global-forward-conflict-summary'),
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-          decoration: BoxDecoration(
-            color: StatusColors.connecting.withValues(alpha: 0.16),
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Text(
-            '@count 处跨服务端口冲突'.trParams({'count': '$conflictingPortCount'}),
-            style: const TextStyle(
-              fontSize: 12,
-              color: StatusColors.connecting,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
         ),
     ],
   );
 }
 
-class _ServiceForwardCard extends StatefulWidget {
-  const _ServiceForwardCard({
-    required this.cardKey,
-    required this.host,
-    required this.jumpGatewayLabel,
-    required this.ports,
-    required this.runtime,
-    required this.conflicts,
-    required this.filterQuery,
-    required this.directionFilter,
-    required this.expanded,
-    required this.dragging,
-    required this.canReorder,
-    required this.canAcceptSidebarService,
-    required this.onToggleExpand,
-    required this.onStart,
-    required this.onStop,
-    required this.onConfirmHostKey,
-    required this.onClearHostKeyAndRetry,
-    required this.onRemove,
-    required this.onDragStarted,
-    required this.onDragEnded,
-    required this.onAcceptDrop,
-    required this.onAcceptSidebarDrop,
-    required this.onPortsChanged,
-    super.key,
-  });
-
-  final GlobalKey cardKey;
-  final Host host;
-  final String? jumpGatewayLabel;
-  final List<ForwardPort> ports;
-  final PortForwardServiceRuntime runtime;
-  final Map<int, PortForwardConflict> conflicts;
-  final String filterQuery;
-  final _ForwardDirectionFilter directionFilter;
-  final bool expanded;
-  final bool dragging;
-  final bool canReorder;
-  final bool Function(String hostId) canAcceptSidebarService;
-  final VoidCallback onToggleExpand;
-  final Future<void> Function() onStart;
-  final Future<void> Function() onStop;
-  final ValueChanged<bool> onConfirmHostKey;
-  final Future<void> Function() onClearHostKeyAndRetry;
-  final VoidCallback onRemove;
-  final VoidCallback onDragStarted;
-  final VoidCallback onDragEnded;
-  final void Function(String draggedId, {required bool after}) onAcceptDrop;
-  final void Function(String hostId, {required bool after}) onAcceptSidebarDrop;
-  final Future<bool> Function(List<ForwardPort> ports) onPortsChanged;
-
+class const _ServiceForwardCard({
+  required final HostCardDrag drag,
+  required final Host host,
+  required final String? jumpGatewayLabel,
+  required final List<ForwardPort> ports,
+  required final PortForwardServiceRuntime runtime,
+  required final Map<int, PortForwardConflict> conflicts,
+  required final String filterQuery,
+  required final _ForwardDirectionFilter directionFilter,
+  required final bool expanded,
+  required final bool canReorder,
+  required final bool Function(String hostId) canAcceptSidebarService,
+  required final VoidCallback onToggleExpand,
+  required final Future<void> Function() onStart,
+  required final Future<void> Function() onStop,
+  required final ValueChanged<bool> onConfirmHostKey,
+  required final Future<void> Function() onClearHostKeyAndRetry,
+  required final VoidCallback onRemove,
+  required final Future<bool> Function(List<ForwardPort> ports) onPortsChanged,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<_ServiceForwardCard> createState() => _ServiceForwardCardState();
 }
@@ -621,13 +457,11 @@ typedef _PortRowView = ({
 });
 
 /// 草稿随卡片保留，控制器和输入框的监听只在该行挂载期间存在。
-class _PortFields extends StatefulWidget {
-  const _PortFields(this.row, this.view, this.builder);
-
-  final _EditablePortRow row;
-  final _PortRowView view;
-  final Widget Function(_PortFieldsState) builder;
-
+class const _PortFields(
+  final _EditablePortRow row,
+  final _PortRowView view,
+  final Widget Function(_PortFieldsState) builder,
+) extends StatefulWidget {
   @override
   State<_PortFields> createState() => _PortFieldsState();
 }
@@ -903,12 +737,12 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
     final remoteAccent = AppTheme.remoteForwardAccent(context);
 
     return ReorderableHostCard(
-      cardKey: widget.cardKey,
+      cardKey: widget.drag.key,
       hostId: widget.host.id,
-      dragging: widget.dragging,
-      onReorder: widget.canReorder ? widget.onAcceptDrop : null,
+      dragging: widget.drag.dragging,
+      onReorder: widget.canReorder ? widget.drag.reorder : null,
       canAcceptService: widget.canAcceptSidebarService,
-      onSidebarDrop: widget.onAcceptSidebarDrop,
+      onSidebarDrop: widget.drag.sidebarDrop,
       bodyBuilder: !widget.expanded
           ? null
           : (dropArea) => SliverPadding(
@@ -953,8 +787,8 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
                     group: HostCardGroup.forward,
                     host: widget.host,
                     colors: colors,
-                    onDragStarted: widget.onDragStarted,
-                    onDragEnded: widget.onDragEnded,
+                    onDragStarted: widget.drag.start,
+                    onDragEnded: widget.drag.end,
                   ),
                 hostCardSummary(
                   colors: colors,
@@ -1598,17 +1432,11 @@ class _ServiceForwardCardState extends State<_ServiceForwardCard> {
   }
 }
 
-class _DirectionCountPill extends StatelessWidget {
-  const _DirectionCountPill({
-    required this.label,
-    required this.accent,
-    this.bold = false,
-  });
-
-  final String label;
-  final Color accent;
-  final bool bold;
-
+class const _DirectionCountPill({
+  required final String label,
+  required final Color accent,
+  final bool bold = false,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),

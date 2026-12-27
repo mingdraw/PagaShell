@@ -148,17 +148,11 @@ Future<String?> toggleConnectionTreeMenu(
   );
 }
 
-class _HostOptionLabel extends StatelessWidget {
-  const _HostOptionLabel({
-    required this.icon,
-    required this.name,
-    required this.detail,
-  });
-
-  final AppIcons icon;
-  final String name;
-  final String detail;
-
+class const _HostOptionLabel({
+  required final AppIcons icon,
+  required final String name,
+  required final String detail,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Row(
     spacing: 6,

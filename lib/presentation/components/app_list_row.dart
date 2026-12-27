@@ -2,29 +2,18 @@ import 'package:flutter/widgets.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 /// shadcn 的可点击行，支持键盘焦点、悬停和嵌套操作按钮。
-class AppSurfaceAction extends StatelessWidget {
-  const AppSurfaceAction({
-    required this.child,
-    this.onTap,
-    this.onDoubleTap,
-    this.hoverColor,
-    this.hoverIconColor,
-    this.selectedColor,
-    this.selected = false,
-    this.borderRadius,
-    this.disableTransition = false,
-    super.key,
-  });
-  final Widget child;
-  final VoidCallback? onTap;
-  final VoidCallback? onDoubleTap;
-  final Color? hoverColor;
-  final Color? hoverIconColor;
-  final Color? selectedColor;
-  final bool selected;
-  final BorderRadius? borderRadius;
-  final bool disableTransition;
-
+class const AppSurfaceAction({
+  required final Widget child,
+  final VoidCallback? onTap,
+  final VoidCallback? onDoubleTap,
+  final Color? hoverColor,
+  final Color? hoverIconColor,
+  final Color? selectedColor,
+  final bool selected = false,
+  final BorderRadius? borderRadius,
+  final bool disableTransition = false,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => shadcn.Clickable(
     disableTransition: disableTransition,
@@ -53,32 +42,21 @@ class AppSurfaceAction extends StatelessWidget {
   );
 }
 
-class AppListRow extends StatelessWidget {
-  const AppListRow({
-    required this.title,
-    this.leading,
-    this.subtitle,
-    this.trailing,
-    this.onTap,
-    this.selected = false,
-    this.borderRadius,
-    this.minHeight = 0,
-    this.contentPadding = const EdgeInsets.symmetric(
-      horizontal: 12,
-      vertical: 6,
-    ),
-    super.key,
-  });
-  final Widget title;
-  final Widget? leading;
-  final Widget? subtitle;
-  final Widget? trailing;
-  final VoidCallback? onTap;
-  final bool selected;
-  final BorderRadius? borderRadius;
-  final double minHeight;
-  final EdgeInsetsGeometry contentPadding;
-
+class const AppListRow({
+  required final Widget title,
+  final Widget? leading,
+  final Widget? subtitle,
+  final Widget? trailing,
+  final VoidCallback? onTap,
+  final bool selected = false,
+  final BorderRadius? borderRadius,
+  final double minHeight = 0,
+  final EdgeInsetsGeometry contentPadding = const EdgeInsets.symmetric(
+    horizontal: 12,
+    vertical: 6,
+  ),
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => AppSurfaceAction(
     onTap: onTap,

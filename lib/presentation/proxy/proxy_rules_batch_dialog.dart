@@ -8,16 +8,11 @@ import '../components/app_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../theme/app_theme.dart';
 
-class ProxyRulesBatchDialog extends StatefulWidget {
-  const ProxyRulesBatchDialog({
-    required this.rules,
-    this.active = const [],
-    super.key,
-  });
-
-  final List<ProxyRule> rules;
-  final List<ProxyRule> active;
-
+class const ProxyRulesBatchDialog({
+  required final List<ProxyRule> rules,
+  final List<ProxyRule> active = const [],
+  super.key,
+}) extends StatefulWidget {
   @override
   State<ProxyRulesBatchDialog> createState() => _ProxyRulesBatchDialogState();
 }

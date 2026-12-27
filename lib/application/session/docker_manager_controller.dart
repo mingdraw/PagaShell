@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import '../../domain/ssh/docker_manager.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import 'operations_controller.dart';
+import 'src/refresh_cycle.dart';
 
 typedef _DockerResourceSnapshot = ({
   int revision,
@@ -37,16 +38,11 @@ class DockerResourceState {
 }
 
 /// 分类各自保留列表和搜索；只刷新当前可见分类，详情另行按需读取。
-class DockerManagerController extends AutoRefreshController {
-  DockerManagerController({
-    required this.source,
-    this.interval = const Duration(seconds: 5),
-    this.timeout = dockerQueryTimeout,
-  });
-
-  final DockerManagerSource source;
-  final Duration interval;
-  final Duration timeout;
+class DockerManagerController({
+  required final DockerManagerSource source,
+  final Duration interval = const Duration(seconds: 5),
+  final Duration timeout = dockerQueryTimeout,
+}) extends AutoRefreshController {
   final Rx<DockerResourceKind> selected = DockerResourceKind.container.obs;
   final states = {
     for (final kind in DockerResourceKind.values) kind: DockerResourceState(),
@@ -64,41 +60,33 @@ class DockerManagerController extends AutoRefreshController {
   Rxn<DateTime> get updatedAt => current.updatedAt;
   @override
   Future<void> refreshPanel() => refreshResources();
-  Timer? _timer;
-  bool _enabled = false;
-  bool _disposed = false;
-  bool _inFlight = false;
-  bool _refreshAgain = false;
-  bool _manualRefreshQueued = false;
+  final _refresh = RefreshCycle();
   bool _automaticRefreshPaused = false;
   bool _userPaused = false;
   int _failureRevision = 0;
-  int _generation = 0;
-  bool _refreshAfterAction = false;
 
   @override
   void setEnabled(bool enabled) {
-    if (_disposed || enabled == _enabled) return;
-    _enabled = enabled;
-    _generation++;
-    _timer?.cancel();
-    _refreshAgain = false;
-    _manualRefreshQueued = false;
+    if (!_refresh.setEnabled(enabled)) return;
+    _clearLoading();
+    if (enabled) {
+      unawaited(_refreshResources(automatic: !_refresh.manual));
+    } else {
+      _refresh.next = null;
+    }
+  }
+
+  void _clearLoading() {
     for (final state in states.values) {
       state.loading.value = false;
-    }
-    if (enabled) {
-      final manual = _refreshAfterAction;
-      _refreshAfterAction = false;
-      unawaited(_refreshResources(automatic: !manual));
     }
   }
 
   void select(DockerResourceKind kind) {
-    if (_disposed || selected.value == kind) return;
+    if (_refresh.disposed || selected.value == kind) return;
     selected.value = kind;
-    _timer?.cancel();
-    if (_enabled &&
+    _refresh.timer?.cancel();
+    if (_refresh.enabled &&
         (!_userPaused || states[kind]!.updatedAt.value == null) &&
         !_automaticRefreshPaused) {
       // In a paused panel, explicitly opening an unloaded category reads it once.
@@ -111,31 +99,25 @@ class DockerManagerController extends AutoRefreshController {
 
   @override
   void setAutoRefreshPaused(bool paused) {
-    if (_disposed || autoRefreshPaused.value == paused) return;
+    if (_refresh.disposed || autoRefreshPaused.value == paused) return;
     _userPaused = paused;
     if (!paused) _automaticRefreshPaused = false;
     _publishPauseState();
-    _timer?.cancel();
+    _refresh.timer?.cancel();
     if (!paused) unawaited(_refreshResources(automatic: true));
   }
 
+  bool _canRefresh(bool automatic) =>
+      _refresh.enabled && !busy && !(automatic && autoRefreshPaused.value);
+
   Future<void> _refreshResources({required bool automatic}) async {
-    if (_disposed ||
-        !_enabled ||
-        busy ||
-        (automatic && autoRefreshPaused.value)) {
-      return;
-    }
-    if (_inFlight) {
-      _refreshAgain = true;
-      if (!automatic) _manualRefreshQueued = true;
-      return;
-    }
-    _timer?.cancel();
-    _inFlight = true;
-    _refreshAgain = false;
-    _manualRefreshQueued = false;
-    final generation = _generation;
+    if (!_canRefresh(automatic)) return;
+    final generation = _refresh.begin(
+      automatic ? RefreshRequest.automatic : RefreshRequest.manual,
+    );
+    if (generation == null) return;
+    bool current() =>
+        _refresh.current(generation) && !(automatic && autoRefreshPaused.value);
     final failureRevision = _failureRevision;
     final kind = selected.value;
     final state = states[kind]!;
@@ -143,14 +125,11 @@ class DockerManagerController extends AutoRefreshController {
     state.loading.value = true;
     try {
       final resources = await _withinTimeout(source.readDockerResources(kind));
-      if (!_isCurrent(generation) || (automatic && autoRefreshPaused.value)) {
-        return;
-      }
+      if (!current()) return;
       _applyResources(state, resources, revision);
       if (!automatic) _resumeAutomaticRefresh(failureRevision);
     } on Object catch (e) {
-      if (!_isCurrent(generation) ||
-          (automatic && autoRefreshPaused.value) ||
+      if (!current() ||
           revision <= state._revision ||
           failureRevision != _failureRevision) {
         return;
@@ -160,19 +139,17 @@ class DockerManagerController extends AutoRefreshController {
           : '无法读取 Docker 列表，请重试';
       _pauseAutomaticRefresh();
     } finally {
-      _inFlight = false;
-      if (!_disposed) {
+      _refresh.running = false;
+      if (!_refresh.disposed) {
         state.loading.value = false;
-        if (_enabled && (!_automaticRefreshPaused || _manualRefreshQueued)) {
-          final manual = _manualRefreshQueued;
+        if (_refresh.enabled && (!_automaticRefreshPaused || _refresh.manual)) {
+          final again =
+              _refresh.next != null ||
+              kind != selected.value ||
+              !_refresh.current(generation);
           _scheduleRefresh(
-            manual ||
-                    _refreshAgain ||
-                    kind != selected.value ||
-                    generation != _generation
-                ? Duration.zero
-                : interval,
-            automatic: !manual,
+            again ? Duration.zero : interval,
+            automatic: !_refresh.manual,
           );
         }
       }
@@ -183,15 +160,17 @@ class DockerManagerController extends AutoRefreshController {
     DockerResource resource, {
     bool fromInspector = false,
   }) async {
-    if (_disposed || (!_enabled && !fromInspector)) {
+    if (_refresh.disposed || (!_refresh.enabled && !fromInspector)) {
       throw const SshEngineException('Docker 管理连接已关闭');
     }
     if (busy) throw const SshEngineException('容器正在执行操作，请稍后查看信息');
-    final generation = _generation;
+    final generation = _refresh.generation;
     final failureRevision = _failureRevision;
     var active = true;
     void checkCurrent() {
-      if (!active || _disposed || (!fromInspector && !_isCurrent(generation))) {
+      if (!active ||
+          _refresh.disposed ||
+          (!fromInspector && !_refresh.current(generation))) {
         throw const SshEngineException('Docker 管理连接已关闭');
       }
     }
@@ -201,7 +180,7 @@ class DockerManagerController extends AutoRefreshController {
         _readCurrentDetails(resource, checkCurrent),
       );
       checkCurrent();
-      if (_isCurrent(generation)) {
+      if (_refresh.current(generation)) {
         if (snapshot != null) {
           _applyResources(
             states[resource.kind]!,
@@ -213,7 +192,7 @@ class DockerManagerController extends AutoRefreshController {
       }
       return details;
     } on Object {
-      if (_isCurrent(generation) && failureRevision == _failureRevision) {
+      if (_refresh.current(generation) && failureRevision == _failureRevision) {
         _pauseAutomaticRefresh();
       }
       rethrow;
@@ -263,16 +242,13 @@ class DockerManagerController extends AutoRefreshController {
     return (details, snapshot);
   }
 
-  bool _isCurrent(int generation) =>
-      !_disposed && _enabled && generation == _generation;
-
   Future<DockerActionResult> runContainerAction(
     DockerResource container,
     DockerContainerAction action, {
     String? targetImage,
     bool forcePull = false,
   }) async {
-    if (_disposed || !_enabled) {
+    if (!_refresh.enabled) {
       throw const SshEngineException('Docker 管理连接已关闭');
     }
     if (!canMutate) throw const SshEngineException('此连接不支持 Docker 容器操作');
@@ -359,37 +335,30 @@ class DockerManagerController extends AutoRefreshController {
     required Future<DockerActionResult> Function() run,
     required String failureMessage,
   }) async {
-    if (_disposed || !_enabled) {
+    if (!_refresh.enabled) {
       throw const SshEngineException('Docker 管理连接已关闭');
     }
     if (busy) throw const SshEngineException('Docker 正在执行其他操作，请稍后再试');
-    _timer?.cancel();
-    _generation++;
-    _refreshAgain = false;
-    _manualRefreshQueued = false;
-    for (final state in states.values) {
-      state.loading.value = false;
-    }
+    _refresh.invalidate();
+    _refresh.next = null;
+    _clearLoading();
     pendingAction.value = pending;
-    var succeeded = false;
+    final DockerActionResult result;
     try {
-      final result = await run();
-      succeeded = true;
-      return result;
+      result = await run();
     } on Object catch (error) {
-      if (!_disposed) _pauseAutomaticRefresh();
+      if (!_refresh.disposed) _pauseAutomaticRefresh();
       if (error is SshEngineException) rethrow;
       throw SshEngineException(failureMessage);
     } finally {
       pendingAction.value = null;
-      if (succeeded && !_disposed) {
-        _refreshAfterAction = true;
-        if (_enabled) {
-          _refreshAfterAction = false;
-          await refreshResources();
-        }
-      }
     }
+    if (_refresh.enabled) {
+      await refreshResources();
+    } else if (!_refresh.disposed) {
+      _refresh.next = RefreshRequest.manual;
+    }
+    return result;
   }
 
   void _applyResources(
@@ -409,9 +378,8 @@ class DockerManagerController extends AutoRefreshController {
     _automaticRefreshPaused = true;
     _publishPauseState();
     _failureRevision++;
-    _refreshAgain = false;
-    _manualRefreshQueued = false;
-    _timer?.cancel();
+    _refresh.next = null;
+    _refresh.timer?.cancel();
   }
 
   void _resumeAutomaticRefresh(int failureRevision) {
@@ -419,7 +387,7 @@ class DockerManagerController extends AutoRefreshController {
     final wasPaused = _automaticRefreshPaused;
     _automaticRefreshPaused = false;
     _publishPauseState();
-    if (wasPaused && !_inFlight) _scheduleRefresh(interval);
+    if (wasPaused && !_refresh.running) _scheduleRefresh(interval);
   }
 
   void _publishPauseState() {
@@ -427,14 +395,9 @@ class DockerManagerController extends AutoRefreshController {
   }
 
   void _scheduleRefresh(Duration delay, {bool automatic = true}) {
-    if (_disposed ||
-        !_enabled ||
-        busy ||
-        (automatic && autoRefreshPaused.value)) {
-      return;
-    }
-    _timer?.cancel();
-    _timer = Timer(
+    if (!_canRefresh(automatic)) return;
+    _refresh.timer?.cancel();
+    _refresh.timer = Timer(
       delay,
       () => unawaited(_refreshResources(automatic: automatic)),
     );
@@ -450,9 +413,7 @@ class DockerManagerController extends AutoRefreshController {
 
   @override
   void onClose() {
-    _disposed = true;
-    _generation++;
-    _timer?.cancel();
+    _refresh.dispose();
     super.onClose();
   }
 }

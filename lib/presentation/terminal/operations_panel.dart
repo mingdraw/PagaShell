@@ -13,18 +13,12 @@ import 'panel_refresh_pause_button.dart';
 import 'terminal_search_field.dart';
 import 'terminal_tool_header.dart';
 
-abstract class OperationsPanel<S extends Object> extends StatefulWidget {
-  const OperationsPanel({
-    required this.source,
-    required this.active,
-    this.selectedHost = true,
-    super.key,
-  });
-
-  final S? source;
-  final bool active;
-  final bool selectedHost;
-}
+abstract class const OperationsPanel<S extends Object>({
+  required final S? source,
+  required final bool active,
+  final bool selectedHost = true,
+  super.key,
+}) extends StatefulWidget;
 
 abstract class OperationsListPanelState<
   S extends Object,

@@ -6,10 +6,9 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 import '../theme/app_theme.dart';
 
 /// DragTargetDetails.offset 是预览左上角，加上抓取偏移后才是鼠标位置。
-class TreeDragAnchor {
-  TreeDragAnchor({this.onPointer});
-
-  final void Function(TreeDragAnchor anchor, Offset? position)? onPointer;
+class TreeDragAnchor({
+  final void Function(TreeDragAnchor anchor, Offset? position)? onPointer,
+}) {
   Offset offset = Offset.zero;
   bool scrolledSinceMove = false;
 }
@@ -17,20 +16,13 @@ class TreeDragAnchor {
 enum TreeDropPosition { before, inside, after }
 
 /// 保留具体数据类型，避免不同业务树之间接受拖拽。
-class AppTreeDraggable<T extends Object> extends StatefulWidget {
-  const AppTreeDraggable({
-    required this.item,
-    required this.dragAnchor,
-    required this.child,
-    required this.preview,
-    super.key,
-  });
-
-  final T item;
-  final TreeDragAnchor dragAnchor;
-  final Widget child;
-  final WidgetBuilder preview;
-
+class const AppTreeDraggable<T extends Object>({
+  required final T item,
+  required final TreeDragAnchor dragAnchor,
+  required final Widget child,
+  required final WidgetBuilder preview,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AppTreeDraggable<T>> createState() => _AppTreeDraggableState<T>();
 }
@@ -99,26 +91,17 @@ class _AppTreeDraggableState<T extends Object>
   }
 }
 
-class AppTreeDropTarget<T extends Object> extends StatefulWidget {
-  const AppTreeDropTarget({
-    required this.isFolder,
-    required this.depth,
-    required this.dragAnchor,
-    required this.canDrop,
-    required this.onDrop,
-    required this.child,
-    this.onHoverInside,
-    super.key,
-  });
-
-  final bool isFolder;
-  final int depth;
-  final TreeDragAnchor dragAnchor;
-  final bool Function(T item, TreeDropPosition position) canDrop;
-  final Future<void> Function(T item, TreeDropPosition position) onDrop;
-  final Widget child;
-  final VoidCallback? onHoverInside;
-
+class const AppTreeDropTarget<T extends Object>({
+  required final bool isFolder,
+  required final int depth,
+  required final TreeDragAnchor dragAnchor,
+  required final bool Function(T item, TreeDropPosition position) canDrop,
+  required final Future<void> Function(T item, TreeDropPosition position)
+  onDrop,
+  required final Widget child,
+  final VoidCallback? onHoverInside,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AppTreeDropTarget<T>> createState() => _AppTreeDropTargetState<T>();
 }

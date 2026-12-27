@@ -79,11 +79,7 @@ bool _isMissing(FileSystemException error) =>
     error.osError?.errorCode == 2 ||
     (Platform.isWindows && error.osError?.errorCode == 3);
 
-class _FileVaultTransaction implements VaultTransaction {
-  const _FileVaultTransaction(this.file);
-
-  final File file;
-
+class const _FileVaultTransaction(final File file) implements VaultTransaction {
   @override
   Future<List<int>?> read() async {
     try {

@@ -4,20 +4,20 @@ import 'package:get/get.dart';
 import 'package:path/path.dart' as p;
 
 import '../../domain/terminal/terminal_recording.dart';
+import '../../src/serial_queue.dart';
 
 /// Shared by all panes. Changing directories only affects new recordings.
-class RecordingLibrary extends GetxController {
-  RecordingLibrary(this._repository, this._engine, this._defaultDirectory);
-
-  final RecordingRepository _repository;
-  final TerminalPlaybackEngine _engine;
-  final Future<String> Function() _defaultDirectory;
+class RecordingLibrary(
+  final RecordingRepository _repository,
+  final TerminalPlaybackEngine _engine,
+  final Future<String> Function() _defaultDirectory,
+) extends GetxController {
   final entries = <RecordingEntry>[].obs;
   final directory = ''.obs;
   final _active = <String>{}.obs;
   final cacheError = false.obs;
   Future<void>? _loading;
-  Future<void> _writes = Future.value();
+  final _writes = SerialQueue();
 
   Future<void> load() => _loading ??= _load();
 
@@ -109,14 +109,10 @@ class RecordingLibrary extends GetxController {
   });
 
   // Serialize read-modify-write operations across concurrently recording panes.
-  Future<void> _update(Future<void> Function() change) {
-    final result = _writes.then((_) async {
-      await load();
-      await change();
-    });
-    _writes = result.catchError((Object _) {});
-    return result;
-  }
+  Future<void> _update(Future<void> Function() change) => _writes.run(() async {
+    await load();
+    await change();
+  });
 
   Future<void> _save(List<RecordingEntry> next) async {
     await _repository.saveRecordings(next);

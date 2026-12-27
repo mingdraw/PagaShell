@@ -88,12 +88,10 @@ import 'updates/app_update_controller.dart';
 /// 持久化：drift(SQLite) 存文件夹/主机/凭证元数据（连接惰性打开），
 /// macOS 凭据存加密保险库、主密钥存钥匙串；其他平台使用系统安全存储。
 /// 控制器一律构造函数注入，不在内部调用 Get.find，保证可脱离容器单测。
-class AppBinding extends Bindings {
-  AppBinding({this.localHomeDirectory, this.daemonClient});
-
-  final String? localHomeDirectory;
-  final DaemonClient? daemonClient;
-
+class AppBinding({
+  final String? localHomeDirectory,
+  final DaemonClient? daemonClient,
+}) extends Bindings {
   // Traditional login keychain also works for ad hoc signed macOS builds.
   static const _keychain = SecureSecretStore(
     FlutterSecureStorage(

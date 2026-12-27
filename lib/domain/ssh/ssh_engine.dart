@@ -242,19 +242,12 @@ abstract interface class PortForwardSession {
   Future<void> close();
 }
 
-class PortForwardEvent {
-  const PortForwardEvent({
-    required this.kind,
-    this.direction,
-    this.listenPort,
-    this.message,
-  });
-
-  final String kind;
-  final ForwardPortDirection? direction;
-  final int? listenPort;
-  final String? message;
-}
+class const PortForwardEvent({
+  required final String kind,
+  final ForwardPortDirection? direction,
+  final int? listenPort,
+  final String? message,
+});
 
 /// SFTP 传输进度（domain 层数据结构）。
 class SftpTransferProgress {

@@ -1,28 +1,17 @@
 part of 'project_center.dart';
 
 /// Shared workspace layout. Forms scroll independently of the action bar.
-class _ProjectPage extends StatelessWidget {
-  const _ProjectPage({
-    required this.title,
-    required this.content,
-    this.onBack,
-    this.backLabel,
-    this.toolbar = const [],
-    this.actions = const [],
-    this.maxWidth = 960,
-    this.controller,
-    super.key,
-  });
-
-  final String title;
-  final Widget content;
-  final VoidCallback? onBack;
-  final String? backLabel;
-  final List<Widget> toolbar;
-  final List<Widget> actions;
-  final double maxWidth;
-  final ScrollController? controller;
-
+class const _ProjectPage({
+  required final String title,
+  required final Widget content,
+  final VoidCallback? onBack,
+  final String? backLabel,
+  final List<Widget> toolbar = const [],
+  final List<Widget> actions = const [],
+  final double maxWidth = 960,
+  final ScrollController? controller,
+  super.key,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ColoredBox(
     color: AppTheme.shellBackground(context),

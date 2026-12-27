@@ -16,11 +16,10 @@ import '../navigation/app_notice.dart';
 import '../theme/app_theme.dart';
 import 'proxy_export_code.dart';
 
-class V2RayExtensionDialog extends StatefulWidget {
-  const V2RayExtensionDialog({required this.config, super.key});
-
-  final V2RayExtensionConfig config;
-
+class const V2RayExtensionDialog({
+  required final V2RayExtensionConfig config,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<V2RayExtensionDialog> createState() => _V2RayExtensionDialogState();
 }

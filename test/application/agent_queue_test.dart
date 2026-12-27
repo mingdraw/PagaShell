@@ -208,6 +208,38 @@ void main() {
     ]);
   });
 
+  test('队列和撤回只读快照保持 UTF-16 偏移，重叠标签按目标顺序取舍', () async {
+    final pending = Completer<Response<dynamic>>();
+    final app = await _App.create(FakeAiConnect((_) => pending.future));
+    final agent = app.agent;
+    final a = _terminal('a');
+    final b = _terminal('b');
+    app.sessions.sessions.addAll([a, b]);
+    final active = agent.send('hold');
+    final next = agent.send(
+      '  🚀@ab @a @ab  ',
+      referencedSessions: [a, b],
+      referenceLabels: {'a': '@ab', 'b': '@a'},
+    );
+    final item = agent.queuedItems.single;
+    expect(item.mentions.map((m) => (m.start, m.end, m.session.id)), [
+      (2, 5, 'a'),
+      (6, 8, 'b'),
+      (9, 12, 'a'),
+    ]);
+    expect(() => item.mentions.clear(), throwsUnsupportedError);
+    expect(() => item.targets.clear(), throwsUnsupportedError);
+    expect(() => item.labels.clear(), throwsUnsupportedError);
+    final recalled = agent.recallQueued(item.id)!;
+    await next;
+    expect(recalled.targets, [a, b]);
+    expect(recalled.labels, item.labels);
+    expect(recalled.mentions, item.mentions);
+    expect(agent.removeQueued(item.id), isFalse);
+    pending.complete(openAiReply('ok'));
+    await active;
+  });
+
   test('排队时固定模型、模式、会话和标签，执行时读取最新会话输出', () async {
     final first = Completer<Response<dynamic>>();
     var count = 0;

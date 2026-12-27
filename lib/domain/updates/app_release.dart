@@ -1,7 +1,10 @@
 /// GitHub 稳定版标签；按数值比较，构建号不参与版本升级判断。
-class ReleaseVersion implements Comparable<ReleaseVersion> {
-  ReleaseVersion(this.major, this.minor, this.patch, {this.prerelease = false});
-
+class ReleaseVersion(
+  final int major,
+  final int minor,
+  final int patch, {
+  final bool prerelease = false,
+}) implements Comparable<ReleaseVersion> {
   factory ReleaseVersion.parse(String value) {
     final match = RegExp(
       r'^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$',
@@ -14,11 +17,6 @@ class ReleaseVersion implements Comparable<ReleaseVersion> {
       prerelease: match[4] != null,
     );
   }
-
-  final int major;
-  final int minor;
-  final int patch;
-  final bool prerelease;
 
   @override
   int compareTo(ReleaseVersion other) {
@@ -36,30 +34,23 @@ class ReleaseVersion implements Comparable<ReleaseVersion> {
 
 enum UpdatePlatform { macos, windows, linux }
 
-class InstalledApplication {
-  const InstalledApplication({
-    required this.version,
-    required this.platform,
-    required this.arch,
-  });
-  final String version;
-  final UpdatePlatform platform;
-  final String arch;
-}
+class const InstalledApplication({
+  required final String version,
+  required final UpdatePlatform platform,
+  required final String arch,
+});
 
-class AppRelease {
-  const AppRelease({
-    required this.version,
-    required this.tag,
-    required this.notes,
-    required this.assetName,
-    required this.downloadUrl,
-    required this.size,
-    required this.sha256,
-    required this.platform,
-    required this.arch,
-  });
-
+class const AppRelease({
+  required final String version,
+  required final String tag,
+  required final String notes,
+  required final String assetName,
+  required final Uri downloadUrl,
+  required final int size,
+  required final String sha256,
+  required final UpdatePlatform platform,
+  required final String arch,
+}) {
   factory AppRelease.fromGitHub(
     Map<String, dynamic> json,
     InstalledApplication app,
@@ -120,14 +111,4 @@ class AppRelease {
       arch: app.arch,
     );
   }
-
-  final String version;
-  final String tag;
-  final String notes;
-  final String assetName;
-  final Uri downloadUrl;
-  final int size;
-  final String sha256;
-  final UpdatePlatform platform;
-  final String arch;
 }

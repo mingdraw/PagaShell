@@ -20,24 +20,15 @@ import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import 'terminal_search_field.dart';
 
-class DockerLogsPanel extends StatefulWidget {
-  const DockerLogsPanel({
-    required this.session,
-    required this.active,
-    required this.output,
-    required this.onEnded,
-    this.onReconnect,
-    this.saveFile = saveExportFile,
-    super.key,
-  });
-
-  final Session session;
-  final bool active;
-  final Stream<String>? output;
-  final void Function(Stream<String>, Object?) onEnded;
-  final VoidCallback? onReconnect;
-  final Future<bool> Function(Uint8List, String) saveFile;
-
+class const DockerLogsPanel({
+  required final Session session,
+  required final bool active,
+  required final Stream<String>? output,
+  required final void Function(Stream<String>, Object?) onEnded,
+  final VoidCallback? onReconnect,
+  final Future<bool> Function(Uint8List, String) saveFile = saveExportFile,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<DockerLogsPanel> createState() => _DockerLogsPanelState();
 }
@@ -48,27 +39,19 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
   final _scroll = ScrollController();
   final _horizontal = ScrollController();
   final _filter = TextEditingController();
-  final _revision = ValueNotifier<int>(0);
-  _LogBuffer _buffer = _LogBuffer();
-  _LogAnsiFilter _ansi = _LogAnsiFilter();
+  var _buffer = _LogBuffer();
   StreamSubscription<String>? _subscription;
   Timer? _update;
-  int _generation = 0;
   bool _following = true;
   bool _wrap = true;
-  final _snapshot = ListQueue<_LogLine>();
-  final _matches = ListQueue<_LogLine>();
-  int? _publishedPartialId;
-  int _maxSnapshotLength = 0;
-  int _maxMatchLength = 0;
-  String _query = '';
-  bool _pendingPublish = false;
 
   bool get _liveVisible => widget.active && workspaceVisible;
-
-  ListQueue<_LogLine> get _visible => _query.isEmpty ? _snapshot : _matches;
-  int get _maxVisibleLength =>
-      _query.isEmpty ? _maxSnapshotLength : _maxMatchLength;
+  ListQueue<_LogLine> get _visible => _buffer.visible.lines;
+  String get _visibleText => _visible.map((line) => line.text).join('\n');
+  String get _shortId {
+    final id = widget.session.dockerTarget!.id;
+    return id.substring(0, math.min(id.length, 12));
+  }
 
   @override
   void initState() {
@@ -80,10 +63,7 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
   @override
   void onWorkspaceVisibilityChanged() {
     if (_liveVisible) {
-      if (_pendingPublish && _following) {
-        _pendingPublish = false;
-        _flush();
-      }
+      if (_buffer.dirty) _flush();
     } else {
       _update?.cancel();
       _update = null;
@@ -94,21 +74,13 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
   void didUpdateWidget(covariant DockerLogsPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.output, widget.output)) _subscribe();
-    if (widget.active && !oldWidget.active) {
-      if (_pendingPublish && _following && workspaceVisible) {
-        _pendingPublish = false;
-        _update?.cancel();
-        _update = null;
-        _publish();
-        _scrollAfterLayout(toEnd: true);
-      } else {
-        _scrollAfterLayout();
-      }
+    if (widget.active != oldWidget.active) {
+      if (widget.active && !_buffer.dirty) _scrollAfterLayout();
+      onWorkspaceVisibilityChanged();
     }
   }
 
   void _subscribe() {
-    final generation = ++_generation;
     unawaited(_subscription?.cancel());
     _subscription = null;
     final output = widget.output;
@@ -116,26 +88,22 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
     _update?.cancel();
     _update = null;
     _resetBuffer();
-    _ansi = _LogAnsiFilter();
+    final ansi = _LogAnsiFilter();
     _following = true;
     void finish([Object? error]) {
-      if (!mounted || generation != _generation) return;
+      if (!mounted || !identical(widget.output, output)) return;
       _flush();
       widget.onEnded(output, error);
     }
 
     _subscription = output.listen(
       (chunk) {
-        if (!mounted || generation != _generation) return;
-        final text = _ansi.sanitize(chunk);
+        if (!mounted || !identical(widget.output, output)) return;
+        final text = ansi.sanitize(chunk);
         if (text.isEmpty) return;
         _buffer.add(text);
-        if (_following) {
-          if (_liveVisible) {
-            _update ??= Timer(const Duration(milliseconds: 100), _flush);
-          } else {
-            _pendingPublish = true;
-          }
+        if (_following && _liveVisible) {
+          _update ??= Timer(const Duration(milliseconds: 100), _flush);
         }
       },
       onError: (Object error) => finish(error),
@@ -145,110 +113,21 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
   }
 
   void _resetBuffer() {
-    _buffer = _LogBuffer();
-    _snapshot.clear();
-    _matches.clear();
-    _publishedPartialId = null;
-    _maxSnapshotLength = 0;
-    _maxMatchLength = 0;
-    _pendingPublish = false;
+    _buffer = _LogBuffer()..filter(_filter.text);
   }
 
   void _filterChanged() {
-    _applyFilter();
-    _revision.value++;
+    if (!_buffer.filter(_filter.text)) return;
+    setState(() {});
     _scrollAfterLayout(toEnd: _following);
-  }
-
-  static int _recomputeMax(ListQueue<_LogLine> rows) {
-    var longest = 0;
-    for (final row in rows) {
-      if (row.text.length > longest) longest = row.text.length;
-    }
-    return longest;
-  }
-
-  void _applyFilter() {
-    final query = _filter.text.trim().toLowerCase();
-    if (_query == query) return;
-    _query = query;
-    _matches.clear();
-    _maxMatchLength = 0;
-    if (query.isNotEmpty) {
-      for (final line in _snapshot) {
-        if (line.text.toLowerCase().contains(query)) {
-          _matches.addLast(line);
-          if (line.text.length > _maxMatchLength) {
-            _maxMatchLength = line.text.length;
-          }
-        }
-      }
-    }
-  }
-
-  void _publish() {
-    final firstId = _buffer.firstId;
-    var snapshotDirty = false;
-    var matchDirty = false;
-    if (_snapshot.isNotEmpty && _snapshot.last.id == _publishedPartialId) {
-      if (_snapshot.removeLast().text.length >= _maxSnapshotLength) {
-        snapshotDirty = true;
-      }
-    }
-    while (_snapshot.isNotEmpty && _snapshot.first.id < firstId) {
-      if (_snapshot.removeFirst().text.length >= _maxSnapshotLength) {
-        snapshotDirty = true;
-      }
-    }
-    if (_matches.isNotEmpty && _matches.last.id == _publishedPartialId) {
-      if (_matches.removeLast().text.length >= _maxMatchLength) {
-        matchDirty = true;
-      }
-    }
-    while (_matches.isNotEmpty && _matches.first.id < firstId) {
-      if (_matches.removeFirst().text.length >= _maxMatchLength) {
-        matchDirty = true;
-      }
-    }
-    final startId = _snapshot.isEmpty ? firstId : _snapshot.last.id + 1;
-    for (final line in _buffer.completeLinesFrom(startId)) {
-      _appendPublished(line);
-    }
-    final partial = _buffer.partial;
-    _publishedPartialId = partial?.id;
-    if (partial != null) _appendPublished(partial);
-    if (snapshotDirty) _maxSnapshotLength = _recomputeMax(_snapshot);
-    if (matchDirty) _maxMatchLength = _recomputeMax(_matches);
-  }
-
-  void _appendPublished(_LogLine line) {
-    _snapshot.addLast(line);
-    if (line.text.length > _maxSnapshotLength) {
-      _maxSnapshotLength = line.text.length;
-    }
-    if (_query.isNotEmpty && line.text.toLowerCase().contains(_query)) {
-      _matches.addLast(line);
-      if (line.text.length > _maxMatchLength) {
-        _maxMatchLength = line.text.length;
-      }
-    }
   }
 
   void _flush() {
     _update?.cancel();
     _update = null;
-    if (!mounted || !_following) return;
-    if (!_liveVisible) {
-      _pendingPublish = true;
-      return;
-    }
-    _pendingPublish = false;
-    final wasDiscarded = _buffer.discarded;
-    _publish();
-    if (_buffer.discarded != wasDiscarded) {
-      setState(() {});
-    }
-    _revision.value++;
+    if (!mounted || !_following || !_liveVisible || !_buffer.dirty) return;
+    // 工具栏的行数、导出开关和丢弃提示必须与正文在同一批次更新。
+    setState(_buffer.publish);
     _scrollAfterLayout();
   }
 
@@ -276,16 +155,14 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
   void _followTail() {
     setState(() {
       _following = true;
-      _publish();
+      _buffer.publish();
     });
     _scrollAfterLayout();
   }
 
   Future<void> _copyLogs() async {
     try {
-      await Clipboard.setData(
-        ClipboardData(text: _visible.map((line) => line.text).join('\n')),
-      );
+      await Clipboard.setData(ClipboardData(text: _visibleText));
       if (mounted) AppNotice.success('已复制');
     } on Object {
       if (mounted) AppNotice.error('无法复制日志');
@@ -293,11 +170,9 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
   }
 
   Future<void> _exportLogs() async {
-    final id = widget.session.dockerTarget!.id;
-    final shortId = id.substring(0, math.min(id.length, 12));
-    final bytes = utf8.encode(_visible.map((line) => line.text).join('\n'));
+    final bytes = utf8.encode(_visibleText);
     try {
-      if (await widget.saveFile(bytes, 'docker-$shortId.log') && mounted) {
+      if (await widget.saveFile(bytes, 'docker-$_shortId.log') && mounted) {
         AppNotice.success('日志已导出');
       }
     } on Object {
@@ -307,111 +182,104 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
 
   @override
   void dispose() {
-    _generation++;
     _update?.cancel();
     unawaited(_subscription?.cancel());
-    _revision.dispose();
     _scroll.dispose();
     _horizontal.dispose();
-    _filter.removeListener(_filterChanged);
     _filter.dispose();
     super.dispose();
   }
 
   Widget _output(shadcn.ColorScheme colors, TextStyle style) => RepaintBoundary(
-    child: ValueListenableBuilder<int>(
-      valueListenable: _revision,
-      builder: (context, _, _) => ColoredBox(
-        key: const ValueKey('docker-live-log-output'),
-        color: colors.card,
-        child: _visible.isEmpty
-            ? Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(
-                    (widget.session.phase.isBusy
-                            ? '正在打开容器日志…'
-                            : _filter.text.trim().isNotEmpty
-                            ? '没有匹配的日志'
-                            : '暂无日志输出')
-                        .tr,
-                    style: TextStyle(color: colors.mutedForeground),
-                  ),
+    child: ColoredBox(
+      key: const ValueKey('docker-live-log-output'),
+      color: colors.card,
+      child: _visible.isEmpty
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(
+                  (widget.session.phase.isBusy
+                          ? '正在打开容器日志…'
+                          : _buffer.filtered
+                          ? '没有匹配的日志'
+                          : '暂无日志输出')
+                      .tr,
+                  style: TextStyle(color: colors.mutedForeground),
                 ),
-              )
-            : NotificationListener<UserScrollNotification>(
-                onNotification: (event) {
-                  if (event.depth == 0 &&
-                      event.direction == ScrollDirection.forward) {
-                    _pauseFollow();
-                  }
-                  return false;
-                },
-                child: Listener(
-                  onPointerDown: (_) => _pauseFollow(),
-                  child: AppSelectableRegion(
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final longest = _wrap ? 0 : _maxVisibleLength;
-                        return SingleChildScrollView(
-                          controller: _horizontal,
-                          scrollDirection: Axis.horizontal,
-                          child: SizedBox(
-                            width: math.max(
-                              constraints.maxWidth,
-                              longest * style.fontSize! + _gutterWidth + 16,
-                            ),
-                            child: _LogList(
-                              controller: _scroll,
-                              itemCount: _visible.length,
-                              itemBuilder: (context, index) {
-                                final line = _visible.elementAt(index);
-                                return Padding(
-                                  padding: const EdgeInsets.only(right: 12),
-                                  child: Row(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      SizedBox(
-                                        width: _gutterWidth,
-                                        child: SelectionContainer.disabled(
-                                          child: Padding(
-                                            padding: const EdgeInsets.only(
-                                              right: 12,
-                                            ),
-                                            child: Text(
-                                              '${line.id + 1}',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              textAlign: TextAlign.end,
-                                              style: style.copyWith(
-                                                color: colors.mutedForeground,
-                                              ),
+              ),
+            )
+          : NotificationListener<UserScrollNotification>(
+              onNotification: (event) {
+                if (event.depth == 0 &&
+                    event.direction == ScrollDirection.forward) {
+                  _pauseFollow();
+                }
+                return false;
+              },
+              child: Listener(
+                onPointerDown: (_) => _pauseFollow(),
+                child: AppSelectableRegion(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final longest = _wrap ? 0 : _buffer.visible.longest;
+                      return SingleChildScrollView(
+                        controller: _horizontal,
+                        scrollDirection: Axis.horizontal,
+                        child: SizedBox(
+                          width: math.max(
+                            constraints.maxWidth,
+                            longest * style.fontSize! + _gutterWidth + 16,
+                          ),
+                          child: _LogList(
+                            controller: _scroll,
+                            itemCount: _visible.length,
+                            itemBuilder: (context, index) {
+                              final line = _visible.elementAt(index);
+                              return Padding(
+                                padding: const EdgeInsets.only(right: 12),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    SizedBox(
+                                      width: _gutterWidth,
+                                      child: SelectionContainer.disabled(
+                                        child: Padding(
+                                          padding: const EdgeInsets.only(
+                                            right: 12,
+                                          ),
+                                          child: Text(
+                                            '${line.id + 1}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            textAlign: TextAlign.end,
+                                            style: style.copyWith(
+                                              color: colors.mutedForeground,
                                             ),
                                           ),
                                         ),
                                       ),
-                                      Expanded(
-                                        child: Text(
-                                          line.text.isEmpty ? ' ' : line.text,
-                                          key: ValueKey(line.id),
-                                          softWrap: _wrap,
-                                          style: style,
-                                        ),
+                                    ),
+                                    Expanded(
+                                      child: Text(
+                                        line.text.isEmpty ? ' ' : line.text,
+                                        key: ValueKey(line.id),
+                                        softWrap: _wrap,
+                                        style: style,
                                       ),
-                                    ],
-                                  ),
-                                );
-                              },
-                            ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
                           ),
-                        );
-                      },
-                    ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               ),
-      ),
+            ),
     ),
   );
 
@@ -465,7 +333,6 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
     final followLabel = (_following ? '暂停跟随' : '继续跟随').tr;
     final session = widget.session;
     final target = session.dockerTarget!;
-    final id = target.id.substring(0, math.min(target.id.length, 12));
     final status = switch (session.phase) {
       SessionPhase.ready => _following ? '实时跟踪中' : '已暂停跟随',
       SessionPhase.closed => '日志流已结束',
@@ -510,7 +377,7 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
                 ),
               ),
               Text(
-                '${session.host.name} · $id',
+                '${session.host.name} · $_shortId',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 12, color: colors.mutedForeground),
@@ -562,7 +429,7 @@ class _DockerLogsPanelState extends State<DockerLogsPanel>
           child: Text(
             '匹配 @matched / 共 @total 行'.trParams({
               'matched': '${_visible.length}',
-              'total': '${_snapshot.length}',
+              'total': '${_buffer.snapshot.lines.length}',
             }),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -683,6 +550,34 @@ class _LogList extends ListView {
 
 typedef _LogLine = ({int id, String text});
 
+/// 可见行只做增量增删。不换行时才需要最长行宽，删掉旧峰值后按需重算。
+class _LogRows([final String query = '']) {
+  final lines = ListQueue<_LogLine>();
+  int? _longest;
+
+  int get longest => _longest ??= lines.fold<int>(
+    0,
+    (length, row) => math.max(length, row.text.length),
+  );
+
+  void add(_LogLine line) {
+    if (query.isNotEmpty && !line.text.toLowerCase().contains(query)) return;
+    lines.addLast(line);
+    if (_longest case final previous? when previous < line.text.length) {
+      _longest = line.text.length;
+    }
+  }
+
+  void trim(int firstId, int partialId) {
+    if (lines.isNotEmpty && lines.last.id == partialId) {
+      if (lines.removeLast().text.length == _longest) _longest = null;
+    }
+    while (lines.isNotEmpty && lines.first.id < firstId) {
+      if (lines.removeFirst().text.length == _longest) _longest = null;
+    }
+  }
+}
+
 /// Keep a bounded tail and evict complete rows. While paused, the view keeps its
 /// last snapshot so output does not move selected text or the scroll position.
 class _LogBuffer {
@@ -695,8 +590,42 @@ class _LogBuffer {
   int _units = 0;
   int _nextId = 0;
   bool discarded = false;
+  bool dirty = false;
+  int _published = 0;
+  final snapshot = _LogRows();
+  _LogRows? _matches;
+  bool get filtered => _matches != null;
+  _LogRows get visible => _matches ?? snapshot;
+
+  bool filter(String text) {
+    final query = text.trim().toLowerCase();
+    if (query == visible.query) return false;
+    _matches = query.isEmpty ? null : _LogRows(query);
+    if (_matches case final matches?) snapshot.lines.forEach(matches.add);
+    return true;
+  }
+
+  void publish() {
+    dirty = false;
+    final first = _nextId - _lines.length;
+    snapshot.trim(first, _published);
+    _matches?.trim(first, _published);
+    void append(_LogLine line) {
+      snapshot.add(line);
+      _matches?.add(line);
+    }
+
+    for (var i = math.max(0, _published - first); i < _lines.length; i++) {
+      append(_lines.elementAt(i));
+    }
+    _published = _nextId;
+    if (_partial.isNotEmpty) append((id: _nextId, text: _tail));
+  }
+
+  String get _tail => _partialTruncated ? '…$_partial' : _partial.toString();
 
   void add(String chunk) {
+    dirty = true;
     var from = 0;
     for (
       var end = chunk.indexOf('\n');
@@ -704,8 +633,7 @@ class _LogBuffer {
       end = chunk.indexOf('\n', from)
     ) {
       _append(chunk.substring(from, end));
-      final raw = _partial.toString();
-      final text = _partialTruncated ? '…$raw' : raw;
+      final text = _tail;
       _lines.addLast((id: _nextId++, text: text));
       _units += text.length + 1;
       _partial.clear();
@@ -739,20 +667,6 @@ class _LogBuffer {
       _units -= _lines.removeFirst().text.length + 1;
       discarded = true;
     }
-  }
-
-  int get firstId => _nextId - _lines.length;
-
-  Iterable<_LogLine> completeLinesFrom(int id) sync* {
-    for (var i = id - firstId; i < _lines.length; i++) {
-      yield _lines.elementAt(i);
-    }
-  }
-
-  _LogLine? get partial {
-    if (_partial.isEmpty) return null;
-    final raw = _partial.toString();
-    return (id: _nextId, text: _partialTruncated ? '…$raw' : raw);
   }
 }
 

@@ -8,11 +8,9 @@ import 'package:get/get.dart';
 import '../../domain/entities/named_entry.dart';
 
 /// 在目录内容发生变化时丢弃索引，按需创建。相同 ID 的替换也必须生效。
-abstract class DirectoryController<T extends NamedEntry>
-    extends GetxController {
-  DirectoryController(this._watchAll);
-
-  final Stream<List<T>> Function() _watchAll;
+abstract class DirectoryController<T extends NamedEntry>(
+  final Stream<List<T>> Function() _watchAll,
+) extends GetxController {
   final RxList<T> entries = <T>[].obs;
   StreamSubscription<List<T>>? _subscription;
   StreamSubscription<List<T>>? _changes;

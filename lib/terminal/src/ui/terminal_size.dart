@@ -1,10 +1,4 @@
-class TerminalSize {
-  final int width;
-
-  final int height;
-
-  const TerminalSize(this.width, this.height);
-
+class const TerminalSize(final int width, final int height) {
   @override
   String toString() => 'TerminalSize($width, $height)';
 

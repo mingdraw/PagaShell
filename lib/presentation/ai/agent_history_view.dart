@@ -5,12 +5,13 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/agent_controller.dart';
 import '../../domain/ai/agent_conversation.dart';
-import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_list_row.dart';
 import '../components/app_menu.dart';
 import '../components/app_text_form_field.dart';
+import '../components/src/confirmation_dialog.dart';
+import '../components/src/name_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../shell/widgets/sidebar_search_field.dart';
 import '../theme/app_theme.dart';
@@ -19,20 +20,12 @@ import '../workbench/workbench_icon_well.dart';
 Future<bool> confirmAgentChatSwitch(AgentController agent) async {
   if (!agent.busy.value && agent.queuedCount == 0) return true;
   return await AppNavigation.dialog<bool>(
-        AppDialog(
-          title: Text('切换对话'.tr),
+        confirmationDialog(
+          title: '切换对话'.tr,
           content: Text('切换将停止当前请求并取消排队消息，确定继续吗？'.tr),
-          actions: [
-            shadcn.OutlineButton(
-              onPressed: () => AppNavigation.closeDialog(result: false),
-              child: Text('取消'.tr),
-            ),
-            shadcn.DestructiveButton(
-              key: const ValueKey('agent-confirm-switch'),
-              onPressed: () => AppNavigation.closeDialog(result: true),
-              child: Text('停止并切换'.tr),
-            ),
-          ],
+          action: '停止并切换'.tr,
+          actionKey: const ValueKey('agent-confirm-switch'),
+          destructive: true,
         ),
       ) ==
       true;
@@ -43,30 +36,44 @@ Future<void> renameAgentConversation(
   AgentConversationSummary item,
 ) async {
   final title = await AppNavigation.dialog<String>(
-    _RenameConversationDialog(item.title),
+    NameDialog(
+      title: '重命名对话',
+      initial: item.title,
+      selectAll: true,
+      saveKey: const ValueKey('agent-history-save-title'),
+      field: (controller, submit, _) => AppTextFormField(
+        key: const ValueKey('agent-history-title'),
+        controller: controller,
+        autofocus: true,
+        decoration: AppInputDecoration(labelText: '对话标题'.tr),
+        validator: (value) {
+          final text = value?.trim() ?? '';
+          if (text.isEmpty) return '请输入对话标题'.tr;
+          if (text.runes.length > AgentController.maxTitleLength) {
+            return '对话标题不能超过 @count 个字符'.trParams({
+              'count': AgentController.maxTitleLength.toString(),
+            });
+          }
+          return null;
+        },
+        onFieldSubmitted: submit,
+      ),
+    ),
   );
   if (!agent.isClosed && title != null) {
     await agent.renameConversation(item.id, title);
   }
 }
 
-class AgentHistoryView extends StatefulWidget {
-  const AgentHistoryView({
-    required this.agent,
-    required this.onBack,
-    required this.onOpened,
-    required this.onNewChat,
-    this.onCurrentDeleted,
-    this.pinned = false,
-    super.key,
-  });
-  final AgentController agent;
-  final VoidCallback onBack;
-  final VoidCallback onOpened;
-  final VoidCallback onNewChat;
-  final VoidCallback? onCurrentDeleted;
-  final bool pinned;
-
+class const AgentHistoryView({
+  required final AgentController agent,
+  required final VoidCallback onBack,
+  required final VoidCallback onOpened,
+  required final VoidCallback onNewChat,
+  final VoidCallback? onCurrentDeleted,
+  final bool pinned = false,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AgentHistoryView> createState() => _AgentHistoryViewState();
 }
@@ -76,8 +83,8 @@ class _AgentHistoryViewState extends State<AgentHistoryView> {
   final _search = TextEditingController();
   final _searchText = ValueNotifier('');
   final _searchFocus = FocusNode();
-  String? _openingId;
-  AgentConversationSummary? _failedOpen;
+  AsyncSnapshot<AgentConversationSummary>? _request;
+  bool get _opening => _request?.connectionState == ConnectionState.waiting;
 
   @override
   void initState() {
@@ -109,32 +116,29 @@ class _AgentHistoryViewState extends State<AgentHistoryView> {
       }
       if (!await confirmAgentChatSwitch(widget.agent) || !mounted) return;
     }
-    setState(() {
-      _openingId = item.id;
-      _failedOpen = null;
-    });
+    final request = AsyncSnapshot.withData(ConnectionState.waiting, item);
+    setState(() => _request = request);
     final opened = await widget.agent.openConversation(
       item.id,
       canApply: () =>
           mounted &&
-          _openingId == item.id &&
+          identical(_request, request) &&
           (!widget.pinned ||
               (widget.agent.project == null &&
                   widget.agent.currentConversationId.value == active &&
                   (busy || !widget.agent.busy.value))),
     );
-    if (!mounted || _openingId != item.id) return;
+    if (!mounted || !identical(_request, request)) return;
     setState(() {
-      _openingId = null;
-      if (!opened && widget.agent.historyError.value != null) {
-        _failedOpen = item;
-      }
+      _request = !opened && widget.agent.historyError.value != null
+          ? request.inState(ConnectionState.done)
+          : null;
     });
     if (opened) widget.onOpened();
   }
 
   void _leave(VoidCallback callback) {
-    if (_openingId != null) setState(() => _openingId = null);
+    if (_opening) setState(() => _request = null);
     callback();
   }
 
@@ -144,32 +148,23 @@ class _AgentHistoryViewState extends State<AgentHistoryView> {
         widget.agent.currentConversationId.value == conversation.id &&
         (widget.agent.busy.value || widget.agent.queuedCount > 0);
     final confirmed = await AppNavigation.dialog<bool>(
-      AppDialog(
-        title: Text('删除对话'.tr),
+      confirmationDialog(
+        title: '删除对话'.tr,
         content: Text(
           (stopsRequest
                   ? '删除对话“@title”将停止当前请求并取消排队消息。此操作无法撤销。'
                   : '删除对话“@title”？此操作无法撤销。')
               .trParams({'title': conversation.title}),
         ),
-        actions: [
-          shadcn.OutlineButton(
-            onPressed: () => AppNavigation.closeDialog(result: false),
-            child: Text('取消'.tr),
-          ),
-          shadcn.DestructiveButton(
-            key: const ValueKey('agent-history-confirm-delete'),
-            onPressed: () => AppNavigation.closeDialog(result: true),
-            child: Text('删除'.tr),
-          ),
-        ],
+        action: '删除'.tr,
+        actionKey: const ValueKey('agent-history-confirm-delete'),
+        destructive: true,
       ),
     );
     if (!mounted || confirmed != true) return;
     setState(() {
       _deleting.add(conversation.id);
-      if (_failedOpen?.id == conversation.id) _failedOpen = null;
-      if (_openingId == conversation.id) _openingId = null;
+      if (_request?.data?.id == conversation.id) _request = null;
     });
     final wasCurrent =
         widget.agent.currentConversationId.value == conversation.id;
@@ -305,7 +300,7 @@ class _AgentHistoryViewState extends State<AgentHistoryView> {
                     growable: false,
                   );
                   final currentId = agent.currentConversationId.value;
-                  final failedOpen = _failedOpen;
+                  final failedOpen = _opening ? null : _request?.data;
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -321,8 +316,7 @@ class _AgentHistoryViewState extends State<AgentHistoryView> {
                         Align(
                           alignment: Alignment.centerRight,
                           child: shadcn.GhostButton(
-                            onPressed:
-                                agent.loadingHistory.value || _openingId != null
+                            onPressed: agent.loadingHistory.value || _opening
                                 ? null
                                 : failedOpen != null &&
                                       !agent.historyLoadFailed.value
@@ -486,7 +480,7 @@ class _AgentHistoryViewState extends State<AgentHistoryView> {
   ) {
     final deleting = _deleting.contains(item.id);
     final isCurrent = currentId == item.id;
-    final opening = _openingId == item.id;
+    final opening = _opening && _request?.data?.id == item.id;
     if (widget.pinned) {
       final actions = [('rename', '重命名'.tr), ('delete', '删除对话'.tr)];
       void onAction(String action) {
@@ -645,71 +639,4 @@ class _AgentHistoryViewState extends State<AgentHistoryView> {
       ],
     );
   }
-}
-
-class _RenameConversationDialog extends StatefulWidget {
-  const _RenameConversationDialog(this.title);
-  final String title;
-
-  @override
-  State<_RenameConversationDialog> createState() =>
-      _RenameConversationDialogState();
-}
-
-class _RenameConversationDialogState extends State<_RenameConversationDialog> {
-  final _form = GlobalKey<FormState>();
-  late final _title = TextEditingController(text: widget.title)
-    ..selection = TextSelection(
-      baseOffset: 0,
-      extentOffset: widget.title.length,
-    );
-
-  @override
-  void dispose() {
-    _title.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    if (_form.currentState?.validate() != true) return;
-    AppNavigation.closeDialog(result: _title.text.trim());
-  }
-
-  @override
-  Widget build(BuildContext context) => AppDialog(
-    maxWidth: 400,
-    title: Text('重命名对话'.tr),
-    scrollable: true,
-    content: Form(
-      key: _form,
-      child: AppTextFormField(
-        key: const ValueKey('agent-history-title'),
-        controller: _title,
-        autofocus: true,
-        decoration: AppInputDecoration(labelText: '对话标题'.tr),
-        validator: (value) {
-          final text = value?.trim() ?? '';
-          if (text.isEmpty) return '请输入对话标题'.tr;
-          if (text.runes.length > AgentController.maxTitleLength) {
-            return '对话标题不能超过 @count 个字符'.trParams({
-              'count': AgentController.maxTitleLength.toString(),
-            });
-          }
-          return null;
-        },
-        onFieldSubmitted: (_) => _submit(),
-      ),
-    ),
-    actions: [
-      shadcn.OutlineButton(
-        onPressed: () => AppNavigation.closeDialog<String>(),
-        child: Text('取消'.tr),
-      ),
-      shadcn.PrimaryButton(
-        key: const ValueKey('agent-history-save-title'),
-        onPressed: _submit,
-        child: Text('保存'.tr),
-      ),
-    ],
-  );
 }

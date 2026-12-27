@@ -1,11 +1,10 @@
 /// 本地内置运维手册，由模型通过 read_skill 按需加载。
-class AgentSkill {
-  const AgentSkill(this.id, this.title, this.description, this.instructions);
-  final String id;
-  final String title;
-  final String description;
-  final String instructions;
-
+class const AgentSkill(
+  final String id,
+  final String title,
+  final String description,
+  final String instructions,
+) {
   static const builtIn = [
     AgentSkill('pagashell', 'PagaShell 使用', '服务、凭证、网关、终端、文件传输和端口转发', '''
 PagaShell is a local desktop SSH/SFTP/RDP client. The left tree has independent Services, Credentials and Gateways groups.

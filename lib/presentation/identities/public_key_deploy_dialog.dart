@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
@@ -12,18 +11,17 @@ import '../../domain/entities/identity.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../../domain/ssh/ssh_public_key.dart';
-import '../../domain/vault/secret_store.dart';
 import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_select_field.dart';
 import '../components/app_text_form_field.dart';
 import '../components/export_file.dart';
-import '../localization/app_translations.dart';
 import '../navigation/app_navigation.dart';
 import '../ssh/host_key_confirmation.dart';
 import '../ssh/private_key_fields.dart';
 import '../theme/app_theme.dart';
+import 'key_generation_state.dart';
 import 'public_key_deploy_center_panel.dart';
 
 /// 统一 SSH 免密部署入口：工作区会话控制器已就绪时直接打开全局唯一的「免密部署」页签，
@@ -133,47 +131,41 @@ Future<RemotePublicKeyEntry?> showRemoteKeyGenerateDialog(
   );
 }
 
-class _RemoteKeyGenerateDialog extends StatefulWidget {
-  const _RemoteKeyGenerateDialog({
-    required this.sourceHost,
-    required this.deployController,
-    required this.confirmHostKey,
-    required this.promptCredentials,
-  });
-
-  final Host sourceHost;
-  final PublicKeyDeployController deployController;
-  final DeployHostKeyPrompter confirmHostKey;
-  final DeployCredentialPrompter promptCredentials;
-
+class const _RemoteKeyGenerateDialog({
+  required final Host sourceHost,
+  required final PublicKeyDeployController deployController,
+  required final DeployHostKeyPrompter confirmHostKey,
+  required final DeployCredentialPrompter promptCredentials,
+}) extends StatefulWidget {
   @override
   State<_RemoteKeyGenerateDialog> createState() =>
       _RemoteKeyGenerateDialogState();
 }
 
-class _RemoteKeyGenerateDialogState extends State<_RemoteKeyGenerateDialog> {
+class _RemoteKeyGenerateDialogState
+    extends KeyGenerationState<_RemoteKeyGenerateDialog> {
   static final RegExp _fileNamePattern = RegExp(
     r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$',
   );
 
-  final _formKey = GlobalKey<FormState>();
-  SshKeyAlgorithm _algorithm = SshKeyAlgorithm.ed25519;
   late final TextEditingController _fileName = TextEditingController(
-    text: _algorithm.defaultFileName,
-  );
-  late final TextEditingController _comment = TextEditingController(
-    text: widget.sourceHost.username.trim().isEmpty
-        ? widget.sourceHost.name
-        : '${widget.sourceHost.username.trim()}@${widget.sourceHost.name}',
+    text: algorithm.defaultFileName,
   );
   bool _fileNameEdited = false;
-  bool _generating = false;
-  String? _error;
+
+  @override
+  String get id => 'remote';
+
+  @override
+  String get initialComment {
+    final host = widget.sourceHost;
+    final user = host.username.trim();
+    return user.isEmpty ? host.name : '$user@${host.name}';
+  }
 
   @override
   void dispose() {
     _fileName.dispose();
-    _comment.dispose();
     super.dispose();
   }
 
@@ -193,159 +185,64 @@ class _RemoteKeyGenerateDialogState extends State<_RemoteKeyGenerateDialog> {
     return null;
   }
 
-  String? _validateComment(String? value) {
-    final text = value ?? '';
-    if (text.contains('\n') || text.contains('\r') || text.contains('\x00')) {
-      return '密钥注释不能包含换行或控制字符'.tr;
-    }
-    if (text.trim().length > 256) {
-      return '密钥注释不能超过 256 个字符'.tr;
-    }
-    return null;
-  }
-
-  Future<void> _submit() async {
-    if (_generating || !_formKey.currentState!.validate()) return;
-    setState(() {
-      _generating = true;
-      _error = null;
-    });
-    try {
-      final entry = await widget.deployController.generateRemoteKeyPair(
+  @override
+  Future<void> submit() async {
+    if (!beginGeneration()) return;
+    await generate(
+      () => widget.deployController.generateRemoteKeyPair(
         widget.sourceHost,
-        algorithm: _algorithm,
+        algorithm: algorithm,
         fileName: _fileName.text.trim(),
-        comment: _comment.text.trim(),
+        comment: comment,
         confirmHostKey: widget.confirmHostKey,
         promptCredentials: widget.promptCredentials,
-      );
-      if (mounted) AppNavigation.closeDialog(result: entry);
-    } on SshEngineException catch (e) {
-      if (mounted) setState(() => _error = e.message);
-    } on SecretStoreException catch (e) {
-      if (mounted) setState(() => _error = e.message);
-    } on Object {
-      if (mounted) setState(() => _error = '远端密钥生成失败，请重试');
-    } finally {
-      if (mounted) setState(() => _generating = false);
-    }
+      ),
+      '远端密钥生成失败，请重试',
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
-    return PopScope<void>(
-      canPop: !_generating,
-      child: AppDialog(
-        key: const ValueKey('remote-key-generate-dialog'),
-        scrollable: true,
-        title: Text('在源服务生成新密钥'.tr),
-        feedback: _error == null
-            ? null
-            : Text(
-                AppTranslations.error(_error!),
-                style: TextStyle(color: colors.destructive),
-              ),
-        content: SizedBox(
-          width: 420,
-          child: Form(
-            key: _formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  '将在 @host 的 ~/.ssh/ 下生成新密钥对（若文件已存在则拒绝覆盖），仅返回 .pub 公钥。'
-                      .trParams({'host': widget.sourceHost.name}),
-                  style: TextStyle(fontSize: 12, color: colors.mutedForeground),
-                ),
-                const SizedBox(height: 12),
-                AppSelectField<SshKeyAlgorithm>(
-                  key: const ValueKey('remote-keygen-algorithm'),
-                  initialValue: _algorithm,
-                  label: '密钥算法'.tr,
-                  items: [
-                    for (final algorithm in SshKeyAlgorithm.values)
-                      AppSelectOption(
-                        value: algorithm,
-                        child: Text(
-                          algorithm == SshKeyAlgorithm.ed25519
-                              ? 'Ed25519（推荐）'.tr
-                              : algorithm.label,
-                        ),
-                      ),
-                  ],
-                  onChanged: _generating
-                      ? null
-                      : (value) {
-                          if (value == null) return;
-                          setState(() {
-                            _algorithm = value;
-                            if (!_fileNameEdited) {
-                              _fileName.text = value.defaultFileName;
-                            }
-                          });
-                        },
-                ),
-                const SizedBox(height: 12),
-                AppTextFormField(
-                  key: const ValueKey('remote-keygen-filename'),
-                  controller: _fileName,
-                  enabled: !_generating,
-                  enableSuggestions: false,
-                  autocorrect: false,
-                  smartPunctuation: false,
-                  onChanged: (_) => _fileNameEdited = true,
-                  validator: _validateFileName,
-                  decoration: AppInputDecoration(
-                    labelText: '密钥文件名（位于 ~/.ssh/）'.tr,
-                    hintText: _algorithm.defaultFileName,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                AppTextFormField(
-                  key: const ValueKey('remote-keygen-comment'),
-                  controller: _comment,
-                  enabled: !_generating,
-                  enableSuggestions: false,
-                  autocorrect: false,
-                  smartPunctuation: false,
-                  validator: _validateComment,
-                  onFieldSubmitted: (_) => unawaited(_submit()),
-                  decoration: AppInputDecoration(
-                    labelText: '注释（可选）'.tr,
-                    hintText: '附加在公钥末尾的备注信息'.tr,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          shadcn.OutlineButton(
-            onPressed: _generating
-                ? null
-                : () => AppNavigation.closeDialog<void>(),
-            child: Text('取消'.tr),
-          ),
-          shadcn.PrimaryButton(
-            key: const ValueKey('remote-keygen-submit'),
-            onPressed: _generating ? null : () => unawaited(_submit()),
-            child: Text(_generating ? '生成中…'.tr : '生成'.tr),
-          ),
-        ],
+    return generationDialog('在源服务生成新密钥'.tr, [
+      Text(
+        '将在 @host 的 ~/.ssh/ 下生成新密钥对（若文件已存在则拒绝覆盖），仅返回 .pub 公钥。'.trParams({
+          'host': widget.sourceHost.name,
+        }),
+        style: TextStyle(fontSize: 12, color: colors.mutedForeground),
       ),
-    );
+      const SizedBox(height: 12),
+      algorithmField(
+        onChanged: (value) {
+          if (!_fileNameEdited) _fileName.text = value.defaultFileName;
+        },
+      ),
+      const SizedBox(height: 12),
+      AppTextFormField(
+        key: const ValueKey('remote-keygen-filename'),
+        controller: _fileName,
+        enabled: !generating,
+        enableSuggestions: false,
+        autocorrect: false,
+        smartPunctuation: false,
+        onChanged: (_) => _fileNameEdited = true,
+        validator: _validateFileName,
+        decoration: AppInputDecoration(
+          labelText: '密钥文件名（位于 ~/.ssh/）'.tr,
+          hintText: algorithm.defaultFileName,
+        ),
+      ),
+      const SizedBox(height: 12),
+      commentField('附加在公钥末尾的备注信息'.tr, last: true),
+    ]);
   }
 }
 
 /// 缺失已保存凭据时的临时认证输入弹窗（绝不写入本地数据库或钥匙串）。
-class _DeployCredentialDialog extends StatefulWidget {
-  const _DeployCredentialDialog({required this.host, required this.isGateway});
-
-  final Host host;
-  final bool isGateway;
-
+class const _DeployCredentialDialog({
+  required final Host host,
+  required final bool isGateway,
+}) extends StatefulWidget {
   @override
   State<_DeployCredentialDialog> createState() =>
       _DeployCredentialDialogState();

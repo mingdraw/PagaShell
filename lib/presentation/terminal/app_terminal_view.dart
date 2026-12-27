@@ -28,38 +28,22 @@ enum _MultilinePasteMode { raw, trimTrailingNewline }
 
 typedef _MultilinePasteDecision = ({_MultilinePasteMode mode, bool skipFuture});
 
-class AppTerminalView extends StatefulWidget {
-  const AppTerminalView(
-    this.terminal, {
-    required this.focusNode,
-    required this.active,
-    this.canInput = true,
-    this.hasPaneControls = false,
-    this.onSplitHorizontal,
-    this.onSplitVertical,
-    this.onOpenFileTransfer,
-    this.onReconnect,
-    this.reconnectLabel = '重新连接',
-    this.onQuoteSelection,
-    this.onUserInput,
-    this.inputSyncPanes,
-    super.key,
-  });
-
-  final Terminal terminal;
-  final FocusNode focusNode;
-  final bool active;
-  final bool canInput;
-  final bool hasPaneControls;
-  final VoidCallback? onSplitHorizontal;
-  final VoidCallback? onSplitVertical;
-  final VoidCallback? onOpenFileTransfer;
-  final VoidCallback? onReconnect;
-  final String reconnectLabel;
-  final ValueChanged<String>? onQuoteSelection;
-  final ValueChanged<void Function(Terminal)>? onUserInput;
-  final List<String> Function()? inputSyncPanes;
-
+class const AppTerminalView(
+  final Terminal terminal, {
+  required final FocusNode focusNode,
+  required final bool active,
+  final bool canInput = true,
+  final bool hasPaneControls = false,
+  final VoidCallback? onSplitHorizontal,
+  final VoidCallback? onSplitVertical,
+  final VoidCallback? onOpenFileTransfer,
+  final VoidCallback? onReconnect,
+  final String reconnectLabel = '重新连接',
+  final ValueChanged<String>? onQuoteSelection,
+  final ValueChanged<void Function(Terminal)>? onUserInput,
+  final List<String> Function()? inputSyncPanes,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<AppTerminalView> createState() => AppTerminalViewState();
 }
@@ -1078,12 +1062,10 @@ class AppTerminalViewState extends State<AppTerminalView> {
   }
 }
 
-class _MultilinePasteDialog extends StatefulWidget {
-  const _MultilinePasteDialog({required this.text, required this.syncPanes});
-
-  final String text;
-  final List<String> syncPanes;
-
+class const _MultilinePasteDialog({
+  required final String text,
+  required final List<String> syncPanes,
+}) extends StatefulWidget {
   @override
   State<_MultilinePasteDialog> createState() => _MultilinePasteDialogState();
 }

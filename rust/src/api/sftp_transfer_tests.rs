@@ -23,6 +23,7 @@ struct Options {
     fail_close: bool,
     fail_open: bool,
     file_missing: bool,
+    omit_size: bool,
     fail_read_after: Option<usize>,
     short_read: Option<usize>,
     fail_write_after: Option<usize>,
@@ -229,7 +230,8 @@ impl russh_sftp::server::Handler for FileServer {
         Ok(Attrs {
             id,
             attrs: FileAttributes {
-                size: Some(self.state.bytes.lock().unwrap().len() as u64),
+                size: (!self.options.omit_size)
+                    .then(|| self.state.bytes.lock().unwrap().len() as u64),
                 permissions: Some(0o100600),
                 mtime: Some(u32::from(
                     self.state
@@ -330,11 +332,6 @@ async fn transfer_fixture(
     (client, state)
 }
 
-struct TransferMode {
-    upload: bool,
-    resume: bool,
-}
-
 async fn transfer_file(
     stream: tokio::io::DuplexStream,
     cancel: &CancellationToken,
@@ -343,29 +340,30 @@ async fn transfer_file(
     mode: TransferMode,
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
-    if mode.upload {
-        let session = TransferSftp::new(stream).await?;
-        transfer_upload(
-            &session,
-            cancel,
-            local_path,
-            remote_path,
-            mode.resume,
-            progress,
-        )
-        .await
-    } else {
-        let session = TransferSftp::new(stream).await?;
-        transfer_download(
-            &session,
-            cancel,
-            remote_path,
-            local_path,
-            mode.resume,
-            progress,
-        )
-        .await
-    }
+    transfer_connected(
+        TransferSftp::new(stream).await?,
+        cancel,
+        local_path,
+        remote_path,
+        mode,
+        progress,
+    )
+    .await
+}
+
+async fn transfer_connected(
+    mut session: TransferSftp,
+    cancel: &CancellationToken,
+    local_path: &str,
+    remote_path: &str,
+    mode: TransferMode,
+    progress: &(impl Fn(TransferProgress) + Sync),
+) -> Result<()> {
+    let result = mode
+        .run(&mut session, cancel, local_path, remote_path, progress)
+        .await;
+    let _ = session.session.close_session();
+    result
 }
 
 fn payload(len: usize) -> Vec<u8> {
@@ -595,27 +593,18 @@ async fn resume_hash_covers_every_block_and_falls_back_on_untrusted_results() {
         let session = TransferSftp::connect(id, &cancel).await.unwrap();
         let events = StdMutex::new(Vec::new());
         let progress = |event| events.lock().unwrap().push(event);
-        let result = if upload {
-            transfer_upload(
-                &session,
-                &cancel,
-                path.to_str().unwrap(),
-                HASH_PATH,
-                true,
-                &progress,
-            )
-            .await
-        } else {
-            transfer_download(
-                &session,
-                &cancel,
-                HASH_PATH,
-                path.to_str().unwrap(),
-                true,
-                &progress,
-            )
-            .await
-        };
+        let result = transfer_connected(
+            session,
+            &cancel,
+            path.to_str().unwrap(),
+            HASH_PATH,
+            TransferMode {
+                upload,
+                resume: true,
+            },
+            &progress,
+        )
+        .await;
         ssh_disconnect(id).await.unwrap();
         server.await.unwrap();
         let reads = state.read_bytes.load(Ordering::Relaxed);
@@ -1239,6 +1228,51 @@ async fn cancelled_upload_waits_for_queued_writes_with_a_bounded_timeout() {
 }
 
 #[tokio::test]
+async fn download_without_advertised_size_accepts_short_reads_until_eof() {
+    let bytes = payload(PROGRESS_EMIT_EVERY as usize + 17);
+    let (session, state) = transfer_fixture(
+        Options {
+            omit_size: true,
+            short_read: Some(8191),
+            ..Options::default()
+        },
+        bytes.clone(),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unknown-size.bin");
+    let events = StdMutex::new(Vec::new());
+    transfer_file(
+        session,
+        &CancellationToken::new(),
+        path.to_str().unwrap(),
+        "file",
+        TransferMode {
+            upload: false,
+            resume: false,
+        },
+        &|event| events.lock().unwrap().push(event),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
+    assert_eq!(
+        state.reads.load(Ordering::Relaxed),
+        bytes.len().div_ceil(8191) + 1
+    );
+    assert_eq!(state.closes.load(Ordering::Relaxed), 1);
+    let events = events.lock().unwrap();
+    assert!(events.len() >= 2);
+    assert!(events
+        .iter()
+        .all(|event| event.total == 0 && event.route.is_none() && !event.verifying));
+    let (last, previous) = events.split_last().unwrap();
+    assert!(previous.iter().all(|event| !event.completed));
+    assert_eq!(last.transferred, bytes.len() as u64);
+    assert!(last.completed);
+}
+
+#[tokio::test]
 async fn single_file_transfer_completes_and_reports_final_progress() {
     for upload in [true, false] {
         let bytes = payload(TRANSFER_CHUNK + 17);
@@ -1682,12 +1716,15 @@ async fn upload_body_sends_full_chunks_without_runt_packets() {
     tokio::fs::write(&local, &bytes).await.unwrap();
     let sftp = TransferSftp::new(stream).await.unwrap();
     assert_eq!(sftp.write_len as usize, chunk);
-    transfer_upload(
-        &sftp,
+    transfer_connected(
+        sftp,
         &CancellationToken::new(),
         local.to_str().unwrap(),
         "remote.bin",
-        false,
+        TransferMode {
+            upload: true,
+            resume: false,
+        },
         &|_| {},
     )
     .await
@@ -1708,7 +1745,7 @@ async fn pooled_open_retry_surfaces_errors_for_fresh_or_unowned_channels() {
     )
     .await;
     let mut sftp = TransferSftp::new(stream).await.unwrap();
-    let err = open_download_retry_reused(&mut sftp, "file", 10, &CancellationToken::new())
+    let err = open_download(&mut sftp, "file", &CancellationToken::new())
         .await
         .unwrap_err();
     assert!(err.to_string().contains("打开远程文件失败") || err.to_string().contains("Permission"));
@@ -1725,7 +1762,7 @@ async fn pooled_open_retry_surfaces_errors_for_fresh_or_unowned_channels() {
     reused.reused = true;
     reused.ssh_session = None;
     assert!(
-        open_upload_retry_reused(&mut reused, "file", false, 10, &CancellationToken::new())
+        open_upload(&mut reused, "file", false, &CancellationToken::new())
             .await
             .is_err()
     );

@@ -48,43 +48,24 @@ abstract interface class ProxyGatewaySession {
 ///
 /// [sshSession] 与 [pageGateway] 均为空时，Rust 侧保留该网关的规则并标记为
 /// 不可用（失败封闭：命中规则返回错误，绝不回退直连）。
-class ProxyGatewayRoute {
-  const ProxyGatewayRoute({
-    required this.gatewayId,
-    required this.rules,
-    this.sshSession,
-    this.pageGateway,
-  });
+class const ProxyGatewayRoute({
+  required final String gatewayId,
+  required final List<ProxyRule> rules,
+  final ProxyGatewaySession? sshSession,
+  final SshGateway? pageGateway,
+});
 
-  final String gatewayId;
-  final List<ProxyRule> rules;
-  final ProxyGatewaySession? sshSession;
-  final SshGateway? pageGateway;
-}
+class const ProxyGatewayTrafficSnapshot({
+  required final String gatewayId,
+  required final int sent,
+  required final int received,
+});
 
-class ProxyGatewayTrafficSnapshot {
-  const ProxyGatewayTrafficSnapshot({
-    required this.gatewayId,
-    required this.sent,
-    required this.received,
-  });
-
-  final String gatewayId;
-  final int sent;
-  final int received;
-}
-
-class ProxyTrafficSnapshot {
-  const ProxyTrafficSnapshot({
-    required this.sent,
-    required this.received,
-    this.gateways = const [],
-  });
-
-  final int sent;
-  final int received;
-  final List<ProxyGatewayTrafficSnapshot> gateways;
-}
+class const ProxyTrafficSnapshot({
+  required final int sent,
+  required final int received,
+  final List<ProxyGatewayTrafficSnapshot> gateways = const [],
+});
 
 /// 全局多网关动态代理引擎：管理单一本地入口与多条独立网关隧道。
 abstract interface class GlobalDynamicProxyEngine {

@@ -592,6 +592,31 @@ void main() {
     expect(v2ray.hasRules, isTrue);
   });
 
+  test('本地网卡组件更新时忽略并发卸载，卸载完成后同步安装状态并关闭偏好', () async {
+    final env = await _setup(initialGateways: const [_gwA]);
+    final controller = env.controller;
+    addTearDown(controller.onClose);
+    await controller.setTunEnabled(true);
+    env.tun.installation = ProxyTunInstallation.updateRequired;
+    await controller.refreshTunInstallation();
+    final update = controller.changeTunInstallation(install: true);
+    expect(
+      controller.tunInstallationAction.value,
+      TunInstallationAction.update,
+    );
+    await controller.changeTunInstallation(install: false);
+    await update;
+    expect(controller.tunInstallation.value, ProxyTunInstallation.installed);
+    expect(controller.tunInstallationAction.value, isNull);
+    expect(controller.config.value.tunEnabled, isTrue);
+
+    await controller.changeTunInstallation(install: false);
+    expect(controller.tunInstallation.value, ProxyTunInstallation.notInstalled);
+    expect(controller.tunInstallationAction.value, isNull);
+    expect(controller.config.value.tunEnabled, isFalse);
+    expect(env.settings.globalDynamicProxyConfig!.tunEnabled, isFalse);
+  });
+
   test('联合启动需等待系统代理确认，未生效时按顺序恢复网卡、代理和监听', () async {
     final env = await _setup(initialGateways: const [_gwA]);
     addTearDown(env.controller.onClose);
