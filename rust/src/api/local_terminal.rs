@@ -378,7 +378,7 @@ fn resize_pty(master: &SharedMaster, next: TerminalSize) {
 }
 
 fn drain_before_resize(
-    local: &LocalTerminal,
+    input: &mpsc::Sender<Vec<u8>>,
     screen: &mut TerminalCore,
     output: &mut mpsc::Receiver<Vec<u8>>,
     pending: &mut Option<(Vec<u8>, usize)>,
@@ -386,28 +386,29 @@ fn drain_before_resize(
     eof: &mut bool,
 ) {
     const MAX_DRAIN_BYTES: usize = 65536;
-    let mut feed_slice = |data: &[u8], mut offset: usize| {
-        while offset < data.len() {
-            let end = (offset + screen.parse_chunk_size()).min(data.len());
-            let reply = screen.feed(&data[offset..end]);
-            *parsed += end - offset;
-            offset = end;
+    let mut parse = |screen: &mut TerminalCore, data: &[u8]| {
+        for chunk in data.chunks(screen.parse_chunk_size()) {
+            let reply = screen.feed_parsed(chunk);
+            *parsed += chunk.len();
             if !reply.is_empty() {
-                let _ = local.input.try_send(reply);
+                let _ = input.try_send(reply);
             }
         }
     };
 
     let mut drained = 0usize;
     if let Some((data, offset)) = pending.take() {
-        drained += data.len().saturating_sub(offset);
-        feed_slice(&data, offset);
+        // The entire packet was recorded on receipt, including the unparsed tail.
+        let tail = &data[offset..];
+        drained += tail.len();
+        parse(screen, tail);
     }
     while !*eof && drained < MAX_DRAIN_BYTES {
         match output.try_recv() {
             Ok(data) => {
                 drained += data.len();
-                feed_slice(&data, 0);
+                screen.record_output(&data);
+                parse(screen, &data);
             }
             Err(mpsc::error::TryRecvError::Empty) => break,
             Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -495,7 +496,7 @@ async fn run_frames(
             result = sizes.changed(), if !eof => {
                 if result.is_err() { break; }
                 // 变更内核列宽前先消化旧宽度已入队的 PTY 输出，再与 TIOCSWINSZ 同步更新。
-                drain_before_resize(local, &mut screen, output, &mut pending, &mut parsed, &mut eof);
+                drain_before_resize(&local.input, &mut screen, output, &mut pending, &mut parsed, &mut eof);
                 let size = *sizes.borrow_and_update();
                 screen.resize(size.cols.into(), size.rows.into());
                 #[cfg(unix)]
@@ -689,6 +690,49 @@ mod tests {
         })
         .await
         .expect("PTY frame timed out")
+    }
+
+    #[tokio::test]
+    async fn resize_drain_records_only_new_packets_and_parses_each_byte_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resize.cast");
+        let recorder = Arc::new(crate::terminal::recording::Recorder::default());
+        recorder
+            .start(path.to_string_lossy().into_owned(), 80, 24)
+            .unwrap();
+        let mut screen = TerminalCore::new(80, 24, 10);
+        screen.recorder = Some(recorder.clone());
+        let (input, mut replies) = mpsc::channel(1);
+        let (tx, mut output) = mpsc::channel(1);
+
+        screen.record_output(b"abc");
+        screen.feed_parsed(b"a");
+        let mut pending = Some((b"abc".to_vec(), 1));
+        tx.try_send(b"def\x1b[6n".to_vec()).unwrap();
+        let mut parsed = 1;
+        let mut eof = false;
+        drain_before_resize(
+            &input,
+            &mut screen,
+            &mut output,
+            &mut pending,
+            &mut parsed,
+            &mut eof,
+        );
+        assert_eq!(replies.try_recv().unwrap(), b"\x1b[1;7R");
+        assert_eq!(parsed, b"abcdef\x1b[6n".len());
+
+        recorder.stop().await.unwrap();
+        let cast = std::fs::read_to_string(path).unwrap();
+        let recorded: String = cast
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let (_, _, text): (f64, String, String) = serde_json::from_str(line).unwrap();
+                text
+            })
+            .collect();
+        assert_eq!(recorded, "abcdef\x1b[6n");
     }
 
     #[tokio::test]

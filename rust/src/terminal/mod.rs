@@ -212,6 +212,15 @@ impl TerminalCore {
 
     pub fn feed_parsed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut handler = TrackingHandler::new(&mut self.term, &mut self.identities);
+        // When é in "éX中" spans two reads, vte 0.15 can skip X if its
+        // four-byte scratch buffer completes é but holds only the start of 中.
+        // Finish the split scalar first only for continuation + ASCII + non-ASCII.
+        let bytes = if let [0x80..=0xbf, 0..=0x7f, 0x80..=0xff, ..] = bytes {
+            self.parser.advance(&mut handler, &bytes[..1]);
+            &bytes[1..]
+        } else {
+            bytes
+        };
         self.parser.advance(&mut handler, bytes);
         self.pending = true;
         self.drain_events()
@@ -612,6 +621,45 @@ mod tests {
         assert_eq!(line.clusters[0].text, "e\u{301}");
         assert_eq!(core.feed(b"\x1b[6n"), b"\x1b[1;4R");
         assert!(!core.feed(b"\x1b[c").is_empty());
+    }
+
+    #[test]
+    fn packet_boundaries_preserve_ascii_between_multibyte_characters() {
+        let bytes = "éX中 a\u{301} 🙂\r\né\n界\x1b[6n".as_bytes();
+        let mut whole = TerminalCore::new(20, 4, 10);
+        let reply = whole.feed(bytes);
+        let expected = serde_json::to_value(whole.frame().unwrap()).unwrap();
+
+        for split in 1..bytes.len() {
+            let mut core = TerminalCore::new(20, 4, 10);
+            let mut actual = core.feed(&bytes[..split]);
+            actual.extend(core.feed(&bytes[split..]));
+            let frame = core.frame().unwrap();
+            assert_eq!(text(&frame.lines[0]), "éX中 a 🙂", "split at {split}");
+            assert_eq!(actual, reply, "reply at split {split}");
+            assert_eq!(
+                serde_json::to_value(frame).unwrap(),
+                expected,
+                "split at {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn synchronized_updates_preserve_split_text_and_control_characters() {
+        let mut core = TerminalCore::new(20, 4, 10);
+        core.feed(b"\x1b[?2026h");
+        for line in ["éX中\r\n", "é\n界"] {
+            let (lead, rest) = line.as_bytes().split_at(1);
+            core.feed(lead);
+            core.feed(rest);
+        }
+        assert!(core.frame().is_none());
+        assert_eq!(core.feed(b"\x1b[?2026l\x1b[6n"), b"\x1b[3;4R");
+        let frame = core.frame().unwrap();
+        assert_eq!(text(&frame.lines[0]), "éX中");
+        assert_eq!(text(&frame.lines[1]), "é");
+        assert_eq!(text(&frame.lines[2]), " 界");
     }
 
     #[test]
