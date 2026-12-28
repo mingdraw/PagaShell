@@ -8,7 +8,7 @@ typedef InMemoryRequestHandler = Future<Map<String, dynamic>> Function(
 );
 
 /// 供单测与组件测试使用的内存版 [DaemonClient] 替身。
-class InMemoryDaemonClient implements DaemonClient {
+class InMemoryDaemonClient implements DaemonClient, DaemonConnectionIdentity {
   InMemoryDaemonClient({
     this.pid = 4242,
     this.protocolVersion = 1,
@@ -36,6 +36,8 @@ class InMemoryDaemonClient implements DaemonClient {
 
   bool started = false;
   bool connected = false;
+  @override
+  Object? connectionIdentity;
 
   @override
   Stream<DaemonEvent> get events => _events.stream;
@@ -52,6 +54,7 @@ class InMemoryDaemonClient implements DaemonClient {
   @override
   Future<DaemonConnectInfo> connect() async {
     connected = true;
+    connectionIdentity = Object();
     return DaemonConnectInfo(
       pid: pid,
       protocolVersion: protocolVersion,
@@ -111,6 +114,7 @@ class InMemoryDaemonClient implements DaemonClient {
   @override
   Future<void> disconnect() async {
     connected = false;
+    connectionIdentity = null;
   }
 
   @override

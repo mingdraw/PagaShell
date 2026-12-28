@@ -14,7 +14,20 @@ import 'stored_tree_repository.dart';
 
 /// 主机的 drift(SQLite) 持久化实现。tags 以换行符连接存储。
 class DriftHostRepository(final AppDatabase _db, {final bool gateways = false})
-    implements HostRepository, ServiceBatchWriter {
+    implements HostRepository, ServiceBatchWriter, HostSnapshotReader {
+  final _published = DirectorySnapshot<Host>();
+
+  @override
+  Future<List<Host>> readHostSnapshot() async {
+    try {
+      final rows = await _published.read(_db, _db.hosts.actualTableName);
+      if (rows != null) return rows;
+    } on Exception {
+      // 临时表无法验证时仍可查主表。主表的读取错误照常向上传递。
+    }
+    return getAll();
+  }
+
   // 普通服务保存的也是完整默认配置。和旧库的空对象一样可直接复用。
   static const _defaultProxy = ProxyConfig();
   static final _defaultProxyJson = jsonEncode(_defaultProxy.toJson());
@@ -87,7 +100,7 @@ class DriftHostRepository(final AppDatabase _db, {final bool gateways = false})
           return null;
         }
         return _toEntity(row);
-      });
+      }, snapshot: gateways ? null : _published);
 
   @override
   Future<List<Host>> getAll({String? name, String query = ''}) async {

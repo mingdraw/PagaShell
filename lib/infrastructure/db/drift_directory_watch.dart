@@ -40,13 +40,39 @@ extension DirectoryEditBatch on Batch {
   }
 }
 
+/// 只借用订阅内部已消费完增量的目录。没有监听者时不延长目录的生命周期。
+final class DirectorySnapshot<T extends NamedEntry> {
+  WeakReference<List<T>>? _rows;
+  int _version = 0;
+  int _revision = 0;
+
+  Future<List<T>?> read(GeneratedDatabase db, String table) async {
+    final ref = _rows;
+    if (ref == null || ref.target == null) return null;
+    // data_version 识别其他连接的提交，writes 识别本连接的写入。
+    // 事务回滚不会撤销 total_changes，必须同时验证事务内写入的编辑标记。
+    final proof = await db
+        .customSelect(
+          'SELECT 1 FROM pragma_data_version, temp.directory_edits e '
+          'WHERE data_version = ? AND e.source = ? '
+          'AND e.revision = ? AND e.revision = $_writes LIMIT 1',
+          variables: [Variable(_version), Variable(table), Variable(_revision)],
+        )
+        .getSingleOrNull();
+    // 等待期间可能又有通知，复制列表时不能与下一次就地修改交错。
+    if (proof == null || !identical(_rows, ref)) return null;
+    return ref.target?.toList(growable: false);
+  }
+}
+
 /// Drift 仍合并事务通知。变更序号和对应行在同一条查询内读取。
 Stream<List<T>> watchDirectory<D extends Object, T extends NamedEntry>(
   GeneratedDatabase db,
   TableInfo<Table, D> table,
   Future<List<T>> Function() readAll,
-  T? Function(D) decode,
-) {
+  T? Function(D) decode, {
+  DirectorySnapshot<T>? snapshot,
+}) {
   final name = table.actualTableName;
   final updates = db
       .customSelect(
@@ -64,6 +90,7 @@ Stream<List<T>> watchDirectory<D extends Object, T extends NamedEntry>(
     var writes = 0;
 
     Future<List<T>> refresh(List<QueryRow> rows) async {
+      snapshot?._rows = null;
       final last = cached;
       cached = null;
       final previous = version;
@@ -90,7 +117,14 @@ Stream<List<T>> watchDirectory<D extends Object, T extends NamedEntry>(
         if (next != null) last[index] = next;
         cursor -= 2;
       }
-      return cached = cursor == since ? last : await readAll();
+      if (cursor != since) return cached = await readAll();
+      if (snapshot != null) {
+        snapshot
+          .._version = version!
+          .._revision = writes
+          .._rows = WeakReference(last);
+      }
+      return cached = last;
     }
 
     // 刷新过程中也暂停 Drift 的监听，避免在消费者暂停时积压全量快照。

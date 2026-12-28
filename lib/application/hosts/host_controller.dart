@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:get/get.dart';
 
@@ -30,7 +31,7 @@ class HostController extends DirectoryController<Host> {
     this._privateKeyValidator,
     this._sessions,
     this._moshAllowed,
-  }) : super(() => _watchHosts(_repository, _moshAllowed));
+  }) : super(_repository.watchAll);
 
   final HostRepository _repository;
   final SecretStore _secretStore;
@@ -40,29 +41,31 @@ class HostController extends DirectoryController<Host> {
   final RxBool? _moshAllowed;
   bool get moshAllowed => _moshAllowed?.value == true;
 
+  // 后台同步需要比较保存值，不能用已按实验开关隐藏 Mosh 的界面列表。
+  List<Host>? _storedHosts;
+  List<Host>? get storedHosts => _storedHosts;
+
   // Re-project the original service snapshots on a preference change. No DB
   // migration, and no hidden Mosh flag leaking into menus, search or tools.
-  static Stream<List<Host>> _watchHosts(
-    HostRepository repository,
-    RxBool? allowed,
-  ) => Stream.multi((events) {
-    List<Host>? saved;
+  @override
+  Stream<List<Host>> watchEntries() => Stream.multi((events) {
     void publish() {
-      if (saved case final items?) {
-        events.addSync(_effectiveHosts(items, allowed?.value == true));
+      if (_storedHosts case final items?) {
+        events.addSync(_effectiveHosts(items, moshAllowed));
       }
     }
 
-    final changes = allowed?.listen((_) => publish());
-    final services = repository.watchAll().listen(
+    final changes = _moshAllowed?.listen((_) => publish());
+    final services = super.watchEntries().listen(
       (items) {
-        saved = items;
+        _storedHosts = UnmodifiableListView(items);
         publish();
       },
       onError: events.addErrorSync,
       onDone: events.closeSync,
     );
     events.onCancel = () async {
+      _storedHosts = null;
       await changes?.cancel();
       await services.cancel();
     };

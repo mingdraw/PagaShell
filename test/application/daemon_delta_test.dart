@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/daemon/daemon_sync_service.dart';
+import 'package:pagashell/application/hosts/host_controller.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/application/tray/system_tray_controller.dart';
@@ -13,6 +14,8 @@ import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/tray/system_tray.dart';
 import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
+import 'package:pagashell/infrastructure/db/drift_host_repository.dart';
+import 'package:pagashell/infrastructure/db/drift_host_tree_repository.dart';
 import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_host_repository.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
@@ -81,6 +84,121 @@ Future<InMemoryDaemonClient> _connected({
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   tearDown(Get.reset);
+
+  test(
+    'committed notes refresh the directory without resending configuration',
+    () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final hosts = DriftHostRepository(db);
+      final tree = DriftHostTreeRepository(db);
+      final host = Host(
+        id: 'a',
+        name: 'A',
+        hostname: 'example.test',
+        username: 'u',
+        tags: ['a'],
+      );
+      await tree.saveHost(host);
+      final gateways = DriftHostRepository(db, gateways: true);
+      final gateway = Host(
+        id: 'gw',
+        name: 'Gateway',
+        hostname: 'gw.test',
+        username: 'u',
+      );
+      await gateways.upsert(gateway);
+      final daemon = await _connected();
+      InMemoryBinding(
+        daemon: daemon,
+        hostRepository: hosts,
+        gatewayRepository: gateways,
+      ).dependencies();
+      final sync = Get.find<DaemonSyncService>();
+      await sync.markUiReady();
+      await _settle();
+      daemon.requests.clear();
+      final controller = Get.find<HostController>();
+      expect(controller.byId('a')!.name, 'A');
+      await tree.saveHost(host.copyWith(note: 'local'));
+      await _settle();
+      expect((await hosts.getById('a'))!.note, 'local');
+      expect(controller.byId('a')!.note, 'local');
+      expect(daemon.requests, isEmpty);
+
+      await tree.saveHost(host.copyWith(note: 'also local', tags: ['b']));
+      await _settle();
+      final sent = daemon.requests.single;
+      expect(sent.method, 'sync.snapshot');
+      expect(
+        (sent.params['hosts'] as List).single,
+        containsPair('tags', ['b']),
+      );
+      daemon.requests.clear();
+      await gateways.upsert(gateway.copyWith(name: 'new gateway'));
+      await _settle();
+      expect(
+        (daemon.requests.single.params['gateways'] as List).single,
+        containsPair('name', 'new gateway'),
+      );
+      daemon.requests.clear();
+      await hosts.remove('a');
+      await _settle();
+      expect(daemon.requests.single.params['hosts'], isEmpty);
+    },
+  );
+
+  test('notes never suppress a pending change, a failed snapshot or a new connection', () async {
+    var ok = true;
+    final daemon = await _connected(request: (_, _) async => {'ok': ok});
+    final hosts = _Hosts();
+    final host = Host(
+      id: 'a',
+      name: 'A',
+      hostname: 'example.test',
+      username: 'u',
+    );
+    await hosts.upsert(host);
+    InMemoryBinding(daemon: daemon, hostRepository: hosts).dependencies();
+    final sync = Get.find<DaemonSyncService>();
+    await sync.markUiReady();
+    await _settle();
+    hosts.reads = 0;
+    daemon.requests.clear();
+    final renamed = host.copyWith(name: 'renamed');
+    await hosts.upsert(renamed);
+    await Future<void>.delayed(Duration.zero);
+    await hosts.upsert(renamed.copyWith(note: '1'));
+    await _settle();
+    expect(hosts.reads, 1);
+    expect(
+      (daemon.requests.single.params['hosts'] as List).single,
+      containsPair('name', 'renamed'),
+    );
+    ok = false;
+    await sync.syncSnapshotNow();
+    ok = true;
+    await hosts.upsert(renamed.copyWith(note: '2'));
+    await _settle();
+    expect(hosts.reads, 3);
+    await daemon.disconnect();
+    await daemon.connect();
+    await hosts.upsert(renamed.copyWith(note: '3'));
+    await _settle();
+    expect(hosts.reads, 4);
+    await hosts.upsert(renamed.copyWith(note: '4'));
+    await _settle();
+    expect(hosts.reads, 4);
+
+    Get.find<SettingsController>().experimentalMosh.value = false;
+    await hosts.upsert(renamed.copyWith(note: '5', moshEnabled: true));
+    await _settle();
+    expect(Get.find<HostController>().byId('a')!.moshEnabled, isFalse);
+    expect(
+      (daemon.requests.last.params['hosts'] as List).single,
+      containsPair('moshEnabled', true),
+    );
+  });
 
   test(
     'runtime events and menu repaint do not echo a configuration snapshot',
@@ -313,5 +431,9 @@ void main() {
     vault.locked = true;
     await sync.syncSnapshotNow();
     expect(updates, hasLength(3));
+    vault.locked = false;
+    await hosts.upsert((await hosts.getById('h0'))!.copyWith(note: 'recover'));
+    await _settle();
+    expect(updates, hasLength(4));
   });
 }

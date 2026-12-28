@@ -75,6 +75,7 @@ class InMemoryBinding extends Bindings {
   InMemoryBinding({
     SettingsRepository? settingsRepository,
     this.hostRepository,
+    this.gatewayRepository,
     this.sshEngine = const _StubEngine(),
     this.sshKeyGenerator,
     this.localTerminalEngine,
@@ -104,6 +105,7 @@ class InMemoryBinding extends Bindings {
 
   final SettingsRepository settingsRepository;
   final HostRepository? hostRepository;
+  final HostRepository? gatewayRepository;
   final DaemonClient? daemon;
   final SshEngine sshEngine;
   final SshKeyGenerator? sshKeyGenerator;
@@ -134,7 +136,8 @@ class InMemoryBinding extends Bindings {
       folders: folderRepository,
       hosts: hostRepository,
     );
-    final gatewayRepository = InMemoryHostRepository();
+    final gatewayRepository =
+        this.gatewayRepository ?? InMemoryHostRepository();
     final IdentityRepository identityRepository = InMemoryIdentityRepository(
       services: hostRepository,
       gateways: gatewayRepository,

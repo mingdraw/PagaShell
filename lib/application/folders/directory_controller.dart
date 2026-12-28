@@ -17,13 +17,16 @@ abstract class DirectoryController<T extends NamedEntry>(
   List<T>? _sorted;
   Map<String, T>? _byId;
 
+  @protected
+  Stream<List<T>> watchEntries() => _watchAll();
+
   @override
   void onInit() {
     super.onInit();
     // 服务和网关共表，只跳过每一项都复用原对象的通知。同 ID 改名也要刷新。
     const same = ListEquality<Object>(IdentityEquality());
     var first = true;
-    _subscription = _watchAll().listen((items) {
+    _subscription = watchEntries().listen((items) {
       if (first || !same.equals(entries, items)) entries.assignAll(items);
       first = false;
     });

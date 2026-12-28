@@ -41,6 +41,11 @@ class const DaemonException(final String code, final String message)
   String toString() => 'DaemonException($code): $message';
 }
 
+/// 可选的连接标识。断开时返回 null，每次重新握手必须更换标识。
+abstract interface class DaemonConnectionIdentity {
+  Object? get connectionIdentity;
+}
+
 /// 进程内 Rust 服务的客户端抽象。
 abstract interface class DaemonClient {
   Future<int> ensureStarted();

@@ -23,7 +23,7 @@ final class const DaemonCallbackFrame(final DaemonCallback callback)
     extends DaemonIncomingFrame;
 
 /// 通过 FRB 访问主进程内的 Rust 服务。窗口隐藏时连接保持有效。
-class RustDaemonClient implements DaemonClient {
+class RustDaemonClient implements DaemonClient, DaemonConnectionIdentity {
   RustDaemonClient({
     Future<int> Function()? ensureStartedFn,
     Stream<String> Function()? connectStreamFn,
@@ -82,6 +82,11 @@ class RustDaemonClient implements DaemonClient {
   DaemonException? _unavailable;
 
   bool get _disposed => _unavailable == _released;
+
+  @override
+  Object? get connectionIdentity => _unavailable == null && _connecting == null
+      ? _connection?.hello.future
+      : null;
 
   @override
   Stream<DaemonEvent> get events => _events.stream;

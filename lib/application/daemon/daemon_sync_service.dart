@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:collection/collection.dart' show DeepCollectionEquality;
 import 'package:get/get.dart';
 
 import '../../domain/daemon/daemon_client.dart';
@@ -66,6 +67,16 @@ class DaemonSyncService({
   bool _applyingDaemonMinimizeToTray = false;
   bool _uiAttachRequested = false;
   bool _disposed = false;
+  Object? _snapshotConnection;
+
+  Object? get _connection => switch (_daemon) {
+    final DaemonConnectionIdentity client => client.connectionIdentity,
+    _ => null,
+  };
+
+  bool get _hasConfirmedSnapshot =>
+      _snapshotConnection != null &&
+      identical(_snapshotConnection, _connection);
 
   @override
   void onInit() {
@@ -76,9 +87,23 @@ class DaemonSyncService({
       _subscriptions.add(source.changes.listen((_) => _scheduleSnapshotSync()));
     }
     var lastMcp = _aiSettings.state.value.mcp;
+    var previousHosts = _hosts.storedHosts;
     _workers.addAll([
+      ever(_hosts.hosts, (visible) {
+        final after = _hosts.storedHosts;
+        // GetX assignAll 先通知 clear 再通知 addAll。真正清空时保存列表也为空。
+        if (visible.isEmpty && after != null && after.isNotEmpty) return;
+        final before = previousHosts;
+        previousHosts = after;
+        // 不动其他事件的定时器。失败、在途、重连和凭据重读仍走完整路径。
+        if (_hasConfirmedSnapshot &&
+            !_secretSync.hasWatchedSecrets &&
+            _noteOnly(before, after)) {
+          return;
+        }
+        _scheduleSnapshotSync();
+      }),
       everAll([
-        _hosts.hosts,
         _gateways.hosts,
         _identities.identities,
         _settings.sshAgentEndpointRevision,
@@ -274,8 +299,14 @@ class DaemonSyncService({
   };
 
   Future<void> _sendSnapshot() async {
+    final confirmed = _hasConfirmedSnapshot;
+    _snapshotConnection = null;
     final (hosts, gateways, identities, knownHosts, sshAgentEndpoint) = await (
-      _hostRepository.getAll(),
+      switch (_hostRepository) {
+        final HostSnapshotReader source when confirmed =>
+          source.readHostSnapshot(),
+        _ => _hostRepository.getAll(),
+      },
       _gatewayRepository.getAll(),
       _identityRepository.getAll(),
       _knownHosts.listAll(),
@@ -314,7 +345,8 @@ class DaemonSyncService({
     if (_disposed) return;
 
     try {
-      await _daemon.request('sync.snapshot', {
+      final connection = _connection;
+      final result = await _daemon.request('sync.snapshot', {
         'settings': {
           ..._trayPreferences(),
           'experimentalRemoteCode': remoteCode,
@@ -331,6 +363,7 @@ class DaemonSyncService({
         'knownHosts': [for (final kh in knownHosts) _encodeKnownHost(kh)],
         'uiSessions': _encodeUiSessions(),
       });
+      if (result['ok'] == true) _snapshotConnection = connection;
     } on Object {
       // 本地服务暂未连接或已断开时忽略后台同步错误。
     }
@@ -344,6 +377,29 @@ class DaemonSyncService({
     } on Object {
       // 忽略瞬态断连。
     }
+  }
+
+  // Host 的 == 只比较 ID。仅对单行替换复用协议编码，避免维护第二份字段清单。
+  bool _noteOnly(List<Host>? before, List<Host>? after) {
+    if (before == null || after == null || before.length != after.length) {
+      return false;
+    }
+    var changed = false;
+    for (var i = 0; i < after.length; i++) {
+      final old = before[i];
+      final next = after[i];
+      if (identical(old, next)) continue;
+      if (changed ||
+          old.note == next.note ||
+          !const DeepCollectionEquality().equals(
+            _encodeHost(old),
+            _encodeHost(next),
+          )) {
+        return false;
+      }
+      changed = true;
+    }
+    return changed;
   }
 
   // 只发送 Rust 后台服务消费的字段。其余使用协议 v1 的默认值。

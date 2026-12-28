@@ -74,6 +74,67 @@ void main() {
     expect((await _next(via)).single.name, '改名');
   });
 
+  test('后台快照复用已确认的服务行，订阅者和后续修改都不能改写旧快照', () async {
+    expect((await services.readHostSnapshot()).map((h) => h.id), ['a', 'b']);
+    final hosts = _watch(services.watchAll());
+    final before = await _next(hosts);
+    await services.upsert(_one.copyWith(name: '改名'));
+    final published = await _next(hosts);
+    final renamed = published.first;
+    published.clear();
+    final saved = await services.readHostSnapshot();
+    expect(saved.first, same(renamed));
+    expect(saved.last, same(before.last));
+    expect((await gateways.readHostSnapshot()).single.id, 'g');
+
+    await services.upsert(_one.copyWith(name: '再改名'));
+    // 订阅暂停时也要看到已提交的版本。
+    expect((await services.readHostSnapshot()).first.name, '再改名');
+    expect((await _next(hosts)).first.name, '再改名');
+    expect(saved.first.name, '改名');
+    await db.customStatement("UPDATE hosts SET note='direct' WHERE id='b'");
+    expect((await services.readHostSnapshot()).last.note, 'direct');
+  });
+
+  test('无法核对编辑记录时仍能读取主表，主表错误照常上报', () async {
+    final hosts = _watch(services.watchAll());
+    await _next(hosts);
+    await services.upsert(_one.copyWith(name: '改名'));
+    final published = await _next(hosts);
+    expect((await services.readHostSnapshot()).first, same(published.first));
+    await db.customStatement('DROP TABLE temp.directory_edits');
+    await db.customStatement("UPDATE hosts SET name='direct' WHERE id='a'");
+    expect((await services.readHostSnapshot()).first.name, 'direct');
+    await db.customStatement("UPDATE hosts SET proxy_config_json='invalid'");
+    await expectLater(services.readHostSnapshot(), throwsFormatException);
+  });
+
+  test('事务外的后台读取与回滚交错时不能拿到事务内发布的增量', () async {
+    final outside = Zone.current;
+    late Future<List<Host>> pending;
+    await expectLater(
+      db.transaction(() async {
+        final hosts = StreamIterator(services.watchAll());
+        try {
+          await _next(hosts);
+          await services.upsert(_one.copyWith(name: '未提交'));
+          final rows = await _next(hosts);
+          expect(rows.first.name, '未提交');
+          expect((await services.readHostSnapshot()).first, same(rows.first));
+          // 模拟在数据库事务之外注册的后台同步任务同时开始读取。
+          pending = outside.run(services.readHostSnapshot);
+          await Future<void>.delayed(Duration.zero);
+          throw StateError('rollback');
+        } finally {
+          await hosts.cancel();
+        }
+      }),
+      throwsStateError,
+    );
+    expect((await pending).first.name, _one.name);
+    expect((await services.readHostSnapshot()).first.name, _one.name);
+  });
+
   test('标签批次只更新变化字段，超过记录窗口仍发布完整快照', () async {
     for (var i = 0; i < 18; i++) {
       await services.upsert(Host(id: 'h$i', name: 'h$i', hostname: 'h.test'));
@@ -298,7 +359,11 @@ void main() {
     await local.upsert(_two);
     final hosts = _watch(local.watchAll());
     await _next(hosts);
+    await local.upsert(_one.copyWith(name: '改名'));
+    final published = await _next(hosts);
+    expect((await local.readHostSnapshot()).first, same(published.first));
     await DriftHostRepository(second).upsert(_two.copyWith(note: 'external'));
+    expect((await local.readHostSnapshot()).last.note, 'external');
     await local.upsert(_one.copyWith(note: 'local'));
     expect((await _next(hosts)).map((h) => h.note), ['local', 'external']);
     final schema = await first

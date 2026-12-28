@@ -17,6 +17,7 @@ class DaemonSecretSync({
   required final SecretStore _secretStore,
 }) {
   final _watched = <String>{};
+  bool get hasWatchedSecrets => _watched.isNotEmpty;
   final _changed = <String>{};
   bool _queued = false;
   bool _closed = false;

@@ -33,6 +33,11 @@ abstract interface class HostRepository {
   Future<void> remove(String id);
 }
 
+/// 为后台同步读取完整主机目录。无法确认已发布目录仍最新时须重新读取。
+abstract interface class HostSnapshotReader {
+  Future<List<Host>> readHostSnapshot();
+}
+
 /// 仅用于无网关、无凭证写入的新增服务。失败必须回滚整批，供导入器逐条重试。
 abstract interface class ServiceBatchWriter {
   Future<void> appendDirectServices(List<Host> services);
