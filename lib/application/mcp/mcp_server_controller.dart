@@ -36,6 +36,7 @@ class McpServerController extends GetxController {
       knownHosts: knownHosts,
       remoteCode: _remoteCode,
       accessMode: () => _aiSettings.state.value.mcp.accessMode,
+      useSshTerminal: () => _aiSettings.state.value.useSshTerminal,
       onAudit: _recordAudit,
     );
   }
@@ -47,6 +48,7 @@ class McpServerController extends GetxController {
   final DaemonClient? _daemon;
   Future<void> Function()? syncUiSessions;
   Worker? _codeWorker;
+  Worker? _sshWorker;
   late final McpToolExecutor _executor;
 
   final busy = false.obs;
@@ -63,6 +65,12 @@ class McpServerController extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    var terminal = _aiSettings.state.value.useSshTerminal;
+    _sshWorker = ever(_aiSettings.state, (settings) {
+      if (terminal == settings.useSshTerminal) return;
+      terminal = settings.useSshTerminal;
+      _executor.resetBackgroundSsh();
+    });
     if (_daemon case final daemon?) {
       _daemonEventsSub = daemon.events.listen(_handleDaemonEvent);
       _daemonCallbacksSub = daemon.callbacks.listen(
@@ -88,6 +96,8 @@ class McpServerController extends GetxController {
   void onClose() {
     _closing = true;
     _codeWorker?.dispose();
+    _sshWorker?.dispose();
+    _executor.resetBackgroundSsh();
     _executor.invalidatePendingCodeRequests();
     unawaited(_daemonEventsSub?.cancel());
     unawaited(_daemonCallbacksSub?.cancel());
@@ -185,15 +195,41 @@ class McpServerController extends GetxController {
           );
           return;
         }
+        final requestedMode = callback.params['useSshTerminal'];
+        if (requestedMode is bool &&
+            requestedMode != _aiSettings.state.value.useSshTerminal &&
+            const {
+              'connect_host',
+              'open_service',
+              'read_terminal_output',
+              'exec_ssh_command',
+              'send_terminal_command',
+            }.contains(tool)) {
+          await daemon.replyCallback(
+            callback.id,
+            result: {
+              'text': 'SSH mode changed. Nothing executed. Refresh sessions before retrying.',
+              'isError': true,
+            },
+          );
+          return;
+        }
         try {
           final args = Map<String, dynamic>.from(rawArgs);
           final (:result, :audit) = await _executor.callToolWithAudit(
             tool,
             args,
           );
-          if ((tool == 'open_service' || tool == 'connect_host') &&
+          if ((tool == 'open_service' ||
+                  tool == 'connect_host' ||
+                  args.containsKey('host_id')) &&
               !result.isError) {
-            await syncUiSessions?.call();
+            try {
+              await syncUiSessions?.call();
+            } on Object {
+              // The operation already ran. A later session snapshot can retry
+              // synchronization without asking the client to repeat the command.
+            }
           }
           await daemon.replyCallback(
             callback.id,

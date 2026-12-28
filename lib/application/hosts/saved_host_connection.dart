@@ -216,6 +216,8 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
   bool reuseExisting = true,
   bool sshOnly = false,
   bool requireTrustedHostKey = true,
+  Object? backgroundSshOwner,
+  bool Function()? cancelled,
   Duration timeout = const Duration(seconds: 30),
 }) async {
   final id = hostId?.trim() ?? '';
@@ -328,11 +330,17 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
     targetKind = requestedKind ?? SessionKind.terminal;
   }
 
+  final background =
+      backgroundSshOwner != null &&
+      targetKind == SessionKind.terminal &&
+      host.supportsSshChannels;
   bool matchesExisting(Session session) =>
       session.host.id == host.id &&
       session.kind == targetKind &&
       (session.kind != SessionKind.terminal ||
-          session.host.moshEnabled == host.moshEnabled);
+          (session.host.moshEnabled == host.moshEnabled &&
+              session.host.hostname == host.hostname &&
+              session.host.port == host.port));
 
   OpenSavedHostOutcome connected(Session session, {bool reused = false}) =>
       OpenSavedHostOutcome(
@@ -362,19 +370,28 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
     );
   }
 
+  if (cancelled?.call() == true) return failure('Cancelled.', 'cancelled');
   if (reuseExisting) {
-    final ready = sessions.sessions.firstWhereOrNull(
-      (session) =>
-          matchesExisting(session) &&
-          (sshOnly
-              ? isReadySshSession(session)
-              : session.phase == SessionPhase.ready),
-    );
+    bool usable(Session session) =>
+        matchesExisting(session) &&
+        (sshOnly || background
+            ? isReadySshSession(session)
+            : session.phase == SessionPhase.ready);
+    final active = sessions.activeSession;
+    final ready = active != null && usable(active)
+        ? active
+        : sessions.sessions.firstWhereOrNull(usable) ??
+              (background
+                  ? sessions
+                        .backgroundSshSessions(backgroundSshOwner)
+                        .where(usable)
+                        .firstOrNull
+                  : null);
     if (ready != null) {
-      if (!sshOnly) sessions.activate(ready.id);
+      if (!sshOnly && !background) sessions.activate(ready.id);
       return connected(ready, reused: true);
     }
-    if (!requireTrustedHostKey) {
+    if (!background && !requireTrustedHostKey) {
       final pending = sessions.sessions.firstWhereOrNull(
         (session) =>
             matchesExisting(session) &&
@@ -420,6 +437,32 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
   );
   if (prepared.error case final error?) {
     return failure(error, 'missing saved credentials', denied: true);
+  }
+
+  if (cancelled?.call() == true) return failure('Cancelled.', 'cancelled');
+  if (background) {
+    try {
+      return connected(
+        await sessions.openBackgroundSsh(
+          backgroundSshOwner,
+          host,
+          prepared.credentials!,
+          gateway: prepared.gateway,
+          timeout: timeout,
+          cancelled: cancelled,
+        ),
+      );
+    } on TimeoutException {
+      return timedOut(ssh: true);
+    } on BackgroundHostKeyRejected {
+      return failure(
+        'Host key unknown or changed. Verify it in PagaShell before using background SSH.',
+        'host key rejected',
+        keyRejected: true,
+      );
+    } on Object {
+      return failure('Background SSH connection failed.', 'connection failed');
+    }
   }
 
   final existingIds = sessions.sessions.map((s) => s.id).toSet();

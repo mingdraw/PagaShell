@@ -315,6 +315,7 @@ class const AiSettings({
   final List<String> pendingSecretDeletes = const [],
   final AiReasoningEffort reasoningEffort = AiReasoningEffort.auto,
   final AgentAccessMode accessMode = AgentAccessMode.requestApproval,
+  final bool useSshTerminal = true,
   final McpServerConfig mcp = const McpServerConfig(),
 }) {
   AiModelConfig? get selectedModel =>
@@ -332,6 +333,7 @@ class const AiSettings({
     List<String>? pendingSecretDeletes,
     AiReasoningEffort? reasoningEffort,
     AgentAccessMode? accessMode,
+    bool? useSshTerminal,
     McpServerConfig? mcp,
   }) => AiSettings(
     models: models ?? this.models,
@@ -341,6 +343,7 @@ class const AiSettings({
     pendingSecretDeletes: pendingSecretDeletes ?? this.pendingSecretDeletes,
     reasoningEffort: reasoningEffort ?? this.reasoningEffort,
     accessMode: accessMode ?? this.accessMode,
+    useSshTerminal: useSshTerminal ?? this.useSshTerminal,
     mcp: mcp ?? this.mcp,
   );
 }

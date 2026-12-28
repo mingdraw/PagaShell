@@ -7,12 +7,24 @@ class const AgentContextSample({
   required final int tokens,
   required final bool estimated,
   final int? limit,
+  // Matching local estimate, so the next request adds only the delta to the
+  // provider's count (including after a tool checkpoint or a restart).
+  final int? localTokens,
 }) {
+  AgentContextSample withToolResults(int extra) => AgentContextSample(
+    scope: scope,
+    tokens: tokens + extra,
+    estimated: true,
+    limit: limit,
+    localTokens: localTokens == null ? null : localTokens! + extra,
+  );
+
   Map<String, Object> toJson() => {
     'scope': scope,
     'tokens': tokens,
     'estimated': estimated,
     'limit': ?limit,
+    'localTokens': ?localTokens,
   };
 
   static AgentContextSample? fromJson(Object? value) {
@@ -24,11 +36,13 @@ class const AgentContextSample({
         }
         when scope.isNotEmpty && tokens > 0) {
       final limit = (value as Map)['limit'];
+      final local = value['localTokens'];
       return AgentContextSample(
         scope: scope,
         tokens: tokens,
         estimated: estimated,
         limit: limit is int && limit > 0 ? limit : null,
+        localTokens: local is int && local > 0 ? local : null,
       );
     }
     return null;

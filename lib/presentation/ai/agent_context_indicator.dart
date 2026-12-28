@@ -53,7 +53,7 @@ class const AgentContextIndicator(final AgentController agent, {super.key})
         ? null
         : ratio > 0 && ratio < .01
         ? '<1'
-        : '${(ratio * 100).round()}';
+        : '${usage.used * 100 ~/ limit!}';
     final title = '上下文窗口'.tr;
     final status = percent == null
         ? '模型未提供上限'.tr
@@ -105,6 +105,14 @@ class const AgentContextIndicator(final AgentController agent, {super.key})
                 ),
               ),
               Text(count, style: const TextStyle(fontWeight: FontWeight.w500)),
+              if (limit != null)
+                Text(
+                  '达到 95% 时自动压缩'.tr,
+                  style: TextStyle(
+                    color: AppTheme.workbenchSecondary(context),
+                    fontSize: 11,
+                  ),
+                ),
               if (note.isNotEmpty)
                 Text(
                   note,

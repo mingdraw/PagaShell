@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/daemon/daemon_sync_service.dart';
 import 'package:pagashell/application/daemon/host_secret_callback.dart';
 import 'package:pagashell/application/forward/global_port_forward_controller.dart';
@@ -278,7 +279,16 @@ void main() {
       final settingsJson = lastSnapshot!['settings'] as Map<String, dynamic>;
       expect(settingsJson['languageCode'], 'en_US');
       expect(settingsJson['minimizeToTrayOnClose'], isFalse);
-      expect(settingsJson['mcpConfig'], {'accessMode': 'fullAccess'});
+      expect(settingsJson['mcpConfig'], {
+        'accessMode': 'fullAccess',
+        'useSshTerminal': true,
+      });
+      await Get.find<AiSettingsController>().setUseSshTerminal(false);
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect((lastSnapshot!['settings'] as Map)['mcpConfig'], {
+        'accessMode': 'fullAccess',
+        'useSshTerminal': false,
+      });
       expect(settingsJson['x11ServiceIds'], ['h-x11']);
       expect(lastSnapshot!['hosts'] as List<dynamic>, hasLength(2));
       expect(lastSnapshot!['gateways'] as List<dynamic>, hasLength(2));

@@ -31,12 +31,17 @@ extension _AgentExecOperations on AgentController {
       proposal.state.value = AgentCommandState.unavailable;
       return _missingSshTarget;
     }
+    final output = _tools.backgroundOutput;
+    output.record(target, null);
     final result = await _collectExec(
       source as SshExecSource,
       proposal.effectiveCommand,
       proposal.timeoutSecs,
       proposal: proposal,
     );
+    if (_live(proposal.generation) && _boundSession(target) != null) {
+      output.record(target, result);
+    }
     if (entries.any((entry) => identical(entry.command, proposal))) {
       _saveConversation(deferred: true);
     }
@@ -47,7 +52,7 @@ extension _AgentExecOperations on AgentController {
         'execution': 'Ran once on a separate SSH exec channel, outside the interactive terminal and its current working directory. Do not resend.',
       },
       ...result.toJson(),
-      if (result.sudoPasswordRequired) 'note': 'Noninteractive sudo needs user intervention. The card can put the command in the terminal for manual review and entry.',
+      if (result.sudoPasswordRequired) 'note': 'Noninteractive sudo needs user intervention. Ask the user to perform this step manually.',
       if (result.terminal.timedOut || result.terminal.cancelled) 'note': 'The channel was interrupted. A remote service or child process may still have changed state; verify before retrying.',
     });
   }

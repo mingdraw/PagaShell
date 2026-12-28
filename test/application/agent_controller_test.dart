@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/application/ai/agent_api_codec.dart';
+import 'package:pagashell/application/ai/agent_context.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/ai/remote_code_schema.dart';
@@ -101,6 +102,7 @@ void main() {
     FakeAiConnect connect, {
     AiApiFormat format = AiApiFormat.openai,
     String model = 'custom-model',
+    int? maxInputTokens,
     String baseUrl = 'https://api.test/v1',
     bool autoTitle = false,
     InMemoryAgentConversationRepository? history,
@@ -121,6 +123,10 @@ void main() {
       baseUrl: baseUrl,
       model: model,
       apiKey: 'private-test-key',
+      cachedModels: maxInputTokens == null ? null : [model],
+      cachedInputLimits: maxInputTokens == null
+          ? null
+          : {model: maxInputTokens},
     );
     final sessions = SessionController(engine: _Engine());
     final code = remoteDevelopment == null
@@ -1915,12 +1921,28 @@ void main() {
         ],
       },
     );
-    Future<void> fill(AgentController agent, [int count = 21]) async {
+    Future<void> fill(AgentController agent, int count) async {
       for (var i = 1; i <= count; i++) {
         await agent.send('question-$i');
       }
       expect(agent.error.value, isNull);
     }
+
+    // Fill to one token below the threshold, then let the answer cross it.
+    // The next request, not an arbitrary turn count, triggers compaction.
+    Future<void> fillWindow(AgentController agent) async {
+      await agent.send('question-1');
+      final trigger = AgentContextWindow.threshold(agent.contextUsage.limit!);
+      final remaining = trigger - agent.contextUsage.used;
+      final overhead = AgentContextWindow.weight(const AgentTurn('user', ''));
+      await agent.send('文' * (remaining - overhead - 1));
+      expect(agent.error.value, isNull);
+      expect(agent.contextUsage.used, greaterThanOrEqualTo(trigger));
+      expect(agent.historyTrimmed.value, isFalse);
+    }
+
+    Iterable<AgentEntry> markers(AgentController agent) =>
+        agent.entries.where((entry) => entry.kind == AgentEntryKind.compaction);
 
     test('上下文用量只取末轮，按服务商和模型区分上限，恢复历史后可继续使用', () async {
       var i = 0;
@@ -2004,6 +2026,95 @@ void main() {
       expect(connect.requests, hasLength(3));
     });
 
+    test('按模型返回用量补算新增问题，重开后 95% 才请求远程压缩，后续短命令不重复压缩', () async {
+      const next = AgentTurn('user', '继续');
+      final delta = AgentContextWindow.weight(next);
+      for (final below in [true, false]) {
+        final reported = 95000 - delta - (below ? 1 : 0);
+        var calls = 0;
+        final connect = FakeAiConnect((r) {
+          if (r.url == compactPath) return compactReply;
+          if (++calls == 1) {
+            return Response<dynamic>(
+              statusCode: 200,
+              body: {
+                'status': 'completed',
+                'output': [responsesText('完成' * 200)],
+                'usage': {
+                  'input_tokens': reported - 100,
+                  'total_tokens': reported,
+                },
+              },
+            );
+          }
+          return responsesReply([responsesText('ok')]);
+        });
+        final app = await setup(
+          connect,
+          format: AiApiFormat.openaiResponses,
+          model: 'gpt-5',
+          maxInputTokens: 100000,
+        );
+        final agent = app.agent;
+        await agent.send('start');
+        expect(agent.contextUsage.used, reported);
+        final id = agent.currentConversationId.value!;
+        await agent.historySaved;
+        final saved = AgentConversation.fromJson(
+          app.history.items[id]!.toJson(),
+        );
+        expect(saved.contextSample!.localTokens, isNotNull);
+        agent.clear();
+        expect(await agent.openConversation(id), isTrue);
+        await agent.send(next.text);
+        expect(agent.error.value, isNull);
+        if (!below) await fill(agent, 30);
+        expect(
+          connect.requests.where((r) => r.url == compactPath),
+          hasLength(below ? 0 : 1),
+        );
+        expect(markers(agent), hasLength(below ? 0 : 1));
+        expect(agent.historyTrimmed.value, !below);
+        expect(agent.contextUsage.limit, 100000);
+      }
+    });
+
+    test('按工具结果增量判断上下文，工具续答跨过 95% 只压缩一次', () async {
+      var count = 0;
+      final connect = FakeAiConnect((_) {
+        if (++count == 1) return openAiReply('已检查' * 1000);
+        if (count == 2 || count == 3) {
+          final reply = openAiReply(
+            '',
+            calls: [
+              tool('read_skill', {'id': 'pagashell'}),
+            ],
+          );
+          return Response<dynamic>(
+            statusCode: 200,
+            body: {
+              ...reply.body as Map<String, dynamic>,
+              'usage': {'total_tokens': count == 2 ? 94999 : 5000},
+            },
+          );
+        }
+        return openAiReply('结束');
+      });
+      final app = await setup(connect, maxInputTokens: 100000);
+      await app.agent.send('最初的目标');
+      await app.agent.send('检查');
+      expect(app.agent.error.value, isNull);
+      expect(connect.requests, hasLength(4));
+      expect(markers(app.agent).single.text, '上下文已本地压缩');
+      expect(app.agent.entries.last.text, '结束');
+      final last = connect.requests.last.body['messages'] as List;
+      expect(
+        last.where((dynamic m) => (m as Map)['role'] == 'tool'),
+        hasLength(2),
+      );
+      expect(last.toString(), isNot(contains('上下文已本地压缩')));
+    });
+
     test('发送中显示当前请求估算，排队消息不提前计入，取消恢复上轮统计', () async {
       final started = Completer<void>();
       final pending = Completer<Response<dynamic>>();
@@ -2062,7 +2173,11 @@ void main() {
       final after = agent.contextUsage;
       expect(after.estimated, isTrue);
       expect(after.used, lessThan(before.used));
-      expect(agent.entries.map((entry) => entry.text), original);
+      expect(agent.entries.map((entry) => entry.text), [
+        ...original,
+        '上下文已本地压缩',
+      ]);
+      expect(markers(agent), hasLength(1));
       expect(agent.historyTrimmed.value, isTrue);
       expect(agent.remoteSummary.value, isFalse);
       expect(await agent.compactContext(), AgentCompactResult.tooShort);
@@ -2071,10 +2186,21 @@ void main() {
       await agent.historySaved;
       expect(app.history.items[id]!.historyRevision, 1);
       expect(app.history.items[id]!.turns, hasLength(3));
+      final marker = app.history.items[id]!.messages.last.toJson();
+      expect(marker['kind'], 'tool');
+      expect(AgentMessage.fromJson(marker).kind, AgentEntryKind.compaction);
+      expect(
+        AgentMessage.fromJson({'kind': 'tool', 'text': 'read_skill'}).kind,
+        AgentEntryKind.tool,
+      );
       agent.clear();
       expect(await agent.openConversation(id), isTrue);
       expect(agent.contextUsage, after);
-      expect(agent.entries.map((entry) => entry.text), original);
+      expect(agent.entries.map((entry) => entry.text), [
+        ...original,
+        '上下文已本地压缩',
+      ]);
+      expect(markers(agent), hasLength(1));
       await agent.send('继续');
       final messages = connect.requests.last.body['messages'] as List;
       expect(messages[1].toString(), contains('最初目标'));
@@ -2091,7 +2217,8 @@ void main() {
       expect(await app.agent.compactContext(), AgentCompactResult.local);
       expect(app.agent.contextUsage.used, lessThan(before.used));
       expect(app.agent.contextUsage.estimated, isTrue);
-      expect(app.agent.entries, hasLength(4));
+      expect(app.agent.entries, hasLength(5));
+      expect(markers(app.agent).single.text, '上下文已本地压缩');
       expect(await app.agent.compactContext(), AgentCompactResult.tooShort);
       await app.agent.historySaved;
       final snapshot = app.history.items.values.single;
@@ -2117,7 +2244,11 @@ void main() {
           supported ? AgentCompactResult.remote : AgentCompactResult.local,
         );
         expect(app.agent.remoteSummary.value, supported);
-        expect(app.agent.entries, hasLength(4));
+        expect(app.agent.entries, hasLength(5));
+        expect(
+          markers(app.agent).single.text,
+          supported ? '上下文已远程压缩' : '远程压缩未生效，已在本地压缩',
+        );
         expect(app.agent.contextUsage.used, lessThan(before));
         expect(connect.requests, hasLength(3));
         expect(connect.requests.last.url, compactPath);
@@ -2128,6 +2259,7 @@ void main() {
         await app.agent.send('next');
         final input = connect.requests.last.body['input'].toString();
         expect(input.contains('opaque-data'), supported);
+        expect(input, isNot(contains('压缩')));
         expect(input, contains('question-2'));
       }
     });
@@ -2209,8 +2341,10 @@ void main() {
         connect,
         format: AiApiFormat.openaiResponses,
         model: 'gpt-5',
+        maxInputTokens: 20000,
       );
-      await fill(app.agent);
+      await fillWindow(app.agent);
+      await app.agent.send('question-3');
       final compact = connect.requests.singleWhere((r) => r.url == compactPath);
       expect(
         compact.body.keys,
@@ -2221,7 +2355,7 @@ void main() {
         connect.requests.first.body['instructions'],
       );
       expect(compact.body['input'].toString(), contains('question-1'));
-      expect(compact.body['input'].toString(), isNot(contains('question-21')));
+      expect(compact.body['input'].toString(), isNot(contains('question-3')));
       expect(compact.headers!['Authorization'], 'Bearer private-test-key');
       final body = connect.requests.last.body;
       expect(
@@ -2232,17 +2366,19 @@ void main() {
       final input = body['input'] as List;
       expect(input.first, {'role': 'user', 'content': 'preserved input'});
       expect(input[1], compacted);
-      expect(input.last, {'role': 'user', 'content': 'question-21'});
+      expect(input.last, {'role': 'user', 'content': 'question-3'});
+      expect(markers(app.agent).single.text, '上下文已远程压缩');
       expect(app.agent.remoteSummary.value, isTrue);
       expect(
         app.agent.entries.where((e) => e.kind == AgentEntryKind.user),
-        hasLength(21),
+        hasLength(3),
       );
       final id = app.agent.currentConversationId.value!;
       app.agent.clear();
       expect(app.agent.remoteSummary.value, isFalse);
       expect(await app.agent.openConversation(id), isTrue);
       expect(app.agent.remoteSummary.value, isTrue);
+      expect(markers(app.agent).single.text, '上下文已远程压缩');
       await app.agent.send('reopened');
       expect((connect.requests.last.body['input'] as List)[1], compacted);
       await app.agent.selectActiveModel('other-model');
@@ -2256,6 +2392,8 @@ void main() {
         contains('question-1'),
       );
       expect(app.agent.remoteSummary.value, isFalse);
+      expect(connect.requests.where((r) => r.url == compactPath), hasLength(1));
+      expect(markers(app.agent), hasLength(1));
     });
 
     test('显式不支持压缩的服务商跳过探测，网关不支持时仅探测一次', () async {
@@ -2270,6 +2408,7 @@ void main() {
               'data': [
                 {
                   'id': 'custom-model',
+                  'max_input_tokens': 20000,
                   'capabilities': {'compaction': ?declared},
                 },
               ],
@@ -2278,7 +2417,14 @@ void main() {
         );
         final app = await setup(connect, format: AiApiFormat.openaiResponses);
         await loadModels(app.agent);
+        await fillWindow(app.agent);
+        await app.agent.send('continue');
+        expect(
+          markers(app.agent).single.text,
+          declared == false ? '上下文已本地压缩' : '远程压缩未生效，已在本地压缩',
+        );
         await fill(app.agent, 29);
+        expect(markers(app.agent), hasLength(1));
         expect(
           connect.requests.where((r) => r.url == compactPath),
           hasLength(declared == false ? 0 : 1),
@@ -2319,10 +2465,16 @@ void main() {
           }
           return responsesReply([responsesText('OK')]);
         });
-        final app = await setup(connect, format: AiApiFormat.openaiResponses);
-        await fill(app.agent);
-        expect(connect.requests, hasLength(issued ? 23 : 22));
+        final app = await setup(
+          connect,
+          format: AiApiFormat.openaiResponses,
+          maxInputTokens: 20000,
+        );
+        await fillWindow(app.agent);
+        await app.agent.send('continue');
+        expect(connect.requests, hasLength(issued ? 5 : 4));
         expect(app.agent.remoteSummary.value, isFalse);
+        expect(markers(app.agent).single.text, '远程压缩未生效，已在本地压缩');
         expect(
           connect.requests.last.body.toString(),
           isNot(contains('unexpected')),
@@ -2338,6 +2490,96 @@ void main() {
       }
     });
 
+    test('远程压缩成功后回复失败或停止，重开复用摘要且不重发未完成的问题', () async {
+      for (final stop in [false, true]) {
+        final began = Completer<void>();
+        final pending = Completer<Response<dynamic>>();
+        final connect = FakeAiConnect((r) {
+          if (r.url == compactPath) return compactReply;
+          if (r.body.toString().contains('uncommitted-question')) {
+            began.complete();
+            return pending.future;
+          }
+          return responsesReply([responsesText('OK')]);
+        });
+        final app = await setup(
+          connect,
+          format: AiApiFormat.openaiResponses,
+          maxInputTokens: 20000,
+        );
+        final agent = app.agent;
+        await fillWindow(agent);
+        final run = agent.send('uncommitted-question');
+        await began.future.timeout(const Duration(seconds: 2));
+        expect(agent.remoteSummary.value, isTrue);
+        expect(markers(agent).single.text, '上下文已远程压缩');
+        if (stop) agent.stop();
+        pending.complete(const Response<dynamic>(statusCode: 500));
+        await run.timeout(const Duration(seconds: 2));
+        await agent.historySaved;
+        final id = agent.currentConversationId.value!;
+        final snapshot = AgentConversation.fromJson(
+          app.history.items[id]!.toJson(),
+        );
+        expect(snapshot.historyRevision, 1);
+        expect(
+          snapshot.turns.toString(),
+          isNot(contains('uncommitted-question')),
+        );
+        expect(snapshot.turns.toString(), contains('opaque-data'));
+        agent.clear();
+        expect(await agent.openConversation(id), isTrue);
+        await agent.send('retry');
+        expect(agent.error.value, isNull);
+        expect(
+          connect.requests.where((r) => r.url == compactPath),
+          hasLength(1),
+        );
+        expect(markers(agent), hasLength(1));
+        expect(connect.requests.last.body.toString(), contains('opaque-data'));
+        expect(
+          connect.requests.last.body.toString(),
+          isNot(contains('uncommitted-question')),
+        );
+      }
+    });
+
+    test('自动压缩途中插入消息复用同一份摘要，未提交的问题不进入压缩请求', () async {
+      final began = Completer<void>();
+      final pending = Completer<Response<dynamic>>();
+      final connect = FakeAiConnect((r) {
+        if (r.url == compactPath) {
+          if (!began.isCompleted) began.complete();
+          return pending.future;
+        }
+        return responsesReply([responsesText('OK')]);
+      });
+      final app = await setup(
+        connect,
+        format: AiApiFormat.openaiResponses,
+        maxInputTokens: 20000,
+      );
+      final agent = app.agent;
+      await fillWindow(agent);
+      final first = agent.send('pending-inquiry');
+      await began.future.timeout(const Duration(seconds: 2));
+      expect(agent.contextUsage.used, greaterThanOrEqualTo(19000));
+      final second = agent.send('add-detail');
+      expect(agent.sendQueuedNow(agent.queuedItems.single.id), isTrue);
+      await Future<void>.delayed(Duration.zero);
+      pending.complete(compactReply);
+      await Future.wait([first, second]).timeout(const Duration(seconds: 2));
+      expect(agent.error.value, isNull);
+      final compact = connect.requests.singleWhere((r) => r.url == compactPath);
+      expect(compact.body.toString(), isNot(contains('pending-inquiry')));
+      expect(compact.body.toString(), isNot(contains('add-detail')));
+      final input = connect.requests.last.body['input'].toString();
+      expect(input, contains('opaque-data'));
+      expect(input, contains('pending-inquiry'));
+      expect(input, contains('add-detail'));
+      expect(markers(agent), hasLength(1));
+    });
+
     test('停止压缩后迟到的摘要不会进入后续对话', () async {
       final began = Completer<void>();
       final pending = Completer<Response<dynamic>>();
@@ -2348,19 +2590,26 @@ void main() {
         }
         return responsesReply([responsesText('OK')]);
       });
-      final app = await setup(connect, format: AiApiFormat.openaiResponses);
-      await fill(app.agent, 20);
+      final app = await setup(
+        connect,
+        format: AiApiFormat.openaiResponses,
+        maxInputTokens: 20000,
+      );
+      await fillWindow(app.agent);
       final run = app.agent.send('compress now');
       await began.future.timeout(const Duration(seconds: 2));
+      expect(app.agent.activityPhase.value, AgentActivityPhase.compacting);
       app.agent.stop();
       await run.timeout(const Duration(seconds: 2));
+      expect(markers(app.agent), isEmpty);
+      expect(app.agent.activityPhase.value, AgentActivityPhase.thinking);
       app.agent.clear();
       await app.agent.send('new chat');
       pending.complete(compactReply);
       await Future<void>.delayed(Duration.zero);
       expect(app.agent.remoteSummary.value, isFalse);
       expect(app.agent.historyTrimmed.value, isFalse);
-      expect(connect.requests, hasLength(22));
+      expect(connect.requests, hasLength(4));
       expect(connect.requests.last.body['input'], [
         {'role': 'user', 'content': 'new chat'},
       ]);
@@ -2388,6 +2637,7 @@ void main() {
           statusCode: 200,
           body: {
             'max_tokens': 16000,
+            'max_input_tokens': 20000,
             'capabilities': {
               'compaction': {'supported': true},
             },
@@ -2398,8 +2648,10 @@ void main() {
         connect,
         format: AiApiFormat.anthropic,
         model: 'claude-example',
+        maxInputTokens: 20000,
       );
-      await fill(app.agent);
+      await fillWindow(app.agent);
+      await app.agent.send('continue');
       final compact = connect.requests.singleWhere(
         (r) => r.body.containsKey('compaction'),
       );
@@ -2621,7 +2873,7 @@ void main() {
     });
   });
 
-  test('长对话仅提交完整最近轮次，工具调用和结果保持配对', () async {
+  test('连续 24 轮短命令不按轮次压缩，全部工具调用和结果保持配对', () async {
     var count = 0;
     final connect = FakeAiConnect(
       (_) => ++count % 2 == 1
@@ -2633,14 +2885,14 @@ void main() {
             )
           : openAiReply('Reply'),
     );
-    final app = await setup(connect);
+    final app = await setup(connect, maxInputTokens: 1000000);
     for (var i = 0; i < 24; i++) {
       await app.agent.send('Turn $i');
     }
     final messages = connect.requests.last.body['messages'] as List<dynamic>;
     expect(
       messages.where((dynamic m) => (m as Map)['role'] == 'user'),
-      hasLength(20),
+      hasLength(24),
     );
     expect((messages[1] as Map)['role'], 'user');
     for (var i = 1; i < messages.length; i++) {
@@ -2653,7 +2905,11 @@ void main() {
         message['tool_call_id'],
       );
     }
-    expect(app.agent.historyTrimmed.value, isTrue);
+    expect(app.agent.historyTrimmed.value, isFalse);
+    expect(
+      app.agent.entries.where((e) => e.kind == AgentEntryKind.compaction),
+      isEmpty,
+    );
     app.agent.clear();
     expect(app.agent.historyTrimmed.value, isFalse);
   });
@@ -2821,6 +3077,7 @@ void main() {
               : openAiReply('Done'),
         );
         final app = await setup(connect);
+        await app.settings.setUseSshTerminal(false);
         final ssh = AgentSshFixture()
           ..onExec = (exec) {
             exec.emit(
@@ -2883,6 +3140,7 @@ void main() {
       ),
     );
     final app = await setup(connect);
+    await app.settings.setUseSshTerminal(false);
     final ssh = AgentSshFixture()..onExec = started.complete;
     final session = terminal('one', [], engine: ssh);
     app.sessions.sessions.add(session);
@@ -2980,6 +3238,7 @@ void main() {
           onModelCall: samples.add,
           onTrace: traces.add,
         );
+        await app.settings.setUseSshTerminal(false);
         final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
         final target = terminal('staging', [], engine: ssh);
         target.terminal!.writeText('private terminal scrollback');
@@ -2993,6 +3252,12 @@ void main() {
             .where((req) => req.method == 'POST')
             .toList();
         expect(requests, hasLength(3));
+        for (final request in requests) {
+          expect(
+            jsonEncode(request.body),
+            isNot(contains('private terminal scrollback')),
+          );
+        }
         expect(traces.map((trace) => trace.kind), [
           'chat',
           'commandReview',
@@ -3072,6 +3337,7 @@ void main() {
           ),
           remoteDevelopment: bash.obs,
         );
+        await app.settings.setUseSshTerminal(false);
         final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
         final written = <String>[];
         final target = terminal('one', written, engine: ssh);
@@ -3135,6 +3401,7 @@ void main() {
           },
         );
         final app = await setup(connect);
+        await app.settings.setUseSshTerminal(false);
         final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
         final written = <String>[];
         final target = terminal('node', written, engine: ssh);
@@ -3351,7 +3618,7 @@ void main() {
       });
     }
 
-    test('终端建议中的只读命令只走独立通道，本地可判定时不增加模型请求', () async {
+    test('后台模式下终端建议只走独立通道，本地可判定时不增加模型请求', () async {
       var calls = 0;
       final connect = FakeAiConnect(
         (_) => switch (++calls) {
@@ -3367,6 +3634,7 @@ void main() {
         },
       );
       final app = await setup(connect);
+      await app.settings.setUseSshTerminal(false);
       final written = <String>[];
       final ssh = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
       final target = terminal('one', written, engine: ssh);
@@ -3666,6 +3934,7 @@ void main() {
       },
     );
     final app = await setup(connect);
+    await app.settings.setUseSshTerminal(false);
     final ssh = AgentSshFixture()
       ..files['/etc/demo.conf'] = 'workers=2\n'
       ..onExec = (exec) {
@@ -4545,6 +4814,7 @@ void main() {
           : openAiReply('Done'),
     );
     final app = await setup(connect);
+    await app.settings.setUseSshTerminal(false);
     final longDotted = List.filled(4000, 'segment').join('.');
     final ssh = AgentSshFixture()
       ..onExec = (exec) {

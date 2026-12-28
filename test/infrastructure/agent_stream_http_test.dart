@@ -217,6 +217,7 @@ void _write(HttpResponse response, Iterable<Map<String, Object>> events) {
 Future<(AgentController, HttpServer)> _fixture(
   AiApiFormat format, {
   Session? target,
+  bool useSshTerminal = true,
   List<Map<String, Object?>>? logs,
 }) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -252,6 +253,7 @@ Future<(AgentController, HttpServer)> _fixture(
     model: 'fixture-model',
     apiKey: 'fixture-key',
   );
+  if (!useSshTerminal) await settings.setUseSshTerminal(false);
   return (agent, server);
 }
 
@@ -408,7 +410,11 @@ void main() {
         engineSession: ssh,
         terminal: Terminal()..writeText('private screen'),
       );
-      final (agent, server) = await _fixture(format, target: session);
+      final (agent, server) = await _fixture(
+        format,
+        target: session,
+        useSshTerminal: false,
+      );
       final gemini = format == AiApiFormat.gemini;
       final bodies = <Map<String, dynamic>>[];
       final paths = <String>[];

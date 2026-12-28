@@ -59,7 +59,7 @@ class const AgentPanel({
 
 // The active request identifies the listener and guards late connection results.
 class _OpeningHost(final String name, final String? newHostId) {
-  late final Worker worker;
+  Worker? worker;
   bool pending = false;
 }
 
@@ -286,7 +286,7 @@ class AgentPanelState extends State<AgentPanel> {
   }
 
   void _clearOpening() {
-    _opening?.worker.dispose();
+    _opening?.worker?.dispose();
     _opening = null;
   }
 
@@ -301,6 +301,33 @@ class AgentPanelState extends State<AgentPanel> {
     if (!Get.isRegistered<SessionController>()) return;
     final sessions = Get.find<SessionController>();
     final effectiveHost = sessions.connectionHost(host);
+    if (effectiveHost.supportsSshChannels && !_agent.useSshTerminal) {
+      _clearOpening();
+      final opening = _OpeningHost(host.name, host.id);
+      setState(() => _opening = opening);
+      bool cancelled() => !mounted || !identical(_opening, opening);
+      try {
+        final outcome = await _agent.connectBackgroundHost(
+          host.id,
+          cancelled: cancelled,
+        );
+        if (cancelled()) return;
+        if (outcome.session case final session?) {
+          attachSession(session);
+        } else {
+          AppNotice.error(
+            outcome.hostKeyRejected
+                ? '后台 SSH 连接已拒绝，请先在终端核验主机指纹。'
+                : '后台 SSH 连接失败，请检查网络和已保存的凭据。',
+          );
+        }
+      } on Object {
+        if (!cancelled()) AppNotice.error('后台 SSH 连接失败，请检查网络和已保存的凭据。');
+      } finally {
+        if (!cancelled()) setState(_clearOpening);
+      }
+      return;
+    }
     final expectedKind = effectiveHost.isDesktop
         ? SessionKind.remoteDesktop
         : SessionKind.terminal;
@@ -309,9 +336,11 @@ class AgentPanelState extends State<AgentPanel> {
         s.kind == expectedKind &&
         (expectedKind != SessionKind.terminal ||
             s.host.moshEnabled == effectiveHost.moshEnabled);
-    final ready = sessions.sessions.firstWhereOrNull(
-      (s) => matches(s) && s.phase == SessionPhase.ready,
-    );
+    bool usable(Session s) => matches(s) && s.phase == SessionPhase.ready;
+    final active = sessions.activeSession;
+    final ready = active != null && usable(active)
+        ? active
+        : sessions.sessions.firstWhereOrNull(usable);
     if (ready != null) {
       if (!widget.primary) sessions.activate(ready.id);
       attachSession(ready);
@@ -673,8 +702,13 @@ class AgentPanelState extends State<AgentPanel> {
   bool get _showHistoryError =>
       _agent.project == null && _agent.historyError.value != null;
 
+  // Older conversations only stored a flag, without a point in the timeline.
+  bool get _legacyCompaction =>
+      _agent.historyTrimmed.value &&
+      !_agent.entries.any((entry) => entry.kind == AgentEntryKind.compaction);
+
   bool get _showContextInfo =>
-      _agent.historyTrimmed.value || _agent.inputUsage.value != null;
+      _agent.inputUsage.value != null || _legacyCompaction;
 
   Widget _contextInfo(shadcn.ColorScheme colors, double inset) {
     if (!_showContextInfo) return const SizedBox.shrink();
@@ -684,7 +718,7 @@ class AgentPanelState extends State<AgentPanel> {
         ? null
         : '累计输入 @count Token'.trParams({'count': usage.input.toString()});
     final status = [
-      if (_agent.historyTrimmed.value)
+      if (_legacyCompaction)
         (_agent.remoteSummary.value ? '上下文已远程压缩' : '上下文已本地压缩').tr,
       if (rate != null)
         '缓存命中 @rate%'.trParams({'rate': (rate * 100).toStringAsFixed(1)})
@@ -1279,7 +1313,7 @@ class AgentPanelState extends State<AgentPanel> {
           confirmationDialog(
             title: '启用完全访问？'.tr,
             content: Text(
-              '本地白名单内的只读命令可直接在引用的 SSH 终端运行。本地无法判断的命令会交给当前模型复核，可能产生费用。模型确认只读后在后台执行，变更仍需批准。'
+              '白名单内的只读命令可自动运行。本地无法判断的命令会交给当前模型复核，可能产生费用。确认只读后按 AI 设置执行，变更仍需批准。'
                   .tr,
             ),
             action: '启用完全访问'.tr,
@@ -1306,9 +1340,9 @@ class AgentPanelState extends State<AgentPanel> {
         key: const ValueKey('agent-access-select'),
         semanticLabel: label,
         tooltip: isFull
-            ? '本地白名单内的只读命令可在终端运行，模型确认只读的命令在后台运行。'.tr
+            ? '白名单内或模型确认只读的命令按 AI 设置自动运行。'.tr
             : isReadOnly
-            ? '本地无法判断的命令会交给当前模型复核，可能产生费用。确认只读后自动在后台执行，变更仍需批准。'.tr
+            ? '本地无法判断的命令会交给当前模型复核，可能产生费用。确认只读后自动执行，变更仍需批准。'.tr
             : label,
         density: shadcn.ButtonDensity.compact,
         onPressed: !_agent.modesLoaded
@@ -1477,7 +1511,7 @@ class AgentPanelState extends State<AgentPanel> {
                     ? '当前为临时项目对话，仅使用此项目已获准的工具。退出后清空对话。'
                     : remoteCode
                     ? '除了巡检和配置服务器，还可以搜索和修改远端代码，在服务器上构建和测试。'
-                    : '巡检服务器、后台运行命令，并审阅、应用和回滚配置。')
+                    : '巡检服务器、运行命令，并审阅、应用和回滚配置。')
                 .tr,
             style: TextStyle(
               fontSize: 12,
@@ -1646,7 +1680,8 @@ class AgentPanelState extends State<AgentPanel> {
         final entry = entries[end++];
         // 后续有工具、命令或另一段回复时，前面的文字是本轮进度说明。
         // 流式思考可能晚于正文到达，不改变最后一段回复的归属。
-        if (entry.kind != AgentEntryKind.reasoning) {
+        if (entry.kind != AgentEntryKind.reasoning &&
+            entry.kind != AgentEntryKind.compaction) {
           reply = entry.kind == AgentEntryKind.assistant ? entry : null;
         }
         final command = entry.command;
@@ -1741,10 +1776,19 @@ class AgentPanelState extends State<AgentPanel> {
       }
       start = end;
     }
+    if (_agent.activityPhase.value == AgentActivityPhase.compacting) {
+      rows.add((
+        key: const ValueKey('agent-compacting'),
+        build: () => const _AgentCompactionRow('正在远程压缩上下文', running: true),
+      ));
+    }
     return rows;
   }
 
   Widget _entry(AgentEntry entry) {
+    if (entry.kind == AgentEntryKind.compaction) {
+      return _AgentCompactionRow(entry.text);
+    }
     if (entry.command case final proposal?) {
       return AgentCommandCard(
         key: ObjectKey(proposal),
@@ -1887,6 +1931,42 @@ class AgentPanelState extends State<AgentPanel> {
                     ),
                   ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class const _AgentCompactionRow(
+  final String label, {
+  final bool running = false,
+}) extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final colors = shadcn.Theme.of(context).colorScheme;
+    final separator = Expanded(
+      child: Container(height: 1, color: AppTheme.border(context)),
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 14),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        spacing: 8,
+        children: [
+          separator,
+          if (running)
+            _AgentThinkingDots(color: colors.primary, dotSize: 3.5)
+          else
+            AppIcon(AppIcons.layers, size: 14, color: colors.mutedForeground),
+          Flexible(
+            flex: 6,
+            child: Text(
+              label.tr,
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: colors.mutedForeground),
+            ),
+          ),
+          separator,
         ],
       ),
     );

@@ -94,7 +94,6 @@ class _AgentQueuedRequest {
   AgentAccessMode? accessMode;
   final bool resuming;
   _RequestContext? context;
-  bool compacted = false;
   List<AgentTurn>? inFlightTurns;
   int inFlightResults = 0;
   final done = Completer<void>();
@@ -304,7 +303,7 @@ extension _AgentQueueOperations on AgentController {
   }
 
   void _startNextRequest() {
-    if (isClosed || _queue.active != null || _manualCompaction != null) return;
+    if (isClosed || _queue.active != null || _compactionCancel != null) return;
     if (_queue.continuation != null || _queue.pending.value.isEmpty) {
       _setActivity(AgentActivityPhase.thinking);
       busy.value = false;
@@ -363,6 +362,7 @@ extension _AgentQueueOperations on AgentController {
     if (!_live(generation)) return;
     _tools.activeTargets = const [];
     _queue.active = null;
+    _releaseUnusedBackgroundSsh();
     _saveConversation();
     if (paused && _live(generation)) canContinueTurn.value = true;
     if (_live(generation)) _startNextRequest();
@@ -410,11 +410,18 @@ extension _AgentQueueOperations on AgentController {
   void _checkpoint(
     _AgentQueuedRequest request,
     List<AgentTurn> turns, {
+    AgentContextSample? sample,
     bool deferredSave = true,
   }) {
     request.currentEntry._hasToolCheckpoint = true;
-    _setHistory(List.of(turns), compacted: request.compacted);
-    request.compacted = false;
+    if (sample != null && turns.last.role == 'tool') {
+      final start =
+          turns.lastIndexWhere((turn) => turn.role == 'assistant') + 1;
+      sample = sample.withToolResults(
+        AgentContextWindow.size(turns.skip(start)),
+      );
+    }
+    _setHistory(List.of(turns), sample: sample);
     _saveConversation(deferred: deferredSave);
   }
 
@@ -434,7 +441,12 @@ extension _AgentQueueOperations on AgentController {
           toolCallId: assistant.calls[i].id,
         ),
     ];
-    _checkpoint(request, complete, deferredSave: false);
+    _checkpoint(
+      request,
+      complete,
+      sample: _activeSample.value,
+      deferredSave: false,
+    );
   }
 
   void _cancelQueuedRequests() {

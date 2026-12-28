@@ -7,6 +7,7 @@ enum AgentEntryKind {
   tool,
   command,
   reasoning,
+  compaction,
   fileChange;
 
   bool get isActivity => this == reasoning || this == tool;
@@ -194,7 +195,12 @@ class const AgentMessage(
   final bool hadSessionReferences = false,
 }) {
   Map<String, dynamic> toJson() => {
-    'kind': kind.name,
+    // Older clients parse kinds strictly. They can show this as a read-only
+    // activity without losing access to the rest of the conversation.
+    'kind': kind == AgentEntryKind.compaction
+        ? AgentEntryKind.tool.name
+        : kind.name,
+    if (kind == AgentEntryKind.compaction) 'contextCompaction': true,
     'text': text,
     if (command != null) 'command': command!.toJson(),
     if (fileChange != null) 'fileChange': fileChange!.toJson(),
@@ -206,7 +212,9 @@ class const AgentMessage(
   };
 
   factory AgentMessage.fromJson(Map<String, dynamic> json) => AgentMessage(
-    AgentEntryKind.values.byName(json['kind'] as String),
+    json['kind'] == 'tool' && json['contextCompaction'] == true
+        ? AgentEntryKind.compaction
+        : AgentEntryKind.values.byName(json['kind'] as String),
     json['text'] as String,
     command: json['command'] == null
         ? null

@@ -122,12 +122,13 @@ extension AgentContextOperations on AgentController {
 
   AgentContextSample _sampleReply(AgentReply reply) {
     final request = _activeSample.value!;
+    final output = AgentContextWindow.weight(reply.turn);
     return AgentContextSample(
       scope: request.scope,
       tokens:
           reply.contextTokens ??
-          (reply.usage?.input ?? request.tokens) +
-              AgentContextWindow.weight(reply.turn),
+          (reply.usage?.input ?? request.tokens) + output,
+      localTokens: (request.localTokens ?? request.tokens) + output,
       estimated: reply.contextTokens == null,
       limit: request.limit,
     );
@@ -136,19 +137,22 @@ extension AgentContextOperations on AgentController {
   AgentContextWindow _contextWindow(
     AiModelConfig model,
     _RequestContext context,
-    AiAvailableModel? details,
+    int? maxInput,
     List<Map<String, Object>>? projectTools, {
     required int questionTokens,
     required bool force,
   }) {
     final overhead = context.systemTokens + _toolTokens(model, projectTools);
-    final maxInput =
-        details?.maxInputTokens ?? model.cachedInputLimits[model.model];
-    final room = AgentContextWindow.available(overhead, maxInput);
+    final reference = AgentContextWindow.referenceLimit(model.model);
+    final limit = maxInput ?? reference;
+    final room = limit == null
+        ? null
+        : AgentContextWindow.threshold(limit) - overhead;
     // A snapshot is optional. The model can still use read_terminal_output.
     // Never cut the actual question or remove access policies to fit a snapshot.
     if (force ||
-        context.snapshotTokens > min(room ~/ 3, room - questionTokens)) {
+        (room != null &&
+            context.snapshotTokens > min(room ~/ 3, room - questionTokens))) {
       context.terminalSnapshot = null;
     }
     return AgentContextWindow(
@@ -156,7 +160,61 @@ extension AgentContextOperations on AgentController {
           overhead +
           (context.terminalSnapshot == null ? 0 : context.snapshotTokens),
       maxInputTokens: maxInput,
+      referenceTokens: reference,
     );
+  }
+
+  // Commit the compressed prefix independently of the next reply. Stopping or
+  // retrying that reply must not pay for the same remote compaction twice.
+  void _commitCompaction(
+    AiModelConfig? model,
+    List<AgentTurn> history, {
+    required int? inputLimit,
+    required bool remote,
+    required bool attemptedRemote,
+  }) {
+    _setHistory(
+      history,
+      compacted: true,
+      sample: model == null
+          ? null
+          : AgentContextSample(
+              scope: _sampleScope(model),
+              tokens: _estimateHistory(model, history),
+              estimated: true,
+              limit: inputLimit,
+            ),
+    );
+    // These markers are part of the transcript only, never the model input.
+    final label = remote
+        ? '上下文已远程压缩'
+        : attemptedRemote
+        ? '远程压缩未生效，已在本地压缩'
+        : '上下文已本地压缩';
+    _addEntry(AgentEntry(AgentEntryKind.compaction, label));
+  }
+
+  void _rejectRemoteSummary(AiModelConfig model, List<AgentTurn> turns) {
+    _api.unsupportedCompaction.add(_capabilityScope(model));
+    final local = AgentTurn('user', turns.first.text, isSummary: true);
+    turns[0] = local;
+    final previous = _activeTailIndex() - 1;
+    if (previous >= 0 && entries[previous].kind == AgentEntryKind.compaction) {
+      // The very first replay of this summary failed. Correct its marker.
+      entries[previous] = AgentEntry(
+        AgentEntryKind.compaction,
+        '远程压缩未生效，已在本地压缩',
+      );
+    } else {
+      _addEntry(
+        AgentEntry(AgentEntryKind.compaction, '远程摘要已失效，已改用本地摘要'),
+        persist: false,
+      );
+    }
+    if (_history.firstOrNull?.isRemoteSummary ?? false) {
+      _setHistory([local, ..._history.skip(1)]);
+    }
+    _saveConversation();
   }
 
   bool _canCompact(AiModelConfig model, AiAvailableModel? details) {
@@ -183,7 +241,7 @@ extension AgentContextOperations on AgentController {
     if (busy.value ||
         _queue.active != null ||
         _queue.continuation != null ||
-        _manualCompaction != null ||
+        _compactionCancel != null ||
         _storage.openingId != null) {
       return AgentCompactResult.busy;
     }
@@ -236,7 +294,7 @@ extension AgentContextOperations on AgentController {
     if (!remote && !canShrink) return AgentCompactResult.tooShort;
 
     final generation = ++_generation;
-    final cancel = _manualCompaction = Completer<void>();
+    final cancel = _compactionCancel = Completer<void>();
     final scope = model == null ? null : _capabilityScope(model);
     bool current() {
       final latest = currentModel;
@@ -250,6 +308,7 @@ extension AgentContextOperations on AgentController {
       if (!current()) return AgentCompactResult.cancelled;
       busy.value = true;
       AgentTurn? summary;
+      var attemptedRemote = false;
       if (remote && current()) {
         String? key;
         try {
@@ -262,6 +321,7 @@ extension AgentContextOperations on AgentController {
         }
         if (!current()) return AgentCompactResult.cancelled;
         if (key != null && key.trim().isNotEmpty) {
+          attemptedRemote = true;
           final context = _RequestContext(
             _baseSystem,
             null,
@@ -283,32 +343,22 @@ extension AgentContextOperations on AgentController {
         }
       }
       if (!current()) return AgentCompactResult.cancelled;
-      if (summary != null &&
-          AgentContextWindow.weight(summary) >= originalSize) {
-        summary = null;
-      }
       if (summary == null && !canShrink) return AgentCompactResult.tooShort;
       final next = [summary ?? local, ...turns.skip(cut)];
       final previous = contextUsage;
-      _setHistory(
+      _commitCompaction(
+        model,
         next,
-        compacted: true,
-        sample: model == null
-            ? null
-            : AgentContextSample(
-                scope: _sampleScope(model),
-                tokens: _estimateHistory(model, next),
-                estimated: true,
-                limit: previous.reference ? null : previous.limit,
-              ),
+        inputLimit: previous.reference ? null : previous.limit,
+        remote: summary != null,
+        attemptedRemote: attemptedRemote,
       );
-      _saveConversation();
       return summary == null
           ? AgentCompactResult.local
           : AgentCompactResult.remote;
     } finally {
-      if (identical(_manualCompaction, cancel)) {
-        _manualCompaction = null;
+      if (identical(_compactionCancel, cancel)) {
+        _compactionCancel = null;
         if (_live(generation)) _startNextRequest();
       }
     }
@@ -326,12 +376,18 @@ extension AgentContextOperations on AgentController {
     bool force = false,
   }) async {
     final context = request.context!;
+    final scope = _sampleScope(model);
+    final previous = _historySample?.scope == scope ? _historySample : null;
+    final inputLimit =
+        details?.maxInputTokens ??
+        model.cachedInputLimits[model.model] ??
+        previous?.limit;
     final hadSnapshot = context.terminalSnapshot != null;
     final question = turns.lastWhere((t) => t.role == 'user' && !t.isSummary);
     final window = _contextWindow(
       model,
       context,
-      details,
+      inputLimit,
       projectTools,
       questionTokens: AgentContextWindow.weight(question),
       force: force,
@@ -347,52 +403,95 @@ extension AgentContextOperations on AgentController {
       turns[0] = AgentTurn('user', first.text, isSummary: true);
       changed = true;
     }
-    final cut = window.prefixLength(turns, force: force);
-    if (cut > 0) {
-      final older = turns.sublist(0, cut);
-      final local = AgentContextWindow.summarize(older);
-      AgentTurn? summary;
-      if (_canCompact(model, details)) {
-        _setActivity(AgentActivityPhase.thinking, detail: '正在压缩上下文');
-        if (!_live(generation)) return;
-        final cancel = Completer<void>();
-        request.steerWaiter = cancel;
-        try {
-          summary = await _remoteSummary(
-            context,
-            cancel,
-            generation,
-            model,
-            key,
-            older,
-            local,
-            details,
-            limit,
-            projectTools,
-          );
-        } finally {
-          if (identical(request.steerWaiter, cancel)) {
-            request.steerWaiter = null;
+    var localTokens = window.overhead + AgentContextWindow.size(turns);
+    var used = localTokens;
+    if (previous != null && !changed) {
+      // The provider's last total includes the previous system, tools and
+      // snapshot. Adjust only for changes since that exact request.
+      final baseline =
+          previous.localTokens ?? _estimateHistory(model, _history);
+      used = max(0, previous.tokens + localTokens - baseline);
+    }
+    AgentContextSample estimate() => AgentContextSample(
+      scope: scope,
+      tokens: used,
+      localTokens: localTokens,
+      estimated: true,
+      limit: inputLimit,
+    );
+
+    if (force || window.shouldCompact(used)) {
+      // New questions (including steering messages) are not committed until
+      // a response or completed tool batch. Keep them outside the summary.
+      final pending = turns.length - _history.length;
+      final cut = min(
+        _history.length,
+        window.prefixLength(turns, force: force, usedTokens: used),
+      );
+      var attemptedRemote = false;
+      var compressed = false;
+      if (cut > 0) {
+        final older = turns.sublist(0, cut);
+        final local = AgentContextWindow.summarize(older);
+        AgentTurn? summary;
+        if (_canCompact(model, details)) {
+          attemptedRemote = true;
+          // Steering only changes the uncommitted suffix. Let it reuse the
+          // in-flight summary instead of starting another paid request.
+          _activeSample.value = estimate();
+          if (!_live(generation)) return;
+          final cancel = _compactionCancel = Completer<void>();
+          try {
+            summary = await _remoteSummary(
+              context,
+              cancel,
+              generation,
+              model,
+              key,
+              older,
+              local,
+              details,
+              limit,
+              projectTools,
+            );
+          } finally {
+            if (identical(_compactionCancel, cancel)) {
+              _compactionCancel = null;
+            }
           }
+          if (!_live(generation) || cancel.isCompleted) return;
         }
+        if (summary != null ||
+            AgentContextWindow.weight(local) < AgentContextWindow.size(older)) {
+          turns.replaceRange(0, cut, [summary ?? local]);
+          compressed = true;
+        }
+      }
+      if (window.bound(
+        turns,
+        force: force && !compressed,
+        usedTokens: compressed ? null : used,
+      )) {
+        compressed = true;
+      }
+      if (compressed) {
+        changed = true;
+        used = localTokens = window.overhead + AgentContextWindow.size(turns);
+        _commitCompaction(
+          model,
+          turns.sublist(0, turns.length - pending),
+          inputLimit: inputLimit,
+          remote: attemptedRemote && turns.first.isRemoteSummary,
+          attemptedRemote: attemptedRemote,
+        );
         if (!_live(generation)) return;
       }
-      turns.replaceRange(0, cut, [summary ?? local]);
-      changed = true;
     }
-    if (window.bound(turns, force: force && cut == 0)) changed = true;
-    if (!window.fitsInput(turns) || (force && !changed && !hadSnapshot)) {
+    if (!window.fitsInput(turns, usedTokens: used) ||
+        (force && !changed && !hadSnapshot)) {
       throw _contextFull;
     }
-    request.compacted |= changed;
-    // Sample once per request, including tool follow-ups. Streaming deltas
-    // don't rescan the history, and cancelled estimates are never archived.
-    _activeSample.value = AgentContextSample(
-      scope: _sampleScope(model),
-      tokens: window.overhead + AgentContextWindow.size(turns),
-      estimated: true,
-      limit: details?.maxInputTokens ?? model.cachedInputLimits[model.model],
-    );
+    _activeSample.value = estimate();
   }
 
   Future<AgentTurn?> _remoteSummary(
@@ -407,6 +506,8 @@ extension AgentContextOperations on AgentController {
     int? limit,
     List<Map<String, Object>>? projectTools,
   ) async {
+    _setActivity(AgentActivityPhase.compacting);
+    if (!_live(generation) || cancel.isCompleted) return null;
     final anthropic = model.format == AiApiFormat.anthropic;
     final scope = _capabilityScope(model);
     final endpoint = anthropic
@@ -490,8 +591,8 @@ extension AgentContextOperations on AgentController {
         _api.unsupportedCompaction.add(scope);
         return null;
       }
-      if (AgentContextWindow.weight(summary) >
-          max(1024, AgentContextWindow.size(older))) {
+      if (AgentContextWindow.weight(summary) >=
+          AgentContextWindow.size(older)) {
         return null;
       }
       outcome = CallOutcome.success;

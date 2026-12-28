@@ -293,6 +293,9 @@ class AiSettingsController({
     ),
   );
 
+  Future<void> setUseSshTerminal(bool enabled) =>
+      _queue(() => _commit(state.value.copyWith(useSshTerminal: enabled)));
+
   Future<void> saveMcpConfig({required McpAccessMode accessMode}) => _queue(
     () => _commit(
       state.value.copyWith(mcp: McpServerConfig(accessMode: accessMode)),

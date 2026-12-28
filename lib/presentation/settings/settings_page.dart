@@ -419,6 +419,22 @@ class _SettingsPageState extends State<SettingsPage> {
                   : () => _sessions.selectSettingsTab(SettingsTab.experimental),
             ),
           SettingsSectionCard(
+            child: SettingsSwitch(
+              id: 'ai-use-ssh-terminal',
+              label: '在当前 SSH 会话中执行命令'.tr,
+              description: 'Agent 和 MCP 在目标会话中执行命令并读取终端输出，未连接时自动打开会话。关闭后使用后台 SSH 通道，不打开终端标签。'
+                  .tr,
+              value: _settings.state.value.useSshTerminal,
+              onChanged:
+                  busy ||
+                      !_settings.isLoaded.value ||
+                      _settings.loadFailed.value
+                  ? null
+                  : _settings.setUseSshTerminal,
+              error: 'AI 设置保存失败，请重试',
+            ),
+          ),
+          SettingsSectionCard(
             title: 'AI 模型配置',
             child: _aiModelSection(context, busy: busy),
           ),

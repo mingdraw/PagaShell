@@ -211,7 +211,7 @@ void main() {
     expect(repository.value.pendingSecretDeletes, isEmpty);
   });
 
-  test('模型选择、面板显隐宽度并发提交不丢失', () async {
+  test('SSH 执行方式、模型选择、面板显隐宽度并发提交不丢失', () async {
     final repository = InMemoryAiSettingsRepository();
     final controller = AiSettingsController(
       repository: repository,
@@ -222,6 +222,7 @@ void main() {
     final id = controller.state.value.models.last.id;
     await Future.wait([
       controller.selectModel(id),
+      controller.setUseSshTerminal(false),
       controller.setPanel(visible: true),
       controller.setPanel(width: 999),
       controller.setAgentModes(
@@ -232,10 +233,18 @@ void main() {
     expect(repository.value.selectedModel?.id, id);
     expect(repository.value.panelVisible, isTrue);
     expect(repository.value.panelWidth, 640);
+    expect(repository.value.useSshTerminal, isFalse);
     expect(repository.value.reasoningEffort, AiReasoningEffort.high);
     expect(repository.value.accessMode, AgentAccessMode.fullAccess);
     await controller.removeModel(id);
     expect(repository.value.selectedModel?.name, 'Provider');
+    expect(repository.value.useSshTerminal, isFalse);
+    repository.failSave = true;
+    await expectLater(
+      controller.setUseSshTerminal(true),
+      throwsA(isA<AiSettingsException>()),
+    );
+    expect(controller.state.value.useSshTerminal, isFalse);
   });
 
   test('读取失败阻止默认配置覆盖，记录脱敏失败原因，重试后清除并可继续保存', () async {

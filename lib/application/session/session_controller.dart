@@ -33,6 +33,7 @@ import 'session_layout.dart';
 
 part 'session_runtime.dart';
 part 'session_file_peers.dart';
+part 'session_background_ssh.dart';
 part 'session_tabs.dart';
 
 enum TerminalInsertResult {
@@ -108,6 +109,7 @@ class SessionController extends GetxController {
   bool Function(String hostId)? savedMoshEnabled;
 
   final RxList<Session> sessions = <Session>[].obs;
+  final _backgroundSsh = <String, _BackgroundSsh>{};
   final RxnString activeSessionId = RxnString();
   // 重复打开同一标签时 activeSessionId 不变，仍需通知收起的工作区。
   final _workspaceRequests = StreamController<WorkspaceSelection>.broadcast(
@@ -245,7 +247,7 @@ class SessionController extends GetxController {
   /// 只接受原连接。相同标签 ID 在重连或替换终端后不能沿用之前的请求。
   Session? boundSession(Session? target) {
     if (target == null) return null;
-    final session = _find(target.id);
+    final session = _find(target.id) ?? _backgroundSsh[target.id]?.session;
     if (session == null ||
         session.phase != SessionPhase.ready ||
         session.kind != target.kind ||
@@ -392,14 +394,19 @@ class SessionController extends GetxController {
         credentials,
         gateway: gateway,
         cancelled: cancelled,
-        verifyHostKey: (key) => _verifyStatusHostKey(tabId, key),
+        verifyHostKey: (key) => _verifyTrustedHostKey(
+          key,
+          () => _disposed || tabById(tabId) == null,
+        ),
       ),
     );
   }
 
-  Future<bool> _verifyStatusHostKey(String tabId, SshHostKey key) async {
+  Future<bool> _verifyTrustedHostKey(
+    SshHostKey key,
+    bool Function() cancelled,
+  ) async {
     final repository = _knownHosts;
-    bool cancelled() => _disposed || tabById(tabId) == null;
     if (repository == null || cancelled()) return false;
     final trusted = await repository.find(
       key.hostname,
@@ -3056,7 +3063,10 @@ class SessionController extends GetxController {
 
   /// 按快照关闭所有标签，沿用单个会话的取消和资源释放流程。
   Future<void> closeAll() async {
-    await _closeSessions(sessions.map((session) => session.id));
+    await Future.wait([
+      _closeSessions(sessions.map((session) => session.id)),
+      if (_backgroundSsh.isNotEmpty) closeBackgroundSsh(),
+    ]);
     if (_runtimes.values.any((runtime) => runtime.hasNetworkProxy)) {
       throw SystemProxyException(systemProxyRestoreError ?? '恢复系统代理失败，请重试停止代理');
     }
@@ -3073,6 +3083,7 @@ class SessionController extends GetxController {
   @override
   void onClose() {
     _disposed = true;
+    unawaited(closeBackgroundSsh());
     unawaited(_sessionsChanged.cancel());
     _previousSessions = const [];
     unawaited(_activeChanged.cancel());

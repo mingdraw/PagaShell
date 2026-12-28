@@ -86,7 +86,7 @@ class DaemonSyncService({
     if (_knownHosts case final KnownHostChangeSource source) {
       _subscriptions.add(source.changes.listen((_) => _scheduleSnapshotSync()));
     }
-    var lastMcp = _aiSettings.state.value.mcp;
+    var lastMcp = _aiSettings.state.value;
     var previousHosts = _hosts.storedHosts;
     _workers.addAll([
       ever(_hosts.hosts, (visible) {
@@ -120,8 +120,11 @@ class DaemonSyncService({
         if (!_applyingDaemonMinimizeToTray) _scheduleUiDelta(preferences: true);
       }),
       ever(_aiSettings.state, (value) {
-        if (lastMcp == value.mcp) return;
-        lastMcp = value.mcp;
+        if (lastMcp.mcp == value.mcp &&
+            lastMcp.useSshTerminal == value.useSshTerminal) {
+          return;
+        }
+        lastMcp = value;
         _scheduleSnapshotSync();
       }),
       _x11.watchServiceIds(_scheduleSnapshotSync),
@@ -323,7 +326,7 @@ class DaemonSyncService({
     final x11Ids = _x11.loadFailed.value
         ? await _settingsRepository.readX11ServiceIds()
         : _x11.serviceIds;
-    final mcp = _aiSettings.state.value.mcp;
+    final ai = _aiSettings.state.value;
     final remoteCode = _settings.experimentalRemoteCode.value;
     final projectsJson = [for (final p in _codeProjects.projects) p.toJson()];
     await _secretSync.syncConfigured(
@@ -354,7 +357,10 @@ class DaemonSyncService({
           if (forwardCfg != null) 'portForwardConfig': forwardCfg.toJson(),
           if (proxyCfg != null) 'dynamicProxyConfig': proxyCfg.toJson(),
           'x11ServiceIds': x11Ids,
-          'mcpConfig': mcp.toJson(),
+          'mcpConfig': {
+            ...ai.mcp.toJson(),
+            'useSshTerminal': ai.useSshTerminal,
+          },
           'codeProjects': projectsJson,
         },
         'hosts': [for (final host in hosts) _encodeHost(host)],

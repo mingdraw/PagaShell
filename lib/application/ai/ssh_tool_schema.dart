@@ -68,11 +68,12 @@ enum SshTool {
         'max_lines': const {'type': 'integer', 'minimum': 1, 'maximum': 500},
         'use_sudo': _flag,
       },
-      exec => const {
+      exec => {
         'command': _string,
         'purpose': _string,
         'impact': _string,
-        'timeout_secs': {'type': 'integer', 'minimum': 1, 'maximum': 600},
+        if (mcp) 'wait_ms': _wait,
+        'timeout_secs': const {'type': 'integer', 'minimum': 1, 'maximum': 600},
       },
       edit => {
         'path': _string,
@@ -126,6 +127,11 @@ enum SshTool {
                   'description': 'Target SSH session ID from list_sessions or connect_host. Optional when exactly one ready SSH session is open.',
                 }
               : _string,
+        if (mcp && (this == exec || this == send || this == terminal))
+          'host_id': const {
+            ..._string,
+            'description': 'Exact saved SSH host ID from list_hosts instead of session_id. Reuses or connects that trusted host automatically.',
+          },
         ...fields,
       }),
       if (required != null && (!mcp || required.isNotEmpty))

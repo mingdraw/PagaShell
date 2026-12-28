@@ -331,6 +331,92 @@ void main() {
     });
   }
 
+  test('大窗口只在用量达到 95% 时压缩，计入系统和工具成本，轮次不触发压缩', () {
+    final window = AgentContextWindow(overhead: 1000, maxInputTokens: 100000);
+    final history = [
+      for (var i = 0; i < 80; i++) ...[
+        AgentTurn('user', '检查 $i'),
+        const AgentTurn('assistant', '已完成'),
+      ],
+      const AgentTurn('user', '继续'),
+    ];
+    expect(window.budget, 94000);
+    expect(window.prefixLength(history), 0);
+    final padding =
+        94000 - AgentContextWindow.size(history) + history[1].text.length;
+    history[1] = AgentTurn('assistant', '文' * (padding - 1));
+    expect(AgentContextWindow.size(history) + window.overhead, 94999);
+    expect(window.prefixLength(history), 0);
+    expect(window.bound(history), isFalse);
+    history[1] = AgentTurn('assistant', '文' * padding);
+    expect(window.prefixLength(history), greaterThan(0));
+    expect(window.fitsInput(history), isTrue);
+    expect(AgentContextWindow.threshold(100001), 95001);
+    final unknown = AgentContextWindow(overhead: 1000);
+    expect(unknown.prefixLength(history), 0);
+    expect(unknown.bound(history), isFalse);
+    expect(unknown.prefixLength(history, force: true), greaterThan(0));
+  });
+
+  test('工具批次达到 95% 才缩减，释放空间后不会逐条处理后续命令', () {
+    final window = AgentContextWindow(overhead: 1000, maxInputTokens: 100000);
+    const call = AgentTurn(
+      'assistant',
+      '',
+      calls: [AgentToolCall(id: 'a', name: 'read_skill', arguments: {})],
+    );
+    final turns = [
+      const AgentTurn('user', '检查'),
+      call,
+      AgentTurn('tool', '结果' * 22000, toolCallId: 'a'),
+    ];
+    final original = turns.toList();
+    expect(window.bound(turns, usedTokens: 94999), isFalse);
+    expect(turns, orderedEquals(original));
+    expect(window.bound(turns, usedTokens: 95000), isTrue);
+    expect(turns.last.toolCallId, 'a');
+    expect(turns.last.text, contains('truncated'));
+    expect(window.bound(turns), isFalse);
+  });
+
+  test('系统提示已占 95% 时，仍能容纳的工具结果不会在每次续答前被丢弃', () {
+    final window = AgentContextWindow(overhead: 9500, maxInputTokens: 10000);
+    final turns = [
+      const AgentTurn('user', '继续'),
+      const AgentTurn(
+        'assistant',
+        '',
+        calls: [AgentToolCall(id: 'a', name: 'read_skill', arguments: {})],
+      ),
+      AgentTurn('tool', '结果' * 160, toolCallId: 'a'),
+    ];
+    expect(window.budget, 0);
+    expect(window.fitsInput(turns), isTrue);
+    expect(window.bound(turns), isFalse);
+    expect(turns.last.text, '结果' * 160);
+  });
+
+  test('超长问题使请求超过 95% 但仍在模型上限内时，保留最近命令的唯一结果', () {
+    final window = AgentContextWindow(overhead: 1000, maxInputTokens: 10000);
+    final turns = [
+      AgentTurn('user', '文' * 8200),
+      const AgentTurn(
+        'assistant',
+        '',
+        calls: [AgentToolCall(id: 'latest', name: 'read_skill', arguments: {})],
+      ),
+      AgentTurn('tool', '结果' * 160, toolCallId: 'latest'),
+    ];
+    expect(
+      window.shouldCompact(window.overhead + AgentContextWindow.size(turns)),
+      isTrue,
+    );
+    expect(window.fitsInput(turns), isTrue);
+    expect(window.bound(turns), isFalse);
+    expect(turns.last.toolCallId, 'latest');
+    expect(turns.last.text, '结果' * 160);
+  });
+
   test('按输入预算整轮压缩，保留目标和结论，不提升工具输出、参数或推理', () {
     final turns = [
       const AgentTurn('user', '检查磁盘'),
@@ -361,7 +447,7 @@ void main() {
     expect(summary.text, isNot(contains('private-')));
     final retained = [summary, ...turns.skip(cut)];
     expect(window.prefixLength(retained), 0);
-    expect(AgentContextWindow.size(retained), lessThan(window.budget));
+    expect(AgentContextWindow.size(retained), lessThan(window.budget!));
     expect(
       AgentApiCodec.request(
         _model(),
@@ -395,7 +481,7 @@ void main() {
       window.bound(history);
       final size = AgentContextWindow.size(history);
       if (size > peak) peak = size;
-      expect(size, lessThanOrEqualTo(window.budget));
+      expect(size, lessThanOrEqualTo(window.budget!));
       expect(history.first.text, contains('排查服务内存增长'));
       expect(history.last, same(question));
       expect(history.where((t) => t.isSummary).length, lessThanOrEqualTo(1));
@@ -405,7 +491,7 @@ void main() {
       if (round < 100) unbounded += AgentContextWindow.weight(reply);
     }
     expect(unbounded, greaterThan(50000));
-    expect(peak, lessThanOrEqualTo(9000));
+    expect(peak, inInclusiveRange(11500, 12199));
     expect(compactions, inInclusiveRange(4, 20));
   });
 
@@ -460,7 +546,7 @@ void main() {
     expect(turns[1], same(question));
     expect(turns[2], same(latest));
     expect(turns.last.toolCallId, 'new');
-    expect(AgentContextWindow.size(turns), lessThan(window.budget));
+    expect(AgentContextWindow.size(turns), lessThan(window.budget!));
   });
 
   test('长工具轮次优先缩短输出，完整保留同批工具 ID、签名和用户输入', () {
@@ -485,7 +571,7 @@ void main() {
     final window = AgentContextWindow(overhead: 800, maxInputTokens: 4000);
     expect(window.prefixLength(turns), 0);
     expect(window.bound(turns), isTrue);
-    expect(AgentContextWindow.size(turns), lessThanOrEqualTo(window.budget));
+    expect(AgentContextWindow.size(turns), lessThanOrEqualTo(window.budget!));
     expect(turns.first, same(question));
     expect(turns[1], same(call));
     expect(turns.skip(2).map((t) => t.toolCallId), ['one', 'two']);

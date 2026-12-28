@@ -15,6 +15,7 @@ import 'package:pagashell/domain/entities/folder.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
+import 'package:pagashell/domain/ssh/agent_ops.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/server_status.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
@@ -68,6 +69,10 @@ class _KnownHosts implements KnownHostRepository {
 class _SshSession extends AgentSshFixture
     implements TerminalScreenSource, ServerStatusSource {
   final _frames = StreamController<TerminalFrame>.broadcast();
+  final writesToShell = <String>[];
+  void Function()? onWrite;
+  bool shellStarted = false;
+  bool closed = false;
 
   @override
   String fingerprint(String text) =>
@@ -78,7 +83,10 @@ class _SshSession extends AgentSshFixture
     required int cols,
     required int rows,
     int scrollback = 10000,
-  }) => _frames.stream;
+  }) {
+    shellStarted = true;
+    return _frames.stream;
+  }
 
   @override
   Future<void> acknowledgeTerminalFrame(int frameId) async {}
@@ -87,7 +95,10 @@ class _SshSession extends AgentSshFixture
   Future<void> resizeTerminal(int cols, int rows) async {}
 
   @override
-  void write(String data) {}
+  void write(String data) {
+    writesToShell.add(data);
+    onWrite?.call();
+  }
 
   @override
   Future<ServerStatusSample> readServerStatus({
@@ -106,6 +117,7 @@ class _SshSession extends AgentSshFixture
 
   @override
   Future<void> close() async {
+    closed = true;
     await super.close();
     await _frames.close();
   }
@@ -137,6 +149,7 @@ class _SshEngine implements SshEngine {
   _SshEngine(this.hostKeys);
 
   final Map<String, SshHostKey> hostKeys;
+  late _SshSession last;
   int connectCalls = 0;
 
   @override
@@ -153,7 +166,7 @@ class _SshEngine implements SshEngine {
       final ok = await verifyHostKey(key);
       if (!ok) throw const SshEngineException('主机指纹未通过验证');
     }
-    return _SshSession();
+    return last = _SshSession();
   }
 }
 
@@ -224,6 +237,7 @@ void main() {
   Future<
     ({
       AgentController agent,
+      AiSettingsController settings,
       SessionController sessions,
       HostController hosts,
       _SshEngine sshEngine,
@@ -364,12 +378,222 @@ void main() {
     });
     return (
       agent: agent,
+      settings: settings,
       sessions: sessions,
       hosts: hosts,
       sshEngine: sshEngine,
       rdpEngine: rdpEngine,
     );
   }
+
+  for (final terminal in [true, false]) {
+    test('Agent 按 SSH 模式连接、执行并回读输出，使用终端 = $terminal', () async {
+      var step = 0;
+      Map<String, Object> call(
+        String id,
+        String tool,
+        Map<String, Object> args,
+      ) => {
+        'id': id,
+        'type': 'function',
+        'function': {'name': tool, 'arguments': jsonEncode(args)},
+      };
+      late _SshEngine engine;
+      late SessionController sessions;
+      final connect = FakeAiConnect((request) {
+        switch (++step) {
+          case 1:
+            return openAiReply(
+              '',
+              calls: [
+                call('open', 'open_service', {'host_id': sshHost.id}),
+              ],
+            );
+          case 2:
+            final opened = _toolResult(request.body, 'open');
+            expect(opened['attachedToTurn'], isTrue);
+            expect(
+              opened['sshExecution'],
+              terminal ? 'terminal' : 'background',
+            );
+            expect(sessions.sessions.length, terminal ? 1 : 0);
+            if (terminal) {
+              engine.last.onWrite = () => sessions.sessions.single.terminal!
+                  .writeText('terminal-result\r\n');
+            } else {
+              engine.last.onExec = (exec) {
+                exec.emit(
+                  const SshExecEvent(
+                    SshExecEventKind.stdout,
+                    data: 'background-result\npassword=hidden\n',
+                  ),
+                );
+                exec.finish(code: 0);
+              };
+            }
+            return openAiReply(
+              '',
+              calls: [
+                call('cmd', 'exec_ssh_command', {
+                  'command': 'uptime',
+                  'purpose': 'check',
+                }),
+                call('read', 'read_terminal_output', {}),
+              ],
+            );
+          default:
+            return openAiReply('done');
+        }
+      });
+      final app = await setup(connect);
+      engine = app.sshEngine;
+      sessions = app.sessions;
+      if (!terminal) await app.settings.setUseSshTerminal(false);
+      app.agent.selectAccessMode(AgentAccessMode.approveWrites);
+      await app.agent.send('Check prod-web');
+      expect(app.agent.entries.last.text, 'done');
+      expect(engine.connectCalls, 1);
+      expect(engine.last.shellStarted, terminal);
+      expect(engine.last.writesToShell, terminal ? ['uptime\r'] : isEmpty);
+      expect(
+        engine.last.execs.map((exec) => exec.command),
+        terminal ? isEmpty : ['uptime'],
+      );
+      expect(engine.last.closed, !terminal);
+      expect(sessions.backgroundSshSessions(app.agent), isEmpty);
+      final command = _toolResult(connect.requests.last.body, 'cmd');
+      final read = _toolResult(connect.requests.last.body, 'read');
+      expect(command['session_id'], read['session_id']);
+      expect(
+        read['output'],
+        contains(terminal ? 'terminal-result' : 'background-result'),
+      );
+      expect(read['completionKnown'], !terminal);
+      expect(
+        jsonEncode(connect.requests.last.body),
+        isNot(contains('password=hidden')),
+      );
+    });
+  }
+
+  test('拖入服务时后台连接不建终端，拒绝未信任和已变更指纹，恢复终端模式时清理引用', () async {
+    final app = await setup(FakeAiConnect((_) => openAiReply('done')));
+    await app.settings.setUseSshTerminal(false);
+    for (final id in [untrustedHost.id, changedHost.id]) {
+      final result = await app.agent.connectBackgroundHost(
+        id,
+        cancelled: () => false,
+      );
+      expect(result.hostKeyRejected, isTrue);
+      expect(result.session, isNull);
+    }
+    final first = await app.agent.connectBackgroundHost(
+      sshHost.id,
+      cancelled: () => false,
+    );
+    final next = await app.agent.connectBackgroundHost(
+      sshHost.id,
+      cancelled: () => false,
+    );
+    expect(next.session, same(first.session));
+    expect(app.sessions.sessions, isEmpty);
+    expect(app.agent.canReferenceSession(first.session!), isTrue);
+    app.agent.setReferencedSessions([first.session!]);
+    await app.settings.setUseSshTerminal(true);
+    expect(app.agent.selectedSessions, isEmpty);
+    expect(app.sshEngine.last.closed, isTrue);
+    expect(app.agent.canReferenceSession(first.session!), isFalse);
+  });
+
+  test('切换 SSH 执行方式时不打断无关的普通对话', () async {
+    final started = Completer<void>();
+    final finish = Completer<void>();
+    final app = await setup(
+      FakeAiConnect((_) async {
+        started.complete();
+        await finish.future;
+        return openAiReply('completed');
+      }),
+    );
+    final response = app.agent.send('hello');
+    await started.future;
+    await app.settings.setUseSshTerminal(false);
+    finish.complete();
+    await response;
+    expect(app.agent.entries.last.text, 'completed');
+    expect(app.sessions.sessions, isEmpty);
+  });
+
+  test('切换 SSH 执行方式时取消待审批的命令，两条路径都不重放', () async {
+    final app = await setup(
+      FakeAiConnect(
+        (_) => openAiReply(
+          '',
+          calls: [
+            {
+              'id': 'command',
+              'type': 'function',
+              'function': {
+                'name': 'exec_ssh_command',
+                'arguments': jsonEncode({
+                  'command': 'uptime',
+                  'purpose': 'inspect',
+                }),
+              },
+            },
+          ],
+        ),
+      ),
+    );
+    await app.settings.setUseSshTerminal(false);
+    final opened = await app.agent.connectBackgroundHost(
+      sshHost.id,
+      cancelled: () => false,
+    );
+    final done = app.agent.send(
+      'inspect',
+      referencedSessions: [opened.session!],
+    );
+    for (
+      var i = 0;
+      i < 20 && !app.agent.entries.any((e) => e.command != null);
+      i++
+    ) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    final proposal = app.agent.entries.map((e) => e.command).nonNulls.single;
+    expect(proposal.state.value, AgentCommandState.pending);
+    await app.settings.setUseSshTerminal(true);
+    await done;
+    expect(app.agent.approveCommand(proposal), isFalse);
+    expect(app.sshEngine.last.closed, isTrue);
+    expect(app.sshEngine.last.execs, isEmpty);
+    expect(app.sshEngine.last.writesToShell, isEmpty);
+    expect(app.sessions.sessions, isEmpty);
+  });
+
+  test('移除草稿释放后台 SSH，发送时保留本轮引用直至完成', () async {
+    final app = await setup(FakeAiConnect((_) => openAiReply('done')));
+    await app.settings.setUseSshTerminal(false);
+    for (final send in [false, true]) {
+      final opened = await app.agent.connectBackgroundHost(
+        sshHost.id,
+        cancelled: () => false,
+      );
+      final target = opened.session!;
+      app.agent.setReferencedSessions([target]);
+      app.agent.setReferencedSessions([]);
+      if (send) {
+        await app.agent.send('check', referencedSessions: [target]);
+        expect(app.agent.error.value, isNull);
+        expect(app.agent.entries.last.text, 'done');
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(app.sshEngine.last.closed, isTrue);
+      expect(app.sessions.backgroundSshSessions(app.agent), isEmpty);
+      expect(app.sessions.sessions, isEmpty);
+    }
+  });
 
   test('Agent list_hosts 返回全部协议且不泄漏敏感信息，open_service 自动挂载并可在同轮继续检查', () async {
     var step = 0;

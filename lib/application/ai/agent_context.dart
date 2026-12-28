@@ -23,8 +23,7 @@ int estimateAgentTokens(String text) {
 /// A request can contain multiple signed tool batches. Only cut at complete
 /// user turns. Leave headroom for new results instead of sliding every turn.
 class AgentContextWindow {
-  /// Display-only fallback for known public model IDs. Never use an advertised
-  /// window to reject input or change the local compaction threshold.
+  /// Known public windows can guide compaction, but cannot reject input.
   static int? referenceLimit(String id) =>
       switch (id.toLowerCase().split('/').last) {
         'deepseek-flash' ||
@@ -74,20 +73,27 @@ class AgentContextWindow {
         _ => null,
       };
 
-  AgentContextWindow({required this.overhead, int? maxInputTokens})
-    : budget = available(overhead, maxInputTokens),
-      _limit = maxInputTokens == null ? null : maxInputTokens - overhead;
+  AgentContextWindow({
+    required this.overhead,
+    int? maxInputTokens,
+    int? referenceTokens,
+  }) : _limit = maxInputTokens,
+       _window = maxInputTokens ?? referenceTokens;
 
-  static int available(int overhead, int? maxInputTokens) =>
-      max(0, min(36000, (maxInputTokens ?? 48000) * 3 ~/ 4) - overhead);
-
-  // The compaction target is deliberately lower than the hard input limit.
-  // With no published limit, let the provider decide on a single long prompt.
-  final int budget;
   final int overhead;
   final int? _limit;
-  bool fitsInput(List<AgentTurn> turns) =>
-      _limit == null || size(turns) <= _limit;
+  final int? _window;
+
+  // Round up so even a fractional token below 95% cannot trigger compaction.
+  static int threshold(int window) => window - window ~/ 20;
+
+  int? get budget =>
+      _window == null ? null : max(0, threshold(_window) - overhead);
+
+  bool shouldCompact(int used) => _window != null && used >= threshold(_window);
+
+  bool fitsInput(List<AgentTurn> turns, {int? usedTokens}) =>
+      _limit == null || (usedTokens ?? overhead + size(turns)) <= _limit;
   static final _weights = Expando<int>();
 
   static int weight(AgentTurn turn) => _weights[turn] ??=
@@ -124,28 +130,28 @@ class AgentContextWindow {
   static int size(Iterable<AgentTurn> turns) =>
       turns.fold(0, (sum, turn) => sum + weight(turn));
 
-  int prefixLength(List<AgentTurn> turns, {bool force = false}) {
+  int prefixLength(
+    List<AgentTurn> turns, {
+    bool force = false,
+    int? usedTokens,
+  }) {
+    final total = size(turns);
+    if (!force && !shouldCompact(usedTokens ?? overhead + total)) return 0;
     final starts = [
       for (var i = 0; i < turns.length; i++)
         if (turns[i].role == 'user' && !turns[i].isSummary) i,
     ];
     if (starts.length < 2) return 0;
-    final total = size(turns);
-    if (!force && total <= budget && starts.length <= 20) return 0;
-    // Under token pressure, reserve space for the replacement itself. A
-    // dense CJK summary can consume most of the headroom on smaller models.
-    // A count-only rollover already has space for the notes.
-    final reserve = total > budget ? min(_summaryChars, budget ~/ 5) : 0;
-    final target = force ? min(budget, total) ~/ 2 : budget * 3 ~/ 5 - reserve;
+    // Leave room for the summary and subsequent turns once the window fills.
+    final available = min(budget ?? total, total);
+    final reserve = min(_summaryChars, available ~/ 5);
+    final target = force ? available ~/ 2 : available * 3 ~/ 5 - reserve;
     var retained = 0;
     var keep = 0;
     var end = turns.length;
     for (final start in starts.reversed) {
       final cost = size(turns.getRange(start, end));
-      if (keep > 0 &&
-          (retained + cost > target ||
-              keep == 16 ||
-              keep == starts.length - 1)) {
+      if (keep > 0 && (retained + cost > target || keep == starts.length - 1)) {
         break;
       }
       retained += cost;
@@ -210,11 +216,28 @@ class AgentContextWindow {
 
   /// Even a single turn may overflow after several tools. Keep the current
   /// question and newest batch intact, including provider signatures and IDs.
-  bool bound(List<AgentTurn> turns, {bool force = false}) {
+  bool bound(List<AgentTurn> turns, {bool force = false, int? usedTokens}) {
     var total = size(turns);
-    final limit = force ? min(budget, total ~/ 2) : budget;
-    if (total <= limit) return false;
+    if (total == 0 ||
+        (!force && !shouldCompact(usedTokens ?? overhead + total))) {
+      return false;
+    }
+    // System and tool definitions alone can fill the soft budget on small
+    // models. Dropping each new tool result would never resolve that pressure.
+    if (!force && budget == 0 && fitsInput(turns, usedTokens: usedTokens)) {
+      return false;
+    }
+    final available = min(budget ?? total, total);
+    final limit = force ? available ~/ 2 : available * 3 ~/ 5;
+    final latest = turns.lastIndexWhere((t) => t.role == 'assistant');
     var changed = false;
+    bool canKeepLatest() =>
+        !force &&
+        fitsInput(
+          turns,
+          usedTokens: (changed ? null : usedTokens) ?? overhead + total,
+        );
+
     void replace(int index, AgentTurn next) {
       final saved = weight(turns[index]) - weight(next);
       if (saved <= 0) return;
@@ -235,6 +258,9 @@ class AgentContextWindow {
     }
     for (final length in [1200, 260]) {
       for (var i = 0; i < turns.length && total > limit; i++) {
+        // Keep a readable preview of the newest results. Only shorten them
+        // further if the request would otherwise exceed the input limit.
+        if (length == 260 && i > latest && canKeepLatest()) break;
         final turn = turns[i];
         if (turn.role == 'tool' && turn.text.length > length) {
           replace(
@@ -254,13 +280,15 @@ class AgentContextWindow {
     }
     if (total <= limit) return changed;
     final start = turns.lastIndexWhere((t) => t.role == 'user');
-    final latest = turns.lastIndexWhere((t) => t.role == 'assistant');
     if (start < 0 || latest <= start) return changed;
     // A signed call and all its results are indivisible. Fold whole older
     // batches into the prefix before considering the newest batch. Never
     // prepend an unsigned assistant block to a signed thinking block.
     for (final end in [latest, turns.length]) {
       if (end <= start + 1) continue;
+      // The newest batch is the only evidence the model has for its last
+      // command. Keep it when it still fits, even if we missed the target.
+      if (end == turns.length && canKeepLatest()) return changed;
       final note = summarize([
         ...turns.take(start),
         ...turns.getRange(start + 1, end),
@@ -268,7 +296,9 @@ class AgentContextWindow {
       final candidate = [note, turns[start], ...turns.skip(end)];
       final cost = size(candidate);
       if (cost >= total) continue;
-      if (cost <= limit || end == turns.length) {
+      if (cost <= limit ||
+          end == turns.length ||
+          (!force && fitsInput(candidate))) {
         turns.replaceRange(0, turns.length, candidate);
         return true;
       }

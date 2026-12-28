@@ -304,6 +304,8 @@ void main() {
     await tester.tap(findAppIconButton('设置'));
     await tester.pumpAndSettle();
     await tapSettingsNav(tester, SettingsTab.ai);
+    await tester.ensureVisible(find.text('AI 模型配置'));
+    await tester.pumpAndSettle();
   }
 
   Future<void> pumpModelOptions(WidgetTester tester) async {
@@ -466,6 +468,7 @@ void main() {
       expect(title, findsOneWidget);
       expect(status, findsOneWidget);
       expect(count, findsOneWidget);
+      expect(find.text('达到 95% 时自动压缩'), findsOneWidget);
       final context = tester.element(count);
       final colors = shadcn.Theme.of(context).colorScheme;
       final surface =
@@ -511,9 +514,86 @@ void main() {
     expect(agent.contextUsage.used, lessThan(199000));
     expect(agent.contextUsage.estimated, isTrue);
     expect(agent.inputUsage.value!.input, 396000);
-    expect(agent.entries, orderedEquals(original));
+    expect(agent.entries.take(original.length), orderedEquals(original));
+    expect(agent.entries.last.kind, AgentEntryKind.compaction);
+    expect(agent.entries.last.text, '上下文已本地压缩');
     expect(connect.requests, hasLength(2));
     await tester.pump(const Duration(seconds: 6));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Agent 会话在远程压缩期间显示进度，完成后保留一条独立记录', (tester) async {
+    final pending = Completer<Response<dynamic>>();
+    var calls = 0;
+    final connect = FakeAiConnect((r) {
+      if (r.url!.endsWith('/compact')) return pending.future;
+      if (++calls == 1) {
+        return Response<dynamic>(
+          statusCode: 200,
+          body: {
+            'status': 'completed',
+            'output': [responsesText('检查完成。系统负载正常，内存使用率为 62%，磁盘剩余空间为 47 GB。')],
+            'usage': {'input_tokens': 94900, 'total_tokens': 95000},
+          },
+        );
+      }
+      if (calls == 2) return responsesReply([responsesText('服务器运行状态检查')]);
+      return responsesReply([responsesText('最近一小时没有新的错误日志。')]);
+    });
+    final capture = await pump(tester, connect: connect);
+    await Get.find<AiSettingsController>().saveApi(
+      format: AiApiFormat.openaiResponses,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'test-model',
+      apiKey: 'test-key',
+      cachedModels: ['test-model'],
+      cachedInputLimits: {'test-model': 100000},
+    );
+    await Get.find<SettingsController>().setWorkspacePreferences(
+      mode: WorkspaceMode.ai,
+    );
+    await tester.pumpAndSettle();
+    final agent = Get.find<AgentController>();
+    await agent.send('检查这台服务器的运行状态');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('agent-compacting')), findsNothing);
+    final task = agent.send('再检查最近一小时的错误日志');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final messages = find.byKey(const ValueKey('agent-messages'));
+    Finder inChat(String text) =>
+        find.descendant(of: messages, matching: find.text(text));
+    expect(inChat('正在远程压缩上下文'), findsOneWidget);
+    expect(inChat('上下文已远程压缩'), findsNothing);
+    expect(find.byKey(const ValueKey('agent-stop')), findsOneWidget);
+    await captureWidget(tester, capture, 'agent-compacting');
+    pending.complete(
+      const Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'object': 'response.compaction',
+          'output': [
+            {
+              'type': 'compaction',
+              'id': 'cmp_1',
+              'encrypted_content': 'opaque-data',
+            },
+          ],
+        },
+      ),
+    );
+    await task;
+    await tester.pumpAndSettle();
+    expect(inChat('正在远程压缩上下文'), findsNothing);
+    expect(inChat('上下文已远程压缩'), findsOneWidget);
+    expect(find.text('上下文已远程压缩'), findsOneWidget);
+    expect(agent.entries.last.text, '最近一小时没有新的错误日志。');
+    expect(agent.entries[3].kind, AgentEntryKind.compaction);
+    expect(
+      connect.requests.where((r) => r.url!.endsWith('/compact')),
+      hasLength(1),
+    );
+    await captureWidget(tester, capture, 'agent-compacted');
     expect(tester.takeException(), isNull);
   });
 
@@ -701,7 +781,9 @@ void main() {
       }
       await pumpModelOptions(tester);
       expect(agent.historyTrimmed.value, isTrue);
-      expect(agent.entries, hasLength(2));
+      expect(agent.entries, hasLength(3));
+      expect(agent.entries.last.kind, AgentEntryKind.compaction);
+      expect(agent.entries.last.text, '上下文已本地压缩');
       expect(tester.widget<AppTextFormField>(input).controller.text, isEmpty);
     }
     expect(connect.requests, hasLength(3));
@@ -1099,6 +1181,7 @@ void main() {
     await tester.enterText(model, 'models/provider-model');
     final testButton = find.byKey(const ValueKey('ai-model-test'));
     await tester.ensureVisible(testButton);
+    await tester.pumpAndSettle();
     await tester.tap(testButton);
     await tester.pumpAndSettle();
     expect(
@@ -2956,9 +3039,10 @@ ss -lntp
     await tester.enterText(url, 'https://api.test/v1');
     await settings.setExperimentalRemoteCode(true);
     await tester.pumpAndSettle();
-    await captureWidget(tester, capture, 'agent-remote-code-settings');
     final manage = find.byKey(const ValueKey('ai-remote-code-manage'));
     await tester.ensureVisible(manage);
+    await tester.pumpAndSettle();
+    await captureWidget(tester, capture, 'agent-remote-code-settings');
     await tester.tap(manage);
     await tester.pumpAndSettle();
     await tapSettingsNav(tester, SettingsTab.ai);
@@ -3879,6 +3963,7 @@ ss -lntp
         size: const Size(800, 600),
       );
       await configure(tester);
+      await Get.find<AiSettingsController>().setUseSshTerminal(false);
       if (english) {
         unawaited(Get.updateLocale(const Locale('en', 'US')));
         await tester.pumpAndSettle();

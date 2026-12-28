@@ -275,6 +275,18 @@ void main() {
       final reply = daemon.callbackReplies.singleWhere((r) => r.id == 42);
       expect(reply.result?['isError'], isFalse);
       expect(reply.result?['text'], contains('s-ready'));
+
+      await aiSettings.setUseSshTerminal(false);
+      await daemon.sendCallback(43, 'ui.mcp_ops_call', {
+        'tool': 'open_service',
+        'arguments': {'host_id': 'h-sync'},
+        'useSshTerminal': true,
+      });
+      await Future<void>.delayed(Duration.zero);
+      final stale = daemon.callbackReplies.singleWhere((r) => r.id == 43);
+      expect(stale.result?['isError'], isTrue);
+      expect(stale.result?['text'], contains('SSH mode changed'));
+      expect(events, ['synced']);
     });
 
     test('交互终端转发保留只读拒绝和执行错误，统计只计本地服务回传的一条审计', () async {

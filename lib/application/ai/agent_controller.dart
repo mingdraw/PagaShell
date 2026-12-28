@@ -62,6 +62,7 @@ part 'agent_preview.dart';
 
 enum AgentActivityPhase {
   thinking('思考中'),
+  compacting('正在压缩上下文'),
   executingCommand('执行命令中'),
   waitingForConfirmation('等待确认');
 
@@ -255,7 +256,7 @@ class AgentController extends GetxController {
   final _history = <AgentTurn>[].obs;
   AgentContextSample? _historySample;
   final _activeSample = Rxn<AgentContextSample>();
-  Completer<void>? _manualCompaction;
+  Completer<void>? _compactionCancel;
   int _historyRevision = 0;
   int _generation = 0;
   bool _live(int generation) => !isClosed && generation == _generation;
@@ -264,7 +265,25 @@ class AgentController extends GetxController {
   void onInit() {
     super.onInit();
     unawaited(loadConversations());
-    _workers.add(ever(_settings.state, (_) => _syncApi()));
+    var terminal = useSshTerminal;
+    _workers.add(
+      ever(_settings.state, (_) {
+        if (terminal != useSshTerminal) {
+          terminal = useSshTerminal;
+          // An approval and its captured screen belong to the original route.
+          bool usesSsh(Session target) => target.host.supportsSshChannels;
+          if ((_queue.active?.context != null &&
+                  _tools.activeTargets.any(usesSsh)) ||
+              (_queue.continuation?.activeTargets.any(usesSsh) ?? false)) {
+            stop();
+          }
+          _tools.backgroundOutput = SshExecOutput();
+          unawaited(_sessions.closeBackgroundSsh(owner: this));
+          selectedSessions.removeWhere((s) => _boundSession(s) == null);
+        }
+        _syncApi();
+      }),
+    );
     if (projects case final workspace?) {
       _workers.add(
         ever(workspace.clients, (_) {
@@ -308,6 +327,7 @@ class AgentController extends GetxController {
   }
 
   AiModelConfig? get currentModel => _settings.state.value.apiConfig;
+  bool get useSshTerminal => _settings.state.value.useSshTerminal;
 
   RxBool get loadingModels => _api.loadingModels;
 
@@ -496,11 +516,65 @@ class AgentController extends GetxController {
               session.engineSession != null &&
               session.terminal != null));
 
-  List<Session> get selectableSessions =>
-      _sessions.sessions.where(_selectable).toList();
+  List<Session> get selectableSessions => [
+    ..._sessions.sessions.where(_selectable),
+    if (!useSshTerminal) ..._sessions.backgroundSshSessions(this),
+  ];
 
   bool canReferenceSession(Session session) =>
-      project == null && _selectable(_boundSession(session));
+      project == null &&
+      (_selectable(_boundSession(session)) ||
+          (!useSshTerminal &&
+              _sessions.backgroundSshSessions(this).contains(session)));
+
+  Future<OpenSavedHostOutcome> connectBackgroundHost(
+    String hostId, {
+    required bool Function() cancelled,
+  }) async {
+    await _settings.ready;
+    final hosts = _hosts;
+    final gateways = _gateways;
+    final identities = _identities;
+    if (hosts == null ||
+        gateways == null ||
+        identities == null ||
+        _settings.loadFailed.value ||
+        useSshTerminal ||
+        isClosed) {
+      return const OpenSavedHostOutcome(error: 'Background SSH unavailable.');
+    }
+    return openSavedHostSession(
+      sessions: _sessions,
+      hosts: hosts,
+      gateways: gateways,
+      identities: identities,
+      hostId: hostId,
+      sshOnly: true,
+      backgroundSshOwner: this,
+      cancelled: () => cancelled() || isClosed || useSshTerminal,
+    );
+  }
+
+  void _releaseUnusedBackgroundSsh() {
+    if (useSshTerminal) return;
+    unawaited(
+      _sessions.closeBackgroundSsh(
+        owner: this,
+        keep: {
+          for (final session in selectedSessions) session.id,
+          for (final session in _tools.activeTargets) session.id,
+          for (final steered
+              in _queue.active?.pendingSteered ?? const <_AgentQueuedRequest>[])
+            for (final session in steered.targets) session.id,
+          for (final item in _queue.pending.value)
+            for (final session in item.targets) session.id,
+          for (final session
+              in _queue.continuation?.activeTargets ?? const <Session>[])
+            session.id,
+        },
+      ),
+    );
+  }
 
   /// 当前草稿的关联。发送后使用独立快照，编辑下一条草稿不改变运行目标。
   void setReferencedSessions(Iterable<Session> sessions) {
@@ -514,7 +588,14 @@ class AgentController extends GetxController {
         ).every((index) => identical(selectedSessions[index], next[index]))) {
       return;
     }
+    final removed = selectedSessions.any(
+      (s) => s.terminal == null && !next.contains(s),
+    );
     selectedSessions.value = next;
+    // Sending clears the draft immediately before enqueueing its snapshot.
+    if (removed && !useSshTerminal) {
+      scheduleMicrotask(_releaseUnusedBackgroundSsh);
+    }
   }
 
   void selectAccessMode(AgentAccessMode mode) {
@@ -825,9 +906,7 @@ class AgentController extends GetxController {
           _finishModelCall(CallOutcome.failed, failure: 'context_rejected');
           request.preview = null;
           if (rejection.invalidSummary) {
-            _api.unsupportedCompaction.add(_capabilityScope(model));
-            turns[0] = AgentTurn('user', turns.first.text, isSummary: true);
-            request.compacted = true;
+            _rejectRemoteSummary(model, turns);
           } else {
             forceCompression = true;
           }
@@ -869,12 +948,12 @@ class AgentController extends GetxController {
         final sample = _sampleReply(reply);
         if (turn.calls.isEmpty) {
           if (request.pendingSteered.isNotEmpty) {
-            _checkpoint(request, turns);
+            _checkpoint(request, turns, sample: sample);
             steerCount++;
             continue;
           }
           if (!_live(generation)) return;
-          _setHistory(turns, compacted: request.compacted, sample: sample);
+          _setHistory(turns, sample: sample);
           committed = true;
           if (reply.truncated) {
             error.value = 'AI 回复达到服务商长度上限，请缩小问题或继续提问';
@@ -906,7 +985,7 @@ class AgentController extends GetxController {
           request.inFlightResults++;
         }
         request.inFlightTurns = null;
-        _checkpoint(request, turns);
+        _checkpoint(request, turns, sample: sample);
         toolSteps++;
         _setActivity(AgentActivityPhase.thinking);
       }
@@ -949,8 +1028,8 @@ class AgentController extends GetxController {
     _preserveInterruptedBatch(active);
     ++_generation;
     _activeSample.value = null;
-    _manualCompaction?.complete();
-    _manualCompaction = null;
+    _compactionCancel?.complete();
+    _compactionCancel = null;
     _finishModelCall(CallOutcome.cancelled);
     _api.activeStream?.cancel();
     active?.interrupt(AgentRequestState.cancelled);
@@ -965,6 +1044,8 @@ class AgentController extends GetxController {
     busy.value = false;
     _rejectPending();
     _cancelQueuedRequests();
+    unawaited(_sessions.closeBackgroundSsh(owner: this));
+    selectedSessions.removeWhere((s) => _boundSession(s) == null);
     if (wasBusy || _storage.saveDebounce != null) _saveConversation();
   }
 
@@ -981,6 +1062,7 @@ class AgentController extends GetxController {
     _conversationModel = null;
     _project.value = null;
     _projectProvider = null;
+    _tools.backgroundOutput = SshExecOutput();
     selectedSessions.clear();
     entries.clear();
     _setHistory([]);

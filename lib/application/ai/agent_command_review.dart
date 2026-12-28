@@ -37,7 +37,7 @@ extension _AgentCommandReview on AgentController {
         mode != AgentAccessMode.requestApproval &&
         accessMode.value != AgentAccessMode.requestApproval;
     if (!permitted()) return null;
-    // 只保留原有后台命令的特例，不扩展到终端建议和远端 Bash。
+    // 保留 exec_ssh_command 的只读白名单，不扩展到终端建议和远端 Bash。
     if (directExec &&
         arguments.isEmpty &&
         classifyShellCommand(command) == AgentCommandRisk.readOnly) {

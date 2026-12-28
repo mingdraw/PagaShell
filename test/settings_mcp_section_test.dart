@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
+import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
@@ -75,6 +76,40 @@ void main() {
     await tester.pumpAndSettle();
     await tapSettingsNav(tester, SettingsTab.ai);
   }
+
+  testWidgets('Agent 与 MCP 共用的 SSH 开关默认开启，独立保存且保留模型草稿', (tester) async {
+    await openAiSettingsTab(tester, size: const Size(960, 680));
+    final ai = Get.find<AiSettingsController>();
+    final toggle = find.byKey(const ValueKey('ai-use-ssh-terminal'));
+    expect(tester.widget<shadcn.Switch>(toggle).value, isTrue);
+    expect(find.text('在当前 SSH 会话中执行命令'), findsOneWidget);
+    expect(
+      tester.getBottomLeft(toggle).dy,
+      lessThan(tester.getTopLeft(find.text('AI 模型配置')).dy),
+    );
+    final url = find.byKey(const ValueKey('ai-model-url'));
+    await tester.ensureVisible(url);
+    await tester.enterText(url, 'https://draft.example/v1');
+    await Scrollable.ensureVisible(tester.element(toggle), alignment: 0.5);
+    await tester.pumpAndSettle();
+    await captureWidget(tester, captureKey, 'settings-ssh-terminal');
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(ai.state.value.useSshTerminal, isFalse);
+    expect(ai.state.value.apiConfig, isNull);
+    expect(find.text('https://draft.example/v1'), findsOneWidget);
+    await Get.find<McpServerController>().setAccessMode(
+      McpAccessMode.fullAccess,
+    );
+    await ai.reload();
+    await tester.pumpAndSettle();
+    expect(tester.widget<shadcn.Switch>(toggle).value, isFalse);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(ai.state.value.useSshTerminal, isTrue);
+    expect(ai.state.value.mcp.accessMode, McpAccessMode.fullAccess);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('远端代码开发在 AI 设置中跟随开关和 MCP 实际权限，管理入口返回实验性设置', (tester) async {
     await openAiSettingsTab(tester);

@@ -51,6 +51,7 @@ class DriftAiSettingsRepository(final AppDatabase _db)
               .where((value) => value.name == decoded['accessMode'])
               .firstOrNull ??
           AgentAccessMode.requestApproval,
+      useSshTerminal: decoded['useSshTerminal'] != false,
       mcp: McpServerConfig.fromJson(decoded['mcp']),
     );
   }
@@ -69,6 +70,7 @@ class DriftAiSettingsRepository(final AppDatabase _db)
             'pendingSecretDeletes': settings.pendingSecretDeletes,
             'reasoningEffort': settings.reasoningEffort.name,
             'accessMode': settings.accessMode.name,
+            'useSshTerminal': settings.useSshTerminal,
             'mcp': settings.mcp.toJson(),
           }),
         ),
