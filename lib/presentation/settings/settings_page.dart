@@ -12,24 +12,21 @@ import '../../application/projects/code_projects_controller.dart';
 import '../../application/session/session_controller.dart';
 import '../../application/settings/app_password_controller.dart';
 import '../../application/settings/settings_controller.dart';
-import '../../application/tray/system_tray_controller.dart';
 import '../../domain/ai/ai_model.dart';
 import '../../domain/entities/app_proxy_settings.dart';
-import '../../domain/entities/app_theme_mode.dart';
 import '../../domain/entities/settings_tab.dart';
-import '../../domain/entities/workspace_preferences.dart';
 import '../../domain/mcp/mcp_models.dart';
 import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_radio_card_field.dart';
 import '../components/app_select_field.dart';
 import '../components/app_text_form_field.dart';
-import '../localization/app_translations.dart';
 import '../navigation/app_notice.dart';
 import '../projects/project_center.dart';
 import '../theme/app_theme.dart';
 import 'about_settings_section.dart';
 import 'app_password.dart';
+import 'appearance_fields.dart';
 import 'data_migration_settings_section.dart';
 import 'glass_style_settings.dart';
 import 'host_labels_settings_section.dart';
@@ -1029,58 +1026,15 @@ class const _ExperimentalSettings(final SettingsController settings)
   });
 }
 
-class const _ModePreview(final WorkspaceMode mode) extends StatelessWidget {
-  @override
-  Widget build(BuildContext context) {
-    final colors = shadcn.Theme.of(context).colorScheme;
-    final standard = mode == WorkspaceMode.standard;
-    Widget pane(int flex, Color color, [AppIcons? icon]) => Expanded(
-      flex: flex,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: color,
-          borderRadius: BorderRadius.circular(3),
-        ),
-        child: Center(
-          child: icon == null
-              ? null
-              : AppIcon(
-                  icon,
-                  size: 14,
-                  color: icon == AppIcons.terminal
-                      ? colors.primaryForeground
-                      : colors.foreground,
-                ),
-        ),
-      ),
-    );
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      spacing: 6,
-      children: [
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 148, maxHeight: 38),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 3,
-            children: [
-              pane(2, colors.border),
-              if (standard) pane(5, colors.primary, AppIcons.terminal),
-              pane(standard ? 3 : 8, colors.secondary, AppIcons.bot),
-            ],
-          ),
-        ),
-        Text((standard ? '标准模式' : 'AI 模式').tr, textAlign: TextAlign.center),
-      ],
-    );
-  }
-}
-
 class const _GeneralSettings({required final VoidCallback onLocaleChanged})
     extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final settings = Get.find<SettingsController>();
+    final fields = AppearanceFields(
+      settings: settings,
+      onLocaleChanged: onLocaleChanged,
+    );
     return Obx(
       () => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1091,105 +1045,15 @@ class const _GeneralSettings({required final VoidCallback onLocaleChanged})
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                AppRadioCardField<AppThemeMode>(
-                  label: '主题模式'.tr,
-                  compact: true,
-                  initialValue: settings.themeMode.value,
-                  items: [
-                    for (final (mode, icon, label) in const [
-                      (AppThemeMode.system, AppIcons.monitor, '自动'),
-                      (AppThemeMode.light, AppIcons.sun, '浅色'),
-                      (AppThemeMode.dark, AppIcons.moon, '深色'),
-                      (AppThemeMode.glass, AppIcons.layers, '玻璃'),
-                    ])
-                      AppRadioCardOption(
-                        value: mode,
-                        icon: icon,
-                        child: Text(label.tr),
-                      ),
-                  ],
-                  onChanged: (value) async {
-                    try {
-                      await settings.setThemeMode(value);
-                    } on Object {
-                      AppNotice.error('主题模式保存失败，请重试');
-                    }
-                  },
-                ),
+                fields.theme(),
                 if (settings.isGlassTheme) ...[
                   const SizedBox(height: 16),
                   GlassStyleSettings(settings: settings),
                 ],
                 const SizedBox(height: 20),
-                AppRadioCardField<WorkspaceMode>(
-                  key: const ValueKey('workspace-mode'),
-                  label: '模式'.tr,
-                  compact: true,
-                  initialValue: settings.workspacePreferences.value.mode,
-                  items: [
-                    for (final mode in WorkspaceMode.values)
-                      AppRadioCardOption(
-                        value: mode,
-                        child: _ModePreview(mode),
-                      ),
-                  ],
-                  onChanged: (mode) async {
-                    try {
-                      await settings.setWorkspacePreferences(mode: mode);
-                    } on Object {
-                      AppNotice.error('模式保存失败，请重试');
-                    }
-                  },
-                ),
+                fields.mode(),
                 const SizedBox(height: 20),
-                AppSelectField<Locale>(
-                  label: '语言'.tr,
-                  initialValue:
-                      AppTranslations.localeForLanguageCode(
-                        settings.languageCode.value,
-                      ) ??
-                      Get.locale ??
-                      AppTranslations.defaultLocale,
-                  items: const [
-                    AppSelectOption(
-                      value: AppTranslations.defaultLocale,
-                      child: Text('简体中文'),
-                    ),
-                    AppSelectOption(
-                      value: AppTranslations.traditionalChineseLocale,
-                      child: Text('繁體中文'),
-                    ),
-                    AppSelectOption(
-                      value: AppTranslations.englishLocale,
-                      child: Text('English'),
-                    ),
-                  ],
-                  onChanged: settings.savingLanguage.value
-                      ? null
-                      : (value) async {
-                          if (value == null) return;
-                          final code = AppTranslations.languageCodeForLocale(
-                            value,
-                          );
-                          try {
-                            await settings.setLanguageCode(
-                              code,
-                              prepare: () async {
-                                await AppTranslations.prepareLocale(value);
-                                AppTranslations.registerLoaded();
-                              },
-                            );
-                            if (settings.languageCode.value != code) return;
-                            await Get.updateLocale(value);
-                            if (Get.isRegistered<SystemTrayController>()) {
-                              Get.find<SystemTrayController>().refreshMenu();
-                            }
-                            onLocaleChanged();
-                          } on Object {
-                            AppNotice.error('语言设置保存失败，请重试');
-                          }
-                        },
-                ),
+                fields.language(),
               ],
             ),
           ),

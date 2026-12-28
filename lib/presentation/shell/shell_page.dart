@@ -38,6 +38,7 @@ import '../navigation/app_notice.dart';
 import '../projects/project_review.dart';
 import '../rdp/rdp_fullscreen_scope.dart';
 import '../settings/app_update_section.dart';
+import '../settings/initial_setup_dialog.dart';
 import '../settings/settings_page.dart';
 import '../settings/shortcut_bindings.dart';
 import '../src/find_optional.dart';
@@ -175,29 +176,36 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
       ..onNoticeError = AppNotice.error
       ..setWindowHiddenInTray(false);
     unawaited(findOptional<DaemonSyncService>()?.markUiReady());
-    if (_updates case final updates?) {
-      updates.exitForUpdate = _exitForUpdate;
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => unawaited(_checkForUpdates(updates)),
-      );
+    _updates?.exitForUpdate = _exitForUpdate;
+    final settings = Get.find<SettingsController>();
+    if (settings.needsInitialSetup || _updates != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (settings.needsInitialSetup) {
+          if (!await _waitForStartupDialog()) return;
+          await showInitialSetupDialog(settings);
+        }
+        if (!mounted || _destroying) return;
+        if (_updates case final updates?) await _checkForUpdates(updates);
+      });
     }
   }
 
   Future<bool> _exitForUpdate(Future<void> Function() commit) =>
       _exitApplication(beforeDestroy: commit);
 
-  Future<void> _checkForUpdates(AppUpdateController updates) async {
-    final release = await updates.checkOnStartup();
-    if (release == null) return;
-    // Delay the prompt until the current form or remote desktop is closed.
+  Future<bool> _waitForStartupDialog() async {
     while (mounted &&
         !_destroying &&
         (_hiddenInTray || Get.isDialogOpen == true || _fullscreenId != null)) {
       await Future<void>.delayed(const Duration(milliseconds: 300));
     }
-    if (mounted &&
-        !_destroying &&
-        Get.find<SettingsController>().automaticUpdates.value) {
+    return mounted && !_destroying;
+  }
+
+  Future<void> _checkForUpdates(AppUpdateController updates) async {
+    final release = await updates.checkOnStartup();
+    if (release == null || !await _waitForStartupDialog()) return;
+    if (Get.find<SettingsController>().automaticUpdates.value) {
       await showAppUpdateDialog(updates, release, automatic: true);
     }
   }

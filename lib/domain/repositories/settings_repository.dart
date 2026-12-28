@@ -31,6 +31,10 @@ abstract interface class WindowPlacementRepository {
 }
 
 abstract interface class SettingsRepository {
+  Future<bool> readInitialSetupCompleted();
+
+  Future<void> markInitialSetupCompleted();
+
   Future<bool> readExperimentalFeature(ExperimentalFeature feature);
 
   Future<void> saveExperimentalFeature(

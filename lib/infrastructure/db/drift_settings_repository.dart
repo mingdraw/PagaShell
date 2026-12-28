@@ -20,6 +20,7 @@ import 'app_database.dart';
 // The startup query is exactly this set. Recordings and chat bodies
 // share app_settings, but are deliberately read on demand.
 enum _Preference {
+  initialSetupCompleted('initial_setup_completed'),
   experimentalCodeProjects('experimental_code_projects'),
   themeMode('theme_mode'),
   workspacePreferences('workspace_preferences'),
@@ -203,6 +204,14 @@ class DriftSettingsRepository
   @override
   Future<void> saveWindowPlacement(WindowPlacement placement) =>
       _putSetting(.windowPlacement, jsonEncode(placement.toJson()));
+
+  @override
+  Future<bool> readInitialSetupCompleted() async =>
+      await _readFlag(.initialSetupCompleted) ?? false;
+
+  @override
+  Future<void> markInitialSetupCompleted() =>
+      _saveFlag(.initialSetupCompleted, true);
 
   @override
   Future<bool> readExperimentalFeature(ExperimentalFeature feature) async {

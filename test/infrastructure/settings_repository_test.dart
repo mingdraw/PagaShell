@@ -41,6 +41,47 @@ class _SettingsReads extends QueryInterceptor {
 }
 
 void main() {
+  test('首次启动与旧版升级均显示引导，确认时只写完成标记，重启后不再显示', () async {
+    final reads = _SettingsReads();
+    final db = AppDatabase.forTesting(
+      NativeDatabase.memory().interceptWith(reads),
+    );
+    addTearDown(db.close);
+    final repository = DriftSettingsRepository(db);
+    final first = SettingsController(repository: repository);
+    await first.ready;
+    expect(first.needsInitialSetup, isTrue);
+    expect(await db.select(db.appSettings).get(), isEmpty);
+
+    const preferences = WorkspacePreferences(
+      mode: WorkspaceMode.ai,
+      aiSidebarVisible: false,
+      aiSidebarWidth: 288,
+      aiWorkspaceWidth: 540,
+      lastConversationId: '187aabbcc00112233445566778899aab',
+    );
+    await repository.saveWorkspacePreferences(preferences);
+    await repository.saveLanguageCode('zh_TW');
+    await repository.saveThemeMode(AppThemeMode.glass);
+    final upgraded = SettingsController(
+      repository: DriftSettingsRepository(db),
+    );
+    await upgraded.ready;
+    expect(upgraded.needsInitialSetup, isTrue);
+    await upgraded.completeInitialSetup(language: 'zh_TW');
+    expect(upgraded.needsInitialSetup, isFalse);
+    reads.rowCounts.clear();
+    final restored = SettingsController(
+      repository: DriftSettingsRepository(db),
+    );
+    await restored.ready;
+    expect(reads.rowCounts, [4]);
+    expect(restored.needsInitialSetup, isFalse);
+    expect(restored.themeMode.value, AppThemeMode.glass);
+    expect(restored.languageCode.value, 'zh_TW');
+    expect(restored.workspacePreferences.value.toJson(), preferences.toJson());
+  });
+
   test('工作模式随启动快照读取，旧安装和损坏配置使用标准模式', () async {
     final db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);

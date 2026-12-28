@@ -745,9 +745,25 @@ abstract final class AppTheme {
     vertical: 5,
   );
   static const double dialogMaxWidth = 480;
+  static const double initialSetupMaxWidth = 544;
+  static const double initialSetupLanguageWidth = 136;
   static const double configurationDialogMaxWidth = 480;
   static const double dialogFocusInset = 6;
   static const double dialogScrollbarGutter = 12;
+
+  static shadcn.ThemeData initialSetupTheme(BuildContext context) {
+    final base = shadcn.Theme.of(context);
+    final accent = workbenchAccent(context);
+    return base.copyWith(
+      colorScheme: () => base.colorScheme.copyWith(
+        primary: () => accent,
+        primaryForeground: () => workbenchPrimaryFg(context),
+        ring: () => accent,
+        border: () => workbenchBorder(context),
+        mutedForeground: () => workbenchSecondary(context),
+      ),
+    );
+  }
 
   static EdgeInsetsDirectional dialogScrollPadding(BuildContext context) =>
       EdgeInsetsDirectional.fromSTEB(

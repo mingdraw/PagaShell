@@ -13,6 +13,7 @@ import 'package:pagashell/domain/terminal/quick_command.dart';
 
 class InMemorySettingsRepository implements SettingsRepository {
   InMemorySettingsRepository({
+    this.initialSetupCompleted = true,
     this.themeMode = AppThemeMode.system,
     this.workspacePreferences = const WorkspacePreferences(),
     this.glassStyle = const GlassStyle(),
@@ -35,6 +36,8 @@ class InMemorySettingsRepository implements SettingsRepository {
     SidebarState? sidebarState,
   }) : sidebarState = sidebarState ?? SidebarState();
 
+  // Most widget fixtures start in the workspace. First-run tests opt in.
+  bool initialSetupCompleted;
   AppThemeMode themeMode;
   WorkspacePreferences workspacePreferences;
   GlassStyle glassStyle;
@@ -45,6 +48,13 @@ class InMemorySettingsRepository implements SettingsRepository {
   bool closeTerminalOnDisconnect;
   bool minimizeToTrayOnClose;
   final experimental = <ExperimentalFeature, bool>{};
+
+  @override
+  Future<bool> readInitialSetupCompleted() async => initialSetupCompleted;
+
+  @override
+  Future<void> markInitialSetupCompleted() async =>
+      initialSetupCompleted = true;
 
   @override
   Future<bool> readExperimentalFeature(ExperimentalFeature feature) async =>

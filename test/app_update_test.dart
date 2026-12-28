@@ -80,6 +80,7 @@ class _UiUpdates extends AppUpdateController {
 class _UpdateBinding extends InMemoryBinding {
   _UpdateBinding({
     bool automatic = false,
+    bool initialSetupCompleted = true,
     String latest = '0.3.0',
     String notes = '修复终端问题',
     this.sessions,
@@ -92,6 +93,7 @@ class _UpdateBinding extends InMemoryBinding {
        ),
        super(
          settingsRepository: InMemorySettingsRepository(
+           initialSetupCompleted: initialSetupCompleted,
            automaticUpdates: automatic,
          ),
        );
@@ -197,6 +199,27 @@ void main() {
     expect(find.byKey(const ValueKey('app-update-dialog')), findsNothing);
     expect(find.byType(SettingsPage), findsOneWidget);
     await closeSettingsTab(tester);
+  });
+
+  testWidgets('首次启动完成引导后再检查更新，不叠加两个弹窗', (tester) async {
+    final binding = _UpdateBinding(
+      automatic: true,
+      initialSetupCompleted: false,
+    );
+    await pump(tester, binding);
+    final setup = find.byKey(const ValueKey('initial-setup'));
+    final update = find.byKey(const ValueKey('app-update-dialog'));
+    expect(setup, findsOneWidget);
+    expect(update, findsNothing);
+    expect(binding.connect.calls, 0);
+    await tester.tap(find.byKey(const ValueKey('initial-setup-finish')));
+    await tester.pumpAndSettle();
+    expect(setup, findsNothing);
+    expect(update, findsOneWidget);
+    expect(binding.connect.calls, 1);
+    await tester.tap(find.text('暂不更新'));
+    await tester.pumpAndSettle();
+    expect(Get.isDialogOpen, isNot(true));
   });
 
   testWidgets('启动检查发现新版先询问，不自动下载安装', (tester) async {

@@ -47,6 +47,8 @@ class SettingsController extends GetxController {
   final SecretStore? _secretStore;
   final SystemFontProvider? _systemFontProvider;
   final TargetPlatform _platform;
+  bool _needsInitialSetup = false;
+  bool get needsInitialSetup => _needsInitialSetup;
   final themeMode = AppThemeMode.system.obs;
   final workspacePreferences = const WorkspacePreferences().obs;
   bool get isAiMode => workspacePreferences.value.mode == WorkspaceMode.ai;
@@ -205,6 +207,11 @@ class SettingsController extends GetxController {
     );
 
     await Future.wait<void>([
+      // 首次安装和旧版升级都没有完成标记。读取失败时先放行，避免阻塞启动。
+      load(
+        repository.readInitialSetupCompleted(),
+        (completed) => _needsInitialSetup = !completed,
+      ),
       load(
         repository.readWorkspacePreferences(),
         (v) => workspacePreferences.value = v,
@@ -599,6 +606,20 @@ class SettingsController extends GetxController {
       if (!isClosed) savingAutomaticUpdates.value = false;
     }
   }
+
+  Future<void> completeInitialSetup({required String language}) =>
+      _appearance.run(() async {
+        await ready;
+        if (isClosed || !_needsInitialSetup) return;
+        // 没有显式语言时，记住用户确认的系统初始语言。读取异常不能覆盖旧值。
+        if (languageCode.value == null &&
+            await _repository.readLanguageCode() == null) {
+          await setLanguageCode(language);
+        }
+        if (isClosed) return;
+        await _repository.markInitialSetupCompleted();
+        if (!isClosed) _needsInitialSetup = false;
+      });
 
   /// 顺序保存快速连续的选择；保存成功后再应用，失败时保留原模式。
   Future<void> setThemeMode(AppThemeMode mode) => _appearance.run(() async {
