@@ -174,6 +174,7 @@ abstract final class _GeminiCodec {
       }
     }
     AgentApiCodec._validateReply(text, calls);
+    final usage = AgentInputUsage.parse(AiApiFormat.gemini, data);
     return AgentReply(
       AgentTurn(
         'assistant',
@@ -184,7 +185,12 @@ abstract final class _GeminiCodec {
       ),
       truncated: reason == 'MAX_TOKENS',
       reasoning: reasoning.toString(),
-      usage: AgentInputUsage.parse(AiApiFormat.gemini, data),
+      usage: usage,
+      contextTokens: AgentContextSample.responseTokens(
+        AiApiFormat.gemini,
+        data,
+        usage,
+      ),
     );
   }
 

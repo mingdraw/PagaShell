@@ -240,7 +240,27 @@ Agent 输入框底栏显示当前模型并支持直接切换。首次拉取服�
 参考 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[OpenAI 思考参数](https://developers.openai.com/api/docs/guides/reasoning)、[Responses 迁移与无状态工具往返](https://developers.openai.com/api/docs/guides/migrate-to-responses)、[Anthropic effort](https://platform.claude.com/docs/en/build-with-claude/effort)、[思考与工具往返](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows) 与 [Anthropic 模型能力](https://platform.claude.com/docs/en/api/models/list)。
 Gemini 格式参考 [内容生成接口](https://ai.google.dev/gemini-api/docs/generate-content/text-generation) 和 [思考签名](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures)。
 
+### 输入框快捷指令
+
+在标准模式或 AI 模式的对话输入框开头输入 `/`，用上下键选择指令，按 Enter 执行、Tab 补全或 Esc 收起。也可直接点击候选项。指令在客户端处理，不作为聊天消息发送。像 `/var/log` 这样的路径和多行脚本仍可正常发送。如果要把 `/compact` 等指令原文发给模型，在斜杠前加一个空格即可。
+
+| 指令 | 作用 | 示例 |
+| --- | --- | --- |
+| `/model`、`/模型` | 打开当前服务商的模型列表，也可直接指定列表中的模型 ID | `/model deepseek-v4.1-flash` |
+| `/reasoning`、`/effort`、`/思考` | 打开思考强度菜单，也可直接选择当前模型支持的档位 | `/reasoning high`、`/思考 中`、`/effort auto` |
+| `/compact`、`/压缩` | 立即压缩当前会话的历史上下文 | `/压缩` |
+
+模型和思考强度与底栏选择器共用设置，只影响之后发送的消息。当前模型不支持的选项不会生效。
+
 ### 长对话与输入缓存
+
+悬停在模型名称左侧的圆环上，可查看当前上下文用量、占比和模型上限。提示框跟随应用主题，圆环和百分比在用量达到 80% 时显示警示色，达到 95% 时显示红色。这两个提示阈值不会触发压缩。
+
+新会话从 0 开始。发送时先估算本次请求的输入，收到完整回复后优先取服务商返回的总 Token 数，或将该次输入和输出相加。用量统计不完整、切换到其他模型或刚压缩完时，界面会标明估算。对话区的累计输入与缓存命中率单独统计。
+
+模型上限优先使用服务商返回的输入上限，随模型目录缓存在本机。部分模型在服务商未提供上限时显示公开规格并标明来源，实际容量取决于当前网关。其他模型显示已用量和“模型未提供上限”。可以到「设置 → AI」刷新模型目录。公开规格仅用于显示，参考 [DeepSeek](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)、[GLM](https://docs.z.ai/guides/llm/glm-4.7)、[Kimi](https://www.kimi.com/en/help/kimi-api/api-model-selection)、[MiniMax](https://platform.minimax.io/docs/guides/text-generation)、[GPT](https://developers.openai.com/api/docs/models/gpt-5)、[Gemini](https://ai.google.dev/gemini-api/docs/models/gemini-2.5-pro) 和 [Claude](https://platform.claude.com/docs/en/about-claude/models/overview) 的模型说明。
+
+在一轮对话完成后，点击圆环选择「压缩上下文」，或发送 `/compact`，可在自动压缩前主动整理历史。优先压缩较早的完整轮次，保留最近的对话。如果只有最近一轮很长，也可以将该轮归入摘要。历史较短、摘要无法缩小用量时保留原文。压缩期间可以停止，也可以继续发送消息排队。聊天记录和标题保持不变。
 
 每次请求主模型前，Agent 都会检查输入预算，包括工具执行后的续答。预算按模型目录提供的输入上限的 75% 估算，最高 36,000 Token。未获取上限时采用 36,000 Token。系统提示、工具定义和引用的终端快照均占用预算。输入接近上限时，先缩短或省略自动附带的快照，仍可按需调用 `read_terminal_output`。
 

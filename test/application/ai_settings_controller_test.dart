@@ -72,6 +72,41 @@ void main() {
     expect(await store.read(replaced.secretRef), isNull);
   });
 
+  test('模型目录保留各自的输入上限，同名刷新可更新，替换 Key 清空旧数据', () async {
+    final controller = AiSettingsController(
+      repository: InMemoryAiSettingsRepository(),
+      secretStore: _Store(),
+    );
+    addTearDown(controller.onClose);
+    await save(controller);
+    final first = controller.state.value.selectedModel!;
+    final ids = ['my-model', 'other'];
+    await controller.updateCachedModels(
+      first.id,
+      ids,
+      inputLimits: {'my-model': 64000, 'other': 128000, 'missing': 5000},
+    );
+    await controller.setActiveModelId('other');
+    final selected = controller.state.value.selectedModel!;
+    expect(selected.cachedInputLimits, {'my-model': 64000, 'other': 128000});
+    final restored = AiModelConfig.fromJson(
+      jsonDecode(jsonEncode(selected.toJson())),
+    );
+    expect(restored!.cachedInputLimits, selected.cachedInputLimits);
+    await controller.updateCachedModels(
+      first.id,
+      ids,
+      inputLimits: {'my-model': 0, 'other': 160000},
+    );
+    await save(controller, id: first.id, key: '');
+    expect(controller.state.value.selectedModel!.cachedInputLimits, {
+      'other': 160000,
+    });
+    await save(controller, id: first.id, key: 'new-key');
+    expect(controller.state.value.selectedModel!.cachedInputLimits, isEmpty);
+    expect(AiModelConfig.fromJson(first.toJson())!.cachedInputLimits, isEmpty);
+  });
+
   test('元数据保存失败保留原模型和密文', () async {
     final repository = InMemoryAiSettingsRepository();
     final store = _Store();

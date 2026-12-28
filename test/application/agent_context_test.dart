@@ -101,6 +101,83 @@ void main() {
     }
   });
 
+  test('单轮总量优先采用服务商统计，输出和思考只计入当前窗口', () {
+    int? tokens(AiApiFormat format, Map<String, dynamic> body) =>
+        AgentContextSample.responseTokens(
+          format,
+          body,
+          AgentInputUsage.parse(format, body),
+        );
+    expect(
+      tokens(AiApiFormat.openai, {
+        'usage': {'total_tokens': 100},
+      }),
+      100,
+    );
+    expect(
+      tokens(AiApiFormat.openai, {
+        'usage': {'prompt_tokens': 120, 'total_tokens': 1},
+      }),
+      isNull,
+    );
+    expect(
+      tokens(AiApiFormat.openaiResponses, {
+        'usage': {'input_tokens': 100, 'output_tokens': 5, 'total_tokens': 105},
+      }),
+      105,
+    );
+    expect(
+      tokens(AiApiFormat.gemini, {
+        'usageMetadata': {
+          'promptTokenCount': 120,
+          'thoughtsTokenCount': 20,
+          'candidatesTokenCount': 10,
+        },
+      }),
+      150,
+    );
+    expect(
+      tokens(AiApiFormat.gemini, {
+        'usageMetadata': {
+          'promptTokenCount': 120,
+          'thoughtsTokenCount': 20,
+          'totalTokenCount': 180,
+        },
+      }),
+      180,
+    );
+    expect(
+      tokens(AiApiFormat.openai, {
+        'usage': {
+          'prompt_cache_hit_tokens': 20,
+          'prompt_cache_miss_tokens': 80,
+          'completion_tokens': 16,
+        },
+      }),
+      116,
+    );
+    expect(AgentContextSample.fromJson({'tokens': -1}), isNull);
+    expect(
+      AgentContextSample.fromJson({
+        'scope': 'provider',
+        'tokens': 18,
+        'estimated': false,
+        'limit': -9,
+      })!.limit,
+      isNull,
+    );
+  });
+
+  test('公开规格只匹配明确的模型 ID，未知网关名称不推断容量', () {
+    expect(
+      AgentContextWindow.referenceLimit('vendor/DeepSeek-V4.1-Flash'),
+      1000000,
+    );
+    expect(AgentContextWindow.referenceLimit('glm-4.7'), 200000);
+    expect(AgentContextWindow.referenceLimit('gpt-5-private'), isNull);
+    expect(AgentContextWindow.referenceLimit('other'), isNull);
+  });
+
   test('缓存按 Token 加权，未上报和异常统计不稀释命中率', () {
     AgentInputUsage count(int tokens, [int? cached]) =>
         AgentInputUsage.parse(AiApiFormat.openai, {
@@ -145,13 +222,18 @@ void main() {
       },
       {
         'choices': <Object>[],
-        'usage': {'prompt_tokens': 40, 'prompt_cache_hit_tokens': 20},
+        'usage': {
+          'prompt_tokens': 40,
+          'prompt_cache_hit_tokens': 20,
+          'total_tokens': 68,
+        },
       },
       '[DONE]',
     ]);
     expect(reply.turn.text, 'done');
     expect(reply.turn.chatReasoning, 'part 1 part 2');
     expect(reply.usage!.hitRate, 0.5);
+    expect(reply.contextTokens, 68);
   });
 
   test('Claude 流式用量合并开始和结束事件，不丢缓存读写', () async {
@@ -181,6 +263,7 @@ void main() {
     ]);
     expect(reply.usage!.input, 20);
     expect(reply.usage!.hitRate, 0.75);
+    expect(reply.contextTokens, 30);
   });
 
   test('工具推理和参数原样往返并可归档，仅对原模型、地址和凭据生效', () {

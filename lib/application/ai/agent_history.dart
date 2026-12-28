@@ -80,9 +80,15 @@ extension _AgentHistoryOperations on AgentController {
     if (persist) _saveConversation();
   }
 
-  void _setHistory(List<AgentTurn> next, {bool compacted = false}) {
-    _history = next;
+  void _setHistory(
+    List<AgentTurn> next, {
+    bool compacted = false,
+    AgentContextSample? sample,
+  }) {
     _storage.serializedTurns = null;
+    _historySample = sample;
+    _history.value = next;
+    _activeSample.value = null;
     if (compacted) {
       _historyRevision++;
       historyTrimmed.value = true;
@@ -140,6 +146,7 @@ extension _AgentHistoryOperations on AgentController {
       historyTrimmed: historyTrimmed.value,
       historyRevision: _historyRevision,
       inputUsage: inputUsage.value,
+      contextSample: _historySample,
       error: error.value,
     );
     // 续写最近的对话只更新首项，不复制整个目录或通知临时空列表。
@@ -274,7 +281,7 @@ extension _AgentHistoryOperations on AgentController {
             hadSessionReferences: message.hadSessionReferences,
           ),
       ];
-      _setHistory(turns);
+      _setHistory(turns, sample: saved.contextSample);
       _historyRevision = saved.historyRevision;
       historyTrimmed.value = saved.historyTrimmed;
       inputUsage.value = saved.inputUsage;

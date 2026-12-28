@@ -130,6 +130,7 @@ class const AgentReply(
   final bool truncated = false,
   final String reasoning = '',
   final AgentInputUsage? usage,
+  final int? contextTokens,
 });
 
 List<Map<String, Object>> _toolList(Iterable<Map<String, Object>> values) =>
@@ -644,6 +645,7 @@ abstract final class AgentApiCodec {
         truncated = data['stop_reason'] == 'max_tokens';
       }
       _validateReply(text, calls);
+      final usage = AgentInputUsage.parse(format, data);
       return AgentReply(
         AgentTurn(
           'assistant',
@@ -661,7 +663,8 @@ abstract final class AgentApiCodec {
         ),
         truncated: truncated,
         reasoning: reasoning.toString(),
-        usage: AgentInputUsage.parse(format, data),
+        usage: usage,
+        contextTokens: AgentContextSample.responseTokens(format, data, usage),
       );
     } on Object {
       throw const AgentApiException('AI 响应格式无效，请检查接口协议与模型');

@@ -70,6 +70,7 @@ class AgentStreamReader {
       return AgentReply(
         reply.turn,
         usage: reply.usage,
+        contextTokens: reply.contextTokens,
         truncated: reply.truncated || decoder.incomplete,
         reasoning: reply.reasoning.isNotEmpty
             ? reply.reasoning

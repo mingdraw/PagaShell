@@ -21,6 +21,7 @@ import 'package:pagashell/domain/ai/agent_conversation.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/entities/workspace_preferences.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/ssh/agent_ops.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -402,6 +403,309 @@ void main() {
     agent.clear();
     await tester.pumpAndSettle();
     expect(info, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Agent 上下文用量环显示本轮占比和模型上限，点击可压缩且保留草稿', (tester) async {
+    final connect = FakeAiConnect(
+      (_) => Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'choices': [
+            {
+              'message': {
+                'content': '已完成检查，服务运行正常。',
+                'reasoning_content': '检查服务状态。' * 300,
+              },
+            },
+          ],
+          'usage': {'prompt_tokens': 198000, 'completion_tokens': 1000},
+        },
+      ),
+    );
+    final capture = await pump(tester, connect: connect);
+    await Get.find<AiSettingsController>().saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'test-model',
+      apiKey: 'test-key',
+      cachedModels: ['test-model'],
+      cachedInputLimits: {'test-model': 258000},
+    );
+    final agent = Get.find<AgentController>();
+    await agent.send('检查服务运行状态');
+    await agent.send('请确认服务是否恢复');
+    final original = agent.entries.toList();
+    final settings = Get.find<SettingsController>();
+    await settings.setWorkspacePreferences(mode: WorkspaceMode.ai);
+    await tester.pumpAndSettle();
+    final ring = find.byKey(const ValueKey('agent-context-usage'));
+    expect(
+      tester.getRect(ring).right,
+      lessThanOrEqualTo(
+        tester.getRect(find.byKey(const ValueKey('agent-model-select'))).left,
+      ),
+    );
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer();
+    addTearDown(mouse.removePointer);
+    for (final mode in [
+      AppThemeMode.light,
+      AppThemeMode.dark,
+      AppThemeMode.glass,
+    ]) {
+      settings.themeMode.value = mode;
+      await tester.pumpAndSettle();
+      await mouse.moveTo(tester.getCenter(ring));
+      await tester.pump(const Duration(seconds: 1));
+      await pumpModelOptions(tester);
+      await pumpModelOptions(tester);
+      final title = find.text('上下文窗口');
+      final status = find.text('77% 已用');
+      final count = find.text('已用 199k Token，共 258k');
+      expect(title, findsOneWidget);
+      expect(status, findsOneWidget);
+      expect(count, findsOneWidget);
+      final context = tester.element(count);
+      final colors = shadcn.Theme.of(context).colorScheme;
+      final surface =
+          tester
+                  .widget<Container>(
+                    find
+                        .ancestor(of: title, matching: find.byType(Container))
+                        .first,
+                  )
+                  .decoration!
+              as BoxDecoration;
+      expect(AppTheme.isGlass(context), mode == AppThemeMode.glass);
+      expect(
+        surface.color!.withValues(alpha: 1),
+        mode == AppThemeMode.glass
+            ? colors.popover
+            : AppTheme.workbenchHoverCard(context),
+      );
+      expect(
+        surface.border,
+        Border.all(color: AppTheme.workbenchBorder(context)),
+      );
+      expect(
+        DefaultTextStyle.of(context).style.color,
+        colors.popoverForeground,
+      );
+      expect(
+        tester.widget<Text>(status).style!.color,
+        AppTheme.workbenchAccent(context),
+      );
+      await captureWidget(tester, capture, 'agent-context-${mode.name}');
+      await mouse.moveTo(Offset.zero);
+      await tester.pumpAndSettle();
+    }
+    final input = find.byKey(const ValueKey('agent-input'));
+    await tester.enterText(input, '待发送的草稿');
+    await tester.tap(ring);
+    await pumpModelOptions(tester);
+    await tester.tap(find.textContaining('/compact').hitTestable());
+    await pumpModelOptions(tester);
+    expect(tester.widget<AppTextFormField>(input).controller.text, '待发送的草稿');
+    expect(agent.historyTrimmed.value, isTrue);
+    expect(agent.contextUsage.used, lessThan(199000));
+    expect(agent.contextUsage.estimated, isTrue);
+    expect(agent.inputUsage.value!.input, 396000);
+    expect(agent.entries, orderedEquals(original));
+    expect(connect.requests, hasLength(2));
+    await tester.pump(const Duration(seconds: 6));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Agent 斜杠菜单支持键盘筛选、模型和思考模式切换，普通路径正常发送', (tester) async {
+    final connect = FakeAiConnect((_) => openAiReply('完成'));
+    final capture = await pump(tester, connect: connect);
+    final settings = Get.find<AiSettingsController>();
+    await settings.saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'alpha',
+      apiKey: 'test-key',
+      cachedModels: ['alpha', 'vendor/beta'],
+      cachedInputLimits: {'alpha': 64000, 'vendor/beta': 128000},
+    );
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    final agent = Get.find<AgentController>();
+    final input = find.byKey(const ValueKey('agent-input'));
+    final draft = tester.widget<AppTextFormField>(input).controller;
+    Future<void> enter(String text) async {
+      await tester.enterText(input, text);
+      await pumpModelOptions(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await pumpModelOptions(tester);
+    }
+
+    await tester.enterText(input, '/');
+    await pumpModelOptions(tester);
+    expect(find.text('/model'), findsOneWidget);
+    expect(find.text('/reasoning'), findsOneWidget);
+    expect(find.text('/compact'), findsOneWidget);
+    await captureWidget(tester, capture, 'agent-slash-commands');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpModelOptions(tester);
+    expect(find.byKey(const ValueKey('agent-slash-commands')), findsNothing);
+    expect(draft.text, '/');
+    await tester.enterText(input, '/mo');
+    await pumpModelOptions(tester);
+    expect(find.text('/compact'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await pumpModelOptions(tester);
+    expect(draft.text, '/model ');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await pumpModelOptions(tester);
+    await tester.tap(
+      find.byKey(const ValueKey('agent-model-option-vendor/beta')),
+    );
+    await tester.pumpAndSettle();
+    expect(agent.currentModel!.model, 'vendor/beta');
+    expect(agent.contextUsage.limit, 128000);
+    await tester.enterText(input, '/');
+    await pumpModelOptions(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await pumpModelOptions(tester);
+    await tester.tap(find.text('高').hitTestable());
+    await tester.pumpAndSettle();
+    expect(agent.activeReasoningEffort, AiReasoningEffort.high);
+    expect(settings.state.value.reasoningEffort, AiReasoningEffort.high);
+    await enter('/模型 alpha');
+    expect(agent.currentModel!.model, 'alpha');
+    expect(agent.contextUsage.limit, 64000);
+    await enter('/思考 中');
+    expect(agent.activeReasoningEffort, AiReasoningEffort.medium);
+    await enter('/effort low');
+    expect(agent.activeReasoningEffort, AiReasoningEffort.low);
+    await enter('/model vendor/beta');
+    await enter('/reasoning high');
+    expect(agent.entries, isEmpty);
+    expect(connect.requests, isEmpty);
+    await enter('/var/log/pagashell.log');
+    expect(connect.requests.single.body['model'], 'vendor/beta');
+    expect(connect.requests.single.body['reasoning_effort'], 'high');
+    expect(agent.entries.first.text, '/var/log/pagashell.log');
+    await enter('/model unknown-id');
+    expect(draft.text, '/model unknown-id');
+    await enter('/reasoning invalid');
+    expect(agent.activeReasoningEffort, AiReasoningEffort.high);
+    expect(connect.requests, hasLength(1));
+    await enter(' /compact');
+    await enter('/model\n第二行');
+    expect(connect.requests, hasLength(3));
+    expect(
+      agent.entries
+          .where((e) => e.kind == AgentEntryKind.user)
+          .map((e) => e.text),
+      ['/var/log/pagashell.log', '/compact', '/model\n第二行'],
+    );
+    await tester.pump(const Duration(seconds: 6));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('AI 模式斜杠指令支持鼠标和中文组词，窗口上限区分参考值与未知', (tester) async {
+    final connect = FakeAiConnect((_) => openAiReply('ok'));
+    final capture = await pump(tester, connect: connect);
+    await Get.find<AiSettingsController>().saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'deepseek-v4.1-flash',
+      cachedModels: ['deepseek-v4.1-flash', 'custom-model'],
+      apiKey: 'test-key',
+    );
+    final settings = Get.find<SettingsController>();
+    await settings.setWorkspacePreferences(mode: WorkspaceMode.ai);
+    settings.themeMode.value = AppThemeMode.dark;
+    await tester.pumpAndSettle();
+    final agent = Get.find<AgentController>();
+    final input = find.byKey(const ValueKey('agent-input'));
+    final ring = find.byKey(const ValueKey('agent-context-usage'));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer();
+    addTearDown(mouse.removePointer);
+    Future<void> hoverRing() async {
+      await mouse.moveTo(tester.getCenter(ring));
+      await tester.pump(const Duration(seconds: 1));
+      await pumpModelOptions(tester);
+      await pumpModelOptions(tester);
+    }
+
+    await hoverRing();
+    expect(find.text('上限参考模型公开规格'), findsOneWidget);
+    expect(find.text('已用 0 Token，共 1M'), findsOneWidget);
+    await mouse.moveTo(Offset.zero);
+    await tester.pumpAndSettle();
+    await tester.showKeyboard(input);
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '/思考',
+        selection: TextSelection.collapsed(offset: 3),
+        composing: TextRange(start: 1, end: 3),
+      ),
+    );
+    await pumpModelOptions(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await pumpModelOptions(tester);
+    expect(find.byKey(const ValueKey('agent-slash-commands')), findsNothing);
+    expect(find.text('最高').hitTestable(), findsNothing);
+    expect(agent.entries, isEmpty);
+    await tester.enterText(input, '/');
+    await pumpModelOptions(tester);
+    await captureWidget(tester, capture, 'ai-slash-commands');
+    await tester.tap(find.byKey(const ValueKey('agent-slash-model')));
+    await pumpModelOptions(tester);
+    await tester.tap(
+      find.byKey(const ValueKey('agent-model-option-custom-model')),
+    );
+    await tester.pumpAndSettle();
+    expect(agent.currentModel!.model, 'custom-model');
+    await hoverRing();
+    expect(find.text('模型未提供上限'), findsOneWidget);
+    expect(find.text('0% 已用'), findsNothing);
+    expect(find.text('已用 0 Token'), findsOneWidget);
+    expect(connect.requests, isEmpty);
+    await mouse.moveTo(Offset.zero);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Agent 斜杠压缩中英文指令仅更新后续上下文，支持按钮和回车', (tester) async {
+    final connect = FakeAiConnect((_) => openAiReply('回复' * 1000));
+    await pump(tester, connect: connect);
+    await Get.find<AiSettingsController>().saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'test-model',
+      apiKey: 'test-key',
+    );
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    final agent = Get.find<AgentController>();
+    final input = find.byKey(const ValueKey('agent-input'));
+    for (final command in ['/压缩', '/compact', '/']) {
+      agent.clear();
+      await agent.send('长对话');
+      await tester.pumpAndSettle();
+      await tester.enterText(input, command);
+      await pumpModelOptions(tester);
+      if (command == '/压缩') {
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      } else if (command == '/') {
+        await tester.tap(find.byKey(const ValueKey('agent-slash-compact')));
+      } else {
+        await tester.tap(find.byKey(const ValueKey('agent-send')));
+      }
+      await pumpModelOptions(tester);
+      expect(agent.historyTrimmed.value, isTrue);
+      expect(agent.entries, hasLength(2));
+      expect(tester.widget<AppTextFormField>(input).controller.text, isEmpty);
+    }
+    expect(connect.requests, hasLength(3));
+    await tester.pump(const Duration(seconds: 6));
     expect(tester.takeException(), isNull);
   });
 

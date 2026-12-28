@@ -252,7 +252,10 @@ class AgentController extends GetxController {
   final modesError = RxnString();
   Future<void> _modeSave = Future<void>.value();
   bool _modesDirty = false;
-  List<AgentTurn> _history = [];
+  final _history = <AgentTurn>[].obs;
+  AgentContextSample? _historySample;
+  final _activeSample = Rxn<AgentContextSample>();
+  Completer<void>? _manualCompaction;
   int _historyRevision = 0;
   int _generation = 0;
   bool _live(int generation) => !isClosed && generation == _generation;
@@ -341,7 +344,11 @@ class AgentController extends GetxController {
           final ids = fetched.map((m) => m.id).toList();
           if (ids.isNotEmpty) {
             try {
-              await _settings.updateCachedModels(latest.id, ids);
+              await _settings.updateCachedModels(
+                latest.id,
+                ids,
+                inputLimits: AiAvailableModel.inputLimits(fetched),
+              );
             } on Object {
               // 缓存落库失败不阻断本次模型列表展示。
             }
@@ -690,7 +697,8 @@ class AgentController extends GetxController {
         client == null
             ? _terminalSnapshot(
                 request.activeTargets,
-                capabilities?.maxInputTokens,
+                capabilities?.maxInputTokens ??
+                    model.cachedInputLimits[model.model],
               )
             : null,
         model,
@@ -761,16 +769,7 @@ class AgentController extends GetxController {
         if (!_live(generation)) return;
         consumeSteered();
         // The first project tool may narrow the grant during negotiation.
-        final projectTools = client == null
-            ? null
-            : [
-                for (final tool in client.capabilities.definitions)
-                  <String, Object>{
-                    'name': tool.name,
-                    'description': tool.description,
-                    'parameters': tool.inputSchema,
-                  },
-              ];
+        final projectTools = _projectTools(client);
         await _prepareContext(
           request,
           generation,
@@ -867,6 +866,7 @@ class AgentController extends GetxController {
           throw const AgentApiException('AI 回复达到服务商长度上限，请缩小问题或继续提问');
         }
         turns.add(turn);
+        final sample = _sampleReply(reply);
         if (turn.calls.isEmpty) {
           if (request.pendingSteered.isNotEmpty) {
             _checkpoint(request, turns);
@@ -874,7 +874,7 @@ class AgentController extends GetxController {
             continue;
           }
           if (!_live(generation)) return;
-          _setHistory(turns, compacted: request.compacted);
+          _setHistory(turns, compacted: request.compacted, sample: sample);
           committed = true;
           if (reply.truncated) {
             error.value = 'AI 回复达到服务商长度上限，请缩小问题或继续提问';
@@ -884,6 +884,7 @@ class AgentController extends GetxController {
         }
         request.inFlightTurns = turns;
         request.inFlightResults = 0;
+        _activeSample.value = sample;
         for (final call in turn.calls) {
           if (!_live(generation)) return;
           final beforeCount = request.activeTargets.length;
@@ -923,6 +924,7 @@ class AgentController extends GetxController {
     } finally {
       request.steerWaiter = null;
       if (_live(generation)) {
+        _activeSample.value = null;
         _finishModelCall(CallOutcome.failed, failure: error.value);
       }
       if (!committed && !paused && _live(generation)) {
@@ -946,6 +948,9 @@ class AgentController extends GetxController {
     _discardContinuation();
     _preserveInterruptedBatch(active);
     ++_generation;
+    _activeSample.value = null;
+    _manualCompaction?.complete();
+    _manualCompaction = null;
     _finishModelCall(CallOutcome.cancelled);
     _api.activeStream?.cancel();
     active?.interrupt(AgentRequestState.cancelled);

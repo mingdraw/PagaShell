@@ -36,11 +36,13 @@ import '../theme/app_theme.dart';
 import '../workbench/workbench_controls.dart';
 import '../workbench/workbench_icon_well.dart';
 import 'agent_action_cards.dart';
+import 'agent_context_indicator.dart';
 import 'agent_history_view.dart';
 import 'agent_input_controller.dart';
 import 'agent_message_body.dart';
 import 'agent_session_actions.dart';
 import 'agent_session_input.dart';
+import 'agent_slash_command.dart';
 import 'agent_welcome.dart';
 
 class const AgentPanel({
@@ -395,13 +397,17 @@ class AgentPanelState extends State<AgentPanel> {
   }
 
   void _send() {
-    if (_agent.currentModel == null ||
-        _input.text.trim().isEmpty ||
+    if (_input.text.trim().isEmpty ||
         (_input.value.composing.isValid &&
             !_input.value.composing.isCollapsed)) {
       return;
     }
     final text = _input.text;
+    if (AgentSlashCommand.parse(text) case final action?) {
+      unawaited(_runCommand(action.command, action.argument));
+      return;
+    }
+    if (_agent.currentModel == null) return;
     if (text.trim().length > _maxMessageLength) {
       _agent.error.value = '消息过长，请缩短后发送';
       return;
@@ -983,7 +989,10 @@ class AgentPanelState extends State<AgentPanel> {
                   sendButton: ValueListenableBuilder<TextEditingValue>(
                     valueListenable: _input,
                     builder: (context, value, _) {
-                      final canSend = hasApi && value.text.trim().isNotEmpty;
+                      final canSend =
+                          (hasApi ||
+                              AgentSlashCommand.parse(value.text) != null) &&
+                          value.text.trim().isNotEmpty;
                       if (widget.primary) {
                         return WorkbenchPrimaryButton(
                           buttonKey: const ValueKey('agent-send'),
@@ -1021,6 +1030,82 @@ class AgentPanelState extends State<AgentPanel> {
         }),
     ],
   );
+
+  Future<void> _runCommand(AgentSlashCommand command, String argument) async {
+    final anchor = _sessionInput.currentContext;
+    if (anchor == null) return;
+    final draft = _input.text;
+    void clearCommand() {
+      if (_input.text != draft) return;
+      _input.clear();
+      _focus.requestFocus();
+    }
+
+    switch (command) {
+      case AgentSlashCommand.compact:
+        if (argument.isNotEmpty) {
+          AppNotice.error('压缩指令无需参数');
+          return;
+        }
+        clearCommand();
+        await compactAgentContext(_agent);
+      case AgentSlashCommand.model:
+        final current = _agent.currentModel;
+        if (current == null || argument.isEmpty) {
+          clearCommand();
+          await _openModelPicker(anchor);
+          return;
+        }
+        try {
+          final models = await _agent.ensureCachedModels();
+          if (!mounted ||
+              _input.text != draft ||
+              _agent.currentModel?.secretRef != current.secretRef) {
+            return;
+          }
+          if (!models.contains(argument)) {
+            AppNotice.error('未找到该模型，请输入 /model 查看可用模型');
+            return;
+          }
+          clearCommand();
+          await _selectActiveModel(argument);
+        } on AgentApiException catch (error) {
+          if (mounted) AppNotice.error(error.message);
+        } on Object {
+          if (mounted) AppNotice.error('模型列表获取失败，请检查 API 地址或手动填写模型 ID');
+        }
+      case AgentSlashCommand.reasoning:
+        final options = _agent.reasoningOptions;
+        if (!_agent.modesLoaded || options.length < 2) {
+          AppNotice.error('当前模型不支持切换思考模式');
+          return;
+        }
+        if (argument.isEmpty) {
+          clearCommand();
+          _openReasoningPicker(anchor);
+          return;
+        }
+        final value = switch (argument.toLowerCase()) {
+          'off' || '关闭' || '關閉' => 'none',
+          '自动' || '自動' => 'auto',
+          final name => name,
+        };
+        final effort = options
+            .where(
+              (option) =>
+                  option.name == value ||
+                  option.label == value ||
+                  option.label.tr.toLowerCase() == value,
+            )
+            .firstOrNull;
+        if (effort == null) {
+          AppNotice.error('此思考强度不可用，请输入 /reasoning 查看可用选项');
+          return;
+        }
+        clearCommand();
+        _agent.selectReasoningEffort(effort);
+    }
+  }
 
   Future<void> _selectActiveModel(String modelId) async {
     _modelPopover.close();
@@ -1131,6 +1216,22 @@ class AgentPanelState extends State<AgentPanel> {
     }),
   );
 
+  void _openReasoningPicker(BuildContext context) {
+    shadcn.showDropdown<void>(
+      context: context,
+      builder: (_) => shadcn.DropdownMenu(
+        children: appMenuItems<AiReasoningEffort>(
+          [
+            for (final effort in _agent.reasoningOptions)
+              (effort, effort.label.tr),
+          ],
+          _agent.selectReasoningEffort,
+          selectedValue: _agent.activeReasoningEffort,
+        ),
+      ),
+    );
+  }
+
   Widget _reasoningSelector({required bool compact}) => Builder(
     builder: (context) => Obx(() {
       final options = _agent.reasoningOptions;
@@ -1143,18 +1244,7 @@ class AgentPanelState extends State<AgentPanel> {
         density: shadcn.ButtonDensity.compact,
         onPressed: !_agent.modesLoaded || options.length < 2
             ? null
-            : () {
-                shadcn.showDropdown<void>(
-                  context: context,
-                  builder: (_) => shadcn.DropdownMenu(
-                    children: appMenuItems<AiReasoningEffort>(
-                      [for (final effort in options) (effort, effort.label.tr)],
-                      _agent.selectReasoningEffort,
-                      selectedValue: selected,
-                    ),
-                  ),
-                );
-              },
+            : () => _openReasoningPicker(context),
         icon: compact
             ? const SizedBox.square(
                 dimension: 24,
@@ -2599,7 +2689,10 @@ class _RenderComposerControlsRow extends RenderBox
       fit(_model, math.min(minimum, available * 0.34));
       final remaining = math.max(0.0, available - _model.size.width);
       if (modes > remaining) {
-        fit(_reasoning, remaining * (_reasoning.size.width / modes));
+        // The reasoning icon needs a minimum of its own when the queue button
+        // and full-access badge both grow, regardless of the label lengths.
+        final share = remaining * (_reasoning.size.width / modes);
+        fit(_reasoning, math.max(share, math.min(22.0, remaining * .4)));
         fit(_access, math.max(0.0, remaining - _reasoning.size.width));
       }
     }

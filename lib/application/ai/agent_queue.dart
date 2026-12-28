@@ -304,7 +304,7 @@ extension _AgentQueueOperations on AgentController {
   }
 
   void _startNextRequest() {
-    if (isClosed || _queue.active != null) return;
+    if (isClosed || _queue.active != null || _manualCompaction != null) return;
     if (_queue.continuation != null || _queue.pending.value.isEmpty) {
       _setActivity(AgentActivityPhase.thinking);
       busy.value = false;

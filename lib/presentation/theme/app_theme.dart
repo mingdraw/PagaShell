@@ -684,27 +684,34 @@ abstract final class AppTheme {
     BuildContext context, {
     Key? key,
     shadcn.TooltipTheme? defaults,
+    bool workbench = false,
     required Widget child,
   }) {
     final opacity = overlayOpacity(context);
-    if (opacity == null) {
+    if (opacity == null && !workbench) {
       return shadcn.TooltipContainer(key: key, theme: defaults, child: child);
     }
     final colors = shadcn.Theme.of(context).colorScheme;
-    const radius = 10.0;
-    const corners = BorderRadius.all(Radius.circular(radius));
+    final radius = workbench ? 12.0 : 10.0;
+    final corners = BorderRadius.circular(radius);
     final surface = Container(
       constraints: const BoxConstraints(maxWidth: 480),
       padding:
           defaults?.padding ??
-          const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          (workbench
+              ? const EdgeInsets.symmetric(horizontal: 14, vertical: 9)
+              : const EdgeInsets.symmetric(horizontal: 10, vertical: 7)),
       decoration: BoxDecoration(
-        // 提示框常覆盖其他文字。保持足够深的底色，低模糊时完全遮住下层。
-        color: colors.popover.withValues(alpha: .75 + .25 * opacity),
+        // 玻璃主题的提示框常覆盖其他文字，低模糊时完全遮住下层。
+        color: opacity == null
+            ? workbenchHoverCard(context)
+            : colors.popover.withValues(alpha: .75 + .25 * opacity),
         borderRadius: corners,
-        border: Border.all(color: _glassBorder),
+        border: Border.all(
+          color: workbench ? workbenchBorder(context) : _glassBorder,
+        ),
       ),
-      // shadcn 默认取主按钮的文字色，深色提示框需使用弹层文字色。
+      // shadcn 默认取主按钮的文字色，主题卡片需使用弹层文字色。
       child: DefaultTextStyle.merge(
         style: TextStyle(color: colors.popoverForeground),
         child: child,

@@ -91,11 +91,14 @@ class _SettingsPageState extends State<SettingsPage> {
   _ModelAction? _action;
   bool _obscureKey = true;
   bool _showAllModels = false;
-  AsyncSnapshot<List<String>> _catalog = const AsyncSnapshot.nothing();
+  AsyncSnapshot<List<AiAvailableModel>> _catalog =
+      const AsyncSnapshot.nothing();
   _Feedback? _modelFeedback;
 
   bool get _refreshing => _catalog.connectionState == ConnectionState.waiting;
-  List<String> get _models => _catalog.data ?? const [];
+  List<String> get _models => [
+    for (final m in _catalog.data ?? const <AiAvailableModel>[]) m.id,
+  ];
 
   bool get _busy =>
       _action != null ||
@@ -140,10 +143,11 @@ class _SettingsPageState extends State<SettingsPage> {
         config?.geminiApiKeyHeader ?? GeminiApiKeyHeader.xGoogApiKey;
     _url.text = config?.baseUrl ?? '';
     _model.text = _lastModelText = config?.model ?? '';
-    _catalog = AsyncSnapshot.withData(
-      ConnectionState.done,
-      List.of(config?.cachedModels ?? const <String>[]),
-    );
+    _catalog = AsyncSnapshot.withData(ConnectionState.done, [
+      if (config != null)
+        for (final id in config.cachedModels)
+          AiAvailableModel(id, maxInputTokens: config.cachedInputLimits[id]),
+    ]);
     _syncing = false;
   }
 
@@ -270,6 +274,9 @@ class _SettingsPageState extends State<SettingsPage> {
           apiKey: _key.text,
           geminiApiKeyHeader: _geminiApiKeyHeader,
           cachedModels: _models,
+          cachedInputLimits: AiAvailableModel.inputLimits(
+            _catalog.data ?? const [],
+          ),
         );
         if (!mounted) return;
         _config = _settings.state.value.apiConfig;
@@ -318,7 +325,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _refreshModels() async {
     if (_busy || _refreshing) return;
-    final request = AsyncSnapshot<List<String>>.waiting();
+    final request = AsyncSnapshot<List<AiAvailableModel>>.waiting();
     bool current() => mounted && identical(_catalog, request);
     setState(() => _catalog = request);
     try {
@@ -339,7 +346,11 @@ class _SettingsPageState extends State<SettingsPage> {
           saved.modelsUri ==
               AiModelConfig.modelsEndpoint(_url.text, format: _format)) {
         try {
-          await _settings.updateCachedModels(saved.id, ids);
+          await _settings.updateCachedModels(
+            saved.id,
+            ids,
+            inputLimits: AiAvailableModel.inputLimits(models),
+          );
           if (current()) {
             _config = _settings.state.value.apiConfig;
           }
@@ -354,7 +365,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ConnectionState.done,
                 '服务商未返回可用模型，可手动填写模型 ID',
               )
-            : AsyncSnapshot.withData(ConnectionState.done, ids);
+            : AsyncSnapshot.withData(ConnectionState.done, models);
         _showAllModels = true;
       });
       if (ids.isNotEmpty) _modelFocus.requestFocus();

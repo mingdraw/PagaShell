@@ -411,11 +411,10 @@ extension _AgentApiOperations on AgentController {
             );
             if (id.isEmpty) throw const FormatException();
             final limit = item['outputTokenLimit'];
-            final input = item['inputTokenLimit'];
             models[id] = AiAvailableModel(
               id,
               maxOutputTokens: limit is int && limit > 0 ? limit : null,
-              maxInputTokens: input is int && input > 0 ? input : null,
+              maxInputTokens: _inputLimit(item),
             );
           } else {
             final id = item['id'] as String;
@@ -455,6 +454,22 @@ extension _AgentApiOperations on AgentController {
     }
   }
 
+  int? _inputLimit(Map<String, dynamic> data) {
+    for (final field in const [
+      'inputTokenLimit',
+      'max_input_tokens',
+      'context_length',
+      'context_window',
+      'context_window_size',
+      'max_context_length',
+    ]) {
+      final value = data[field];
+      final n = value is String ? int.tryParse(value) : value;
+      if (n is int && n > 0) return n;
+    }
+    return null;
+  }
+
   AiAvailableModel _modelInfo(Map<String, dynamic> data) {
     final capabilities = data['capabilities'];
     final effort = capabilities is Map ? capabilities['effort'] : null;
@@ -464,15 +479,11 @@ extension _AgentApiOperations on AgentController {
         ? item['supported'] as bool
         : null;
     final limit = data['max_tokens'];
-    final input =
-        data['max_input_tokens'] ??
-        data['context_length'] ??
-        data['context_window'];
     final compact = capabilities is Map ? capabilities['compaction'] : null;
     return AiAvailableModel(
       data['id'] as String,
       maxOutputTokens: limit is int && limit > 0 ? limit : null,
-      maxInputTokens: input is int && input > 0 ? input : null,
+      maxInputTokens: _inputLimit(data),
       supportsCompaction: compact is bool ? compact : supported(compact),
       efforts: effort is Map
           ? {

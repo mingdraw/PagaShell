@@ -53,7 +53,7 @@ enum AgentAccessMode {
   final String label;
 }
 
-/// 服务商返回的模型能力，仅在运行内存中使用。
+/// 服务商返回的模型能力。仅将名称和输入上限随模型目录缓存。
 class AiAvailableModel {
   const AiAvailableModel(
     this.id, {
@@ -72,6 +72,12 @@ class AiAvailableModel {
   final Set<AiReasoningEffort>? efforts;
   final bool? adaptiveThinking;
   final bool? budgetThinking;
+
+  static Map<String, int> inputLimits(Iterable<AiAvailableModel> models) => {
+    for (final model in models)
+      if (model.maxInputTokens case final int limit when limit > 0)
+        model.id: limit,
+  };
 
   bool get usesThinkingBudget =>
       adaptiveThinking == false && budgetThinking == true;
@@ -111,6 +117,7 @@ class AiModelConfig {
     required this.secretRef,
     this.geminiApiKeyHeader = GeminiApiKeyHeader.xGoogApiKey,
     this.cachedModels = const [],
+    this.cachedInputLimits = const {},
   });
 
   final String id;
@@ -123,6 +130,7 @@ class AiModelConfig {
 
   /// 最近一次从服务商拉取并缓存的可用模型 ID 列表（仅非敏感名称）。
   final List<String> cachedModels;
+  final Map<String, int> cachedInputLimits;
 
   static List<String> normalizeModelIds(Iterable<String> values) {
     final ids = <String>{for (final value in values) value.trim()}..remove('');
@@ -132,10 +140,26 @@ class AiModelConfig {
   /// Agent 切换模型，保留当前 API 配置与缓存模型目录。
   AiModelConfig withModel(String value) => _copy(value, cachedModels);
 
-  AiModelConfig withCachedModels(Iterable<String> models) =>
-      _copy(model, normalizeModelIds(models));
+  AiModelConfig withCachedModels(
+    Iterable<String> models, {
+    Map<String, int>? inputLimits,
+  }) {
+    final ids = normalizeModelIds(models);
+    return _copy(model, ids, _limits(ids, inputLimits ?? cachedInputLimits));
+  }
 
-  AiModelConfig _copy(String model, List<String> models) => AiModelConfig(
+  static Map<String, int> _limits(List<String> ids, Object? raw) => raw is Map
+      ? Map.unmodifiable({
+          for (final id in ids)
+            if (raw[id] case final int limit when limit > 0) id: limit,
+        })
+      : const {};
+
+  AiModelConfig _copy(
+    String model,
+    List<String> models, [
+    Map<String, int>? limits,
+  ]) => AiModelConfig(
     id: id,
     name: name,
     format: format,
@@ -144,6 +168,7 @@ class AiModelConfig {
     secretRef: secretRef,
     geminiApiKeyHeader: geminiApiKeyHeader,
     cachedModels: models,
+    cachedInputLimits: limits ?? cachedInputLimits,
   );
 
   /// 接受服务根地址、带版本的地址或完整接口地址。
@@ -241,6 +266,7 @@ class AiModelConfig {
     if (format == AiApiFormat.gemini)
       'geminiApiKeyHeader': geminiApiKeyHeader.name,
     if (cachedModels.isNotEmpty) 'cachedModels': cachedModels,
+    if (cachedInputLimits.isNotEmpty) 'cachedInputLimits': cachedInputLimits,
   };
 
   static AiModelConfig? fromJson(Object? value) {
@@ -276,6 +302,7 @@ class AiModelConfig {
               .firstOrNull ??
           GeminiApiKeyHeader.xGoogApiKey,
       cachedModels: cached,
+      cachedInputLimits: _limits(cached, value['cachedInputLimits']),
     );
   }
 }

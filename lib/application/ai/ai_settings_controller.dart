@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show listEquals, mapEquals;
 import 'package:get/get.dart';
 
 import '../../domain/ai/ai_model.dart';
@@ -89,6 +89,7 @@ class AiSettingsController({
     String? apiKey,
     GeminiApiKeyHeader? geminiApiKeyHeader,
     List<String>? cachedModels,
+    Map<String, int>? cachedInputLimits,
   }) => _queue(
     () => _saveModel(
       id: id,
@@ -99,6 +100,7 @@ class AiSettingsController({
       apiKey: apiKey,
       geminiApiKeyHeader: geminiApiKeyHeader,
       cachedModels: cachedModels,
+      cachedInputLimits: cachedInputLimits,
     ),
   );
 
@@ -109,6 +111,7 @@ class AiSettingsController({
     String? apiKey,
     GeminiApiKeyHeader? geminiApiKeyHeader,
     List<String>? cachedModels,
+    Map<String, int>? cachedInputLimits,
   }) => _queue(
     () => _saveModel(
       id: state.value.apiConfig?.id,
@@ -119,6 +122,7 @@ class AiSettingsController({
       apiKey: apiKey,
       geminiApiKeyHeader: geminiApiKeyHeader,
       cachedModels: cachedModels,
+      cachedInputLimits: cachedInputLimits,
     ),
   );
 
@@ -131,6 +135,7 @@ class AiSettingsController({
     String? apiKey,
     GeminiApiKeyHeader? geminiApiKeyHeader,
     List<String>? cachedModels,
+    Map<String, int>? cachedInputLimits,
   }) async {
     final old = state.value.models.where((m) => m.id == id).firstOrNull;
     final endpointError = AiModelConfig.validateEndpoint(baseUrl);
@@ -157,21 +162,21 @@ class AiSettingsController({
         old.format == format &&
         old.geminiApiKeyHeader == keyHeader &&
         old.modelsUri == AiModelConfig.modelsEndpoint(baseUrl, format: format);
-    final effectiveCachedModels = cachedModels != null
-        ? AiModelConfig.normalizeModelIds(cachedModels)
-        : sameProvider
-        ? old.cachedModels
-        : const <String>[];
-    final config = AiModelConfig(
-      id: old?.id ?? newSettingsId(),
-      name: name.trim(),
-      format: format,
-      baseUrl: baseUrl.trim(),
-      model: modelId,
-      secretRef: ref,
-      geminiApiKeyHeader: keyHeader,
-      cachedModels: effectiveCachedModels,
-    );
+    final config =
+        AiModelConfig(
+          id: old?.id ?? newSettingsId(),
+          name: name.trim(),
+          format: format,
+          baseUrl: baseUrl.trim(),
+          model: modelId,
+          secretRef: ref,
+          geminiApiKeyHeader: keyHeader,
+        ).withCachedModels(
+          cachedModels ?? (sameProvider ? old.cachedModels : const []),
+          inputLimits:
+              cachedInputLimits ??
+              (sameProvider ? old.cachedInputLimits : const {}),
+        );
     if (replacingKey) {
       // 先记录新引用再写密文，异常退出后也可以恢复清理。
       await _commit(
@@ -246,13 +251,23 @@ class AiSettingsController({
   /// 更新指定 API 配置的本地缓存模型列表，避免每次切换重复请求服务商。
   Future<void> updateCachedModels(
     String configId,
-    Iterable<String> cachedModels,
-  ) => _queue(() async {
+    Iterable<String> cachedModels, {
+    Map<String, int>? inputLimits,
+  }) => _queue(() async {
     final current = state.value.models;
     final index = current.indexWhere((m) => m.id == configId);
     if (index < 0) return;
-    final updated = current[index].withCachedModels(cachedModels);
-    if (listEquals(current[index].cachedModels, updated.cachedModels)) return;
+    final updated = current[index].withCachedModels(
+      cachedModels,
+      inputLimits: inputLimits,
+    );
+    if (listEquals(current[index].cachedModels, updated.cachedModels) &&
+        mapEquals(
+          current[index].cachedInputLimits,
+          updated.cachedInputLimits,
+        )) {
+      return;
+    }
     final models = [...current]..[index] = updated;
     await _commit(state.value.copyWith(models: List.unmodifiable(models)));
   });

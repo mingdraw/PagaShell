@@ -23,7 +23,58 @@ int estimateAgentTokens(String text) {
 /// A request can contain multiple signed tool batches. Only cut at complete
 /// user turns. Leave headroom for new results instead of sliding every turn.
 class AgentContextWindow {
-  AgentContextWindow({required int overhead, int? maxInputTokens})
+  /// Display-only fallback for known public model IDs. Never use an advertised
+  /// window to reject input or change the local compaction threshold.
+  static int? referenceLimit(String id) =>
+      switch (id.toLowerCase().split('/').last) {
+        'deepseek-flash' ||
+        'deepseek-v4-flash' ||
+        'deepseek-v4-flash-vision-exp' ||
+        'deepseek-v4.1-flash' ||
+        'deepseek-v4.1-flash-1214' ||
+        'deepseek-v4-pro' ||
+        'deepseek-v4-pro-0813' ||
+        'glm-5.2' ||
+        'glm-5.3' ||
+        'kimi-k3' ||
+        'kimi-k3.1-pro' ||
+        'kimi-k3.1-pro-highspeed' ||
+        'minimax-m3' ||
+        'minimax-m3.1-flash' ||
+        'minimax-m4' ||
+        'minimax-m4-highspeed' ||
+        'claude-opus-4-6' ||
+        'claude-opus-4-7' ||
+        'claude-opus-4-8' ||
+        'claude-opus-5' ||
+        'claude-opus-5-5' ||
+        'claude-opus-5-6' ||
+        'claude-sonnet-4-6' ||
+        'claude-sonnet-5-6' ||
+        'claude-haiku-5-5' => 1000000,
+        'glm-4.6' ||
+        'glm-4.7' ||
+        'glm-5' ||
+        'glm-5.1' ||
+        'claude-opus-4-5' ||
+        'claude-sonnet-4-5' ||
+        'claude-haiku-4-5' => 200000,
+        'kimi-k2.6' => 262144,
+        'glm-4.5' || 'glm-4.5-air' || 'gpt-4o' => 128000,
+        'gpt-4.1' => 1047576,
+        'gpt-5' ||
+        'gpt-5-mini' ||
+        'gpt-5.1' ||
+        'gpt-5.2' ||
+        'gpt-5.3-codex' => 400000,
+        'gpt-5.4' || 'gpt-6.3-astra' => 1050000,
+        'gemini-2.5-flash' ||
+        'gemini-2.5-pro' ||
+        'gemini-3.1-pro-preview' => 1048576,
+        _ => null,
+      };
+
+  AgentContextWindow({required this.overhead, int? maxInputTokens})
     : budget = available(overhead, maxInputTokens),
       _limit = maxInputTokens == null ? null : maxInputTokens - overhead;
 
@@ -33,6 +84,7 @@ class AgentContextWindow {
   // The compaction target is deliberately lower than the hard input limit.
   // With no published limit, let the provider decide on a single long prompt.
   final int budget;
+  final int overhead;
   final int? _limit;
   bool fitsInput(List<AgentTurn> turns) =>
       _limit == null || size(turns) <= _limit;

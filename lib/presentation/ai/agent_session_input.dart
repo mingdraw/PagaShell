@@ -16,7 +16,9 @@ import '../components/app_text_form_field.dart';
 import '../projects/project_center.dart';
 import '../theme/app_theme.dart';
 import '../workbench/workbench_controls.dart';
+import 'agent_context_indicator.dart';
 import 'agent_input_controller.dart';
+import 'agent_slash_command.dart';
 
 typedef _MentionOption = ({
   Session session,
@@ -52,12 +54,13 @@ class _SessionLabels {
 }
 
 class const _ContextOptions({
+  final List<AgentSlashCommand> commands = const [],
   final List<_MentionOption> sessions = const [],
   // null 隐藏项目分组，空列表仍提供项目管理入口。
   final List<CodeProject>? projects,
   final bool searchedProjects = false,
 }) {
-  int get count => sessions.length + (projects?.length ?? 0);
+  int get count => commands.length + sessions.length + (projects?.length ?? 0);
 }
 
 /// 输入 @ 或点击 +，在同一弹层中选择会话或远端项目。
@@ -108,6 +111,7 @@ class AgentSessionInputState extends State<AgentSessionInput> {
   final _highlight = ValueNotifier<int>(-1);
   ({TextEditingValue draft, List<Object?> keys})? _request;
   ({int start, String? untilEdited})? _dismissedQuery;
+  String? _dismissedCommand;
   TextEditingValue? _buttonRequest;
   late Worker _referencesWorker;
 
@@ -133,6 +137,7 @@ class AgentSessionInputState extends State<AgentSessionInput> {
 
   void _referencesChanged() {
     final value = widget.controller.value;
+    if (_dismissedCommand != value.text) _dismissedCommand = null;
     final dismissed = _dismissedQuery;
     if (dismissed != null &&
         (_query(value)?.start != dismissed.start ||
@@ -228,6 +233,7 @@ class AgentSessionInputState extends State<AgentSessionInput> {
 
   void _dismissPopover({bool untilEdited = false}) {
     final value = widget.controller.value;
+    if (_options.value.commands.isNotEmpty) _dismissedCommand = value.text;
     _buttonRequest = null;
     final query = _query(value);
     _dismissedQuery = query == null
@@ -239,7 +245,11 @@ class AgentSessionInputState extends State<AgentSessionInput> {
   void _syncPopover() {
     final value = widget.controller.value;
     final query = _query(value);
-    if (widget.agent.project != null) {
+    final commands =
+        _options.value.commands.isNotEmpty &&
+        _request?.draft == value &&
+        _dismissedCommand != value.text;
+    if (widget.agent.project != null && !commands) {
       _dismissPopover();
       return;
     }
@@ -247,7 +257,7 @@ class AgentSessionInputState extends State<AgentSessionInput> {
       _buttonRequest = null;
     }
     if (!widget.focusNode.hasFocus ||
-        (query == null && !_requestedByButton(value)) ||
+        (!commands && query == null && !_requestedByButton(value)) ||
         (_dismissedQuery != null && query?.start == _dismissedQuery!.start)) {
       _popover.close();
       return;
@@ -342,11 +352,28 @@ class AgentSessionInputState extends State<AgentSessionInput> {
     );
   }
 
-  void _accept() {
+  void _chooseCommand(AgentSlashCommand command, {bool complete = false}) {
+    if (_request?.draft != widget.controller.value ||
+        _composing(widget.controller.value)) {
+      return;
+    }
+    _popover.close();
+    final text = '/${command.name}${complete ? ' ' : ''}';
+    widget.controller.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    widget.focusNode.requestFocus();
+    if (!complete) widget.onSend();
+  }
+
+  void _accept({bool complete = false}) {
     final options = _options.value;
     if (options.count == 0) return;
     final index = _highlight.value.clamp(0, options.count - 1);
-    if (index < options.sessions.length) {
+    if (options.commands.isNotEmpty) {
+      _chooseCommand(options.commands[index], complete: complete);
+    } else if (index < options.sessions.length) {
       _chooseSession(options.sessions[index]);
     } else {
       _chooseProject(options.projects![index - options.sessions.length]);
@@ -356,6 +383,7 @@ class AgentSessionInputState extends State<AgentSessionInput> {
   void _enter() {
     if (_composing(widget.controller.value)) return;
     if (_popover.hasOpenOverlay &&
+        _request?.draft == widget.controller.value &&
         (_options.value.count > 0 || _buttonRequest != null)) {
       _accept();
     } else {
@@ -378,6 +406,7 @@ class AgentSessionInputState extends State<AgentSessionInput> {
     if (options.count == 0) return;
     final selected = (_highlight.value + direction) % options.count;
     _highlight.value = selected;
+    if (options.commands.isNotEmpty) return;
     final sessions = options.sessions.length;
     final isProject = selected >= sessions;
     final index = isProject ? selected - sessions : selected;
@@ -411,6 +440,9 @@ class AgentSessionInputState extends State<AgentSessionInput> {
         child: ValueListenableBuilder(
           valueListenable: _options,
           builder: (context, options, _) {
+            if (options.commands.isNotEmpty) {
+              return _commandList(options.commands);
+            }
             final heading = TextStyle(
               fontSize: 11,
               color: shadcn.Theme.of(context).colorScheme.mutedForeground,
@@ -499,6 +531,59 @@ class AgentSessionInputState extends State<AgentSessionInput> {
             );
           },
         ),
+      ),
+    ),
+  );
+
+  Widget _commandList(List<AgentSlashCommand> commands) => ExcludeFocus(
+    child: SingleChildScrollView(
+      key: const ValueKey('agent-slash-commands'),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final (index, command) in commands.indexed)
+            MouseRegion(
+              onEnter: (_) => _highlight.value = index,
+              child: AppIndexedSelection(
+                selection: _highlight,
+                index: index,
+                itemCount: commands.length,
+                builder: (context, highlighted) => shadcn.SelectedButton(
+                  key: ValueKey('agent-slash-${command.name}'),
+                  value: highlighted,
+                  alignment: Alignment.centerLeft,
+                  onChanged: (_) => _chooseCommand(command),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 100,
+                        child: Text(
+                          '/${command.name}',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        child: Text(
+                          command.label.tr,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: shadcn.Theme.of(context)
+                                .colorScheme
+                                .mutedForeground,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
       ),
     ),
   );
@@ -647,9 +732,17 @@ class AgentSessionInputState extends State<AgentSessionInput> {
     final agent = widget.agent;
     final query = inProject ? null : _query(value);
     final byButton = !inProject && _requestedByButton(value);
+    final commands =
+        !byButton &&
+            !_composing(value) &&
+            value.selection.isCollapsed &&
+            value.selection.baseOffset == value.text.length
+        ? AgentSlashCommand.suggestions(value.text)
+        : const <AgentSlashCommand>[];
     final active = byButton || query != null;
     // 普通编辑不遍历会话，也不排帧回调。退出搜索时仍需关闭上一批候选。
     if (!active &&
+        commands.isEmpty &&
         !inProject &&
         _buttonRequest == null &&
         _request?.keys.isNotEmpty != true) {
@@ -662,6 +755,7 @@ class AgentSessionInputState extends State<AgentSessionInput> {
     final sessions = active ? agent.selectableSessions : const <Session>[];
     final selected = active ? agent.selectedSessions() : const <Session>[];
     final keys = <Object?>[
+      ...commands,
       if (active || inProject) ...[
         query,
         if (byButton) ObjectKey(_buttonRequest),
@@ -695,6 +789,7 @@ class AgentSessionInputState extends State<AgentSessionInput> {
     // 输入关键词后只显示有匹配项的分组，空查询保留「管理项目」。
     final hideEmpty = terms.isNotEmpty && filtered?.isEmpty == true;
     final options = _ContextOptions(
+      commands: commands,
       sessions: matches,
       projects: hideEmpty ? null : filtered,
       searchedProjects: projects?.isNotEmpty == true,
@@ -712,7 +807,8 @@ class AgentSessionInputState extends State<AgentSessionInput> {
     BuildContext context,
   ) => ValueListenableBuilder<TextEditingValue>(
     valueListenable: widget.controller,
-    builder: (context, value, _) => Obx(() {
+    child: AgentContextIndicator(widget.agent),
+    builder: (context, value, indicator) => Obx(() {
       final agent = widget.agent;
       final project = agent.project;
       final workspace = agent.projects;
@@ -760,7 +856,8 @@ class AgentSessionInputState extends State<AgentSessionInput> {
                 shift: true,
               ): _newline,
               if (_popover.hasOpenOverlay) ...{
-                const SingleActivator(LogicalKeyboardKey.tab): _accept,
+                const SingleActivator(LogicalKeyboardKey.tab): () =>
+                    _accept(complete: true),
                 const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
                     _navigate(1),
                 const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
@@ -835,6 +932,10 @@ class AgentSessionInputState extends State<AgentSessionInput> {
                                     : openMentions,
                               ),
                             ),
+                          if (agent.currentModel != null) ...[
+                            const SizedBox(width: 3),
+                            indicator!,
+                          ],
                           const SizedBox(width: 5),
                           if (project == null)
                             Expanded(child: widget.modeControls)

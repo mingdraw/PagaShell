@@ -293,6 +293,7 @@ class AgentConversation {
     this.historyTrimmed = false,
     this.historyRevision = 0,
     this.inputUsage,
+    this.contextSample,
     this.error,
   });
 
@@ -307,6 +308,7 @@ class AgentConversation {
   final bool historyTrimmed;
   final int historyRevision;
   final AgentInputUsage? inputUsage;
+  final AgentContextSample? contextSample;
   final String? error;
 
   AgentConversation withTitle(String title) => AgentConversation(
@@ -320,6 +322,7 @@ class AgentConversation {
     historyTrimmed: historyTrimmed,
     historyRevision: historyRevision,
     inputUsage: inputUsage,
+    contextSample: contextSample,
     error: error,
   );
 
@@ -344,6 +347,7 @@ class AgentConversation {
     'historyTrimmed': historyTrimmed,
     'historyRevision': historyRevision,
     'inputUsage': ?inputUsage?.toJson(),
+    'contextSample': ?contextSample?.toJson(),
     'error': error,
   };
 
@@ -370,6 +374,7 @@ class AgentConversation {
       historyTrimmed: json['historyTrimmed'] == true,
       historyRevision: json['historyRevision'] as int? ?? 0,
       inputUsage: AgentInputUsage.fromJson(json['inputUsage']),
+      contextSample: AgentContextSample.fromJson(json['contextSample']),
       error: json['error'] as String?,
     );
   }
