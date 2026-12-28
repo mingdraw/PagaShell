@@ -42,6 +42,15 @@ impl Telnet {
         }
     }
     pub(super) fn receive(&mut self, data: &[u8], size: TerminalSize) -> (Vec<u8>, Vec<u8>) {
+        // Plain data cannot change negotiation state or contain a CR-NUL pair.
+        if matches!(self.state, State::Data)
+            && !data.is_empty()
+            && !data.contains(&IAC)
+            && !data.contains(&0)
+        {
+            self.after_cr = self.peer & 1 == 0 && data.last() == Some(&b'\r');
+            return (data.to_vec(), Vec::new());
+        }
         let mut display = Vec::with_capacity(data.len());
         let mut reply = Vec::new();
         for &byte in data {
@@ -168,6 +177,27 @@ impl Telnet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_data_preserves_cr_and_negotiation_across_packet_boundaries() {
+        let mut telnet = Telnet::new();
+        let size = TerminalSize { cols: 80, rows: 24 };
+        assert_eq!(telnet.receive(b"log\r", size), (b"log\r".to_vec(), vec![]));
+        assert_eq!(telnet.receive(b"", size), (vec![], vec![]));
+        assert_eq!(telnet.receive(b"\0a\r", size), (b"a\r".to_vec(), vec![]));
+        assert_eq!(telnet.receive(b"bc", size), (b"bc".to_vec(), vec![]));
+        assert_eq!(telnet.receive(b"\0", size), (vec![0], vec![]));
+
+        assert_eq!(telnet.receive(&[IAC], size), (vec![], vec![]));
+        assert_eq!(telnet.receive(&[WILL], size), (vec![], vec![]));
+        assert_eq!(
+            telnet.receive(&[BINARY], size),
+            (vec![], vec![IAC, DO, BINARY])
+        );
+        assert_eq!(telnet.receive(b"log\r", size), (b"log\r".to_vec(), vec![]));
+        assert_eq!(telnet.receive(b"\0", size), (vec![0], vec![]));
+    }
+
     #[test]
     fn fragmented_commands_and_window_negotiation() {
         let mut telnet = Telnet::new();
