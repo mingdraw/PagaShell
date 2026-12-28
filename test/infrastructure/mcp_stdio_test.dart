@@ -8,6 +8,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show ExternalLibrary;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/call_statistics.dart';
 import 'package:pagashell/application/daemon/daemon_sync_service.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
@@ -345,6 +346,7 @@ void main() {
         'denied',
       );
       final snapshot = await daemon.request('mcp.status');
+      expect(snapshot['useSshTerminal'], isTrue);
       final records = (snapshot['auditLogs'] as List).cast<ProjectJson>();
       expect(
         records.singleWhere(
@@ -450,8 +452,8 @@ void main() {
       expect(await status.tools(), {'project_status'});
       expect(await ops.call('ping'), isEmpty);
 
-      // With no project or forwarding rule for this host, credentials should
-      // be requested from the UI only when connect_host is invoked.
+      // Exercise a daemon-owned connection that closes with the last MCP client.
+      await Get.find<AiSettingsController>().setUseSshTerminal(false);
       await projects.remove(statusOnly);
       final target = await startProjectSshServer(bin, projectEnv);
       await trust.trustIfAbsent(
@@ -465,6 +467,8 @@ void main() {
       await hosts.save(target.host);
       await hosts.savePassword(target.host.id, target.secret);
       await sync.syncSnapshotNow();
+      expect((await daemon.request('mcp.status'))['useSshTerminal'], isFalse);
+      // Without a project or forwarding rule, only connect_host needs credentials.
       final resolved = daemon.callbacks.firstWhere(
         (e) =>
             e.method == 'ui.resolve_host_secrets' &&
