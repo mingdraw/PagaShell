@@ -19,7 +19,6 @@ import '../components/app_icon_button.dart';
 import '../components/app_list_row.dart';
 import '../components/app_menu.dart';
 import '../navigation/app_notice.dart';
-import '../rdp/rdp_fullscreen_scope.dart';
 import '../shell/agent_sidebar_scope.dart';
 import '../shell/session_presentation.dart';
 import '../shell/widgets/host_tree_drag.dart';
@@ -110,7 +109,43 @@ class const AgentWorkspace({
 class _AgentWorkspaceState extends State<AgentWorkspace> {
   final _agentPanel = GlobalKey<AgentPanelState>();
   bool _panelMounted = false;
+  Worker? _conversationSelection;
   final _overHeader = ValueNotifier<bool>(false);
+
+  // 两种模式共用同一个面板。仅在首次打开时恢复，收起再展开要保留
+  // 当前草稿、手动新建的空对话和已选的会话引用。
+  void _mountPanel(SettingsController settings) {
+    if (_panelMounted) return;
+    _panelMounted = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final agent = Get.find<AgentController>();
+      void remember(String? id) {
+        if (!mounted || id == null || agent.project != null) return;
+        unawaited(
+          settings.setWorkspacePreferences(lastConversationId: id).catchError((
+            Object _,
+          ) {
+            if (mounted) AppNotice.error('保存失败，请重试');
+          }),
+        );
+      }
+
+      _conversationSelection = ever(agent.currentConversationId, remember);
+      if (agent.currentConversationId.value case final id?) {
+        remember(id);
+        return;
+      }
+      unawaited(
+        agent.restoreLastConversation(
+          settings.workspacePreferences.value.lastConversationId,
+          canApply: () =>
+              mounted &&
+              _agentPanel.currentState?.canRestoreConversation == true,
+        ),
+      );
+    });
+  }
 
   Future<void> _withVisiblePanel(
     FutureOr<void> Function(AgentPanelState) action,
@@ -180,24 +215,20 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
 
   @override
   void dispose() {
+    _conversationSelection?.dispose();
     _overHeader.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final fullscreen = RdpFullscreenScope.maybeOf(context)?.fullscreen ?? false;
     return LayoutBuilder(
       builder: (context, constraints) =>
-          Obx(() => _buildLayout(context, constraints.maxWidth, fullscreen)),
+          Obx(() => _buildLayout(context, constraints.maxWidth)),
     );
   }
 
-  Widget _buildLayout(
-    BuildContext context,
-    double windowWidth,
-    bool fullscreen,
-  ) {
+  Widget _buildLayout(BuildContext context, double windowWidth) {
     final settings = Get.find<SettingsController>();
     final ai = Get.isRegistered<AiSettingsController>()
         ? Get.find<AiSettingsController>()
@@ -205,21 +236,20 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
     if (settings.isAiMode &&
         ai != null &&
         Get.isRegistered<AgentController>()) {
-      _panelMounted = true;
+      _mountPanel(settings);
       return _AiModeWorkspace(
         panelKey: _agentPanel,
         overHeader: _overHeader,
         windowWidth: windowWidth,
-        fullscreen: fullscreen,
         sidebar: widget.sidebar,
         onShowStatus: widget.onShowStatus,
         child: widget.child,
       );
     }
     final agent = ai?.state.value;
-    final agentVisible = !fullscreen && (agent?.panelVisible ?? false);
-    if (agentVisible) _panelMounted = true;
-    final sidebarVisible = !fullscreen && settings.sidebarVisible.value;
+    final agentVisible = agent?.panelVisible ?? false;
+    if (agentVisible) _mountPanel(settings);
+    final sidebarVisible = settings.sidebarVisible.value;
     final sidebarWidth = settings.sidebarWidth.value.clamp(
       AppTheme.sidebarMinWidth,
       AppTheme.sidebarMaxWidth,
@@ -264,7 +294,6 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
         WorkspaceSideSplit(
           leading: true,
           overHeader: _overHeader,
-          fullscreen: fullscreen,
           visible: showSidebar,
           width: sidebarWidth,
           minWidth: AppTheme.sidebarMinWidth,
@@ -292,7 +321,6 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
               return WorkspaceSideSplit(
                 leading: false,
                 overHeader: _overHeader,
-                fullscreen: fullscreen,
                 visible: agentVisible,
                 width: panelWidth,
                 minWidth: panelMin,
@@ -305,50 +333,48 @@ class _AgentWorkspaceState extends State<AgentWorkspace> {
           ),
         ),
         _HeaderMouseRegion(_overHeader),
-        if (!fullscreen) ...[
-          Positioned(
-            top: 0,
-            left: left,
-            height: AppTheme.windowHeaderHeight,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const WindowHeaderButton(child: SidebarToggleButton()),
-                leadingActions,
-              ],
-            ),
+        Positioned(
+          top: 0,
+          left: left,
+          height: AppTheme.windowHeaderHeight,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const WindowHeaderButton(child: SidebarToggleButton()),
+              leadingActions,
+            ],
           ),
-          Positioned(
-            top: 0,
-            right: toolbarRight,
-            height: AppTheme.windowHeaderHeight,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (ai != null)
-                  WindowHeaderButton(
-                    child: AgentToggleButton(
-                      expanded: agentVisible,
-                      onDropHost: (host) => unawaited(
-                        _withVisiblePanel(
-                          (panel) => panel.openAndAttachHost(host),
-                        ),
+        ),
+        Positioned(
+          top: 0,
+          right: toolbarRight,
+          height: AppTheme.windowHeaderHeight,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (ai != null)
+                WindowHeaderButton(
+                  child: AgentToggleButton(
+                    expanded: agentVisible,
+                    onDropHost: (host) => unawaited(
+                      _withVisiblePanel(
+                        (panel) => panel.openAndAttachHost(host),
                       ),
                     ),
                   ),
-                trailingActions,
-                const WindowHeaderButton(child: SettingsMenuButton()),
-              ],
-            ),
+                ),
+              trailingActions,
+              const WindowHeaderButton(child: SettingsMenuButton()),
+            ],
           ),
-          if (!isMac)
-            const Positioned(
-              top: 0,
-              right: 0,
-              height: AppTheme.windowHeaderHeight,
-              child: WindowDragBlocker(child: WindowButtons()),
-            ),
-        ],
+        ),
+        if (!isMac)
+          const Positioned(
+            top: 0,
+            right: 0,
+            height: AppTheme.windowHeaderHeight,
+            child: WindowDragBlocker(child: WindowButtons()),
+          ),
       ],
     );
     if (ai == null) return layout;

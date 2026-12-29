@@ -28,6 +28,7 @@ import '../components/app_panel_drill_down.dart';
 import '../components/src/confirmation_dialog.dart';
 import '../navigation/app_navigation.dart';
 import '../navigation/app_notice.dart';
+import '../rdp/rdp_certificate_prompt.dart';
 import '../settings/settings_page.dart';
 import '../shell/agent_sidebar_scope.dart';
 import '../shell/connect_flow.dart';
@@ -52,7 +53,7 @@ class const AgentPanel({
   super.key,
 }) extends StatefulWidget {
   bool get primary => onShowHistory != null;
-  double get _titleInset => floatingTitle == null ? 0 : AppTheme.aiTitleHeight;
+  double get _titleInset => primary ? AppTheme.aiTitleHeight : 0;
   @override
   State<AgentPanel> createState() => AgentPanelState();
 }
@@ -74,6 +75,7 @@ class AgentPanelState extends State<AgentPanel> {
   final _processExpanded = Expando<({bool finished, bool expanded})>();
   late final AgentController _agent = Get.find<AgentController>();
   late final Worker _entries;
+  late final StreamSubscription<DesktopVisionNotice> _visionWarnings;
   late final Worker _projectChanges;
   final _stickToBottom = ValueNotifier<bool>(true);
   final _modelPopover = shadcn.OverlayController();
@@ -106,16 +108,6 @@ class AgentPanelState extends State<AgentPanel> {
     if (oldWidget.primary != widget.primary) {
       _modelPopover.close();
       _showingHistory = false;
-      return;
-    }
-    // 首个管理页打开或最后一个关闭时，标题在顶栏和正文间移动。
-    // 在列表重新布局前补偿开头留白，避免正在阅读的消息跟着上下跳动。
-    final delta = widget._titleInset - oldWidget._titleInset;
-    if (delta != 0 && _scroll.hasClients && !_stickToBottom.value) {
-      final position = _scroll.position;
-      if (position.hasContentDimensions && position.extentBefore > 0) {
-        position.correctBy(math.max(-position.extentBefore, delta));
-      }
     }
   }
 
@@ -139,6 +131,13 @@ class AgentPanelState extends State<AgentPanel> {
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
+    _visionWarnings = _agent.visionWarnings.listen((notice) {
+      if (mounted) {
+        AppNotice.warning(
+          notice.warning.message.trParams({'model': notice.model}),
+        );
+      }
+    });
     _projectChanges = _agent.watchProject(() {
       _input.clear();
       if (_showingHistory && mounted) _closeHistory();
@@ -202,6 +201,7 @@ class AgentPanelState extends State<AgentPanel> {
   void dispose() {
     _clearOpening();
     _entries.dispose();
+    unawaited(_visionWarnings.cancel());
     _projectChanges.dispose();
     _scroll.removeListener(_onScroll);
     _stickToBottom.dispose();
@@ -542,13 +542,13 @@ class AgentPanelState extends State<AgentPanel> {
                       )
                     : null,
               ),
-              if (widget.floatingTitle case final title?)
+              if (widget.primary)
                 Positioned(
                   top: 0,
                   left: 0,
                   right: 0,
                   height: AppTheme.aiTitleFadeHeight,
-                  child: title,
+                  child: _conversationHeader(colors),
                 ),
               if (hovered != null)
                 Positioned.fill(
@@ -613,6 +613,85 @@ class AgentPanelState extends State<AgentPanel> {
     );
   }
 
+  // The gradient and the usage label stay in the same row when the title
+  // moves up to the window header. Leave the welcome screen unobstructed.
+  Widget _conversationHeader(shadcn.ColorScheme colors) => Obx(() {
+    if (_agent.currentConversationId.value == null && _agent.entries.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return Stack(
+      key: const ValueKey('ai-conversation-header'),
+      fit: StackFit.expand,
+      children: [
+        _titleFade(context),
+        Positioned(
+          top: 0,
+          left: AppTheme.aiTitleLeft,
+          right: AppTheme.aiTitleLeft,
+          height: AppTheme.aiTitleHeight,
+          child: _heading(widget.floatingTitle, colors),
+        ),
+      ],
+    );
+  });
+
+  Widget _titleFade(BuildContext context) {
+    final background = AppTheme.isGlass(context)
+        ? AppTheme.workbenchCanvas(context).withValues(alpha: 1)
+        : AppTheme.workbenchHeader(context);
+    return IgnorePointer(
+      child: DecoratedBox(
+        key: const ValueKey('ai-title-fade'),
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              background,
+              background.withValues(alpha: 0.95),
+              background.withValues(alpha: 0.25),
+              background.withValues(alpha: 0),
+            ],
+            stops: const [0, 0.35, 0.8, 1],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _standardTitle() => Obx(() {
+    final title = _agent.currentConversation?.title.trim() ?? '';
+    final label = Text(
+      title.isEmpty ? 'AI助手'.tr : title,
+      key: const ValueKey('agent-conversation-title'),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(fontWeight: FontWeight.w600),
+    );
+    if (title.isEmpty) return label;
+    return shadcn.Tooltip(
+      tooltip: (context) => AppTheme.tooltip(context, child: Text(title)),
+      child: label,
+    );
+  });
+
+  // Both layouts share one line, with the usage readout at the right edge.
+  Widget _heading(Widget? title, shadcn.ColorScheme colors) => LayoutBuilder(
+    builder: (context, bounds) => Row(
+      children: [
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            widthFactor: 1,
+            heightFactor: 1,
+            child: title,
+          ),
+        ),
+        Obx(() => _contextInfo(context, colors, bounds.maxWidth)),
+      ],
+    ),
+  );
+
   Widget _conversation(
     AiSettingsController settings,
     shadcn.ColorScheme colors,
@@ -620,19 +699,13 @@ class AgentPanelState extends State<AgentPanel> {
     children: [
       if (!widget.primary)
         Padding(
+          key: const ValueKey('agent-standard-toolbar'),
           padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
           child: Row(
             children: [
               const AppIcon(AppIcons.bot, size: 17),
               const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'AI助手'.tr,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-              ),
+              Expanded(child: _heading(_standardTitle(), colors)),
               Obx(
                 () => _agent.project != null
                     ? const SizedBox.shrink()
@@ -707,27 +780,29 @@ class AgentPanelState extends State<AgentPanel> {
       _agent.historyTrimmed.value &&
       !_agent.entries.any((entry) => entry.kind == AgentEntryKind.compaction);
 
-  bool get _showContextInfo =>
-      _agent.inputUsage.value != null || _legacyCompaction;
-
-  Widget _contextInfo(shadcn.ColorScheme colors, double inset) {
-    if (!_showContextInfo) return const SizedBox.shrink();
+  Widget _contextInfo(
+    BuildContext context,
+    shadcn.ColorScheme colors,
+    double available,
+  ) {
     final usage = _agent.inputUsage.value;
+    final legacy = _legacyCompaction;
+    if (usage == null && !legacy) return const SizedBox.shrink();
     final rate = usage?.hitRate;
+    final percent = rate == null ? null : (rate * 100).toStringAsFixed(1);
     final total = usage == null
         ? null
         : '累计输入 @count Token'.trParams({'count': usage.input.toString()});
     final status = [
-      if (_legacyCompaction)
-        (_agent.remoteSummary.value ? '上下文已远程压缩' : '上下文已本地压缩').tr,
-      if (rate != null)
-        '缓存命中 @rate%'.trParams({'rate': (rate * 100).toStringAsFixed(1)})
+      if (legacy) (_agent.remoteSummary.value ? '上下文已远程压缩' : '上下文已本地压缩').tr,
+      if (percent != null)
+        '缓存命中 @rate%'.trParams({'rate': percent})
       else
         ?total,
     ];
     final details = [
       if (_agent.historyTrimmed.value) '对话原文仍可在聊天记录中查看'.tr,
-      ?total,
+      if (rate != null) ?total,
       if (usage != null)
         rate == null
             ? '服务商未返回缓存用量'.tr
@@ -736,24 +811,43 @@ class AgentPanelState extends State<AgentPanel> {
                 'measured': usage.measured.toString(),
               }),
     ];
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        inset,
-        4 + (_showHistoryError ? 0 : widget._titleInset),
-        inset,
-        4,
-      ),
-      child: Align(
-        alignment: Alignment.centerRight,
+    final full = status.join(' · ');
+    final width = available * (widget.primary ? 0.50 : 0.58);
+    final padding = EdgeInsets.only(left: 8, right: widget.primary ? 0 : 6);
+    final style = DefaultTextStyle.of(context).style
+        .copyWith(fontSize: 11, color: colors.mutedForeground);
+    // Keep the percentage readable even with a long translation or large type.
+    bool fits(String text) =>
+        TextPainter.computeWidth(
+          text: TextSpan(text: text, style: style),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          maxLines: 1,
+        ) <=
+        width - padding.horizontal;
+    var label = full;
+    if ((status.length > 1 || percent != null) && !fits(full)) {
+      label = status.last;
+      if (percent != null && (label == full || !fits(label))) {
+        label = '$percent%';
+      }
+    }
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: width),
+      child: Padding(
+        padding: padding,
         child: shadcn.Tooltip(
-          tooltip: (context) =>
-              AppTheme.tooltip(context, child: Text(details.join('\n'))),
+          tooltip: (context) => AppTheme.tooltip(
+            context,
+            child: Text([full, ...details].join('\n')),
+          ),
           child: Text(
-            status.join(' · '),
+            label,
             key: const ValueKey('agent-context-info'),
+            semanticsLabel: label == full ? null : full,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11, color: colors.mutedForeground),
+            style: style,
           ),
         ),
       ),
@@ -786,7 +880,6 @@ class AgentPanelState extends State<AgentPanel> {
               ),
       ),
       const SizedBox(height: 6),
-      Obx(() => _contextInfo(colors, inset)),
       Flexible(
         fit: widget.primary ? FlexFit.loose : FlexFit.tight,
         child: Obx(() {
@@ -825,10 +918,7 @@ class AgentPanelState extends State<AgentPanel> {
                   // 只在开头留空，滚动时正文从悬浮标题下方穿过。
                   padding: EdgeInsets.fromLTRB(
                     inset,
-                    12 +
-                        (_showHistoryError || _showContextInfo
-                            ? 0
-                            : widget._titleInset),
+                    12 + (_showHistoryError ? 0 : widget._titleInset),
                     inset,
                     12,
                   ),
@@ -869,6 +959,15 @@ class AgentPanelState extends State<AgentPanel> {
                     ),
                   ),
                 ),
+              ),
+              Obx(
+                () => switch (_agent.pendingDesktopCertificate.value) {
+                  final session? => RdpToolCertificateCard(
+                    session,
+                    inChat: true,
+                  ),
+                  null => const SizedBox.shrink(),
+                },
               ),
             ],
           );

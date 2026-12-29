@@ -22,6 +22,22 @@ class _RemoteCopy(final int id, {required final bool files}) {
   }
 }
 
+/// A shared clipboard may have one desktop owner even when several panels are
+/// visible. Keep its deferred offers on blur until another desktop takes over.
+class RdpClipboardFocus {
+  RdpClipboardController? _owner;
+
+  void claim(RdpClipboardController? next) {
+    if (identical(_owner, next)) return;
+    _owner?.setActive(false);
+    _owner = next;
+  }
+
+  void release(RdpClipboardController? current) {
+    if (identical(_owner, current)) _owner = null;
+  }
+}
+
 /// One owner per active desktop. Clipboard failures never fail the RDP session.
 class RdpClipboardController {
   RdpClipboardController({

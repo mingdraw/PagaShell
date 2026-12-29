@@ -58,6 +58,7 @@ class FakeAiConnect extends GetConnect {
 Response<dynamic> openAiReply(
   String text, {
   List<Map<String, Object>> calls = const [],
+  String? reasoning,
 }) => Response<dynamic>(
   statusCode: 200,
   body: {
@@ -67,6 +68,7 @@ Response<dynamic> openAiReply(
         'message': {
           'role': 'assistant',
           'content': text,
+          'reasoning_content': ?reasoning,
           if (calls.isNotEmpty) 'tool_calls': calls,
         },
       },

@@ -1,0 +1,222 @@
+project_status:
+  member: status
+  access: localRead
+  order: 1
+  requires: []
+  description: Read project capabilities, named tasks, languages and index status.
+  properties: {}
+
+project_graph:
+  member: graph
+  access: localRead
+  order: 4
+  requires: [view, graph]
+  description: >-
+    Find related declarations using a symbol or file path. Edges reference zero-based nodes. Use direction
+    in for callers and out for dependencies. Syntax matches can be ambiguous. Prefer depth 1 and small
+    limits. Reuse result_sha256 as if_result_sha256.
+  properties:
+    symbol: {type: string}
+    path: {type: string}
+    line: {type: integer, minimum: 1}
+    direction: {type: string, enum: [in, out, both]}
+    relation:
+      type: string
+      enum: [all, calls, imports, inherits, contains, uses]
+    depth: {type: integer, minimum: 1, maximum: 3}
+    limit: {type: integer, minimum: 1, maximum: 80}
+    if_result_sha256: {type: string}
+
+project_search:
+  member: search
+  access: localRead
+  order: 2
+  requires: [view]
+  description: >-
+    Use narrow globs and few hits. For the next page pass next_offset as offset and keep revision. If
+    next_path is present, also set start_path to it. Reuse result_sha256 as if_result_sha256 for unchanged
+    queries. Set refresh once after external edits.
+  properties:
+    kind: {type: string, enum: [file, symbol, text]}
+    query: {type: string}
+    glob: {type: string}
+    regex: {type: boolean}
+    ignore_case: {type: boolean}
+    offset: {type: integer, minimum: 0}
+    limit: {type: integer, minimum: 1, maximum: 150}
+    revision: {type: string}
+    start_path: {type: string}
+    if_result_sha256: {type: string}
+    refresh: {type: boolean}
+    encoding: encoding
+  required: [kind]
+
+project_read:
+  member: read
+  access: localRead
+  order: 5
+  requires: [code]
+  description: >-
+    Read 1–12 small file ranges or named symbols. Lines and UTF-16 columns are 1-based. Use next_start_line
+    and next_column for long results. Send if_sha256 for unchanged files.
+  properties:
+    files:
+      type: array
+      minItems: 1
+      maxItems: 12
+      items:
+        type: object
+        properties:
+          path: {type: string}
+          start_line: {type: integer, minimum: 1}
+          start_column: {type: integer, minimum: 1}
+          max_lines: {type: integer, minimum: 1, maximum: 500}
+          symbol: {type: string}
+          if_sha256: {type: string}
+          encoding: encoding
+        required: [path]
+  required: [files]
+
+project_preview:
+  member: preview
+  access: preview
+  order: 6
+  requires: [writable]
+  description: >-
+    Preview a patch without writing. Each file takes exact edits (default one match), or content with
+    expected_sha256, or create=true with content. Paths use / relative to the project. Returns diff and
+    change_id.
+  properties:
+    files:
+      type: array
+      minItems: 1
+      maxItems: 12
+      items:
+        type: object
+        properties:
+          path: {type: string}
+          encoding: encoding
+          expected_sha256: {type: string}
+          create: {type: boolean}
+          content: {type: string}
+          edits:
+            type: array
+            minItems: 1
+            maxItems: 32
+            items:
+              type: object
+              properties:
+                old_text: {type: string}
+                new_text: {type: string}
+                expected_count: {type: integer, minimum: 1}
+              required: [old_text, new_text]
+        required: [path]
+  required: [files]
+
+project_apply:
+  member: apply
+  access: write
+  order: 7
+  requires: [writable]
+  description: >-
+    Request local approval and apply an exact preview, rechecking hashes. Check partial failures. Never
+    retry blindly.
+  properties:
+    change_id: {type: string}
+  required: [change_id]
+
+project_rollback:
+  member: rollback
+  access: write
+  order: 8
+  requires: [writable]
+  description: >-
+    Request approval to undo a previously applied change in this live connection, only if files are unchanged.
+  properties:
+    change_id: {type: string}
+  required: [change_id]
+
+project_refresh:
+  member: refresh
+  access: refresh
+  order: 3
+  requires: [view]
+  description: >-
+    Re-scan the project and rebuild the remote index. Prefer search for incremental updates.
+  properties: {}
+
+project_git_status:
+  member: gitStatus
+  access: localRead
+  order: 9
+  requires: [git, view]
+  description: Show a bounded Git working tree summary with porcelain XY status.
+  properties: {}
+
+project_git_diff:
+  member: gitDiff
+  access: localRead
+  order: 10
+  requires: [git, code]
+  description: >-
+    Show a single UTF-8 file diff. Default compares the worktree to the index. staged compares the index
+    to HEAD.
+  properties:
+    path: {type: string}
+    staged: {type: boolean}
+  required: [path]
+
+project_lsp:
+  member: lsp
+  access: write
+  order: 11
+  requires: [code, languages]
+  description: >-
+    Ask an approved language server for definition, references, hover or pull diagnostics. Positions are
+    1-based UTF-16. Requires local approval.
+  properties:
+    path: {type: string}
+    method: {type: string, enum: [definition, references, hover, diagnostic]}
+    line: {type: integer, minimum: 1}
+    column: {type: integer, minimum: 1}
+  required: [path, method]
+
+project_task_start:
+  member: taskStart
+  access: write
+  order: 12
+  requires: [tasks]
+  description: >-
+    Request local approval for a named remote build/test preset. Returns a task_id that can be polled
+    after reconnect. No shell arguments.
+  properties:
+    name: {type: string}
+  required: [name]
+
+project_task_list:
+  member: taskList
+  access: localRead
+  order: 13
+  requires: [tasks]
+  description: List recent remote tasks, including tasks started before reconnect.
+  properties: {}
+
+project_task_status:
+  member: taskStatus
+  access: localRead
+  order: 14
+  requires: [tasks]
+  description: Poll task state, exit code, compiler diagnostics and test totals.
+  properties:
+    task_id: {type: string}
+  required: [task_id]
+
+project_task_cancel:
+  member: taskCancel
+  access: write
+  order: 15
+  requires: [tasks]
+  description: Request local approval to stop a running task.
+  properties:
+    task_id: {type: string}
+  required: [task_id]

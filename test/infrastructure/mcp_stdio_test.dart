@@ -16,9 +16,15 @@ import 'package:pagashell/application/mcp/mcp_server_controller.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/projects/project_client.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
+import 'package:pagashell/application/rdp/desktop_tools.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/domain/ai/agent_skill.dart';
+import 'package:pagashell/domain/ai/ai_catalog.dart'
+    show mcpInstructions, operationDefinitions;
+import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
+import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/infrastructure/daemon/rust_daemon_client.dart';
@@ -28,9 +34,28 @@ import 'package:pagashell/infrastructure/storage/rust_agent_call_log.dart';
 import 'package:pagashell/src/rust/frb_generated.dart';
 
 import '../support/agent_ssh_fixture.dart';
+import '../support/desktop_fixture.dart';
+import '../support/fake_rdp_engine.dart';
 import '../support/in_memory_binding.dart';
 import '../support/mcp_stdio_probe.dart';
 import '../support/project_ssh_server.dart';
+
+// Compare the actual daemon response with the Flutter contract, including
+// caller-specific schemas and hints. Tool order may differ by transport.
+Future<Set<String>> _checkTools(
+  StdioProbe client,
+  List<McpToolDefinition> expected,
+) async {
+  final result = await client.call('tools/list');
+  final tools = (result['tools'] as List).cast<ProjectJson>();
+  final byName = {for (final tool in tools) tool['name'] as String: tool};
+  expect(byName.length, tools.length);
+  expect(byName.keys, unorderedEquals(expected.map((t) => t.name)));
+  for (final tool in expected) {
+    expect(byName[tool.name], tool.toJson(), reason: tool.name);
+  }
+  return byName.keys.toSet();
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -133,7 +158,21 @@ void main() {
           fingerprint: fingerprint,
         ),
       );
-      InMemoryBinding(daemon: daemon, knownHosts: trust).dependencies();
+      final rdp = FakeRdpEngine(
+        identity: const SshHostKey(
+          hostname: 'desktop.invalid',
+          port: 3389,
+          keyType: 'X.509 SHA-256',
+          fingerprint: 'SHA256:local-only',
+          protocol: ServerIdentityProtocol.rdp,
+          certificateError: 'unknownIssuer',
+        ),
+      );
+      InMemoryBinding(
+        daemon: daemon,
+        knownHosts: trust,
+        rdpEngine: rdp,
+      ).dependencies();
       final sync = Get.find<DaemonSyncService>();
       final projects = Get.find<CodeProjectsController>();
       final hosts = Get.find<HostController>();
@@ -206,7 +245,13 @@ void main() {
       );
       addTearDown(status.close);
       await status.initialize();
-      expect(await status.tools(), {'project_status'});
+      expect(
+        await _checkTools(
+          status,
+          ProjectCapabilities.pending(statusOnly).definitions,
+        ),
+        {'project_status'},
+      );
       expect(
         (await status.call('tools/call', {'name': 'project_read'}))['isError'],
         isTrue,
@@ -217,20 +262,36 @@ void main() {
       expect(field(refused, 'details.scope'), 'project');
       expect(field(refused, 'audit.status'), 'denied');
       expect(field(refused, 'details.response.text'), 'access_denied');
+      final init = await ops.initialize();
+      expect(init['serverInfo'], containsPair('name', 'pagashell'));
       expect(
-        (await ops.initialize())['serverInfo'],
-        containsPair('name', 'pagashell'),
+        init['instructions'],
+        mcpInstructions(remoteCode: true, desktop: true),
       );
       expect(
         (await code.initialize())['serverInfo'],
         containsPair('name', project.clientName),
       );
-      final opsTools = await ops.tools();
+      Future<Set<String>> checkOps({required bool readOnly}) => _checkTools(
+        ops,
+        operationDefinitions(
+          readOnly: readOnly,
+          remoteCode: true,
+          desktop: true,
+        ),
+      );
+      final opsTools = await checkOps(readOnly: true);
       expect(opsTools, contains('list_hosts'));
+      expect(opsTools, contains('desktop_screenshot'));
+      expect(opsTools, isNot(contains('desktop_type')));
       expect(opsTools, isNot(contains('edit_remote_file')));
       expect(opsTools, isNot(contains('project_status')));
-      final projectTools = await code.tools();
+      final projectTools = await _checkTools(
+        code,
+        ProjectCapabilities.pending(project).definitions,
+      );
       expect(projectTools, contains('project_status'));
+      expect(projectTools, isNot(contains('desktop_screenshot')));
       expect(projectTools, isNot(contains('list_hosts')));
       expect(
         (await code.call('tools/call', {'name': 'list_hosts'}))['isError'],
@@ -249,10 +310,32 @@ void main() {
       expect(resources, contains(containsPair('uri', 'pagashell://hosts')));
       final prompts =
           (await ops.call('prompts/list'))['prompts'] as List<dynamic>;
-      final prompt = await ops.call('prompts/get', {
-        'name': (prompts.first as ProjectJson)['name'],
-      });
-      expect(prompt['messages'], isNotEmpty);
+      expect(prompts, hasLength(AgentSkill.builtIn.length));
+      for (final skill in AgentSkill.builtIn) {
+        final uri = 'pagashell://skills/${skill.id}';
+        final name = 'ops_${skill.id}';
+        expect(resources, contains(containsPair('uri', uri)));
+        expect(prompts, contains(containsPair('name', name)));
+        final resource = await ops.call('resources/read', {'uri': uri});
+        expect(
+          (resource['contents'] as List).single,
+          containsPair('text', skill.instructions),
+        );
+        final prompt = await ops.call('prompts/get', {'name': name});
+        final message = (prompt['messages'] as List).single as ProjectJson;
+        expect(
+          message['content'],
+          containsPair('text', contains(skill.instructions)),
+        );
+        final result = await ops.call('tools/call', {
+          'name': 'read_skill',
+          'arguments': {'id': skill.id},
+        });
+        expect(
+          (result['content'] as List).single,
+          containsPair('text', skill.instructions),
+        );
+      }
       final controller = Get.find<McpServerController>();
       final calls = CallStatistics(
         controller,
@@ -307,15 +390,199 @@ void main() {
         'round-1',
       );
       await controller.setAccessMode(McpAccessMode.fullAccess);
-      expect(await ops.tools(), contains('edit_remote_file'));
+      expect(await checkOps(readOnly: false), contains('edit_remote_file'));
       expect(ops.notifications, contains('notifications/tools/list_changed'));
+      final tabs = Get.find<SessionController>();
+      const pc = Host(
+        id: 'desktop-test',
+        name: 'Lab PC',
+        hostname: 'desktop.invalid',
+        username: 'tester',
+        port: 3389,
+        serviceType: ServiceType.rdp,
+      );
+      await hosts.save(pc);
+      await hosts.savePassword(pc.id, 'local-only-fixture');
+      await sync.syncSnapshotNow();
+      final listed = await ops.call('tools/call', {
+        'name': 'list_hosts',
+        'arguments': {'query': pc.name, 'include_all': true},
+      });
+      expect(jsonEncode(listed), contains('supportsDesktop'));
+      final opening = ops.call('tools/call', {
+        'name': 'open_service',
+        'arguments': {'name': pc.name, 'kind': 'remoteDesktop'},
+        '_meta': {'progressToken': 'local-rdp'},
+      });
+      for (
+        var i = 0;
+        i < 100 && tabs.activeSession?.hostKeyReview == null;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+      final pending = tabs.activeSession!;
+      expect(pending.phase, SessionPhase.hostKeyPending);
+      expect(tabs.desktopOpening(pending.id)?.mcp, isTrue);
+      expect(rdp.authentications, 0);
+      tabs.confirmHostKey(
+        pending.id,
+        trust: true,
+        expected: pending.hostKeyReview,
+      );
+      final opened = await opening;
+      expect(opened['isError'], isNot(true), reason: '$opened');
+      expect(ops.notifications, contains('notifications/progress'));
+      expect(rdp.authentications, 1);
+      expect(jsonEncode(opened), isNot(contains('local-only')));
+      final message = (opened['content'] as List).first as ProjectJson;
+      final connected = jsonDecode(message['text'] as String) as ProjectJson;
+      expect(connected['ready'], isTrue);
+      expect(connected['supportsDesktop'], true);
+      expect(connected['session_id'], pending.id);
+      // No explicit UI sync between the open reply and the first tool call.
+      final live = await ops.call('tools/call', {
+        'name': 'desktop_status',
+        'arguments': {'session_id': pending.id},
+      });
+      expect(live['isError'], isNot(true), reason: '$live');
+      expect(jsonEncode(live), contains('rdp'));
+      await tabs.close(pending.id);
+      final desktop = DesktopFixture(tabs, Get.find<DesktopTools>(), vnc: true);
+      await sync.syncUiSessionsNow();
+      final desktops = await ops.call('tools/call', {'name': 'list_sessions'});
+      expect(jsonEncode(desktops), contains('supportsDesktop'));
+      expect(await ops.tools(), contains('desktop_type'));
+      final controlling = await StdioProbe.start(McpCommand.operations(app));
+      addTearDown(controlling.close);
+      await controlling.initialize();
+      final observing = controlling.call('tools/call', {
+        'name': 'desktop_screenshot',
+        'arguments': {'session_id': desktop.session.id, 'purpose': 'inspect'},
+      });
+      desktop.view.decide(await desktop.prompt(), DesktopGrant.control);
+      final observed = await observing;
+      expect(observed['isError'], isNot(true), reason: '$observed');
+      final image = (observed['content'] as List).last as ProjectJson;
+      expect(image['type'], 'image');
+      expect(image['mimeType'], 'image/png');
+      expect(image['data'], DesktopFixture.image);
+      desktop
+        ..backgroundReady = true
+        ..visible = false;
+      final offstage = await controlling.call('tools/call', {
+        'name': 'desktop_status',
+        'arguments': {'session_id': desktop.session.id},
+      });
+      expect(offstage['structuredContent'], containsPair('visible', false));
+      expect(offstage['structuredContent'], containsPair('background', true));
+      const typed = 'remote-desktop-test-input';
+      final response = await controlling.call('tools/call', {
+        'name': 'desktop_type',
+        'arguments': {
+          'session_id': desktop.session.id,
+          'purpose': 'test typing',
+          'frame_id':
+              (observed['structuredContent'] as ProjectJson)['frame_id'],
+          'text': typed,
+        },
+      });
+      expect(response['isError'], isNot(true), reason: '$response');
+      expect(desktop.sent.single.text, typed);
+      await daemon.request('mcp.status');
+      final desktopLogs = logs('mcp')
+          .take(3)
+          .map((f) => f.readAsStringSync())
+          .join();
+      expect(desktopLogs, contains('desktop_type'));
+      expect(desktopLogs, contains('desktop_screenshot'));
+      expect(desktopLogs, isNot(contains(typed)));
+      expect(desktopLogs, isNot(contains(DesktopFixture.image)));
+      expect(desktop.view.blocksLocalInput, isTrue);
+      // Aborting one screenshot must not release the live client's grant.
+      final owner = desktop.view.caller!;
+      final cancelled = daemon.events.firstWhere(
+        (event) =>
+            event.event == 'mcp.desktop_revoked' &&
+            event.data['clientId'] == owner.identity &&
+            event.data['callbackId'] is int,
+      );
+      final capture = Completer<void>();
+      desktop.pendingCapture = capture.future;
+      final count = desktop.captures.length;
+      await controlling.send('tools/call', {
+        'name': 'desktop_screenshot',
+        'arguments': {'session_id': desktop.session.id, 'purpose': 'inspect'},
+      }, id: 'cancel-one');
+      for (var i = 0; i < 100 && desktop.captures.length == count; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(desktop.captures.length, count + 1);
+      await controlling.send('notifications/cancelled', {
+        'requestId': 'cancel-one',
+      });
+      await cancelled.timeout(const Duration(seconds: 2));
+      capture.complete();
+      desktop.pendingCapture = null;
+      await Future<void>.delayed(Duration.zero);
+      expect(desktop.view.caller, owner);
+      expect(desktop.view.continuous, isTrue);
+      final resumed = await controlling.call('tools/call', {
+        'name': 'desktop_screenshot',
+        'arguments': {'session_id': desktop.session.id, 'purpose': 'resume'},
+      });
+      expect(resumed['isError'], isNot(true), reason: '$resumed');
+      expect((resumed['content'] as List).last, containsPair('type', 'image'));
+      // The original operations client stays connected throughout. Only the
+      // client that owns the current grant should release it on disconnect.
+      Future<void> disconnectOwner(StdioProbe client) async {
+        await client.close();
+        for (var i = 0; i < 100 && desktop.view.active; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(desktop.view.active, isFalse);
+        expect(desktop.view.blocksLocalInput, isFalse);
+      }
+
+      await disconnectOwner(controlling);
+      for (final mode in [DesktopGrant.observe, DesktopGrant.ask]) {
+        desktop.visible = true;
+        final client = await StdioProbe.start(McpCommand.operations(app));
+        addTearDown(client.close);
+        await client.initialize();
+        final request = {
+          'name': 'desktop_screenshot',
+          'arguments': {'session_id': desktop.session.id, 'purpose': 'watch'},
+        };
+        final first = client.call('tools/call', request);
+        desktop.view.decide(await desktop.prompt(), mode);
+        expect((await first)['isError'], isNot(true));
+        desktop.visible = false;
+        final second = await client.call('tools/call', request);
+        expect((second['content'] as List).last, containsPair('type', 'image'));
+        expect(desktop.view.grant.value, mode);
+        expect(desktop.view.blocksLocalInput, mode == DesktopGrant.ask);
+        await disconnectOwner(client);
+      }
+      desktop.visible = true;
+      final again = ops.call('tools/call', {
+        'name': 'desktop_screenshot',
+        'arguments': {'session_id': desktop.session.id, 'purpose': 'inspect'},
+      });
+      desktop.view.decide(await desktop.prompt(), DesktopGrant.control);
+      expect((await again)['isError'], isNot(true));
+      expect(desktop.view.blocksLocalInput, isTrue);
       await controller.setAccessMode(McpAccessMode.readOnly);
+      expect(desktop.view.active, isFalse);
+      desktop.dispose();
+      tabs.sessions.remove(desktop.session);
+      tabs.activeSessionId.value = null;
+      await sync.syncUiSessionsNow();
       expect(
         (await ops.call('tools/call', {'name': 'edit_remote_file'}))['isError'],
         isTrue,
       );
       // Exercise stdio → daemon → UI → audit without executing a remote command.
-      final tabs = Get.find<SessionController>();
       final shell = AgentSshFixture()..onExec = (exec) => exec.finish(code: 0);
       tabs.sessions.add(
         Session(

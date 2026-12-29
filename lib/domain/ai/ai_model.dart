@@ -64,6 +64,7 @@ class AiAvailableModel {
     this.maxOutputTokens,
     this.maxInputTokens,
     this.supportsCompaction,
+    this.supportsVision,
     this.efforts,
     this.adaptiveThinking,
     this.budgetThinking,
@@ -72,6 +73,10 @@ class AiAvailableModel {
   final int? maxOutputTokens;
   final int? maxInputTokens;
   final bool? supportsCompaction;
+
+  /// Whether the model accepts images as input. An ID alone says nothing
+  /// about the route or deployment serving it.
+  final bool? supportsVision;
   // null 表示兼容 API 未提供能力信息，空集合表示明确不支持 effort。
   final Set<AiReasoningEffort>? efforts;
   final bool? adaptiveThinking;
@@ -95,6 +100,7 @@ class AiAvailableModel {
           maxOutputTokens: maxOutputTokens ?? previous.maxOutputTokens,
           maxInputTokens: maxInputTokens ?? previous.maxInputTokens,
           supportsCompaction: supportsCompaction ?? previous.supportsCompaction,
+          supportsVision: supportsVision ?? previous.supportsVision,
           efforts: efforts ?? previous.efforts,
           adaptiveThinking: adaptiveThinking ?? previous.adaptiveThinking,
           budgetThinking: budgetThinking ?? previous.budgetThinking,
@@ -104,7 +110,8 @@ class AiAvailableModel {
     Iterable<AiAvailableModel> models,
   ) => {
     for (final model in models)
-      if (model.efforts != null ||
+      if (model.supportsVision != null ||
+          model.efforts != null ||
           model.adaptiveThinking != null ||
           model.budgetThinking != null)
         model.id: model,
@@ -114,6 +121,7 @@ class AiAvailableModel {
     if (efforts != null) 'efforts': [for (final value in efforts!) value.name],
     'adaptive': ?adaptiveThinking,
     'budget': ?budgetThinking,
+    'vision': ?supportsVision,
     if (usesThinkingBudget) 'maxOutputTokens': ?maxOutputTokens,
   };
 
@@ -124,6 +132,7 @@ class AiAvailableModel {
     efforts: efforts == null ? null : Set.unmodifiable(efforts!),
     adaptiveThinking: adaptiveThinking,
     budgetThinking: budgetThinking,
+    supportsVision: supportsVision,
   );
 
   static AiAvailableModel _fromCache(
@@ -150,6 +159,7 @@ class AiAvailableModel {
         ? data['adaptive'] as bool
         : null,
     budgetThinking: data['budget'] is bool ? data['budget'] as bool : null,
+    supportsVision: data['vision'] is bool ? data['vision'] as bool : null,
   );
 }
 
@@ -179,6 +189,8 @@ class AiModelConfig {
   /// 最近一次从服务商拉取并缓存的可用模型 ID 列表（仅非敏感名称）。
   final List<String> cachedModels;
   final Map<String, int> cachedInputLimits;
+  // Keep the existing storage key for older clients. Entries may also
+  // contain provider-declared image input capabilities.
   final Map<String, AiAvailableModel> cachedReasoning;
 
   AiAvailableModel catalogModel(String id) =>

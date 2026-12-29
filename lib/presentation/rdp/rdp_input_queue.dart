@@ -10,12 +10,22 @@ class RdpInputQueue {
   final void Function(Object) onError;
   final Future<void> Function(List<RdpInputEvent>) sendBatch;
   static const maxBatchSize = 32;
+  static const _capacity = 256;
   final _pending = Queue<_Input>();
   bool _sending = false;
   bool _failed = false;
 
   // Actions are barriers (e.g. synchronize the clipboard before Ctrl+V).
   void add(Future<void> Function() action) => _enqueue(_Input.action(action));
+
+  // Automated input must never disconnect a busy manual session. Track only
+  // these actions, keeping normal pointer/key events allocation-compatible.
+  Future<bool> submit(Future<bool> Function() action) {
+    if (_failed || _pending.length >= _capacity) return Future.value(false);
+    final result = Completer<bool>();
+    _enqueue(_Submission(action, result));
+    return result.future;
+  }
 
   void addEvent(RdpInputEvent event) => _enqueue(_Input.event(event));
 
@@ -40,7 +50,7 @@ class RdpInputQueue {
       _pending.addLast(input);
       return;
     }
-    if (_pending.length >= 256) {
+    if (_pending.length >= _capacity) {
       _fail(const SshEngineException('RDP 输入队列超时'));
       return;
     }
@@ -87,8 +97,43 @@ class RdpInputQueue {
 
   void cancel() {
     _failed = true;
+    cancelSubmissions();
     _pending.clear();
   }
+
+  void cancelSubmissions() {
+    _pending.removeWhere((item) {
+      if (item is! _Submission) return false;
+      item.result.complete(false);
+      return true;
+    });
+  }
+
+  // Keep only queued releases for keys/buttons that may already be down.
+  // Dropping a pending paste, IME commit or wheel must not drop tool results.
+  void discardLocalInput() {
+    _pending.removeWhere(
+      (item) => switch (item.event) {
+        RdpKeyInput(:final down) => down,
+        RdpPointerInput(:final flags) =>
+          flags & 0x8000 != 0 || flags & 0x7000 == 0,
+        null => item is! _Submission,
+      },
+    );
+  }
+}
+
+class _Submission extends _Input {
+  _Submission(Future<bool> Function() send, this.result)
+    : super.action(() async {
+        try {
+          result.complete(await send());
+        } on Object catch (error, stack) {
+          result.completeError(error, stack);
+        }
+      });
+
+  final Completer<bool> result;
 }
 
 class _Input {

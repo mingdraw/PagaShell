@@ -31,7 +31,7 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-    if !flag, let window = mainFlutterWindow as? MainFlutterWindow {
+    if let window = mainFlutterWindow as? MainFlutterWindow, !flag || !window.isKeyWindow {
       window.reopenFromDock()
     }
     return true

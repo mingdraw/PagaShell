@@ -24,7 +24,6 @@ import '../../projects/project_center.dart';
 import '../../proxy/dynamic_proxy_center_panel.dart';
 import '../../proxy/dynamic_proxy_panel.dart';
 import '../../rdp/rdp_certificate_prompt.dart';
-import '../../rdp/rdp_desktop_panel.dart';
 import '../../rdp/rdp_fullscreen_scope.dart';
 import '../../settings/settings_page.dart';
 import '../../sftp/sftp_panel.dart';
@@ -161,7 +160,6 @@ class WorkspaceState extends State<Workspace> {
   @override
   Widget build(BuildContext context) {
     final controller = Get.find<SessionController>();
-    final fullscreen = RdpFullscreenScope.maybeOf(context)?.fullscreen ?? false;
     final scope = AgentSidebarScope.maybeOf(context);
     final visible =
         (scope?.workspaceVisible ?? true) ||
@@ -198,7 +196,6 @@ class WorkspaceState extends State<Workspace> {
             connectionsOnly: ai,
             hideTabBar: management || (ai && shownTabs.isEmpty),
             activeId: activeId,
-            fullscreen: fullscreen,
             onLocateService: widget.onLocateService,
             child: KeyedSubtree(
               key: _contentKey,
@@ -325,12 +322,17 @@ class const _SessionView({
       ),
     _ => switch (session.phase) {
       SessionPhase.failed => _FailedView(session: session),
+      SessionPhase.hostKeyPending
+          when session.hostKeyReview?.presented.isRdp == true &&
+              Get.find<SessionController>().desktopOpening(session.id) !=
+                  null =>
+        RdpToolCertificateCard(session),
       SessionPhase.hostKeyPending when session.hostKeyReview != null =>
         _confirmKey(),
       SessionPhase.ready
           when session.kind == SessionKind.remoteDesktop &&
               session.desktopSession != null =>
-        _desktop(context),
+        RdpSessionView(session: session, active: active),
       SessionPhase.ready ||
       SessionPhase.closed when session.terminal != null => _TerminalHost(
         key: terminalHostKey,
@@ -358,43 +360,6 @@ class const _SessionView({
             : null,
       ),
       controller: controller,
-    );
-  }
-
-  Widget _desktop(BuildContext context) {
-    final fullscreen = RdpFullscreenScope.maybeOf(context);
-    final source = session.desktopSession!;
-    return RdpDesktopPanel(
-      key: ObjectKey(source),
-      session: source,
-      protocolLabel: session.host.serviceType.label,
-      active: active,
-      fullscreen: fullscreen?.sessionId == session.id,
-      fullscreenBusy: fullscreen?.busy ?? false,
-      onToggleFullscreen: fullscreen == null
-          ? null
-          : () => unawaited(
-              fullscreen.fullscreen
-                  ? fullscreen.exit()
-                  : fullscreen.enter(session.id),
-            ),
-      onCloseFullscreenTab: fullscreen == null
-          ? null
-          : () => unawaited(fullscreen.closeTab(session.id)),
-      onReconnectAudio:
-          session.host.isRdp &&
-              Get.find<SessionController>().canReconnect(session.id)
-          ? (enabled) => Get.find<SessionController>().reconnectDesktopAudio(
-              session.id,
-              source: source,
-              enabled: enabled,
-            )
-          : null,
-      onError: (message) => Get.find<SessionController>().desktopFailed(
-        session.id,
-        message,
-        source: source,
-      ),
     );
   }
 }

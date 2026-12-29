@@ -17,6 +17,7 @@ import 'package:pagashell/presentation/rdp/rdp_network_indicator.dart';
 
 import 'support/fake_app_window.dart';
 import 'support/fake_rdp_engine.dart';
+import 'support/fake_rdp_windows.dart';
 import 'support/in_memory_binding.dart';
 import 'support/shadcn_test_app.dart';
 
@@ -261,6 +262,7 @@ void main() {
   });
 
   testWidgets('窗口标签标题栏与全屏固定栏均显示 RDP 信号图标与延迟', (tester) async {
+    FakeRdpWindows.install(tester);
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -341,7 +343,9 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
     expect(find.byKey(const ValueKey('rdp-fullscreen-reveal')), findsOneWidget);
     expect(find.byKey(const ValueKey('rdp-network-badge')), findsNothing);
-    expect(find.text('38ms'), findsNothing);
+    // The main tab retains its independent signal indicator.
+    expect(find.text('38ms'), findsOneWidget);
+    expect(tester.viewOf(find.text('38ms')), same(tester.view));
     expect(find.text('38 ms'), findsNothing);
 
     await sessions.closeAll();

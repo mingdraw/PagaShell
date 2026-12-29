@@ -62,8 +62,11 @@ class _AgentTurnPreview(
     return _answerEntry;
   }
 
-  AgentEntry? commit(AgentReply reply) =>
-      _finish(reply.reasoning, reply.turn.text, AgentRequestState.completed);
+  AgentEntry? commit(AgentReply reply) => _finish(
+    reply.turn.maskDesktopText(reply.reasoning),
+    reply.turn.maskDesktopText(reply.turn.text),
+    AgentRequestState.completed,
+  );
 
   AgentEntry? interrupt(AgentRequestState state) =>
       _finish(_reasoning.toString(), _answer.toString(), state);

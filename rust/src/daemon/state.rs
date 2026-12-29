@@ -200,6 +200,8 @@ pub(crate) struct SyncedUiSession {
     pub supports_file_ops: bool,
     #[serde(default)]
     pub supports_remote_code: bool,
+    #[serde(default)]
+    pub supports_desktop: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -620,7 +622,12 @@ impl KnownHosts {
     }
 }
 
-pub(super) type UiReply = oneshot::Sender<Result<Value, IpcError>>;
+#[derive(Debug)]
+pub(super) struct UiReply {
+    pub(super) tx: oneshot::Sender<Result<Value, IpcError>>,
+    pub(super) desktop_open: Option<std::sync::Weak<super::mcp::McpSessionHandle>>,
+    pub(super) notified: bool,
+}
 pub(super) type UiCallbacks = Mutex<HashMap<u64, UiReply>>;
 
 #[derive(Debug)]

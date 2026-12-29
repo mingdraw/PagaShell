@@ -153,7 +153,9 @@ impl Presenter {
         if !unsafe { (consumer.submit)(consumer.context as *mut c_void, &view) } {
             return Err(());
         }
-        frame.texture_id = Some(consumer.texture_id);
+        // A cursor-only notification keeps the old texture. Report an ID
+        // only for actual pixel deliveries, even when that ID never changes.
+        frame.texture_id = (!pixels.is_empty()).then_some(consumer.texture_id);
         frame.tiles = Vec::new();
         frame.bitmap_width = 0;
         frame.bitmap_height = 0;
@@ -438,6 +440,9 @@ mod tests {
         let probe = unsafe { &*context.cast::<Probe>() };
         probe.calls.fetch_add(1, Ordering::Relaxed);
         let frame = unsafe { &*frame };
+        if frame.bitmap_width == 0 && frame.bitmap_height == 0 {
+            return frame.rgba_len == 0 && frame.tile_count == 0;
+        }
         frame.width == 2
             && frame.tile_count == 0
             && unsafe { std::slice::from_raw_parts(frame.rgba, frame.rgba_len) }
@@ -479,8 +484,23 @@ mod tests {
         assert!(metadata.rgba.is_empty());
         assert_eq!((metadata.width, metadata.height), (2, 1));
         assert_eq!((metadata.bitmap_width, metadata.bitmap_height), (0, 0));
+        let mut cursor = metadata;
+        cursor.texture_id = None;
+        cursor.cursor = Some(crate::api::desktop::DesktopCursor {
+            kind: 1,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![],
+        });
+        let update = present(session, cursor).await.unwrap();
+        assert!(update.texture_id.is_none() && update.rgba.is_empty());
+        assert_eq!(update.cursor.unwrap().kind, 1);
+        let pixels = present(session, frame(2)).await.unwrap();
+        assert_eq!(pixels.texture_id, Some(123));
         assert!(present(session, frame(3)).await.is_err());
-        assert_eq!(probe.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(probe.calls.load(Ordering::Relaxed), 4);
         assert_eq!(probe.releases.load(Ordering::Relaxed), 1);
         let fallback = present(session, frame(2)).await.unwrap();
         assert!(fallback.texture_id.is_none());
@@ -602,10 +622,15 @@ mod tests {
         let cursor = upload(&mut encoder, &image, recovered.sequence, session)
             .await
             .unwrap();
-        for frame in [&base, &skipped, &recovered, &cursor] {
+        for frame in [&base, &skipped, &recovered] {
             assert_eq!(frame.texture_id, Some(41));
             assert!(frame.rgba.is_empty() && frame.tiles.is_empty());
         }
+        // Cursor delivery keeps texture 41 live without advertising new pixels.
+        assert!(cursor.texture_id.is_none() && cursor.rgba.is_empty() && cursor.tiles.is_empty());
+        assert_eq!(cursor.cursor.as_ref().unwrap().kind, 1);
+        assert_eq!(Presenter::for_session(session).unwrap().0.texture_id, 41);
+        assert_eq!(probe.releases.load(Ordering::Relaxed), 0);
         assert_eq!(Arc::make_mut(&mut image).data().as_ptr() as usize, address);
         encoder.damage_region(4, 2, 1, 1);
         assert!(upload(&mut encoder, &image, cursor.sequence, session)

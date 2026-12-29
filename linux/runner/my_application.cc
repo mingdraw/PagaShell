@@ -7,6 +7,7 @@
 
 #include "flutter/generated_plugin_registrant.h"
 #include "clipboard.h"
+#include "desktop_windows.h"
 #include "rdp_texture.h"
 #include "system_tray.h"
 
@@ -185,6 +186,7 @@ static void my_application_activate(GApplication* application) {
   RegisterClipboard(view);
   RegisterRdpTextures(view);
   register_window_channel(view);
+  RegisterDesktopWindows(view, window);
   RegisterSystemTray(view, window);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));

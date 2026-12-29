@@ -23,6 +23,7 @@ import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/workspace_preferences.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
+import 'package:pagashell/domain/repositories/known_host_repository.dart';
 import 'package:pagashell/domain/ssh/agent_ops.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
@@ -41,6 +42,7 @@ import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/agent_ssh_fixture.dart';
 import 'support/fake_ai_connect.dart';
+import 'support/fake_rdp_engine.dart';
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_agent_conversation_repository.dart';
 import 'support/in_memory_binding.dart';
@@ -56,10 +58,21 @@ class _DelayedAgentHistory extends InMemoryAgentConversationRepository {
       (reads[id] = Completer<AgentConversation?>()).future;
 }
 
+class _NoRdpTrust extends Fake implements KnownHostRepository {
+  @override
+  Future<SshHostKey?> find(
+    String hostname,
+    int port, {
+    ServerIdentityProtocol protocol = ServerIdentityProtocol.ssh,
+  }) async => null;
+}
+
 class _Binding extends InMemoryBinding {
   _Binding(
     this.connect, {
     SshEngine? sshEngine,
+    super.rdpEngine,
+    super.knownHosts,
     super.createAgentTurnTimer,
     super.agentHistory,
   }) : super(sshEngine: sshEngine ?? const _StubEngine());
@@ -269,6 +282,7 @@ void main() {
     InMemoryAgentConversationRepository? history,
     GetConnect? connect,
     SshEngine? sshEngine,
+    FakeRdpEngine? rdpEngine,
     Stopwatch Function()? createTurnTimer,
     TargetPlatform platform = TargetPlatform.macOS,
   }) async {
@@ -285,6 +299,8 @@ void main() {
             connect ?? FakeAiConnect((_) => openAiReply('Hello')),
             agentHistory: history,
             sshEngine: sshEngine,
+            rdpEngine: rdpEngine,
+            knownHosts: rdpEngine == null ? null : _NoRdpTrust(),
             createAgentTurnTimer: createTurnTimer,
           ),
           platform: platform,
@@ -298,6 +314,11 @@ void main() {
   Finder agentSettingsButton() => find.descendant(
     of: find.byKey(const ValueKey('agent-panel')),
     matching: findAppIconButton('AI 设置'),
+  );
+
+  Finder messageText(String text) => find.descendant(
+    of: find.byKey(const ValueKey('agent-messages')),
+    matching: find.text(text),
   );
 
   Future<void> openModelEditor(WidgetTester tester) async {
@@ -337,6 +358,95 @@ void main() {
     expect(Get.find<AiSettingsController>().state.value.models, hasLength(1));
     await closeSettingsTab(tester);
   }
+
+  testWidgets('按服务名打开桌面，在 Agent 消息区核对证书，文本模型收到悬浮警告', (tester) async {
+    var posted = 0;
+    final second = Completer<Response<dynamic>>();
+    final connect = FakeAiConnect((request) {
+      if (++posted == 1) {
+        return openAiReply(
+          '',
+          calls: [
+            {
+              'id': 'open',
+              'type': 'function',
+              'function': {
+                'name': 'open_service',
+                'arguments': '{"name":"PC","kind":"remoteDesktop"}',
+              },
+            },
+          ],
+        );
+      }
+      return second.future;
+    });
+    final rdp = FakeRdpEngine(
+      identity: const SshHostKey(
+        hostname: 'pc.test',
+        port: 3389,
+        protocol: ServerIdentityProtocol.rdp,
+        keyType: 'X.509 SHA-256',
+        fingerprint: 'SHA256:example-fingerprint',
+        certificateError: 'unknownIssuer',
+      ),
+    );
+    final capture = await pump(tester, connect: connect, rdpEngine: rdp);
+    final hosts = Get.find<HostController>();
+    await hosts.save(
+      const Host(
+        id: 'pc',
+        name: 'PC',
+        hostname: 'pc.test',
+        username: 'tester',
+        port: 3389,
+        serviceType: ServiceType.rdp,
+      ),
+    );
+    await hosts.savePassword('pc', 'fixture-only');
+    await Get.find<AiSettingsController>().saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'text-only',
+      apiKey: 'test-key',
+      cachedModels: const ['text-only'],
+      cachedReasoning: const {
+        'text-only': AiAvailableModel('text-only', supportsVision: false),
+      },
+    );
+    await tester.tap(find.byKey(const ValueKey('agent-toggle')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('agent-input')),
+      '打开 PC 检查资源占用',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('agent-send')));
+    await pumpModelOptions(tester);
+    expect(
+      find.byKey(const ValueKey('desktop-rdp-certificate')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('agent-rdp-certificate')), findsOneWidget);
+    expect(find.textContaining('fixture-only'), findsNothing);
+    expect(rdp.authentications, 0);
+    await captureWidget(tester, capture, 'desktop-review');
+    await tester.tap(find.byKey(const ValueKey('agent-rdp-approve')));
+    await pumpModelOptions(tester);
+    expect(rdp.authentications, 1);
+    expect(find.byKey(const ValueKey('agent-rdp-certificate')), findsNothing);
+    expect(find.byKey(const ValueKey('desktop-rdp-certificate')), findsNothing);
+    expect(find.textContaining('模型「text-only」不支持图像输入'), findsOneWidget);
+    expect(Get.find<AgentController>().busy.value, isTrue);
+    await captureWidget(tester, capture, 'desktop-warning');
+    await tester.tap(find.byKey(const ValueKey('app-notice-close')));
+    second.complete(openAiReply('已连接，请切换到视觉模型以查看画面。'));
+    await pumpModelOptions(tester);
+    await Get.find<SessionController>().closeAll();
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('模型「text-only」不支持图像输入'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('从 Agent 面板发送消息后工作区自动更新，收起面板后仍保留统计', (tester) async {
     await pump(tester);
@@ -397,6 +507,7 @@ void main() {
     expect(tester.widget<Text>(info).data, '累计输入 1000 Token');
     await agent.send('second');
     agent.historyTrimmed.value = true;
+    await Get.find<AiSettingsController>().setPanel(width: 620);
     await tester.pumpAndSettle();
     expect(tester.widget<Text>(info).data, '上下文已本地压缩 · 缓存命中 62.5%');
     agent.remoteSummary.value = true;
@@ -406,6 +517,104 @@ void main() {
     await tester.pumpAndSettle();
     expect(info, findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('标准模式会话标题随改名和历史切换，缓存命中率与工具按钮同一行', (tester) async {
+    final capture = await pump(
+      tester,
+      connect: FakeAiConnect(
+        (_) => Response<dynamic>(
+          statusCode: 200,
+          body: {
+            'choices': [
+              {
+                'message': {'content': '当前内存使用率为 42%，磁盘可用空间为 128 GB。'},
+              },
+            ],
+            'usage': {'prompt_tokens': 1000, 'prompt_cache_hit_tokens': 952},
+          },
+        ),
+      ),
+    );
+    final settings = Get.find<AiSettingsController>();
+    await settings.saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'test-model',
+      apiKey: 'test-key',
+    );
+    Get.find<SettingsController>().themeMode.value = AppThemeMode.glass;
+    await settings.setPanel(visible: true, width: 400);
+    await tester.pumpAndSettle();
+    final agent = Get.find<AgentController>();
+    final title = find.byKey(const ValueKey('agent-conversation-title'));
+    final toolbar = find.byKey(const ValueKey('agent-standard-toolbar'));
+    final info = find.byKey(const ValueKey('agent-context-info'));
+    final history = find.byKey(const ValueKey('agent-history'));
+    final height = tester.getSize(toolbar).height;
+    expect(tester.widget<Text>(title).data, 'AI助手');
+    expect(info, findsNothing);
+    await agent.send('检查这台电脑的内存和磁盘使用情况');
+    await agent.historySaved;
+    await tester.pumpAndSettle();
+    final id = agent.currentConversationId.value!;
+    expect(tester.widget<Text>(title).data, agent.currentConversation!.title);
+    expect(await agent.renameConversation(id, '远程桌面资源检查'), isTrue);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(title).data, '远程桌面资源检查');
+    expect(tester.widget<Text>(info).data, '缓存命中 95.2%');
+    void checkHeader() {
+      expect(tester.getSize(toolbar).height, height);
+      expect(
+        tester.getCenter(info).dy,
+        closeTo(tester.getCenter(history).dy, 1),
+      );
+      expect(tester.getRect(title).right, lessThan(tester.getRect(info).left));
+      expect(
+        tester.getRect(info).right,
+        lessThan(tester.getRect(history).left),
+      );
+      expect(
+        tester.getRect(toolbar).bottom,
+        lessThanOrEqualTo(
+          tester.getRect(find.byKey(const ValueKey('agent-messages'))).top,
+        ),
+      );
+      expect(history.hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    }
+
+    checkHeader();
+    await captureWidget(tester, capture, 'standard-cache-toolbar');
+    const longTitle = '远程桌面资源使用情况和应用服务运行状态检查';
+    expect(await agent.renameConversation(id, longTitle), isTrue);
+    await settings.setPanel(width: 300);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(title).data, longTitle);
+    expect(tester.widget<Text>(title).overflow, TextOverflow.ellipsis);
+    expect(tester.widget<Text>(info).data, contains('95.2%'));
+    checkHeader();
+    await captureWidget(tester, capture, 'standard-cache-compact');
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(info).data, '95.2%');
+    expect(tester.widget<Text>(info).semanticsLabel, '缓存命中 95.2%');
+    expect(tester.getRect(title).right, lessThan(tester.getRect(info).left));
+    expect(history.hitTestable(), findsOneWidget);
+    await captureWidget(tester, capture, 'standard-cache-scaled');
+    tester.platformDispatcher.clearTextScaleFactorTestValue();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('agent-new-chat')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(title).data, 'AI助手');
+    expect(info, findsNothing);
+    expect(await agent.openConversation(id), isTrue);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(title).data, longTitle);
+    expect(tester.widget<Text>(info).data, contains('95.2%'));
+    checkHeader();
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('Agent 上下文用量环显示本轮占比和模型上限，点击可压缩且保留草稿', (tester) async {
@@ -1467,7 +1676,7 @@ ss -lntp
       );
       scrollable.position.jumpTo(0);
       await tester.pumpAndSettle();
-      expect(find.text('**保留我的原文**'), findsOneWidget);
+      expect(messageText('**保留我的原文**'), findsOneWidget);
       await captureWidget(
         tester,
         capture,
@@ -1505,7 +1714,9 @@ ss -lntp
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('agent-send')));
     await tester.pumpAndSettle();
-    expect(find.text('Explain SFTP'), findsOneWidget);
+    expect(messageText('Explain SFTP'), findsOneWidget);
+    final title = find.byKey(const ValueKey('agent-conversation-title'));
+    expect(tester.widget<Text>(title).data, 'Explain SFTP');
     expect(find.byType(AgentCodeBlock), findsOneWidget);
     await tester.enterText(input, 'Unsent draft');
     final width = tester
@@ -1534,7 +1745,8 @@ ss -lntp
       tester.widget<AppTextFormField>(input).controller.text,
       'Unsent draft',
     );
-    expect(find.text('Explain SFTP'), findsOneWidget);
+    expect(messageText('Explain SFTP'), findsOneWidget);
+    expect(tester.widget<Text>(title).data, 'Explain SFTP');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });

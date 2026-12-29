@@ -1,196 +1,40 @@
 //! PagaCode v1 tool definitions, capabilities narrowing, and strict response validation.
 use serde_json::{json, Map, Value};
 
+pub(crate) use super::ai_catalog::ProjectTool;
 use super::{
-    mcp::{
-        file_encoding_schema, object_array, object_schema, McpToolAnnotations, McpToolDefinition,
-    },
+    ai_catalog::{lookup, ProjectRequirement, ToolSpec},
+    mcp::McpToolDefinition,
     state::SyncedCodeProject,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ProjectTool {
-    Status,
-    Graph,
-    Search,
-    Read,
-    Preview,
-    Apply,
-    Rollback,
-    Refresh,
-    GitStatus,
-    GitDiff,
-    Lsp,
-    TaskStart,
-    TaskList,
-    TaskStatus,
-    TaskCancel,
-}
 
 impl ProjectTool {
     pub(crate) fn op(self) -> &'static str {
         self.tool_name().trim_start_matches("project_")
     }
 
-    pub(crate) fn tool_name(self) -> &'static str {
-        match self {
-            Self::Status => "project_status",
-            Self::Graph => "project_graph",
-            Self::Search => "project_search",
-            Self::Read => "project_read",
-            Self::Preview => "project_preview",
-            Self::Apply => "project_apply",
-            Self::Rollback => "project_rollback",
-            Self::Refresh => "project_refresh",
-            Self::GitStatus => "project_git_status",
-            Self::GitDiff => "project_git_diff",
-            Self::Lsp => "project_lsp",
-            Self::TaskStart => "project_task_start",
-            Self::TaskList => "project_task_list",
-            Self::TaskStatus => "project_task_status",
-            Self::TaskCancel => "project_task_cancel",
-        }
-    }
-
-    pub(crate) fn description(self) -> &'static str {
-        match self {
-            Self::Status => "Read project capabilities, named tasks, languages and index status.",
-            Self::Graph => "Find related declarations using a symbol or file path. Edges reference zero-based nodes. Use direction in for callers and out for dependencies. Syntax matches can be ambiguous. Prefer depth 1 and small limits. Reuse result_sha256 as if_result_sha256.",
-            Self::Search => "Use narrow globs and few hits. For the next page pass next_offset as offset and keep revision. If next_path is present, also set start_path to it. Reuse result_sha256 as if_result_sha256 for unchanged queries. Set refresh once after external edits.",
-            Self::Read => "Read 1–12 small file ranges or named symbols. Lines and UTF-16 columns are 1-based. Use next_start_line and next_column for long results. Send if_sha256 for unchanged files.",
-            Self::Preview => "Preview a patch without writing. Each file takes exact edits (default one match), or content with expected_sha256, or create=true with content. Paths use / relative to the project. Returns diff and change_id.",
-            Self::Apply => "Request local approval and apply an exact preview, rechecking hashes. Check partial failures. Never retry blindly.",
-            Self::Rollback => "Request approval to undo a previously applied change in this live connection, only if files are unchanged.",
-            Self::Refresh => "Re-scan the project and rebuild the remote index. Prefer search for incremental updates.",
-            Self::GitStatus => "Show a bounded Git working tree summary with porcelain XY status.",
-            Self::GitDiff => "Show a single UTF-8 file diff. Default compares the worktree to the index. staged compares the index to HEAD.",
-            Self::Lsp => "Ask an approved language server for definition, references, hover or pull diagnostics. Positions are 1-based UTF-16. Requires local approval.",
-            Self::TaskStart => "Request local approval for a named remote build/test preset. Returns a task_id that can be polled after reconnect. No shell arguments.",
-            Self::TaskList => "List recent remote tasks, including tasks started before reconnect.",
-            Self::TaskStatus => "Poll task state, exit code, compiler diagnostics and test totals.",
-            Self::TaskCancel => "Request local approval to stop a running task.",
-        }
+    fn spec(self) -> &'static ToolSpec {
+        lookup(self.tool_name()).expect("generated project tool")
     }
 
     pub(crate) fn review(self) -> bool {
-        matches!(
-            self,
-            Self::Apply | Self::Rollback | Self::Lsp | Self::TaskStart | Self::TaskCancel
-        )
-    }
-
-    pub(crate) fn schema(self, grant: &ProjectCapabilities) -> Value {
-        let files = |properties: Value| {
-            object_schema(
-                json!({"files": object_array(properties, &["path"], 12)}),
-                &["files"],
-            )
-        };
-
-        match self {
-            Self::Status | Self::Refresh | Self::GitStatus | Self::TaskList => {
-                object_schema(json!({}), &[])
-            }
-            Self::Graph => object_schema(
-                json!({
-                    "symbol": { "type": "string" },
-                    "path": { "type": "string" },
-                    "line": { "type": "integer", "minimum": 1 },
-                    "direction": { "type": "string", "enum": ["in", "out", "both"] },
-                    "relation": { "type": "string", "enum": ["all", "calls", "imports", "inherits", "contains", "uses"] },
-                    "depth": { "type": "integer", "minimum": 1, "maximum": 3 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 80 },
-                    "if_result_sha256": { "type": "string" }
-                }),
-                &[],
-            ),
-            Self::Search => {
-                let mut kinds = vec!["file", "symbol"];
-                if grant.code {
-                    kinds.push("text");
-                }
-                object_schema(
-                    json!({
-                        "kind": { "type": "string", "enum": kinds },
-                        "query": { "type": "string" },
-                        "glob": { "type": "string" },
-                        "regex": { "type": "boolean" },
-                        "ignore_case": { "type": "boolean" },
-                        "offset": { "type": "integer", "minimum": 0 },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 150 },
-                        "revision": { "type": "string" },
-                        "start_path": { "type": "string" },
-                        "if_result_sha256": { "type": "string" },
-                        "refresh": { "type": "boolean" },
-                        "encoding": file_encoding_schema()
-                    }),
-                    &["kind"],
-                )
-            }
-            Self::Read => files(json!({
-                "path": { "type": "string" },
-                "start_line": { "type": "integer", "minimum": 1 },
-                "start_column": { "type": "integer", "minimum": 1 },
-                "max_lines": { "type": "integer", "minimum": 1, "maximum": 500 },
-                "symbol": { "type": "string" },
-                "if_sha256": { "type": "string" },
-                "encoding": file_encoding_schema()
-            })),
-            Self::Preview => files(json!({
-                "path": { "type": "string" },
-                "encoding": file_encoding_schema(),
-                "expected_sha256": { "type": "string" },
-                "create": { "type": "boolean" },
-                "content": { "type": "string" },
-                "edits": object_array(json!({
-                    "old_text": { "type": "string" },
-                    "new_text": { "type": "string" },
-                    "expected_count": { "type": "integer", "minimum": 1 }
-                }), &["old_text", "new_text"], 32)
-            })),
-            Self::Apply | Self::Rollback => {
-                object_schema(json!({ "change_id": { "type": "string" } }), &["change_id"])
-            }
-            Self::GitDiff => object_schema(
-                json!({ "path": { "type": "string" }, "staged": { "type": "boolean" } }),
-                &["path"],
-            ),
-            Self::Lsp => object_schema(
-                json!({
-                    "path": { "type": "string" },
-                    "method": { "type": "string", "enum": ["definition", "references", "hover", "diagnostic"] },
-                    "line": { "type": "integer", "minimum": 1 },
-                    "column": { "type": "integer", "minimum": 1 }
-                }),
-                &["path", "method"],
-            ),
-            Self::TaskStart => {
-                let name_prop = if grant.pending {
-                    json!({ "type": "string" })
-                } else {
-                    json!({ "type": "string", "enum": grant.tasks })
-                };
-                object_schema(json!({ "name": name_prop }), &["name"])
-            }
-            Self::TaskStatus | Self::TaskCancel => {
-                object_schema(json!({ "task_id": { "type": "string" } }), &["task_id"])
-            }
-        }
+        self.spec().writes
     }
 
     pub(crate) fn definition(self, grant: &ProjectCapabilities) -> McpToolDefinition {
-        let review = self.review();
-        McpToolDefinition {
-            name: self.tool_name().into(),
-            description: self.description().into(),
-            input_schema: self.schema(grant),
-            annotations: McpToolAnnotations {
-                read_only_hint: !review && self != Self::Preview && self != Self::Refresh,
-                destructive_hint: review,
-                idempotent_hint: !review && self != Self::Preview,
-                open_world_hint: review,
-            },
+        // Always narrow a private copy, never another project's template.
+        let mut definition = self.spec().definition.clone();
+        let fields = &mut definition.input_schema["properties"];
+        match self {
+            Self::Search if !grant.code => {
+                if let Some(kinds) = fields["kind"]["enum"].as_array_mut() {
+                    kinds.retain(|v| v != "text");
+                }
+            }
+            Self::TaskStart if !grant.pending => fields["name"]["enum"] = json!(grant.tasks),
+            _ => {}
         }
+        definition
     }
 }
 
@@ -289,38 +133,22 @@ impl ProjectCapabilities {
     }
 
     pub(crate) fn tools(&self) -> Vec<ProjectTool> {
-        let mut out = vec![ProjectTool::Status];
-        if self.view {
-            out.push(ProjectTool::Search);
-            out.push(ProjectTool::Refresh);
-        }
-        if self.view && self.graph {
-            out.push(ProjectTool::Graph);
-        }
-        if self.code {
-            out.push(ProjectTool::Read);
-        }
-        if self.writable {
-            out.push(ProjectTool::Preview);
-            out.push(ProjectTool::Apply);
-            out.push(ProjectTool::Rollback);
-        }
-        if self.git && self.view {
-            out.push(ProjectTool::GitStatus);
-        }
-        if self.git && self.code {
-            out.push(ProjectTool::GitDiff);
-        }
-        if self.code && (!self.languages.is_empty() || (self.pending && self.run)) {
-            out.push(ProjectTool::Lsp);
-        }
-        if !self.tasks.is_empty() || (self.pending && self.run) {
-            out.push(ProjectTool::TaskStart);
-            out.push(ProjectTool::TaskList);
-            out.push(ProjectTool::TaskStatus);
-            out.push(ProjectTool::TaskCancel);
-        }
-        out
+        let granted = |requirement: &ProjectRequirement| match requirement {
+            ProjectRequirement::View => self.view,
+            ProjectRequirement::Code => self.code,
+            ProjectRequirement::Writable => self.writable,
+            ProjectRequirement::Git => self.git,
+            ProjectRequirement::Graph => self.graph,
+            ProjectRequirement::Languages => {
+                !self.languages.is_empty() || (self.pending && self.run)
+            }
+            ProjectRequirement::Tasks => !self.tasks.is_empty() || (self.pending && self.run),
+        };
+        ProjectTool::ORDERED
+            .iter()
+            .copied()
+            .filter(|t| t.spec().requires.iter().all(granted))
+            .collect()
     }
 
     pub(crate) fn definitions(&self) -> Vec<McpToolDefinition> {

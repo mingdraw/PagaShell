@@ -35,6 +35,7 @@ class const McpToolResult({
   required final String text,
   final bool isError = false,
   final Map<String, Object?>? structuredContent,
+  final String? imagePng,
 });
 
 class const McpResourceDefinition({

@@ -17,6 +17,7 @@ use crate::api::agent_ops::{
     ssh_write_remote_text, RemoteWriteRequest,
 };
 
+use super::ai_catalog::{RemoteCodeTool, ToolGroup, ToolSpec};
 use super::ops_parsers::{
     clean_ssh_output_text, contains_sensitive_output, generate_remote_backup_suffix,
     has_ssh_control_characters, is_protected_config, is_protected_path, is_valid_agent_command,
@@ -454,24 +455,8 @@ impl RemoteCodeCache {
     }
 }
 
-pub(crate) fn is_remote_code_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read_remote_code"
-            | "search_remote_code"
-            | "find_remote_files"
-            | "replace_remote_code"
-            | "run_remote_bash"
-    )
-}
-
-pub(crate) fn remote_code_tool_writes(name: &str) -> bool {
-    matches!(name, "replace_remote_code" | "run_remote_bash")
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_remote_code_tool(
-    tool: &str,
+pub(super) async fn execute_remote_code_tool(
+    spec: &ToolSpec,
     arguments: &Map<String, Value>,
     session_id: &str,
     ssh_session_id: u32,
@@ -498,18 +483,24 @@ pub(crate) async fn execute_remote_code_tool(
             return wrap_err("invalid_arguments");
         }
     }
-    if !validate_remote_code_arguments(tool, arguments) {
+    let ToolGroup::RemoteCode(tool) = spec.group else {
+        return wrap_err("invalid_arguments");
+    };
+    if !spec.accepts(arguments) {
         return wrap_err("invalid_arguments");
     }
 
     let res = match tool {
-        "read_remote_code" => exec_read(arguments, session_id, ssh_session_id, cache, cancel).await,
-        "find_remote_files" | "search_remote_code" => {
+        RemoteCodeTool::Read => {
+            exec_read(arguments, session_id, ssh_session_id, cache, cancel).await
+        }
+        RemoteCodeTool::Find | RemoteCodeTool::Search => {
             exec_query(tool, arguments, session_id, ssh_session_id, cache, cancel).await
         }
-        "replace_remote_code" => exec_replace(arguments, ssh_session_id, cache, cancel).await,
-        "run_remote_bash" => exec_bash(arguments, session_id, ssh_session_id, cache, cancel).await,
-        _ => Err("invalid_arguments".to_owned()),
+        RemoteCodeTool::Replace => exec_replace(arguments, ssh_session_id, cache, cancel).await,
+        RemoteCodeTool::Bash => {
+            exec_bash(arguments, session_id, ssh_session_id, cache, cancel).await
+        }
     };
 
     let mut out = Map::new();
@@ -793,7 +784,7 @@ async fn exec_read(
 }
 
 async fn exec_query(
-    tool: &str,
+    tool: RemoteCodeTool,
     args: &Map<String, Value>,
     session_id: &str,
     ssh_session_id: u32,
@@ -801,7 +792,7 @@ async fn exec_query(
     cancel: &CancellationToken,
 ) -> Result<Value, String> {
     let root = validate_path_arg(args.get("root"), true)?;
-    let is_search = tool == "search_remote_code";
+    let is_search = tool == RemoteCodeTool::Search;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
     let limit = args
         .get("limit")
@@ -1499,179 +1490,6 @@ async fn exec_bash(
             .await;
     }
     Ok(page)
-}
-
-fn validate_remote_code_arguments(tool: &str, args: &Map<String, Value>) -> bool {
-    let check_str = |v: Option<&Value>, min: usize, max: usize, allowed: Option<&[&str]>| -> bool {
-        let Some(s) = v.and_then(Value::as_str) else {
-            return false;
-        };
-        let len = utf16_len(s);
-        len >= min && len <= max && allowed.is_none_or(|list| list.contains(&s))
-    };
-    let check_int = |v: Option<&Value>, min: i64, max: i64| -> bool {
-        v.and_then(Value::as_i64)
-            .is_some_and(|n| n >= min && n <= max)
-    };
-    let check_bool = |v: Option<&Value>| -> bool { v.is_some_and(Value::is_boolean) };
-    let encodings = &["utf-8", "gb18030", "big5", "windows-1252"];
-
-    let check_edits = |v: Option<&Value>| -> bool {
-        let Some(arr) = v.and_then(Value::as_array) else {
-            return false;
-        };
-        if arr.is_empty() || arr.len() > 32 {
-            return false;
-        }
-        arr.iter().all(|item| {
-            let Some(obj) = item.as_object() else {
-                return false;
-            };
-            obj.contains_key("oldText")
-                && obj.contains_key("newText")
-                && obj.iter().all(|(k, val)| match k.as_str() {
-                    "oldText" => check_str(Some(val), 1, i32::MAX as usize, None),
-                    "newText" => check_str(Some(val), 0, i32::MAX as usize, None),
-                    "replace_all" => check_bool(Some(val)),
-                    "expected_count" => check_int(Some(val), 1, 10000),
-                    _ => false,
-                })
-        })
-    };
-
-    match tool {
-        "read_remote_code" => {
-            if !args.contains_key("path") && !args.contains_key("files") {
-                return false;
-            }
-            if args.contains_key("path") && args.contains_key("files") {
-                return false;
-            }
-            args.iter().all(|(k, v)| match k.as_str() {
-                "session_id" => check_str(Some(v), 1, i32::MAX as usize, None),
-                "path" => check_str(Some(v), 0, 1500, None),
-                "encoding" => check_str(Some(v), 0, 64, Some(encodings)),
-                "start_line" | "start_column" => check_int(Some(v), 1, i64::MAX),
-                "max_lines" => check_int(Some(v), 1, 500),
-                "if_sha256" => check_str(Some(v), 64, 64, None),
-                "refresh" => check_bool(Some(v)),
-                "files" => v.as_array().is_some_and(|arr| {
-                    (1..=12).contains(&arr.len())
-                        && arr.iter().all(|f| {
-                            f.as_object().is_some_and(|fo| {
-                                fo.contains_key("path")
-                                    && fo.iter().all(|(fk, fv)| match fk.as_str() {
-                                        "path" => check_str(Some(fv), 0, 1500, None),
-                                        "encoding" => check_str(Some(fv), 0, 64, Some(encodings)),
-                                        "start_line" | "start_column" => {
-                                            check_int(Some(fv), 1, i64::MAX)
-                                        }
-                                        "max_lines" => check_int(Some(fv), 1, 500),
-                                        "if_sha256" => check_str(Some(fv), 64, 64, None),
-                                        _ => false,
-                                    })
-                            })
-                        })
-                }),
-                _ => false,
-            })
-        }
-        "find_remote_files" => {
-            args.contains_key("root")
-                && args.iter().all(|(k, v)| match k.as_str() {
-                    "session_id" => check_str(Some(v), 1, i32::MAX as usize, None),
-                    "root" => check_str(Some(v), 0, 1500, None),
-                    "globs" => v.as_array().is_some_and(|arr| {
-                        arr.len() <= 32 && arr.iter().all(|g| check_str(Some(g), 1, 256, None))
-                    }),
-                    "include_generated" | "refresh" => check_bool(Some(v)),
-                    "offset" => check_int(Some(v), 0, i64::MAX),
-                    "limit" => check_int(Some(v), 1, 250),
-                    _ => false,
-                })
-        }
-        "search_remote_code" => {
-            args.contains_key("root")
-                && args.contains_key("pattern")
-                && args.iter().all(|(k, v)| match k.as_str() {
-                    "session_id" => check_str(Some(v), 1, i32::MAX as usize, None),
-                    "root" => check_str(Some(v), 0, 1500, None),
-                    "pattern" => check_str(Some(v), 1, 1024, None),
-                    "globs" => v.as_array().is_some_and(|arr| {
-                        arr.len() <= 32 && arr.iter().all(|g| check_str(Some(g), 1, 256, None))
-                    }),
-                    "include_generated" | "refresh" | "regex" | "ignore_case" => {
-                        check_bool(Some(v))
-                    }
-                    "offset" => check_int(Some(v), 0, i64::MAX),
-                    "limit" => check_int(Some(v), 1, 250),
-                    "context" => check_int(Some(v), 0, 5),
-                    "mode" => check_str(Some(v), 0, 32, Some(&["content", "files", "count"])),
-                    "encoding" => check_str(Some(v), 0, 64, Some(encodings)),
-                    _ => false,
-                })
-        }
-        "replace_remote_code" => {
-            args.contains_key("files")
-                && args.iter().all(|(k, v)| match k.as_str() {
-                    "session_id" => check_str(Some(v), 1, i32::MAX as usize, None),
-                    "dry_run" => check_bool(Some(v)),
-                    "edits" => check_edits(Some(v)),
-                    "purpose" => check_str(Some(v), 1, 2000, None),
-                    "files" => v.as_array().is_some_and(|arr| {
-                        (1..=12).contains(&arr.len())
-                            && arr.iter().all(|f| {
-                                f.as_object().is_some_and(|fo| {
-                                    fo.contains_key("path")
-                                        && fo.iter().all(|(fk, fv)| match fk.as_str() {
-                                            "path" => check_str(Some(fv), 0, 1500, None),
-                                            "expected_sha256" => check_str(Some(fv), 64, 64, None),
-                                            "encoding" => {
-                                                check_str(Some(fv), 0, 64, Some(encodings))
-                                            }
-                                            "edits" => check_edits(Some(fv)),
-                                            "content" => {
-                                                check_str(Some(fv), 0, i32::MAX as usize, None)
-                                            }
-                                            "create_if_missing" | "create_parent_dirs" => {
-                                                check_bool(Some(fv))
-                                            }
-                                            _ => false,
-                                        })
-                                })
-                            })
-                    }),
-                    _ => false,
-                })
-        }
-        "run_remote_bash" => {
-            let cmd_mode = args.contains_key("cwd")
-                && args.contains_key("command")
-                && !args.contains_key("output_id")
-                && !args.contains_key("offset");
-            let page_mode = args.contains_key("output_id")
-                && !args.contains_key("cwd")
-                && !args.contains_key("command")
-                && !args.contains_key("args")
-                && !args.contains_key("timeout_secs");
-            (cmd_mode ^ page_mode)
-                && args.iter().all(|(k, v)| match k.as_str() {
-                    "session_id" => check_str(Some(v), 1, i32::MAX as usize, None),
-                    "output_id" => check_str(Some(v), 1, 64, None),
-                    "offset" => check_int(Some(v), 0, i64::MAX),
-                    "cwd" => check_str(Some(v), 0, 1500, None),
-                    "command" => check_str(Some(v), 1, 8000, None),
-                    "args" => v.as_array().is_some_and(|arr| {
-                        arr.len() <= 64 && arr.iter().all(|a| check_str(Some(a), 0, 2000, None))
-                    }),
-                    "timeout_secs" => check_int(Some(v), 1, 600),
-                    "max_output_chars" => check_int(Some(v), 256, 16000),
-                    "purpose" => check_str(Some(v), 1, 2000, None),
-                    _ => false,
-                })
-        }
-        _ => false,
-    }
 }
 
 #[cfg(test)]

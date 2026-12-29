@@ -3,17 +3,19 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/gateways/gateway_controller.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
+import 'package:pagashell/application/hosts/saved_host_connection.dart';
 import 'package:pagashell/application/identities/identity_controller.dart';
+import 'package:pagashell/application/rdp/desktop_tools.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/entities/folder.dart';
 import 'package:pagashell/domain/entities/host.dart';
-import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
 import 'package:pagashell/domain/ssh/agent_ops.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -26,7 +28,10 @@ import 'package:pagashell/infrastructure/db/in_memory_identity_repository.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 import '../support/agent_ssh_fixture.dart';
+import '../support/desktop_fixture.dart';
 import '../support/fake_ai_connect.dart';
+import '../support/fake_rdp_engine.dart';
+import '../support/fake_vnc_engine.dart';
 import '../support/fixture_terminal.dart';
 import '../support/in_memory_agent_conversation_repository.dart';
 import '../support/in_memory_ai_settings_repository.dart';
@@ -120,28 +125,6 @@ class _SshSession extends AgentSshFixture
     closed = true;
     await super.close();
     await _frames.close();
-  }
-}
-
-class _DesktopSession extends Fake implements RdpEngineSession {
-  @override
-  Future<void> close() async {}
-}
-
-class _RdpEngine implements RdpEngine {
-  int connectCalls = 0;
-
-  @override
-  Future<RdpEngineSession> connectDesktop(
-    Host host,
-    SshCredentials credentials, {
-    required HostKeyVerifier verifyHostKey,
-    Future<void>? cancelled,
-    SshGateway? gateway,
-    bool? audioPlaybackOverride,
-  }) async {
-    connectCalls++;
-    return _DesktopSession();
   }
 }
 
@@ -240,11 +223,14 @@ void main() {
       AiSettingsController settings,
       SessionController sessions,
       HostController hosts,
+      GatewayController gateways,
+      IdentityController identities,
       _SshEngine sshEngine,
-      _RdpEngine rdpEngine,
+      FakeRdpEngine rdpEngine,
+      DesktopTools? desktop,
     })
   >
-  setup(FakeAiConnect connect) async {
+  setup(FakeAiConnect connect, {bool enableDesktop = false}) async {
     final store = InMemorySecretStore();
     final knownHosts = _KnownHosts();
     knownHosts.trust(
@@ -292,10 +278,22 @@ void main() {
         fingerprint: 'SHA256:tampered-fp',
       ),
     });
-    final rdpEngine = _RdpEngine();
+    final rdpEngine = FakeRdpEngine(
+      identity: enableDesktop
+          ? const SshHostKey(
+              hostname: '10.0.0.50',
+              port: 3389,
+              protocol: ServerIdentityProtocol.rdp,
+              keyType: 'x509',
+              fingerprint: 'SHA256:new-fingerprint',
+              certificateError: 'unknownIssuer',
+            )
+          : null,
+    );
     final sessions = SessionController(
       engine: sshEngine,
       rdpEngine: rdpEngine,
+      vncEngine: FakeVncEngine(),
       knownHosts: knownHosts,
     );
     final hostRepo = InMemoryHostRepository();
@@ -347,6 +345,18 @@ void main() {
     await hosts.savePassword('ssh-new', 'new-secret-pw');
     await hosts.savePassword('ssh-changed', 'changed-secret-pw');
     await hosts.savePassword('rdp-1', 'rdp-secret-pw');
+    if (enableDesktop) {
+      await hosts.save(
+        const Host(
+          id: 'vnc-1',
+          name: 'vnc-desktop',
+          hostname: 'desktop.invalid',
+          port: 5900,
+          serviceType: ServiceType.vnc,
+        ),
+      );
+      await hosts.savePassword('vnc-1', 'vnc-secret-pw');
+    }
 
     final settings = AiSettingsController(
       repository: InMemoryAiSettingsRepository(),
@@ -358,7 +368,11 @@ void main() {
       defaultModel: 'test-model',
       apiKey: 'test-key',
     );
+    final desktop = enableDesktop
+        ? (DesktopTools(true.obs, sessions)..onInit())
+        : null;
     final agent = AgentController(
+      desktop: desktop,
       connect: connect,
       settings: settings,
       secretStore: store,
@@ -371,6 +385,7 @@ void main() {
     )..onInit();
     addTearDown(() async {
       agent.onClose();
+      desktop?.onClose();
       await sessions.closeAll();
       sessions.onClose();
       settings.onClose();
@@ -381,9 +396,230 @@ void main() {
       settings: settings,
       sessions: sessions,
       hosts: hosts,
+      gateways: gateways,
+      identities: identities,
       sshEngine: sshEngine,
       rdpEngine: rdpEngine,
+      desktop: desktop,
     );
+  }
+
+  Map<String, Object> desktopCall(String name, Map<String, Object> args) => {
+    'id': name,
+    'type': 'function',
+    'function': {'name': name, 'arguments': jsonEncode(args)},
+  };
+
+  Future<Session> waitForReview(AgentController agent) async {
+    for (var i = 0; i < 500; i++) {
+      if (agent.pendingDesktopCertificate.value case final review?) {
+        return review;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 2));
+    }
+    throw StateError('Missing certificate notification: ${agent.error.value}');
+  }
+
+  test('按名称打开桌面时只复用当前凭证所对应的域和登录用户', () async {
+    final app = await setup(
+      FakeAiConnect((_) => fail('unexpected model call')),
+    );
+    final identity = await app.identities.saveWithPassword(
+      name: 'test login',
+      username: 'operator',
+      serviceType: ServiceType.rdp,
+      rdpDomain: 'LAB',
+      password: 'fixture',
+    );
+    app.identities.onInit();
+    addTearDown(app.identities.onClose);
+    await app.hosts.save(rdpHost.copyWith(identityId: identity.id));
+    Future<OpenSavedHostOutcome> open() => openSavedHostSession(
+      sessions: app.sessions,
+      hosts: app.hosts,
+      gateways: app.gateways,
+      identities: app.identities,
+      name: rdpHost.name,
+      kindName: 'remoteDesktop',
+      requireTrustedHostKey: false,
+    );
+    final first = await open();
+    expect(first.ok, isTrue);
+    expect(app.sessions.rdpLoginDomain(first.session!), 'LAB');
+    expect((await open()).session?.id, first.session!.id);
+    for (final user in ['operator', 'maintainer']) {
+      await app.identities.updateIdentity(
+        id: identity.id,
+        name: identity.name,
+        username: user,
+        rdpDomain: 'TEST',
+      );
+      expect((await app.identities.findSaved(identity.id))?.rdpDomain, 'TEST');
+      final next = await open();
+      expect(next.reused, isFalse);
+      expect(next.session!.loginUsername, user);
+      expect(app.sessions.rdpLoginDomain(next.session!), 'TEST');
+      expect((await open()).session?.id, next.session!.id);
+    }
+    expect(app.rdpEngine.authentications, 3);
+  });
+
+  for (final vnc in [false, true]) {
+    final name = vnc ? 'vnc-desktop' : 'win-desktop';
+    test('无需 @ 即可发现、打开 $name，并在同一轮授权看图和操作', () async {
+      var step = 0;
+      late DesktopTools tools;
+      late SessionController sessions;
+      late String id;
+      final attached = Completer<DesktopFixture>();
+      final connect = FakeAiConnect((request) {
+        final body = request.body;
+        final input = jsonEncode(body);
+        expect(input, isNot(contains('secret-pw')));
+        expect(input, isNot(contains('SHA256:new-fingerprint')));
+        switch (++step) {
+          case 1:
+            expect(input, contains('remoteDesktop'));
+            expect(input, isNot(contains('cannot read')));
+            return openAiReply(
+              '',
+              calls: [
+                desktopCall('list_hosts', {'query': name}),
+              ],
+            );
+          case 2:
+            final matches = _toolResult(body, 'list_hosts')['hosts'] as List;
+            final host = matches.single as Map;
+            expect(host['supportsDesktop'], true);
+            return openAiReply(
+              '',
+              calls: [
+                desktopCall('open_service', {
+                  'name': name,
+                  'kind': 'remoteDesktop',
+                }),
+              ],
+            );
+          case 3:
+            final opened = _toolResult(body, 'open_service');
+            expect(opened['attachedToTurn'], isTrue);
+            expect(opened['ready'], isTrue);
+            expect(opened['supportsDesktop'], isTrue);
+            expect(opened['supportsOps'], isFalse);
+            expect(jsonEncode(body['tools']), contains('desktop_screenshot'));
+            id = opened['session_id'] as String;
+            attached.complete(
+              DesktopFixture(
+                sessions,
+                tools,
+                existing: sessions.sessionById(id)!,
+              ),
+            );
+            return openAiReply(
+              '',
+              calls: [
+                desktopCall('desktop_status', {'session_id': id}),
+              ],
+            );
+          case 4:
+            expect(_toolResult(body, 'desktop_status')['frame_ready'], true);
+            return openAiReply(
+              '',
+              calls: [
+                desktopCall('desktop_screenshot', {
+                  'session_id': id,
+                  'purpose': '检查任务管理器',
+                }),
+              ],
+            );
+          case 5:
+            expect(input, contains(DesktopFixture.image));
+            final token = RegExp(r'frame-[a-zA-Z0-9_-]{20}')
+                .firstMatch(input)!
+                .group(0)!;
+            return openAiReply(
+              '',
+              calls: [
+                desktopCall('desktop_type', {
+                  'session_id': id,
+                  'purpose': '检查应用',
+                  'text': 'test',
+                  'frame_id': token,
+                }),
+              ],
+            );
+          default:
+            return openAiReply('已查看');
+        }
+      });
+      final app = await setup(connect, enableDesktop: true);
+      tools = app.desktop!;
+      sessions = app.sessions;
+      final run = app.agent.send('打开 $name 检查资源');
+      if (!vnc) {
+        final pending = await waitForReview(app.agent);
+        expect(pending.hostKeyReview!.hasChanged, isTrue);
+        expect(app.rdpEngine.authentications, 0);
+        expect(step, 2);
+        sessions.confirmHostKey(
+          pending.id,
+          trust: true,
+          expected: pending.hostKeyReview,
+        );
+      }
+      final desktop = await attached.future.timeout(const Duration(seconds: 2));
+      expect(app.agent.pendingDesktopCertificate.value, isNull);
+      expect(desktop.captures, isEmpty);
+      desktop.view.decide(await desktop.prompt(), DesktopGrant.control);
+      await run;
+      expect(app.agent.error.value, isNull);
+      expect(app.sshEngine.connectCalls, 0);
+      expect(app.rdpEngine.authentications, vnc ? 0 : 1);
+      expect(desktop.sent.single.text, 'test');
+      expect(desktop.view.active, isFalse);
+      expect(step, 6);
+    });
+  }
+
+  for (final stop in [false, true]) {
+    test('RDP 证书确认期间${stop ? "停止" : "拒绝"}后不认证，失效的确认不能重开', () async {
+      var step = 0;
+      final connect = FakeAiConnect((request) {
+        if (++step == 1) {
+          return openAiReply(
+            '',
+            calls: [
+              desktopCall('open_service', {'host_id': 'rdp-1'}),
+            ],
+          );
+        }
+        expect(_toolResult(request.body, 'open_service')['opened'], isFalse);
+        return openAiReply('未连接');
+      });
+      final app = await setup(connect, enableDesktop: true);
+      final run = app.agent.send('打开 win-desktop');
+      final pending = await waitForReview(app.agent);
+      if (stop) {
+        app.agent.stop();
+      } else {
+        app.sessions.confirmHostKey(
+          pending.id,
+          trust: false,
+          expected: pending.hostKeyReview,
+        );
+      }
+      await run;
+      app.sessions.confirmHostKey(
+        pending.id,
+        trust: true,
+        expected: pending.hostKeyReview,
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(app.agent.pendingDesktopCertificate.value, isNull);
+      expect(app.rdpEngine.authentications, 0);
+      expect(app.sessions.sessions, isEmpty);
+      expect(step, stop ? 1 : 2);
+    });
   }
 
   for (final terminal in [true, false]) {
@@ -773,7 +1009,7 @@ void main() {
     final app = await setup(connect);
     await app.agent.send('打开多个服务');
     expect(app.sshEngine.connectCalls, 4);
-    expect(app.rdpEngine.connectCalls, 1);
+    expect(app.rdpEngine.connectedHosts, hasLength(1));
     expect(
       app.sessions.sessions.any(
         (s) => s.host.id == 'ssh-new' && s.phase == SessionPhase.hostKeyPending,

@@ -100,14 +100,16 @@ class InMemoryDaemonClient implements DaemonClient, DaemonConnectionIdentity {
   Future<void> replyCallback(
     int id, {
     Map<String, dynamic>? result,
+    bool Function()? authorizeResult,
     String? errorCode,
     String? errorMessage,
   }) async {
+    final allowed = authorizeResult?.call() ?? true;
     callbackReplies.add((
       id: id,
-      result: result,
-      errorCode: errorCode,
-      errorMessage: errorMessage,
+      result: allowed ? result : null,
+      errorCode: allowed ? errorCode : 'cancelled',
+      errorMessage: allowed ? errorMessage : '桌面共享已停止',
     ));
   }
 

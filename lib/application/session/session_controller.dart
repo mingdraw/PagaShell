@@ -961,6 +961,7 @@ class SessionController extends GetxController {
     SshGateway? gateway,
     bool temporary = false,
     bool requireTrustedHostKey = false,
+    DesktopOpenRequest? desktopOpen,
   }) => _openSession(
     host,
     credentials,
@@ -968,7 +969,10 @@ class SessionController extends GetxController {
     gateway: gateway,
     temporary: temporary,
     requireTrustedHostKey: requireTrustedHostKey,
+    desktopOpen: desktopOpen,
   );
+
+  DesktopOpenRequest? desktopOpening(String id) => _runtimes[id]?.desktopOpen;
 
   Future<String?> openLocalTerminal() => _openLocalTerminal();
 
@@ -1197,6 +1201,7 @@ class SessionController extends GetxController {
     DockerTerminalTarget? dockerTarget,
     bool temporary = false,
     bool requireTrustedHostKey = false,
+    DesktopOpenRequest? desktopOpen,
     bool x11 = false,
     Future<String?>? fileTransferDirectory,
   }) async {
@@ -1245,6 +1250,16 @@ class SessionController extends GetxController {
       temporary: temporary,
       requireTrustedHostKey: requireTrustedHostKey,
     );
+    if (host.isDesktop && desktopOpen != null) {
+      _runtimes[id]!.desktopOpen = desktopOpen;
+      desktopOpen._id = id;
+      desktopOpen._close = () async {
+        if (identical(desktopOpening(id), desktopOpen) &&
+            _find(id)?.phase.isBusy == true) {
+          await close(id);
+        }
+      };
+    }
     final session = Session(
       id: id,
       host: host,
@@ -1269,7 +1284,16 @@ class SessionController extends GetxController {
     _runtimes[id]?.credentials = credentials;
     if (gateway != null) _runtimes[id]?.gateway = gateway;
 
-    await _connect(id, host, credentials);
+    try {
+      await _connect(id, host, credentials);
+    } finally {
+      if (desktopOpen != null) {
+        desktopOpen._close = null;
+        if (identical(desktopOpening(id), desktopOpen)) {
+          _runtimes[id]?.desktopOpen = null;
+        }
+      }
+    }
     return id;
   }
 
@@ -1665,6 +1689,11 @@ class SessionController extends GetxController {
       throw const SystemProxyException('恢复系统代理失败，请重试停止代理');
     }
   }
+
+  /// The domain used for this login may come from a bound identity which
+  /// has since changed. Match the live session without exposing credentials.
+  String rdpLoginDomain(Session session) =>
+      _runtimes[session.id]?.credentials?.rdpDomain ?? session.host.rdpDomain;
 
   SshCredentials? _retryCredentials(Session session) => switch (session.kind) {
     SessionKind.portForward ||
@@ -2460,8 +2489,10 @@ class SessionController extends GetxController {
     bool Function()? connectionCancelled,
   }) async {
     final repository = _knownHosts;
+    final opening = desktopOpening(id);
     bool cancelled() =>
         _disposed ||
+        opening?.current == false ||
         connectionCancelled?.call() == true ||
         _find(id) == null ||
         _find(id)?.phase == SessionPhase.stopping;
@@ -2475,6 +2506,9 @@ class SessionController extends GetxController {
     if (trusted != null &&
         trusted.matches(key) &&
         (!key.isRdp || key.certificateError == null)) {
+      if (opening != null && (!await opening.check() || cancelled())) {
+        return false;
+      }
       _update(id, (s) => s.copyWith(phase: SessionPhase.authenticating));
       return true;
     }
@@ -2498,11 +2532,13 @@ class SessionController extends GetxController {
     );
     bool accepted;
     try {
+      if (key.isRdp) opening?.onCertificate?.call(_find(id));
       accepted = await decision.future.timeout(
         const Duration(minutes: 2),
         onTimeout: () => false,
       );
     } finally {
+      if (key.isRdp) opening?.onCertificate?.call(null);
       if (identical(_runtimes[id]?.hostKeyDecision, decision)) {
         _runtimes[id]?.hostKeyDecision = null;
       }
@@ -2511,7 +2547,15 @@ class SessionController extends GetxController {
     if (review.hasChanged && !key.isRdp) {
       throw HostKeyChangedException(review, '主机指纹已变更，已拒绝连接；请通过可信渠道核验服务器密钥');
     }
-    if (!accepted) return false;
+    if (!accepted) {
+      if (key.isRdp) opening?.certificateDenied = true;
+      return false;
+    }
+    // Revalidate the originating tool request before persisting trust or
+    // allowing authentication. A late click cannot re-open a cancelled call.
+    if (opening != null && (!await opening.check() || cancelled())) {
+      return false;
+    }
     if (key.isRdp && (review.hasChanged || key.certificateError != null)) {
       // This exception only applies to the current TLS connection.
       _update(id, (s) => s.copyWith(phase: SessionPhase.authenticating));
@@ -2544,10 +2588,15 @@ class SessionController extends GetxController {
   }
 
   /// RDP 可确认本次证书例外；SSH 已变更密钥始终拒绝。
-  void confirmHostKey(String id, {required bool trust}) {
+  void confirmHostKey(
+    String id, {
+    required bool trust,
+    HostKeyReview? expected,
+  }) {
     final decision = _runtimes[id]?.hostKeyDecision;
     final review = _find(id)?.hostKeyReview;
     if (decision == null || decision.isCompleted || review == null) return;
+    if (expected != null && !identical(expected, review)) return;
     decision.complete(trust && (review.presented.isRdp || !review.hasChanged));
   }
 

@@ -48,7 +48,8 @@ enum _Preference {
   hostLabelCatalog('host_label_catalog'),
   windowPlacement('window_placement'),
   experimentalMosh('experimental_mosh'),
-  experimentalRemoteCode('experimental_remote_code');
+  experimentalRemoteCode('experimental_remote_code'),
+  experimentalDesktopControl('experimental_desktop_control');
 
   const _Preference(this.key);
   final String key;
@@ -79,6 +80,7 @@ class DriftSettingsRepository
   static const _experimentalKeys = {
     ExperimentalFeature.mosh: _Preference.experimentalMosh,
     ExperimentalFeature.remoteCode: _Preference.experimentalRemoteCode,
+    ExperimentalFeature.desktopControl: _Preference.experimentalDesktopControl,
   };
   static const _recordingDirectoryKey = 'recording_directory';
   static const _recordingsKey = 'recordings_v1';

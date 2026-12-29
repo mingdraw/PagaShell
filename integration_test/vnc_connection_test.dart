@@ -10,14 +10,23 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart'
     show AnyhowException;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart' show RxBool;
 import 'package:integration_test/integration_test.dart';
+import 'package:pagashell/application/rdp/desktop_tools.dart';
+import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/domain/vnc/vnc_engine.dart';
 import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
+import 'package:pagashell/infrastructure/window/native_app_window.dart';
+import 'package:pagashell/presentation/rdp/desktop_capture.dart';
+import 'package:pagashell/presentation/rdp/rdp_surface.dart';
+import 'package:pagashell/presentation/rdp/rdp_window_platform.dart';
 import 'package:pagashell/src/rust/api/desktop.dart' as rdp;
 import 'package:pagashell/src/rust/frb_generated.dart';
+
+import '../test/support/desktop_fixture.dart';
 
 /// Runs the real Dart → FRB → Rust → TCP path without saved user data.
 /// flutter test integration_test/vnc_connection_test.dart -d macos
@@ -39,6 +48,13 @@ void main() {
   });
 
   testWidgets('原生 VNC 首帧、音频开关、局部更新、键鼠及断开', (tester) async {
+    // Only the mock RFB peer supplies input for this test. LiveTest's
+    // physical mouse inspector looks up a RenderView even for the final
+    // AppKit exit packet dispatched after removing the secondary view.
+    final live = tester.binding as LiveTestWidgetsFlutterBinding;
+    final inspector = live.deviceEventDispatcher;
+    live.deviceEventDispatcher = null;
+    addTearDown(() => live.deviceEventDispatcher = inspector);
     const width = 1280;
     const height = 800;
     final textureSetting =
@@ -99,7 +115,7 @@ void main() {
         final encodings = ByteData.sublistView(await reader.read(count * 4));
         expect([
           for (var i = 0; i < count; i++) encodings.getInt32(i * 4),
-        ], contains(-259));
+        ], containsAll([-259, -239]));
         expect((await reader.read(10)).sublist(0, 2), [3, 0]);
         peer!.add([
           0, 0, 0, 1, // QEMU Audio capability acknowledgment.
@@ -152,7 +168,7 @@ void main() {
             if (!prefetched.isCompleted) prefetched.complete();
           } else {
             inputs.add([kind, ...body]);
-            if (inputs.length == 26 && !inputReceived.isCompleted) {
+            if (inputs.length == 35 && !inputReceived.isCompleted) {
               inputReceived.complete(inputs.toList());
             }
           }
@@ -239,6 +255,11 @@ void main() {
         expect(frame.rgba.length, width * height * 4);
         expect(frame.rgba.sublist(0, 8), [255, 0, 0, 255, 0, 255, 0, 255]);
       }
+      // Read the already delivered desktop without requesting another frame.
+      final surface = RdpSurface();
+      addTearDown(surface.dispose);
+      await surface.apply(frame);
+      await _checkCapture(surface, [255, 0, 0, 255, 0, 255, 0, 255]);
       // VNC can request the next update before the viewer releases its frame.
       await prefetched.future.timeout(const Duration(seconds: 5));
       final audio = desktop as RdpAudioSession;
@@ -267,6 +288,29 @@ void main() {
       visibility.setFramesVisible(true);
       expect(await nextFrame.timeout(const Duration(seconds: 5)), isTrue);
       final delta = frames.current;
+      await surface.apply(delta);
+      // A cursor-only update must not complete desktop_wait(change), detach
+      // an existing native texture or invalidate the remote pixel surface.
+      final cursorOnly = frames.moveNext();
+      peer!.add([
+        0, 0, 0, 1, // FramebufferUpdate, one 1x1 cursor at hotspot 0, 0.
+        0, 0, 0, 0, 0, 1, 0, 1,
+        255, 255, 255, 17, // CursorPseudo (-239).
+        0, 255, 0, 0, 128, // Opaque green pixel and 1-bit mask.
+      ]);
+      expect(await cursorOnly.timeout(const Duration(seconds: 5)), isTrue);
+      final cursor = frames.current;
+      expect(cursor.cursor?.kind, RdpCursorKind.bitmap);
+      expect(cursor.cursor?.rgba, [0, 255, 0, 255]);
+      expect(cursor.rgba, isEmpty);
+      expect(cursor.textureId, isNull);
+      final generation = surface.generation;
+      await surface.apply(cursor);
+      expect(surface.generation, generation);
+      expect(surface.textureId, frame.textureId);
+      if (!expectTexture) {
+        await _checkCapture(surface, [17, 34, 56, 255, 0, 255, 0, 255]);
+      }
       if (expectTexture) {
         expect(delta.textureId, frame.textureId);
         expect(delta.rgba, isEmpty);
@@ -282,39 +326,69 @@ void main() {
             0,
             255,
           ]);
+          await _checkCapture(surface, [17, 34, 56, 255, 0, 255, 0, 255]);
           // Recycle the native buffers. Every patch must preserve the other
           // pixel, including changes written to another slot in the meantime.
           final expected = [17, 34, 56, 255, 0, 255, 0, 255];
-          for (var i = 1; i <= 10; i++) {
-            final x = i % 2;
-            final update = frames.moveNext();
-            peer!.add([
-              0,
-              0,
-              0,
-              1,
-              0,
-              x,
-              0,
-              0,
-              0,
-              1,
-              0,
-              1,
-              0,
-              0,
-              0,
-              0,
-              i + 17,
-              i + 43,
-              i + 81,
-              0,
-            ]);
-            expect(await update.timeout(const Duration(seconds: 5)), isTrue);
-            expect(frames.current.textureId, frame.textureId);
-            expected.setRange(x * 4, x * 4 + 3, [i + 81, i + 43, i + 17]);
+          final platform = RdpWindowPlatform();
+          final extra = await platform.create('VNC local texture test');
+          final texture = textureKey.currentContext!.widget;
+          try {
+            await tester.pumpWidget(
+              ViewAnchor(
+                view: View(
+                  view: extra,
+                  child: Center(child: texture),
+                ),
+                child: const SizedBox.shrink(),
+              ),
+            );
+            expect(await platform.action(extra.viewId, 'show'), isTrue);
+            expect(View.of(textureKey.currentContext!).viewId, extra.viewId);
             await _expectTexturePixels(tester, textureKey, expected);
+            await _checkCapture(surface, expected);
+            for (var i = 1; i <= 10; i++) {
+              final x = i % 2;
+              final update = frames.moveNext();
+              peer!.add([
+                0,
+                0,
+                0,
+                1,
+                0,
+                x,
+                0,
+                0,
+                0,
+                1,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                i + 17,
+                i + 43,
+                i + 81,
+                0,
+              ]);
+              expect(await update.timeout(const Duration(seconds: 5)), isTrue);
+              expect(frames.current.textureId, frame.textureId);
+              expected.setRange(x * 4, x * 4 + 3, [i + 81, i + 43, i + 17]);
+              await _expectTexturePixels(tester, textureKey, expected);
+            }
+            await _checkCapture(surface, expected);
+            expect(await platform.action(extra.viewId, 'leave'), isTrue);
+          } finally {
+            await tester.pumpWidget(Center(child: texture));
+            await platform.action(extra.viewId, 'destroy');
           }
+          expect(
+            View.of(textureKey.currentContext!).viewId,
+            ui.PlatformDispatcher.instance.implicitView!.viewId,
+          );
+          await _expectTexturePixels(tester, textureKey, expected);
+          await _checkCapture(surface, expected);
           await tester.pumpWidget(const SizedBox.shrink());
         }
       } else {
@@ -334,6 +408,65 @@ void main() {
           255,
         ]);
       }
+      // Remove the texture widget and hide the test window. No pump or
+      // visible compositor may be needed to capture newer remote pixels.
+      final window = NativeAppWindow();
+      final wasVisible = await window.isVisible();
+      debugPrint('VNC_BACKGROUND_CAPTURE hiding, wasVisible=$wasVisible');
+      if (wasVisible) await window.hide();
+      try {
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        expect(await window.isVisible(), isFalse);
+        for (var i = 0; i < 3; i++) {
+          final next = frames.moveNext();
+          peer!.add([
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            31 + i,
+            41 + i,
+            51 + i,
+            0,
+            61 + i,
+            71 + i,
+            81 + i,
+            0,
+          ]);
+          expect(await next.timeout(const Duration(seconds: 5)), isTrue);
+          await surface.apply(frames.current);
+          // Windows notifies Flutter that the native upload has completed
+          // via its message queue, independently of the frame metadata.
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+          await _checkCapture(surface, [
+            51 + i,
+            41 + i,
+            31 + i,
+            255,
+            81 + i,
+            71 + i,
+            61 + i,
+            255,
+          ]).timeout(const Duration(seconds: 5));
+        }
+        debugPrint(
+          'VNC_BACKGROUND_CAPTURE hidden=true texture=${surface.textureId != null} updates=3',
+        );
+      } finally {
+        if (wasVisible) await window.show();
+      }
       await frames.cancel();
       await desktop.keySymbol(0xff51, down: true);
       await desktop.keySymbol(0xff51, down: false);
@@ -343,6 +476,7 @@ void main() {
         RdpPointerInput(1, 0, 0x0400, wheel: 960),
       ]);
       await desktop.pointer(1, 0, 0x1000);
+      await _exerciseDesktopTools(desktop, surface);
       final inputs = await inputReceived.future.timeout(
         const Duration(seconds: 5),
       );
@@ -356,6 +490,16 @@ void main() {
           [5, 1, 0, 1, 0, 0],
         ],
         [5, 0, 0, 1, 0, 0],
+        // The shared tool chain maps the last pixel of a 640x400 screenshot
+        // to (1279,799), and releases the right button and both keys.
+        for (final mask in [0, 4, 0]) [5, mask, 4, 255, 3, 31],
+        [4, 1, 0, 0, 0, 0, 255, 227],
+        [4, 1, 0, 0, 0, 0, 255, 27],
+        [4, 0, 0, 0, 0, 0, 255, 27],
+        [4, 0, 0, 0, 0, 0, 255, 227],
+        // U+4E2D, without using the clipboard.
+        [4, 1, 0, 0, 1, 0, 78, 45],
+        [4, 0, 0, 0, 1, 0, 78, 45],
       ]);
       expect(await desktop.resize(1024, 768), isFalse);
       await desktop.close();
@@ -373,6 +517,130 @@ void main() {
       await listener.close();
     }
   }, timeout: const Timeout(Duration(minutes: 1)));
+}
+
+class _NoSsh extends Fake implements SshEngine {}
+
+Future<void> _exerciseDesktopTools(
+  VncEngineSession engine,
+  RdpSurface surface,
+) async {
+  final sessions = SessionController(engine: _NoSsh());
+  final target = desktopSession(engine);
+  sessions.sessions.add(target);
+  final tools = DesktopTools(RxBool(true), sessions)..onInit();
+  final capture = DesktopCapture(surface);
+  var visible = true;
+  final view = DesktopView(
+    visible: () => visible,
+    backgroundReady: () => true,
+    size: () => (width: surface.width, height: surface.height),
+    revision: () => surface.generation,
+    capture: capture.capture,
+    sample: capture.sample,
+    send: (input, valid) async {
+      if (!valid()) return false;
+      if (input.text case final text?) {
+        await engine.text(text);
+      } else {
+        await (engine as RdpBatchInputSession).inputBatch(input.events);
+      }
+      return true;
+    },
+  );
+  tools.attach(engine, view);
+  try {
+    Future<DesktopResult> call(DesktopTool tool, Map<String, Object?> args) =>
+        tools.call(
+          tool,
+          {'session_id': target.id, 'purpose': 'Check desktop', ...args},
+          target: target,
+          caller: DesktopFixture.mcp,
+          canControl: true,
+          valid: () => true,
+        );
+    // Real VNC pixels remain available in the background. Neither passive
+    // observation nor an interrupted input review should send a mouse event.
+    for (final mode in [DesktopGrant.observe, DesktopGrant.ask]) {
+      final start = call(DesktopTool.screenshot, {'max_edge': 640});
+      view.decide(view.prompt.value!, mode);
+      final first = await start;
+      expect(first.image, isNotNull);
+      visible = false;
+      final input = call(DesktopTool.mouse, {
+        'frame_id': first.data['frame_id'],
+        'action': 'click',
+        'button': 'left',
+        'x': 20,
+        'y': 20,
+      });
+      if (mode == DesktopGrant.ask) {
+        expect(view.prompt.value?.tool, DesktopTool.mouse);
+        view.cancelPendingApproval();
+      }
+      expect((await input).denied, isTrue);
+      final next = await call(DesktopTool.screenshot, {'max_edge': 640});
+      expect(next.image, isNotNull, reason: next.data.toString());
+      expect(view.grant.value, mode);
+      expect(view.blocksLocalInput, mode == DesktopGrant.ask);
+      expect(view.prompt.value, isNull);
+      tools.revoke(DesktopFixture.mcp);
+      expect(view.active, isFalse);
+      visible = true;
+    }
+    for (final (tool, args) in <(DesktopTool, Map<String, Object>)>[
+      (
+        DesktopTool.mouse,
+        {'action': 'click', 'button': 'right', 'x': 639, 'y': 399},
+      ),
+      (
+        DesktopTool.keyboard,
+        {
+          'keys': ['Ctrl', 'Esc'],
+        },
+      ),
+      (DesktopTool.type, {'text': '中'}),
+    ]) {
+      final shot = call(DesktopTool.screenshot, {'max_edge': 640});
+      if (view.prompt.value case final request?) {
+        view.decide(request, DesktopGrant.control);
+      }
+      final result = await shot;
+      expect(result.isError, isFalse, reason: result.data.toString());
+      expect((result.data['width'], result.data['height']), (640, 400));
+      visible = false;
+      expect(view.continuous, isTrue);
+      expect(view.blocksLocalInput, isTrue);
+      final input = await call(tool, {
+        'frame_id': result.data['frame_id'],
+        ...args,
+      });
+      expect(input.data['input_sent'], isTrue, reason: input.data.toString());
+    }
+    tools.revoke(DesktopFixture.mcp);
+    expect(view.blocksLocalInput, isFalse);
+    expect(view.active, isFalse);
+  } finally {
+    tools.onClose();
+    // This test borrows the live session. The outer test owns its lifecycle.
+    sessions.sessions.clear();
+    sessions.onClose();
+  }
+}
+
+Future<void> _checkCapture(RdpSurface surface, List<int> expected) async {
+  final pixels = await DesktopCapture(surface)
+      .capture((x: 0, y: 0, width: 2, height: 1), 1280);
+  expect((pixels.width, pixels.height), (2, 1));
+  final codec = await ui.instantiateImageCodec(base64Decode(pixels.pngBase64));
+  final frame = await codec.getNextFrame();
+  try {
+    final bytes = await frame.image.toByteData();
+    expect(Uint8List.sublistView(bytes!), orderedEquals(expected));
+  } finally {
+    frame.image.dispose();
+    codec.dispose();
+  }
 }
 
 Future<void> _expectTexturePixels(

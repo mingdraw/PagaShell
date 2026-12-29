@@ -19,6 +19,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    ai_catalog::{lookup, OpsTool, ToolGroup},
     forward::{PortForwardManager, SyncedGlobalPortForwardConfig},
     mcp_ops::OpsMcpManager,
     paths::DaemonPaths,
@@ -159,12 +160,12 @@ impl LocalUiSession {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id)
             });
-        if let Some(tx) = waiter {
+        if let Some(waiter) = waiter {
             let payload = match error {
                 Some(err) => Err(err),
                 None => Ok(result.unwrap_or(Value::Null)),
             };
-            let _ = tx.send(payload);
+            let _ = waiter.tx.send(payload);
         }
         Ok(())
     }
@@ -425,9 +426,37 @@ impl DaemonHub {
         wake_ui: bool,
         timeout: Duration,
     ) -> Result<Value, IpcError> {
-        let id = self.next_callback_id.fetch_add(1, Ordering::Relaxed);
+        self.call_ui_callback_with_id(
+            self.reserve_ui_callback_id(),
+            method,
+            params,
+            wake_ui,
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    pub(super) fn reserve_ui_callback_id(&self) -> u64 {
+        self.next_callback_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) async fn call_ui_callback_with_id(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        wake_ui: bool,
+        timeout: Duration,
+        desktop_open: Option<Weak<super::mcp::McpSessionHandle>>,
+    ) -> Result<Value, IpcError> {
         let (reply_tx, mut reply_rx) = oneshot::channel();
-        let (tx, _pending) = self.register_ui_callback(wake_ui, id, reply_tx).await?;
+        let reply = UiReply {
+            tx: reply_tx,
+            desktop_open,
+            notified: false,
+        };
+        let (tx, _pending) = self.register_ui_callback(wake_ui, id, reply).await?;
         let unavailable = || IpcError::new("ui_unavailable", "UI 连接已断开");
         tokio::time::timeout(timeout, async {
             // A full outbound queue must not keep a detached UI alive.
@@ -676,8 +705,10 @@ impl DaemonHub {
                 let mcp_cfg = snapshot.settings.mcp_config.take();
                 self.sync_state(session).await?.apply_snapshot(snapshot);
                 let mcp_mode = resolve_mcp_access_mode(mcp_cfg.as_ref());
+                let desktop_tools =
+                    mcp_cfg.and_then(|mut cfg| cfg.get_mut("desktopTools").map(Value::take));
                 self.ops_mcp
-                    .apply_snapshot_settings(rc_enabled, mcp_mode)
+                    .apply_snapshot_settings(rc_enabled, mcp_mode, desktop_tools)
                     .await;
                 if let Some(Value::Array(items)) = code_projects_val {
                     let parsed: Vec<SyncedCodeProject> = items
@@ -857,6 +888,50 @@ impl DaemonHub {
                 let guard = self.state.read().await;
                 let menu = tray_menu::build_tray_menu(&guard);
                 serde_json::to_value(menu).map_err(|e| IpcError::new("internal", e.to_string()))
+            }
+            // Private UI request, never a public MCP tool. Check the original
+            // callback is still pending after local approval or a screen wait.
+            "mcp.desktop_active" => {
+                let id = params
+                    .get("callbackId")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| missing("callbackId"))?;
+                let tool = required_str("tool")?;
+                let spec = lookup(tool);
+                let opening = spec.is_some_and(|s| s.group == ToolGroup::Ops(OpsTool::OpenService));
+                let allowed = match spec {
+                    Some(spec) => opening || self.ops_mcp.desktop_enabled(spec).await,
+                    None => false,
+                };
+                let active = allowed
+                    && self.state.read().await.ui.as_ref().is_some_and(|ui| {
+                        if !session.owns(ui) {
+                            return false;
+                        }
+                        let mut callbacks = ui.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(reply) = callbacks.get_mut(&id) else {
+                            return false;
+                        };
+                        if !opening {
+                            return reply.desktop_open.is_none();
+                        }
+                        let Some(request) = reply
+                            .desktop_open
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                            .filter(|s| s.is_active())
+                        else {
+                            return false;
+                        };
+                        if !reply.notified && params["certificatePending"] == true {
+                            reply.notified = true;
+                            request.progress(
+                                "Review the RDP certificate in the PagaShell session to continue.",
+                            );
+                        }
+                        true
+                    });
+                Ok(json!({"active": active}))
             }
             "mcp.set_access_mode" => {
                 let mode = required_str("accessMode")?.to_owned();

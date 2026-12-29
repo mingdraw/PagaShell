@@ -15,6 +15,7 @@ import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/projects/project_client.dart';
 import 'package:pagashell/application/projects/project_connector.dart';
 import 'package:pagashell/application/projects/project_tools.dart';
+import 'package:pagashell/application/rdp/desktop_tools.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/daemon/daemon_client.dart';
@@ -35,6 +36,8 @@ import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 import '../support/agent_ssh_fixture.dart';
 import '../support/code_project_fixture.dart';
+import '../support/desktop_fixture.dart';
+import '../support/fake_rdp_engine.dart';
 import '../support/in_memory_ai_settings_repository.dart';
 import '../support/in_memory_binding.dart';
 import '../support/in_memory_daemon_client.dart';
@@ -89,11 +92,15 @@ void main() {
     late RemoteCodeTools remoteCode;
     late _MemoryKnownHosts knownHosts;
 
-    Future<void> setUpDeps({bool remoteCodeEnabled = false}) async {
+    Future<void> setUpDeps({
+      bool remoteCodeEnabled = false,
+      FakeRdpEngine? rdpEngine,
+    }) async {
       Get.reset();
       secretStore = InMemorySecretStore();
       knownHosts = _MemoryKnownHosts();
       InMemoryBinding(
+        rdpEngine: rdpEngine,
         knownHosts: knownHosts,
         secretStore: secretStore,
       ).dependencies();
@@ -134,6 +141,243 @@ void main() {
       )..onInit();
       remoteCode = RemoteCodeTools(remoteCodeEnabled.obs, sessions)..onInit();
     }
+
+    for (final decision in [
+      'accept',
+      'cancel',
+      'expired',
+      'disconnected',
+      'disabled',
+    ]) {
+      test('MCP 打开已保存 RDP，证书例外绑定原请求 $decision', () async {
+        const host = Host(
+          id: 'win',
+          name: 'win',
+          hostname: 'desktop.invalid',
+          username: 'ops',
+          port: 3389,
+          serviceType: ServiceType.rdp,
+        );
+        final rdp = FakeRdpEngine(
+          identity: const SshHostKey(
+            hostname: 'desktop.invalid',
+            port: 3389,
+            keyType: 'X.509 SHA-256',
+            fingerprint: 'SHA256:test-only',
+            protocol: ServerIdentityProtocol.rdp,
+            certificateError: 'expired',
+          ),
+        );
+        await setUpDeps(rdpEngine: rdp);
+        await hosts.save(host);
+        await hosts.savePassword(host.id, 'test-secret');
+        var active = true;
+        final daemon = InMemoryDaemonClient(
+          onRequest: (method, params) async => method == 'mcp.desktop_active'
+              ? {'active': active && params['callbackId'] == 63}
+              : {'ok': true},
+        );
+        await daemon.connect();
+        addTearDown(daemon.dispose);
+        final tools = Get.find<DesktopTools>();
+        if (decision == 'disabled') tools.enabled.value = false;
+        final controller = McpServerController(
+          aiSettings: aiSettings,
+          sessions: sessions,
+          hosts: hosts,
+          gateways: gateways,
+          identities: identities,
+          daemon: daemon,
+          desktop: tools,
+          knownHosts: knownHosts,
+        )..onInit();
+        addTearDown(controller.onClose);
+        await controller.ready;
+        await daemon.sendCallback(63, 'ui.mcp_ops_call', {
+          'tool': 'open_service',
+          'desktopOpen': true,
+          'arguments': {'name': 'win', 'kind': 'remoteDesktop', 'trust': true},
+        });
+        await Future<void>.delayed(Duration.zero);
+        final pending = sessions.sessions.single;
+        expect(pending.phase, SessionPhase.hostKeyPending);
+        expect(sessions.desktopOpening(pending.id)!.mcp, isTrue);
+        expect(rdp.authentications, 0);
+        expect(daemon.callbackReplies, isEmpty);
+        expect(
+          daemon.requests.where((r) => r.params['certificatePending'] == true),
+          hasLength(1),
+        );
+        expect(daemon.requests.toString(), isNot(contains('SHA256:test-only')));
+        daemon.emitEvent('mcp.desktop_open_cancelled', {'callbackId': 62});
+        await Future<void>.delayed(Duration.zero);
+        expect(sessions.desktopOpening(pending.id)!.current, isTrue);
+        if (decision == 'cancel' || decision == 'disabled') {
+          daemon.emitEvent('mcp.desktop_open_cancelled', {'callbackId': 63});
+        } else if (decision == 'disconnected') {
+          await daemon.disconnect();
+          daemon.emitEvent('daemon.disconnected');
+        } else if (decision == 'expired') {
+          active = false;
+        }
+        await Future<void>.delayed(Duration.zero);
+        sessions.confirmHostKey(
+          pending.id,
+          trust: true,
+          expected: pending.hostKeyReview,
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(rdp.authentications, decision == 'accept' ? 1 : 0);
+        expect(await knownHosts.listAll(), isEmpty);
+        expect(sessions.desktopOpening(pending.id), isNull);
+        if (decision == 'disconnected') {
+          expect(daemon.callbackReplies, isEmpty);
+        } else {
+          final result = daemon.callbackReplies.single.result!;
+          expect(result['isError'], decision != 'accept');
+          expect(result.toString(), isNot(contains('test-secret')));
+          expect(result.toString(), isNot(contains('test-only')));
+          if (decision == 'accept') {
+            expect(result['text'], contains('"supportsDesktop":true'));
+            expect(result['text'], contains(pending.id));
+          }
+        }
+        if (decision != 'accept') expect(sessions.sessions, isEmpty);
+        await sessions.closeAll();
+      });
+    }
+
+    test('desktop MCP private callback binds consent to one transport and honors revocation', () async {
+      await setUpDeps();
+      final daemon = InMemoryDaemonClient(
+        onRequest: (method, args) async => method == 'mcp.desktop_active'
+            ? {
+                'active': !{17, 25}.contains(args['callbackId']),
+              }
+            : {'ok': true},
+      );
+      addTearDown(daemon.dispose);
+      await daemon.connect();
+      final tools = Get.find<DesktopTools>();
+      final desktop = DesktopFixture(sessions, tools, vnc: true);
+      final controller = McpServerController(
+        aiSettings: aiSettings,
+        sessions: sessions,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        daemon: daemon,
+        desktop: tools,
+      )..onInit();
+      addTearDown(controller.onClose);
+      await controller.ready;
+      await controller.setAccessMode(McpAccessMode.readOnly);
+      Future<void> send(
+        int id,
+        DesktopTool tool, {
+        int? client = 7,
+        Map<String, dynamic> values = const {},
+      }) async {
+        await daemon.sendCallback(id, 'ui.mcp_ops_call', {
+          'tool': tool.id,
+          'desktopClientId': ?client,
+          'arguments': desktop.args(tool, values),
+        });
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      Future<Map<String, dynamic>> result(int id) async {
+        for (var i = 0; i < 50; i++) {
+          final reply = daemon.callbackReplies
+              .where((r) => r.id == id)
+              .firstOrNull;
+          if (reply != null) return reply.result!;
+          await Future<void>.delayed(Duration.zero);
+        }
+        fail('missing callback response');
+      }
+
+      await send(
+        10,
+        DesktopTool.screenshot,
+        client: null,
+        values: {'desktopClientId': 7},
+      );
+      expect((await result(10))['auditStatus'], 'denied');
+      expect(desktop.view.active, isFalse);
+      await send(11, DesktopTool.screenshot);
+      final prompt = await desktop.prompt();
+      expect(prompt.canControl, isFalse);
+      expect(prompt.caller, (mcp: true, identity: 7));
+      desktop.view.decide(prompt, DesktopGrant.observe);
+      final shot = await result(11);
+      expect(shot['imagePng'], DesktopFixture.image);
+      expect(shot['text'], isNot(contains(DesktopFixture.image)));
+      desktop.token = (shot['structuredContent'] as Map)['frame_id'] as String;
+      await send(12, DesktopTool.type, values: {'text': 'check'});
+      expect((await result(12))['auditStatus'], 'denied');
+      await controller.setAccessMode(McpAccessMode.fullAccess);
+      expect(desktop.view.active, isFalse);
+      await send(13, DesktopTool.screenshot);
+      desktop.view.decide(await desktop.prompt(), DesktopGrant.control);
+      desktop.token =
+          ((await result(13))['structuredContent'] as Map)['frame_id']
+              as String;
+      await send(14, DesktopTool.type, client: 8, values: {'text': 'other'});
+      expect((await result(14))['auditStatus'], 'denied');
+      daemon.emitEvent('mcp.desktop_revoked', {'clientId': 8});
+      daemon.emitEvent('mcp.desktop_revoked', {
+        'clientId': 7,
+        'sessionId': 'other',
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(desktop.view.active, isTrue);
+      final writing = Completer<void>();
+      desktop.pendingInput = writing.future;
+      await send(21, DesktopTool.type, values: {'text': 'cancelled'});
+      void cancel(int id) => daemon.emitEvent('mcp.desktop_revoked', {
+        'clientId': 7,
+        'sessionId': desktop.session.id,
+        'callbackId': id,
+      });
+      cancel(21);
+      await Future<void>.delayed(Duration.zero);
+      writing.complete();
+      expect((await result(21))['auditStatus'], 'denied');
+      expect(desktop.sent, isEmpty);
+      expect(desktop.view.continuous, isTrue);
+      expect(desktop.view.blocksLocalInput, isTrue);
+      await send(22, DesktopTool.type, values: {'text': 'stale frame'});
+      expect((await result(22))['auditStatus'], 'denied');
+      await send(25, DesktopTool.screenshot);
+      expect((await result(25))['auditStatus'], 'denied');
+      expect(desktop.view.continuous, isTrue);
+      await send(23, DesktopTool.screenshot);
+      desktop.token =
+          ((await result(23))['structuredContent'] as Map)['frame_id']
+              as String;
+      cancel(21); // Late cancellation must not invalidate the new screenshot.
+      await Future<void>.delayed(Duration.zero);
+      await send(15, DesktopTool.type, values: {'text': 'check'});
+      final input = await result(15);
+      expect(input['isError'], isFalse);
+      expect(input.containsKey('imagePng'), isFalse);
+      expect(desktop.sent.single.text, 'check');
+      daemon.emitEvent('mcp.desktop_revoked', {'clientId': 7});
+      await Future<void>.delayed(Duration.zero);
+      expect(desktop.view.active, isFalse);
+      await send(16, DesktopTool.screenshot);
+      await desktop.prompt();
+      daemon.emitEvent('daemon.disconnected', {});
+      expect((await result(16))['auditStatus'], 'denied');
+      expect(desktop.view.active, isFalse);
+      await send(17, DesktopTool.screenshot);
+      desktop.view.decide(await desktop.prompt(), DesktopGrant.control);
+      expect((await result(17))['auditStatus'], 'denied');
+      expect(desktop.captures, hasLength(3));
+      expect(desktop.view.active, isFalse);
+      expect(controller.auditLogs, isEmpty);
+    });
 
     test('syncs permissions and handles events and callbacks without double auditing', () async {
       await setUpDeps(remoteCodeEnabled: true);

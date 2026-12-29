@@ -7,11 +7,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:pagashell/app.dart';
 import 'package:pagashell/application/hosts/host_controller.dart';
+import 'package:pagashell/application/rdp/desktop_tools.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
+import 'package:pagashell/application/tray/system_tray_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/entities/workspace_preferences.dart';
+import 'package:pagashell/domain/rdp/rdp_clipboard.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/rdp/rdp_resolution.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
@@ -28,8 +31,11 @@ import 'package:pagashell/presentation/shell/widgets/sidebar.dart';
 import 'package:pagashell/presentation/theme/app_theme.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import 'support/desktop_fixture.dart';
 import 'support/fake_app_window.dart';
+import 'support/fake_rdp_clipboard.dart';
 import 'support/fake_rdp_engine.dart';
+import 'support/fake_rdp_windows.dart';
 import 'support/fake_vnc_engine.dart';
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
@@ -49,6 +55,10 @@ final _graphicsWithoutResize = rdpSessionError('RDP 会话运行失败：$_graph
 final _graphicsAfterResize = rdpSessionError(
   'RDP 会话运行失败：RDP 调整分辨率后远端图形异常 (0x0000112F): '
   '$_graphicsMessage',
+);
+
+Finder _desktopPanel(FakeRdpSession session) => find.byWidgetPredicate(
+  (widget) => widget is RdpDesktopPanel && identical(widget.session, session),
 );
 
 Future<void> _frame(
@@ -72,7 +82,10 @@ Future<void> _frame(
       () => Future<void>.delayed(const Duration(milliseconds: 20)),
     );
     await tester.pump();
-    final image = find.byKey(_imageKey);
+    final image = find.descendant(
+      of: _desktopPanel(session),
+      matching: find.byKey(_imageKey),
+    );
     if (image.evaluate().isNotEmpty) {
       final surface =
           (tester.widget<CustomPaint>(image).painter! as RdpSurfacePainter)
@@ -146,6 +159,7 @@ Future<SessionController> _shell(
   bool startFullscreen = false,
 }) async {
   tester.view.physicalSize = const Size(1280, 800);
+  FakeRdpWindows.install(tester);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
@@ -179,20 +193,22 @@ Future<FakeRdpSession> _desktop(
   SessionController sessions, {
   bool fixedResolution = true,
   ServiceType serviceType = ServiceType.rdp,
+  String id = 'desktop',
+  FakeRdpSession? engine,
 }) async {
-  final desktop = serviceType == ServiceType.vnc
-      ? FakeVncSession()
-      : FakeRdpSession();
+  final desktop =
+      engine ??
+      (serviceType == ServiceType.vnc ? FakeVncSession() : FakeRdpSession());
   sessions.sessions.add(
     Session(
-      id: 'desktop',
+      id: id,
       host: _desktopHost(serviceType),
       kind: SessionKind.remoteDesktop,
       phase: SessionPhase.ready,
       desktopSession: desktop,
     ),
   );
-  sessions.activate('desktop');
+  sessions.activate(id);
   await tester.pump();
   // 先让自动展开的连接栏就位，再发送首帧。避免等待动画时触发自适应分辨率请求。
   if (Get.find<SettingsController>().workspacePreferences.value.mode ==
@@ -209,7 +225,7 @@ Future<FakeRdpSession> _desktop(
   return desktop;
 }
 
-// 使用 FakeAppWindow 替代旧版 MethodChannel('window_manager') 桩。
+FakeRdpWindows get _windows => FakeRdpWindows.instance;
 
 void main() {
   tearDown(() {
@@ -745,11 +761,15 @@ void main() {
     await tester.tap(find.byKey(_enterKey));
     await tester.pumpAndSettle();
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    final view = tester.viewOf(find.byKey(_exitKey));
     await mouse.addPointer(location: const Offset(6, 120));
-    await mouse.down(tester.getCenter(find.text('RDP · 1280 × 800')));
-    await mouse.up();
+    await mouse.down(
+      tester.getCenter(find.text('RDP · 1280 × 800')),
+      view: view,
+    );
+    await mouse.up(view: view);
     expect(desktop.pointers.where((e) => e.$3 == 0x9000), isEmpty);
-    await mouse.moveTo(const Offset(6, 120));
+    await mouse.moveTo(const Offset(6, 120), view: view);
     await tester.pump();
     await tester.pump(const Duration(seconds: 2));
     expect(find.byKey(_exitKey), findsNothing);
@@ -757,20 +777,21 @@ void main() {
     final reveal = find.byKey(const ValueKey('rdp-fullscreen-reveal'));
     expect(tester.getSize(reveal).height, greaterThan(4));
     expect(tester.getTopLeft(reveal).dy, greaterThan(0));
-    await mouse.moveTo(tester.getCenter(reveal));
+    await mouse.moveTo(tester.getCenter(reveal), view: view);
     await tester.pump();
     expect(find.byKey(_exitKey).hitTestable(), findsOneWidget);
 
     final pin = find.byKey(const ValueKey('rdp-fullscreen-pin'));
-    await mouse.moveTo(tester.getCenter(pin));
+    await mouse.moveTo(tester.getCenter(pin), view: view);
     await tester.tap(pin, kind: PointerDeviceKind.mouse);
-    await mouse.moveTo(const Offset(6, 120));
+    await mouse.moveTo(const Offset(6, 120), view: view);
     await tester.pump();
     await tester.pump(const Duration(seconds: 3));
     expect(find.byKey(_exitKey).hitTestable(), findsOneWidget);
     await tester.tap(find.byKey(_exitKey));
     await tester.pumpAndSettle();
-    expect(native.fullscreenRequests, [true, false]);
+    expect(native.fullscreenRequests, isEmpty);
+    expect(_windows.windows, isEmpty);
     await mouse.removePointer();
     await sessions.closeAll();
     await tester.pumpAndSettle();
@@ -850,7 +871,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('$platform 全屏隐藏侧栏标签，悬浮框退出且保留画面和会话', (tester) async {
+    testWidgets('$platform 独立全屏保留主窗口侧栏和标签，退出时复用面板和会话', (tester) async {
       final native = FakeAppWindow();
       final sessions = await _shell(tester, platform, appWindow: native);
       final desktop = await _desktop(tester, sessions);
@@ -864,13 +885,16 @@ void main() {
       );
       await tester.tap(find.byKey(_enterKey));
       await tester.pumpAndSettle();
-      expect(native.fullscreenRequests, [true]);
+      expect(native.fullscreenRequests, isEmpty);
+      expect(_windows.windows.values.single, contains('RDP'));
+      expect(tester.viewOf(find.byKey(_imageKey)).viewId, _windows.focused);
+      expect(tester.viewOf(find.text('当前画面已全屏显示')), same(tester.view));
       expect(find.byKey(_exitKey).hitTestable(), findsOneWidget);
-      expect(find.byType(shadcn.TabPane<String>), findsNothing);
-      expect(find.byType(Sidebar), findsNothing);
+      expect(find.byType(shadcn.TabPane<String>), findsOneWidget);
+      expect(tester.state(find.byType(Sidebar)), same(sidebar));
       expect(
         find.byKey(const ValueKey('agent-panel')).hitTestable(),
-        findsNothing,
+        findsOneWidget,
       );
       expect(tester.state(find.byType(RdpDesktopPanel)), same(state));
       final fitted = find
@@ -882,7 +906,9 @@ void main() {
       expect(tester.getSize(find.byKey(_imageKey)), const Size(1600, 900));
       await tester.tap(find.byKey(_exitKey));
       await tester.pumpAndSettle();
-      expect(native.fullscreenRequests, [true, false]);
+      expect(native.fullscreenRequests, isEmpty);
+      expect(_windows.windows, isEmpty);
+      expect(tester.viewOf(find.byKey(_imageKey)), same(tester.view));
       expect(find.byKey(_exitKey), findsNothing);
       expect(find.byType(shadcn.TabPane<String>), findsOneWidget);
       expect(tester.state(find.byType(Sidebar)), same(sidebar));
@@ -928,7 +954,7 @@ void main() {
             await tester.pumpAndSettle();
             expect(find.byKey(_exitKey), findsOneWidget);
           }
-          await tester.tapAt(tester.getCenter(find.byKey(_imageKey)));
+          await tester.tap(find.byKey(_imageKey));
           await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
           await tester.sendKeyEvent(LogicalKeyboardKey.keyW);
           await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
@@ -958,7 +984,7 @@ void main() {
       }, variant: const TargetPlatformVariant({TargetPlatform.macOS}));
     }
 
-    testWidgets('AI 模式保留 ${serviceType.label} 画面、连接和草稿，退出全屏还原双侧操作', (
+    testWidgets('AI 模式保留 ${serviceType.label} 画面、连接和草稿，全屏时可继续操作主窗口', (
       tester,
     ) async {
       final native = FakeAppWindow();
@@ -980,12 +1006,15 @@ void main() {
       final state = tester.state(find.byType(RdpDesktopPanel));
       await tester.tap(find.byKey(_enterKey));
       await tester.pumpAndSettle();
-      expect(native.fullscreenRequests, [true]);
-      expect(input, findsNothing);
+      expect(native.fullscreenRequests, isEmpty);
+      expect(_windows.windows, hasLength(1));
+      expect(input, findsOneWidget);
+      expect(find.text('当前画面已全屏显示'), findsOneWidget);
       expect(tester.state(find.byType(RdpDesktopPanel)), same(state));
       await tester.tap(find.byKey(_exitKey));
       await tester.pumpAndSettle();
-      expect(native.fullscreenRequests, [true, false]);
+      expect(native.fullscreenRequests, isEmpty);
+      expect(_windows.windows, isEmpty);
       expect(
         tester.widget<AppTextFormField>(input).controller.text,
         'Preserve draft',
@@ -1023,6 +1052,7 @@ void main() {
       await tester.pump();
       expect(sessions.sessions.single.phase.isBusy, isTrue);
       expect(native.fullscreenRequests, isEmpty);
+      expect(_windows.calls, isEmpty);
 
       final desktop = serviceType == ServiceType.rdp
           ? FakeRdpSession()
@@ -1030,18 +1060,34 @@ void main() {
       pending.complete(desktop);
       final id = await opening;
       await tester.pump();
-      expect(native.fullscreenRequests, [true]);
+      await _frame(
+        tester,
+        desktop,
+        1280,
+        800,
+        protocolLabel: serviceType.label,
+      );
+      await tester.pumpAndSettle();
+      expect(native.fullscreenRequests, isEmpty);
+      expect(_windows.windows.values.single, contains(serviceType.label));
       expect(
         tester.widget<RdpDesktopPanel>(find.byType(RdpDesktopPanel)).fullscreen,
         isTrue,
       );
 
-      native.emitFullScreen(false);
+      _windows.emit('exit');
+      await tester.pumpAndSettle();
       sessions.openSettings();
       await tester.pump();
       sessions.activate(id);
       await tester.pump();
-      expect(native.fullscreenRequests, [true]);
+      expect(native.fullscreenRequests, isEmpty);
+      expect(_windows.windows, isEmpty);
+      expect(_windows.calls.map((call) => call.$2), [
+        'create',
+        'show',
+        'destroy',
+      ]);
       expect(
         tester.widget<RdpDesktopPanel>(find.byType(RdpDesktopPanel)).fullscreen,
         isFalse,
@@ -1069,14 +1115,15 @@ void main() {
       await tester.tap(find.byKey(_enterKey));
       await tester.pumpAndSettle();
 
-      native.emitFullscreenEvents = false;
-      expect(native.requestClose(), isFalse);
-      expect(native.requestClose(), isFalse);
+      _windows.leaving = Completer<bool>();
+      _windows.emit('close');
+      _windows.emit('close');
       await tester.pump();
-      expect(native.fullscreenRequests, [true, false]);
+      expect(native.fullscreenRequests, isEmpty);
+      expect(_windows.calls.where((call) => call.$2 == 'leave'), hasLength(1));
       expect(desktop.closes, 0);
 
-      native.emitFullScreen(false);
+      _windows.leaving!.complete(true);
       await tester.pumpAndSettle();
       expect(desktop.closes, 1);
       expect(sessions.sessions.single.id, other);
@@ -1120,21 +1167,38 @@ void main() {
       await tester.pumpAndSettle();
       final close = find.byKey(_closeKey);
       expect(close.hitTestable(), findsOneWidget);
+      final home = find.byKey(const ValueKey('rdp-show-main'));
+      final exit = find.byKey(_exitKey);
+      final homeButton = tester.widget<AppIconButton>(home);
+      final exitButton = tester.widget<AppIconButton>(exit);
+      expect((homeButton.icon as AppIcon).icon, AppIcons.home);
+      expect(homeButton.tooltip, '返回 PagaShell 主窗口');
+      expect((exitButton.icon as AppIcon).icon, AppIcons.minimize);
+      expect(exitButton.tooltip, '退出全屏');
+      expect(exitButton.semanticLabel, '退出全屏');
+      expect(tester.getSize(exit), tester.getSize(close));
+      expect(
+        find.descendant(of: exit, matching: find.byType(Text)),
+        findsNothing,
+      );
 
-      native.emitFullscreenEvents = false;
+      _windows.leaving = Completer<bool>();
       await tester.tap(close);
       await tester.pump();
-      expect(native.fullscreenRequests, [true, false]);
+      expect(_windows.calls.last.$2, 'leave');
       expect(tester.widget<AppIconButton>(close).onPressed, isNull);
+      expect(tester.widget<AppIconButton>(exit).onPressed, isNull);
+      expect(tester.widget<AppIconButton>(home).onPressed, isNull);
       expect(sessions.sessions.map((s) => s.id), ['other', 'desktop']);
       expect(desktop.closes, 0);
 
-      native.emitFullScreen(false);
+      _windows.leaving!.complete(true);
       await tester.pumpAndSettle();
       expect(sessions.sessions.single.id, 'other');
       expect(sessions.activeSessionId.value, 'other');
       expect(desktop.closes, 1);
-      expect(native.fullscreenRequests, [true, false]);
+      expect(native.fullscreenRequests, isEmpty);
+      expect(_windows.windows, isEmpty);
       expect(
         native.calls,
         isNot(anyOf(contains('close'), contains('destroy'), contains('hide'))),
@@ -1146,6 +1210,568 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('原标签可拒绝全屏共享请求和随时停止共享，只有目标桌面能授权', (tester) async {
+    final main = FakeAppWindow();
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.macOS,
+      appWindow: main,
+    );
+    final engine = await _desktop(tester, sessions);
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    final id = _windows.focused!;
+    final tools = Get.find<DesktopTools>();
+    final transport = Completer<bool>();
+    Future<DesktopResult> request() => tools.call(
+      DesktopTool.screenshot,
+      {'session_id': 'desktop', 'purpose': 'Observe'},
+      target: sessions.sessionById('desktop'),
+      caller: DesktopFixture.agent,
+      canControl: false,
+      valid: () => true,
+      verifyRequest: () => transport.future,
+    );
+    final stop = find.byKey(const ValueKey('desktop-tab-stop'));
+    final observe = find.byKey(const ValueKey('desktop-control-observe'));
+    final pending = request();
+    await tester.pumpAndSettle();
+    expect(tester.viewOf(stop), same(tester.view));
+    expect(tester.viewOf(observe).viewId, id);
+    expect(find.textContaining('请在全屏窗口中确认桌面请求'), findsOneWidget);
+    _windows.emit('blur');
+    main.emitFocused(true);
+    await tester.pumpAndSettle();
+    await tester.tap(stop);
+    await tester.pumpAndSettle();
+    expect((await pending).denied, isTrue);
+    expect(stop, findsNothing);
+    expect(observe, findsNothing);
+
+    _windows.emit('focus');
+    final accepted = request();
+    await tester.pumpAndSettle();
+    await tester.tap(observe);
+    await tester.pumpAndSettle();
+    _windows.emit('blur');
+    main.emitFocused(true);
+    await tester.pumpAndSettle();
+    expect(find.text('Agent · 正在观察'), findsNWidgets(2));
+    final backgroundStop = find.byKey(
+      const ValueKey('desktop-background-stop-desktop'),
+    );
+    expect(backgroundStop, findsNothing);
+    expect(find.text('停止共享'), findsNWidgets(2));
+    final settings = sessions.openSettings();
+    await tester.pumpAndSettle();
+    expect(tester.viewOf(backgroundStop), same(tester.view));
+    expect(find.textContaining('后台观察'), findsOneWidget);
+    final bottom = tester.getCenter(backgroundStop);
+    final move = find.byKey(const ValueKey('desktop-background-move'));
+    await tester.tap(move);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(backgroundStop).dy, lessThan(bottom.dy));
+    await tester.tap(move);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(backgroundStop), bottom);
+    await tester.tap(backgroundStop);
+    await tester.pumpAndSettle();
+    await sessions.close(settings);
+    await tester.pumpAndSettle();
+    transport.complete(true);
+    expect((await accepted).denied, isTrue);
+    expect(find.text('停止共享'), findsNothing);
+    expect(_windows.windows.keys.single, id);
+    expect(engine.closes, 0);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('开始控制时取消未完成的本机粘贴，逐次批准也需先停止控制', (tester) async {
+    final sessions = await _shell(tester, TargetPlatform.macOS);
+    final clipboard = FakeLocalClipboard();
+    Get.put<LocalClipboard>(clipboard);
+    final engine = FakeClipboardSession();
+    await _desktop(tester, sessions, engine: engine);
+    final tools = Get.find<DesktopTools>();
+    final view = tools.attachedView(engine)!;
+    final transport = Completer<bool>();
+    final read = Completer<ClipboardSnapshot>();
+    final before = clipboard.reads;
+    clipboard.onRead = () => read.future;
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(clipboard.reads, greaterThan(before));
+    expect(engine.keys, [(0x1d, true, false)]);
+    final pending = tools.call(
+      DesktopTool.screenshot,
+      {'session_id': 'desktop', 'purpose': 'Inspect'},
+      target: sessions.sessionById('desktop'),
+      caller: DesktopFixture.agent,
+      canControl: true,
+      valid: () => true,
+      verifyRequest: () => transport.future,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('desktop-control-ask')));
+    await tester.pumpAndSettle();
+    expect(view.grant.value, DesktopGrant.ask);
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    expect(view.blocksLocalInput, isTrue);
+    await tester.tap(find.byKey(_exitKey));
+    await tester.pumpAndSettle();
+    expect(view.grant.value, DesktopGrant.ask);
+    await tester.tap(find.byKey(_imageKey));
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    expect(engine.pointers, isEmpty);
+    expect(view.blocksLocalInput, isTrue);
+    await tester.tap(find.byKey(const ValueKey('desktop-control-stop')));
+    await tester.pumpAndSettle();
+    expect(view.blocksLocalInput, isFalse);
+    clipboard.onRead = null;
+    read.complete(clipboard.current);
+    transport.complete(true);
+    await tester.pumpAndSettle();
+    expect((await pending).denied, isTrue);
+    expect(engine.keys, [
+      (0x1d, true, false),
+      (0x2f, false, false),
+      (0x1d, false, false),
+    ]);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('连续控制跨全屏和分辨率变化保留，剪贴板与本机按键在停止后恢复', (tester) async {
+    final sessions = await _shell(tester, TargetPlatform.macOS);
+    final clipboard = FakeLocalClipboard();
+    Get.put<LocalClipboard>(clipboard);
+    final engine = FakeClipboardSession();
+    await _desktop(tester, sessions, engine: engine);
+    final tools = Get.find<DesktopTools>();
+    final view = tools.attachedView(engine)!;
+    expect(engine.clipboardActive.last, isTrue);
+    final transport = Completer<bool>();
+    final pending = tools.call(
+      DesktopTool.screenshot,
+      {'session_id': 'desktop', 'purpose': 'Inspect during fullscreen'},
+      target: sessions.sessionById('desktop'),
+      caller: DesktopFixture.mcp,
+      canControl: true,
+      valid: () => true,
+      verifyRequest: () => transport.future,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('共享不限时，直到当前 MCP 客户端断开或主动停止共享。'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('desktop-control-allow')));
+    await tester.pumpAndSettle();
+    expect(view.continuous, isTrue);
+    expect(engine.clipboardActive.last, isFalse);
+    final stop = find.byKey(const ValueKey('desktop-control-stop'));
+    final toolbar = find.byKey(const ValueKey('rdp-toolbar'));
+    expect(find.descendant(of: toolbar, matching: stop), findsOneWidget);
+    expect(tester.getRect(toolbar).contains(tester.getCenter(stop)), isTrue);
+    final before = engine.clipboardChanges.length;
+    clipboard.copy(const ClipboardContent(text: 'local-only'));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('desktop-tab-stop')), findsOneWidget);
+    expect(view.continuous, isTrue);
+    final status = find.byKey(const ValueKey('desktop-fullscreen-status'));
+    final statusRect = tester.getRect(status);
+    final panel = tester.getRect(_desktopPanel(engine));
+    expect(panel.right - statusRect.right, closeTo(24, 0.5));
+    expect(statusRect.top - panel.top, greaterThanOrEqualTo(24));
+    expect(statusRect.top - panel.top, lessThan(150));
+    expect(
+      statusRect.overlaps(
+        tester.getRect(find.byKey(const ValueKey('rdp-fullscreen-toolbar'))),
+      ),
+      isFalse,
+    );
+    expect(stop.hitTestable(), findsOneWidget);
+    await _frame(tester, engine, 1600, 900);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.pumpAndSettle();
+    expect(engine.keys, isEmpty);
+    expect(view.continuous, isTrue);
+    await tester.tap(find.byKey(_exitKey));
+    await tester.pumpAndSettle();
+    expect(tools.attachedView(engine), same(view));
+    expect(view.continuous, isTrue);
+    // A lost OS window falls back to the original tab with the same engine.
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    _windows.windows.clear();
+    await tester.tap(find.byKey(const ValueKey('desktop-show-window')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(_enterKey), findsOneWidget);
+    expect(tools.attachedView(engine), same(view));
+    expect(view.continuous, isTrue);
+    expect(engine.clipboardActive.last, isFalse);
+    expect(engine.clipboardChanges, hasLength(before));
+    await tester.tap(find.byKey(const ValueKey('desktop-control-stop')));
+    await tester.pumpAndSettle();
+    transport.complete(true);
+    await tester.pump();
+    expect((await pending).denied, isTrue);
+    expect(view.active, isFalse);
+    expect(engine.clipboardActive.last, isTrue);
+    await tester.tap(find.byKey(_imageKey));
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.pumpAndSettle();
+    expect(engine.keys, [(0x1e, true, false), (0x1e, false, false)]);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('全屏切换期间不接受新请求，保留仅观察至关闭会话', (tester) async {
+    final sessions = await _shell(tester, TargetPlatform.macOS);
+    final engine = await _desktop(tester, sessions);
+    final tools = Get.find<DesktopTools>();
+    final view = tools.attachedView(engine)!;
+    final transport = Completer<bool>();
+    Future<DesktopResult> request() => tools.call(
+      DesktopTool.screenshot,
+      {'session_id': 'desktop', 'purpose': 'Inspect during fullscreen'},
+      target: sessions.sessionById('desktop'),
+      caller: DesktopFixture.agent,
+      canControl: true,
+      valid: () => true,
+      verifyRequest: () => transport.future,
+    );
+    final opening = _windows.showing = Completer<bool>();
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    expect(_windows.calls.last.$2, 'show');
+    expect(view.visible(), isFalse);
+    expect((await request()).denied, isTrue);
+    opening.complete(true);
+    await tester.pumpAndSettle();
+    expect(view.visible(), isTrue);
+
+    final pending = request();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('desktop-control-observe')));
+    await tester.pumpAndSettle();
+    expect(view.grant.value, DesktopGrant.observe);
+    await tester.tap(find.byKey(_exitKey));
+    await tester.pumpAndSettle();
+    expect(view.grant.value, DesktopGrant.observe);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('rdp-toolbar')),
+        matching: find.byKey(const ValueKey('desktop-control-stop')),
+      ),
+      findsOneWidget,
+    );
+    await _frame(tester, engine, 1600, 900);
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    expect(view.grant.value, DesktopGrant.observe);
+    expect(
+      find.byKey(const ValueKey('desktop-fullscreen-status')),
+      findsOneWidget,
+    );
+    final leaving = _windows.leaving = Completer<bool>();
+    _windows.emit('close');
+    expect(view.active, isFalse);
+    transport.complete(true);
+    await tester.pumpAndSettle();
+    expect((await pending).denied, isTrue);
+    expect(_windows.calls.last.$2, 'leave');
+    expect(view.visible(), isFalse);
+    expect((await request()).denied, isTrue);
+    expect(engine.closes, 0);
+
+    // Native rejection restores the desktop but cannot revive authorization.
+    leaving.complete(false);
+    await tester.pumpAndSettle();
+    expect(find.text('无法退出全屏，请重试'), findsOneWidget);
+    expect(view.visible(), isTrue);
+    expect(view.active, isFalse);
+    expect(engine.closes, 0);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('RDP 与 VNC 同时全屏，主窗口切换与输入、剪贴板、工具请求按会话隔离', (tester) async {
+    final main = FakeAppWindow();
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.windows,
+      appWindow: main,
+    );
+    final clipboard = FakeLocalClipboard();
+    Get.put<LocalClipboard>(clipboard);
+    final rdp = FakeClipboardSession();
+    await _desktop(tester, sessions, engine: rdp);
+    final state = tester.state(_desktopPanel(rdp));
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    final first = _windows.windows.keys.single;
+    expect(_windows.focused, first);
+    expect(rdp.clipboardActive.last, isTrue);
+    rdp.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.fileOffer,
+        offerId: 8,
+      ),
+    );
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.tap(find.byKey(const ValueKey('rdp-show-main')));
+    _windows.emit('blur', first);
+    main.emitFocused(true);
+    await tester.pumpAndSettle();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    expect(rdp.keys, [(0x1d, true, false), (0x1d, false, false)]);
+    expect(rdp.clipboardActive.last, isTrue);
+    expect(rdp.clipboardFileLists, [8]);
+    rdp.clipboardOutput.add(
+      const RdpClipboardEvent(
+        kind: RdpClipboardEventKind.fileList,
+        offerId: 8,
+        content: ClipboardContent(files: ['report.txt']),
+      ),
+    );
+    await tester.pump();
+    expect(clipboard.pendingOffer?.fileCount, 1);
+    expect(rdp.clipboardRequests, isEmpty);
+
+    final vnc = FakeVncSession();
+    await _desktop(
+      tester,
+      sessions,
+      engine: vnc,
+      id: 'other',
+      serviceType: ServiceType.vnc,
+      fixedResolution: false,
+    );
+    await tester.pumpAndSettle();
+    expect(rdp.clipboardActive.last, isFalse);
+    expect(vnc.clipboardActiveChanges.last, isTrue);
+    expect(clipboard.pendingOffer, isNull);
+    final otherState = tester.state(_desktopPanel(vnc));
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    final second = _windows.focused!;
+    expect(second, isNot(first));
+    expect(_windows.windows, hasLength(2));
+    expect(tester.viewOf(_desktopPanel(rdp)).viewId, first);
+    expect(tester.viewOf(_desktopPanel(vnc)).viewId, second);
+    expect(tester.state(_desktopPanel(rdp)), same(state));
+    expect(tester.state(_desktopPanel(vnc)), same(otherState));
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.pump();
+    expect(vnc.symbols, [(0x61, true), (0x61, false)]);
+    expect(rdp.keys, hasLength(2));
+    _windows.emit('focus', first);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+    await tester.pump();
+    expect(rdp.keys.last, (0x30, false, false));
+    expect(vnc.symbols, hasLength(2));
+    expect(rdp.clipboardActive.last, isTrue);
+    expect(vnc.clipboardActiveChanges.last, isFalse);
+
+    _windows.emit('blur', first);
+    main.emitFocused(true);
+    final settings = sessions.openSettings();
+    await tester.pumpAndSettle();
+    expect(sessions.activeSessionId.value, settings);
+    expect(_windows.windows, hasLength(2));
+    final tools = Get.find<DesktopTools>();
+    Future<DesktopResult> status(String id) => tools.call(
+      DesktopTool.status,
+      {'session_id': id},
+      target: sessions.sessionById(id),
+      caller: DesktopFixture.agent,
+      canControl: true,
+      valid: () => true,
+    );
+    expect((await status('desktop')).data['visible'], isTrue);
+    expect((await status('other')).data['visible'], isTrue);
+    final pending = tools.call(
+      DesktopTool.screenshot,
+      {'session_id': 'other', 'purpose': 'Verify VNC'},
+      target: sessions.sessionById('other'),
+      caller: DesktopFixture.agent,
+      canControl: true,
+      valid: () => true,
+    );
+    await tester.pump();
+    expect(tester.viewOf(find.text('Verify VNC')).viewId, second);
+    _windows.emit('hide', second);
+    expect(tools.attachedView(vnc)!.active, isFalse);
+    await tester.pumpAndSettle();
+    expect((await pending).isError, isTrue);
+    expect((await status('desktop')).data['visible'], isTrue);
+    expect((await status('other')).data['visible'], isFalse);
+    _windows.emit('restore', second);
+    await tester.pumpAndSettle();
+
+    sessions.activate('desktop');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('desktop-show-window')));
+    await tester.pumpAndSettle();
+    expect(_windows.focused, first);
+    expect(_windows.calls.last, (first, 'activate'));
+    _windows.emit('blur', first);
+    main.emitFocused(true);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('desktop-return-tab')));
+    await tester.pumpAndSettle();
+    expect(tester.viewOf(_desktopPanel(rdp)), same(tester.view));
+    expect(tester.state(_desktopPanel(rdp)), same(state));
+    expect(_windows.windows.keys.single, second);
+    expect(tester.state(_desktopPanel(vnc)), same(otherState));
+    expect(vnc.closes, 0);
+    await Get.find<SystemTrayController>().onFocusSession!('other');
+    await tester.pumpAndSettle();
+    expect(_windows.calls.last, (second, 'activate'));
+    expect(sessions.activeSessionId.value, 'desktop');
+    const codec = StandardMethodCodec();
+    final menuClose = tester.binding.defaultBinaryMessenger
+        .handlePlatformMessage(
+          'pagashell/window',
+          codec.encodeMethodCall(const MethodCall('closeActiveTab')),
+          null,
+        );
+    await tester.pumpAndSettle();
+    expect(codec.decodeEnvelope((await menuClose)!), isNull);
+    expect(vnc.closes, 1);
+    expect(rdp.closes, 0);
+    expect(sessions.activeSessionId.value, 'desktop');
+    expect(_windows.windows, isEmpty);
+    expect(main.fullscreenRequests, isEmpty);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Windows 原生键盘捕获跟随全屏窗口，失焦释放且忽略上个窗口的延迟按键', (tester) async {
+    const channel = MethodChannel('pagashell/rdpKeyboard');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final starts = <(int, int)>[];
+    final stops = <int>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'captureStart') {
+        final args = call.arguments as Map<Object?, Object?>;
+        starts.add((args['owner']! as int, args['viewId']! as int));
+        return true;
+      }
+      if (call.method == 'captureStop') stops.add(call.arguments as int);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    Future<void> scan(int owner, int code, bool down) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(
+          MethodCall('captureKey', [owner, code, down]),
+        ),
+        null,
+      );
+      await tester.pump();
+    }
+
+    final main = FakeAppWindow();
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.windows,
+      appWindow: main,
+    );
+    final first = await _desktop(tester, sessions);
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    final firstId = _windows.focused!;
+    expect(starts.last.$2, firstId);
+    final owner = starts.last.$1;
+    await scan(owner, 0x1d, true);
+    _windows.emit('blur');
+    main.emitFocused(true);
+    await tester.pumpAndSettle();
+    expect(stops, contains(owner));
+    expect(first.keys, [(0x1d, true, false), (0x1d, false, false)]);
+
+    final second = await _desktop(
+      tester,
+      sessions,
+      id: 'other',
+      fixedResolution: false,
+    );
+    await tester.tap(find.byKey(_enterKey));
+    await tester.pumpAndSettle();
+    final secondId = _windows.focused!;
+    expect(secondId, isNot(firstId));
+    expect(starts.last.$2, secondId);
+    final current = starts.last.$1;
+    expect(current, isNot(owner));
+    await scan(owner, 0x20, true);
+    await scan(current, 0x1e, true);
+    await scan(current, 0x1e, false);
+    expect(first.keys, hasLength(2));
+    expect(second.keys, [(0x1e, true, false), (0x1e, false, false)]);
+    _windows.emit('focus', firstId);
+    await tester.pumpAndSettle();
+    expect(stops, contains(current));
+    expect(starts.last.$2, firstId);
+    expect(starts.last.$1, isNot(owner));
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(stops, contains(starts.last.$1));
+    expect(tester.takeException(), isNull);
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
+
+  testWidgets('全屏快捷键从独立视图退出到原标签，未聚焦窗口不会接收按键', (tester) async {
+    final main = FakeAppWindow();
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.linux,
+      appWindow: main,
+    );
+    final session = await _desktop(tester, sessions);
+    Future<void> toggle() async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(find.byKey(_imageKey));
+    await toggle();
+    final id = _windows.windows.keys.single;
+    expect(tester.viewOf(_desktopPanel(session)).viewId, id);
+    _windows.emit('blur');
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.pump();
+    expect(session.keys.where((key) => key.$1 == 0x2e), isEmpty);
+    _windows.emit('focus');
+    await tester.pumpAndSettle();
+    await toggle();
+    expect(_windows.windows, isEmpty);
+    expect(tester.viewOf(_desktopPanel(session)), same(tester.view));
+    expect(session.keys.where((key) => key.$1 == 0x1c), isEmpty);
+    expect(session.closes, 0);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+  });
 
   testWidgets('后台 VNC 连接成功时保持当前标签和普通窗口', (tester) async {
     final native = FakeAppWindow();
@@ -1167,15 +1793,17 @@ void main() {
     await tester.pump();
     expect(sessions.activeSessionId.value, settings);
     expect(native.fullscreenRequests, isEmpty);
+    expect(_windows.calls, isEmpty);
 
     sessions.activate(id);
     await tester.pump();
     expect(native.fullscreenRequests, isEmpty);
+    expect(_windows.calls, isEmpty);
     await sessions.closeAll();
     await tester.pumpAndSettle();
   });
 
-  testWidgets('默认全屏在下次连接生效，重连全屏等待原生退出动画', (tester) async {
+  testWidgets('默认全屏在下次连接生效，重连替换独立窗口并忽略旧关闭事件', (tester) async {
     final native = FakeAppWindow();
     final sessions = await _shell(
       tester,
@@ -1193,39 +1821,61 @@ void main() {
     await Get.find<SettingsController>().setRdpStartFullscreen(true);
     await tester.pump();
     expect(native.fullscreenRequests, isEmpty);
+    expect(_windows.calls, isEmpty);
     await sessions.reconnect(id);
     await tester.pump();
-    expect(native.fullscreenRequests, [true]);
+    await _frame(
+      tester,
+      sessions.activeSession!.desktopSession! as FakeRdpSession,
+      1280,
+      800,
+    );
+    await tester.pumpAndSettle();
+    final first = _windows.windows.keys.single;
+    final oldDesktop = sessions.activeSession!.desktopSession;
 
-    native.emitFullscreenEvents = false;
     await sessions.reconnect(id);
     await tester.pump();
-    expect(native.fullscreenRequests, [true, false]);
-    native.emitFullscreenEvents = true;
-    native.emitFullScreen(false);
     await tester.pump();
-    expect(native.fullscreenRequests, [true, false, true]);
+    await _frame(
+      tester,
+      sessions.activeSession!.desktopSession! as FakeRdpSession,
+      1280,
+      800,
+    );
+    await tester.pumpAndSettle();
+    expect(_windows.calls, contains((first, 'destroy')));
+    final second = _windows.windows.keys.single;
+    expect(second, isNot(first));
+    expect(_windows.focused, second);
+    _windows.emit('close', first);
+    await tester.pumpAndSettle();
+    expect(sessions.activeSession!.desktopSession, isNot(same(oldDesktop)));
+    expect(_windows.windows.keys.single, second);
+    expect(native.fullscreenRequests, isEmpty);
     await sessions.closeAll();
     await tester.pumpAndSettle();
   });
 
   testWidgets('原生全屏动画期间禁止重复请求，系统退出事件恢复页签', (tester) async {
-    final native = FakeAppWindow()..emitFullscreenEvents = false;
+    final native = FakeAppWindow();
     final sessions = await _shell(
       tester,
       TargetPlatform.macOS,
       appWindow: native,
     );
     await _desktop(tester, sessions);
+    _windows.showing = Completer<bool>();
     await tester.tap(find.byKey(_enterKey));
-    await tester.pump();
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(_exitKey));
     await tester.pump();
-    expect(native.fullscreenRequests, [true]);
-    native.emitFullScreen(true);
+    expect(_windows.calls.map((call) => call.$2), ['create', 'show']);
+    _windows.showing!.complete(true);
     await tester.pumpAndSettle();
-    native.emitFullScreen(false);
+    _windows.emit('exit');
     await tester.pumpAndSettle();
+    expect(_windows.windows, isEmpty);
     expect(find.byKey(_exitKey), findsNothing);
     expect(find.byType(shadcn.TabPane<String>), findsOneWidget);
     await sessions.closeAll();
@@ -1233,8 +1883,8 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('原生窗口未发全屏事件时，三秒后按实际状态回退或确认', (tester) async {
-    final native = FakeAppWindow()..emitFullscreenEvents = false;
+  testWidgets('原生窗口未发全屏事件时，六秒后按独立窗口实际状态回退或确认', (tester) async {
+    final native = FakeAppWindow();
     final sessions = await _shell(
       tester,
       TargetPlatform.macOS,
@@ -1243,12 +1893,28 @@ void main() {
     final desktop = await _desktop(tester, sessions);
     RdpDesktopPanel panel() =>
         tester.widget<RdpDesktopPanel>(find.byType(RdpDesktopPanel));
+    const channel = MethodChannel('pagashell/desktopWindows');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    _windows.useChannel = true;
+    var fullscreen = false;
+    final queried = <int>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      final args = call.arguments as Map<Object?, Object?>;
+      if (call.method == 'isFullscreen') {
+        queried.add(args['viewId']! as int);
+        return fullscreen;
+      }
+      if (call.method == 'destroy') return true;
+      return Completer<bool>().future;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
     // 窗口接受了调用，但没有进入全屏。
     await tester.tap(find.byKey(_enterKey));
     await tester.pump();
-    native.fullscreen = false;
-    await tester.pump(const Duration(milliseconds: 2999));
+    await tester.pump();
+    final failedView = _windows.windows.keys.single;
+    await tester.pump(const Duration(milliseconds: 5999));
     expect(panel().fullscreenBusy, isTrue);
     await tester.pump(const Duration(milliseconds: 1));
     await tester.pumpAndSettle();
@@ -1256,21 +1922,28 @@ void main() {
     expect(panel().fullscreenBusy, isFalse);
     expect(find.text('无法进入全屏，请重试'), findsOneWidget);
     expect(sessions.activeSession?.desktopSession, same(desktop));
+    expect(_windows.windows, isEmpty);
+    expect(queried, [failedView]);
 
     // 重试后原生状态已经改变，即使没收到通知也能继续关闭当前远程。
+    fullscreen = true;
     await tester.tap(find.byKey(_enterKey));
     await tester.pump();
-    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
     expect(panel().fullscreen, isTrue);
     expect(panel().fullscreenBusy, isFalse);
-    expect(native.requestClose(), isFalse);
+    final view = _windows.windows.keys.single;
+    _windows.emit('close');
     await tester.pump();
     expect(desktop.closes, 0);
-    await tester.pump(const Duration(seconds: 3));
+    fullscreen = false;
+    await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
     expect(desktop.closes, 1);
-    expect(native.fullscreenRequests, [true, true, false]);
+    expect(native.fullscreenRequests, isEmpty);
+    expect(queried, [failedView, view, view]);
     expect(native.visible, isTrue);
     expect(sessions.sessions, isEmpty);
   });
@@ -1298,7 +1971,11 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     expect(desktop.resizes.last, (800, 600));
     await _frame(tester, desktop, 800, 600);
-    expect(find.text('Exit full screen').hitTestable(), findsOneWidget);
+    expect(find.byKey(_exitKey).hitTestable(), findsOneWidget);
+    expect(
+      tester.widget<AppIconButton>(find.byKey(_exitKey)).tooltip,
+      'Exit full screen',
+    );
     expect(find.byKey(_audioKey).hitTestable(), findsOneWidget);
     await tester.tap(find.byKey(_exitKey));
     await tester.pumpAndSettle();
@@ -1308,7 +1985,8 @@ void main() {
     expect(requested.$2, lessThan(600));
     await _frame(tester, desktop, requested.$1, requested.$2);
     expect(find.text('Fit to window').hitTestable(), findsOneWidget);
-    expect(native.fullscreenRequests, [true, false]);
+    expect(native.fullscreenRequests, isEmpty);
+    expect(_windows.windows, isEmpty);
     expect(desktop.resizes, hasLength(3));
     expect(desktop.closes, 0);
     await sessions.closeAll();
@@ -1317,27 +1995,29 @@ void main() {
   });
 
   testWidgets('全屏命令失败可重试，关闭前退出失败保留会话', (tester) async {
-    final native = FakeAppWindow()..failEnterFullScreen = true;
+    final native = FakeAppWindow();
     final sessions = await _shell(
       tester,
       TargetPlatform.windows,
       appWindow: native,
     );
     final desktop = await _desktop(tester, sessions);
+    _windows.failShow = true;
     await tester.tap(find.byKey(_enterKey));
     await tester.pumpAndSettle();
     expect(find.byKey(_exitKey), findsNothing);
     expect(find.text('无法进入全屏，请重试'), findsOneWidget);
-    native.failEnterFullScreen = false;
+    expect(_windows.windows, isEmpty);
+    _windows.failShow = false;
     await tester.tap(find.byKey(_enterKey));
     await tester.pumpAndSettle();
-    native.failExitFullScreen = true;
+    _windows.failLeave = true;
     await tester.tap(find.byKey(_closeKey));
     await tester.pumpAndSettle();
     expect(find.byKey(_closeKey).hitTestable(), findsOneWidget);
     expect(find.text('无法退出全屏，请重试'), findsOneWidget);
     expect(desktop.closes, 0);
-    native.failExitFullScreen = false;
+    _windows.failLeave = false;
     await tester.tap(find.byKey(_exitKey));
     await tester.pumpAndSettle();
     expect(find.byKey(_exitKey), findsNothing);
@@ -1350,7 +2030,7 @@ void main() {
   });
 
   for (final change in ['close', 'fail', 'activate']) {
-    testWidgets('全屏时 $change 当前桌面自动恢复普通窗口', (tester) async {
+    testWidgets('全屏时 $change 仅结束会话才会销毁独立窗口', (tester) async {
       final native = FakeAppWindow();
       final sessions = await _shell(
         tester,
@@ -1377,11 +2057,16 @@ void main() {
           sessions.activate('other');
       }
       await tester.pumpAndSettle();
-      expect(native.fullscreenRequests, [true, false]);
-      expect(find.byKey(_exitKey), findsNothing);
+      expect(native.fullscreenRequests, isEmpty);
+      expect(_windows.windows, change == 'activate' ? hasLength(1) : isEmpty);
+      expect(
+        find.byKey(_exitKey),
+        change == 'activate' ? findsOneWidget : findsNothing,
+      );
       expect(find.byType(shadcn.TabPane<String>), findsOneWidget);
       await sessions.closeAll();
       await tester.pumpAndSettle();
+      expect(_windows.windows, isEmpty);
       expect(tester.takeException(), isNull);
     });
   }

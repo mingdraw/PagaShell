@@ -1,5 +1,11 @@
 //! One JSON-RPC stream per command process. No HTTP framing, session IDs or TCP.
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
 use anyhow::Result;
 use futures_util::StreamExt;
@@ -25,6 +31,8 @@ mod tests;
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLIENTS: usize = 32;
 const MAX_CALLS: usize = 8;
+// A connection owns its grants across calls. Never derive this ID from JSON-RPC.
+static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 const VERSION: &str = "2026-07-28";
 const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -54,6 +62,7 @@ impl McpScope {
         }
         Some(McpConnection {
             delegate,
+            client_id: NEXT_CLIENT.fetch_add(1, Ordering::Relaxed),
             changes: self.changes.subscribe(),
             _permit: self.clients.clone().try_acquire_owned().ok()?,
             closed: self.closed.child_token(),
@@ -72,6 +81,7 @@ impl McpScope {
 }
 
 pub(crate) struct McpConnection {
+    client_id: u64,
     _permit: OwnedSemaphorePermit,
     pub(crate) delegate: Arc<dyn McpDelegate>,
     pub(crate) changes: watch::Receiver<()>,
@@ -82,6 +92,7 @@ pub(crate) struct McpConnection {
 impl Drop for McpConnection {
     fn drop(&mut self) {
         self.closed.cancel();
+        self.delegate.client_closed(self.client_id);
     }
 }
 
@@ -119,7 +130,11 @@ impl McpConnection {
             let line = tokio::select! {
                 biased;
                 Some((id, result)) = results.recv() => {
-                    if pending.remove(&id).is_some_and(|request| !request.is_cancelled()) {
+                    if result.get("method").is_some() {
+                        if pending.get(&id).is_some_and(|request| !request.is_cancelled()) {
+                            send(writer, result).await?;
+                        }
+                    } else if pending.remove(&id).is_some_and(|request| !request.is_cancelled()) {
                         if let Some(encoded) = result.get("result").and_then(|body| delegate.encoded_result(body)) {
                             send_encoded(writer, &id, &encoded).await?;
                         } else {
@@ -257,6 +272,27 @@ impl McpConnection {
                     };
                     let cancel = self.closed.child_token();
                     pending.insert(id.clone(), cancel.clone());
+                    let mut session = McpSessionHandle {
+                        cancel,
+                        client_id: self.client_id,
+                        progress: None,
+                    };
+                    // Send a single progress message only when the client asked
+                    // for updates. Keep the tool request pending for its reply.
+                    if method == "tools/call" && params["name"] == "open_service" {
+                        let token = &params["_meta"]["progressToken"];
+                        if token.is_string() || token.is_i64() || token.is_u64() {
+                            let token = token.clone();
+                            let request = id.clone();
+                            let tx = replies.clone();
+                            session.progress = Some(Box::new(move |message| {
+                                let _ = tx.try_send((request.clone(), json!({
+                                    "jsonrpc": "2.0", "method": "notifications/progress",
+                                    "params": { "progressToken": token, "progress": 1, "message": message }
+                                })));
+                            }));
+                        }
+                    }
                     let sender = replies.clone();
                     let delegate = delegate.clone();
                     let method = method.to_owned();
@@ -264,7 +300,7 @@ impl McpConnection {
                     // invalidates the request without affecting sibling approvals.
                     tokio::spawn(async move {
                         let response =
-                            dispatch(delegate.as_ref(), &id, &method, params, cancel).await;
+                            dispatch(delegate.as_ref(), &id, &method, params, session).await;
                         let response = with_metadata(response, delegate.as_ref(), &method, modern);
                         let _ = sender.send((id, response)).await;
                         drop(permit);
@@ -367,9 +403,9 @@ async fn dispatch(
     id: &Value,
     method: &str,
     mut params: Value,
-    cancel: CancellationToken,
+    session: McpSessionHandle,
 ) -> Value {
-    if cancel.is_cancelled() {
+    if !session.is_active() {
         return rpc_error(id, -32000, "Request cancelled.");
     }
     if method == "resources/read" {
@@ -413,11 +449,7 @@ async fn dispatch(
         };
     }
     let result = delegate
-        .call_tool(
-            name.to_owned(),
-            args,
-            Some(Arc::new(McpSessionHandle(cancel))),
-        )
+        .call_tool(name.to_owned(), args, Some(Arc::new(session)))
         .await;
     let mut body = json!({"content":[{"type":"text"}]});
     body["content"][0]["text"] = Value::String(result.text);
@@ -426,6 +458,10 @@ async fn dispatch(
     }
     if result.is_error {
         body["isError"] = Value::Bool(true);
+    } else if let Some(png) = result.image_png {
+        let mut image = json!({"type":"image","mimeType":"image/png"});
+        image["data"] = Value::String(png.into_string());
+        body["content"].as_array_mut().unwrap().push(image);
     }
     rpc_result(id, body)
 }

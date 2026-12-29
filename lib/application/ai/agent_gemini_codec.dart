@@ -1,23 +1,12 @@
 part of 'agent_api_codec.dart';
 
 abstract final class _GeminiCodec {
-  static final _tools = _toolList([
-    {'functionDeclarations': _toolList(AgentApiCodec.tools.map(_declaration))},
-  ]);
-  static final _development = _toolList([
-    {
-      'functionDeclarations': _toolList(
-        AgentApiCodec._withCode.map(_declaration),
-      ),
-    },
-  ]);
-
   static Map<String, Object> request(
     String system,
     List<AgentTurn> turns,
     String scope,
-    bool remoteCode,
-    List<Map<String, Object>>? projectTools,
+    List<Map<String, Object>> tools,
+    Map<AgentTurn, String> desktopImages,
     AiReasoningEffort effort,
   ) {
     final contents = <Map<String, Object>>[];
@@ -41,9 +30,13 @@ abstract final class _GeminiCodec {
       if (turn.role != 'assistant') continue;
 
       final results = <String?, String>{};
+      final images = <String?, String>{};
       while (i + 1 < turns.length && turns[i + 1].role == 'tool') {
         final result = turns[++i];
         results[result.toolCallId] = result.text;
+        if (desktopImages[result] case final data?) {
+          images[result.toolCallId] = data;
+        }
       }
       final nativeCalls = turn.geminiParts
           .map((part) => part['functionCall'])
@@ -65,6 +58,12 @@ abstract final class _GeminiCodec {
                       when id.isNotEmpty)
                     'id': id,
                   'response': {'output': results[turn.calls[index].id]!},
+                  if (images[turn.calls[index].id] case final data?)
+                    'parts': [
+                      {
+                        'inlineData': {'mimeType': 'image/png', 'data': data},
+                      },
+                    ],
                 },
               },
           ]);
@@ -91,17 +90,7 @@ abstract final class _GeminiCodec {
         'generationConfig': {
           'thinkingConfig': {'thinkingLevel': effort.name.toUpperCase()},
         },
-      'tools': projectTools != null
-          ? [
-              {
-                'functionDeclarations': _toolList(
-                  projectTools.map(_declaration),
-                ),
-              },
-            ]
-          : remoteCode
-          ? _development
-          : _tools,
+      'tools': tools,
     };
   }
 

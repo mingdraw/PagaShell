@@ -5,6 +5,40 @@ typedef _PendingSessionClose = ({
   Completer<void> result,
 });
 
+/// Correlates one saved desktop open with its originating UI turn or MCP
+/// request. A caller can cancel its own pending connection, never accept a
+/// certificate or re-use a previous connection's review.
+class DesktopOpenRequest({
+  required final bool mcp,
+  required final bool Function() active,
+  final Future<bool> Function()? verify,
+  final void Function(Session?)? onCertificate,
+}) {
+  String? _id;
+  final _cancelled = Completer<void>();
+  bool certificateDenied = false;
+  Future<void> Function()? _close;
+
+  bool get current => !_cancelled.isCompleted && active();
+  Future<void> get cancelled => _cancelled.future;
+  String? get sessionId => _id;
+
+  Future<bool> check() async {
+    if (!current) return false;
+    try {
+      return (verify == null || await verify!()) && current;
+    } on Object {
+      return false;
+    }
+  }
+
+  Future<void> cancel() async {
+    if (_cancelled.isCompleted) return;
+    _cancelled.complete();
+    await _close?.call();
+  }
+}
+
 /// 仅在当前进程保存的会话资源；UI 继续使用不可变的 Session 快照。
 class _SessionRuntime({
   final bool temporary = false,
@@ -14,6 +48,7 @@ class _SessionRuntime({
   SshGateway? gateway;
   Completer<void>? connectionCancel;
   Completer<bool>? hostKeyDecision;
+  DesktopOpenRequest? desktopOpen;
   Completer<({String password, String? username})?>? passwordDecision;
   StreamSubscription<Object?>? outputSubscription;
   StreamSubscription<bool>? moshReachability;

@@ -286,6 +286,7 @@ class AiSettingsController({
         updated.cachedReasoning.values.every((info) {
           final old = previous.cachedReasoning[info.id];
           return old != null &&
+              old.supportsVision == info.supportsVision &&
               old.budgetThinking == info.budgetThinking &&
               old.adaptiveThinking == info.adaptiveThinking &&
               (!info.usesThinkingBudget ||

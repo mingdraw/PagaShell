@@ -13,6 +13,7 @@ import 'package:pagashell/application/identities/identity_controller.dart';
 import 'package:pagashell/application/mcp/mcp_tool_executor.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
+import 'package:pagashell/domain/ai/agent_skill.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
@@ -464,6 +465,44 @@ void main() {
       );
       return outcome.session!;
     }
+
+    test('工具、资源和提示词按需提供相同的 Markdown，不开启连接或暴露其他入口', () async {
+      final resources = executor.listResources().map((r) => r.uri);
+      final prompts = executor.listPrompts().map((p) => p.name);
+      expect(executor.instructions, isNot(contains('desktop_screenshot')));
+      for (final skill in AgentSkill.builtIn) {
+        final uri = 'pagashell://skills/${skill.id}';
+        final name = 'ops_${skill.id}';
+        expect(resources, contains(uri));
+        expect(prompts, contains(name));
+        final tool = await executor.callTool('read_skill', {'id': skill.id});
+        final resource = await executor.readResource(uri);
+        final prompt = await executor.getPrompt(name, {});
+        expect(tool.isError, isFalse);
+        expect(tool.text, skill.instructions);
+        expect(resource?.text, skill.instructions);
+        expect(prompt?.messages.single.text, endsWith(skill.instructions));
+        expect(tool.text, isNot(contains('order: ')));
+      }
+      for (final name in [
+        'propose_ssh_command',
+        'get_workspace_context',
+        'project_apply',
+      ]) {
+        final result = await executor.callTool(name, {
+          'host_id': trustedHost.id,
+        });
+        expect(result.isError, isTrue);
+        expect(result.text, contains('Unknown tool'));
+      }
+      expect(
+        (await executor.callTool('read_skill', {'id': '../ssh'})).isError,
+        isTrue,
+      );
+      expect(await executor.readResource('pagashell://skills/../ssh'), isNull);
+      expect(await executor.getPrompt('ops_unknown', {}), isNull);
+      expect(sshEngine.connectCalls, 0);
+    });
 
     test('按 host_id 新建独立后台 SSH，拒绝冲突目标且不会新建标签', () async {
       final denied = await executor.callTool('exec_ssh_command', {

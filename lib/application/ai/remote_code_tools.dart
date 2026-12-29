@@ -200,7 +200,7 @@ class RemoteCodeTools(final RxBool enabled, final SessionController _sessions)
     CodeJson result(CodeJson data) => {'session_id': target.id, ...data};
     try {
       check();
-      if (!tool.accepts(arguments, mcp: mcp) ||
+      if (!tool.spec.acceptsFields(arguments, mcp: mcp) ||
           arguments.containsKey('session_id') &&
               arguments['session_id'] != target.id ||
           arguments['purpose'] is String &&
@@ -211,6 +211,15 @@ class RemoteCodeTools(final RxBool enabled, final SessionController _sessions)
           ((tool == RemoteCodeTool.replace && reviewWrite == null) ||
               (tool == RemoteCodeTool.bash && reviewBash == null))) {
         throw const RemoteCodeFailure('approval_required');
+      }
+      if (!tool.spec.acceptsCombination(arguments)) {
+        throw RemoteCodeFailure(switch (tool) {
+          RemoteCodeTool.read => 'supply_path_or_files',
+          RemoteCodeTool.bash when arguments.containsKey('output_id') =>
+            'separate_command_and_output',
+          RemoteCodeTool.bash => 'supply_cwd_and_command_or_output_id',
+          _ => 'invalid_arguments',
+        });
       }
       final data = await switch (tool) {
         RemoteCodeTool.read => _read(arguments, target, check),

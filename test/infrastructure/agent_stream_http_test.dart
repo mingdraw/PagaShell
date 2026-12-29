@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart' show RxBool;
 import 'package:pagashell/application/ai/agent_controller.dart';
 import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/network/app_connect.dart';
+import 'package:pagashell/application/rdp/desktop_tools.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/ai/agent_call_log.dart';
@@ -15,6 +17,7 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 import '../support/agent_ssh_fixture.dart';
+import '../support/desktop_fixture.dart';
 import '../support/fake_ai_connect.dart';
 import '../support/fixture_terminal.dart';
 import '../support/in_memory_agent_conversation_repository.dart';
@@ -219,6 +222,7 @@ Future<(AgentController, HttpServer)> _fixture(
   Session? target,
   bool useSshTerminal = true,
   List<Map<String, Object?>>? logs,
+  void Function(DesktopFixture)? attachDesktop,
 }) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final connect = AppConnect(timeout: const Duration(seconds: 5));
@@ -229,7 +233,12 @@ Future<(AgentController, HttpServer)> _fixture(
   );
   final sessions = SessionController(engine: _Engine());
   if (target != null) sessions.sessions.add(target);
+  final tools = attachDesktop == null
+      ? null
+      : (DesktopTools(RxBool(true), sessions)..onInit());
+  if (tools != null) attachDesktop!(DesktopFixture(sessions, tools));
   final agent = AgentController(
+    desktop: tools,
     onModelCall: (sample, trace) {
       logs?.add(jsonDecode(trace.encode(sample)) as Map<String, Object?>);
     },
@@ -241,6 +250,7 @@ Future<(AgentController, HttpServer)> _fixture(
   );
   addTearDown(() async {
     agent.onClose();
+    tools?.onClose();
     settings.onClose();
     sessions.onClose();
     connect.dispose();
@@ -267,6 +277,65 @@ Future<void> _waitForPreview(AgentController agent) async {
 }
 
 void main() {
+  test('desktop 真实流式 HTTP 以 JSON 对象发送图片，工具图像不落日志', () async {
+    late DesktopFixture desktop;
+    final logs = <Map<String, Object?>>[];
+    final (agent, server) = await _fixture(
+      AiApiFormat.openai,
+      logs: logs,
+      attachDesktop: (d) => desktop = d,
+    );
+    final bodies = <Map<String, dynamic>>[];
+    server.listen((req) async {
+      bodies.add(
+        jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>,
+      );
+      final response = req.response;
+      response.headers.contentType = ContentType(
+        'text',
+        'event-stream',
+        charset: 'utf-8',
+      );
+      if (bodies.length == 1) {
+        _write(response, [
+          _chat({
+            'tool_calls': [
+              {
+                'index': 0,
+                'id': 'screenshot-call',
+                'type': 'function',
+                'function': {
+                  'name': 'desktop_screenshot',
+                  'arguments': jsonEncode(desktop.args(DesktopTool.screenshot)),
+                },
+              },
+            ],
+          }, 'tool_calls'),
+        ]);
+      } else {
+        _write(response, _answerEvents(AiApiFormat.openai));
+      }
+      await response.close();
+    });
+    final sending = agent.send('Look', referencedSessions: [desktop.session]);
+    desktop.view.decide(await desktop.prompt(), DesktopGrant.observe);
+    await sending.timeout(const Duration(seconds: 6));
+    expect(agent.error.value, isNull);
+    expect(bodies, hasLength(2));
+    final messages = bodies.last['messages'] as List;
+    expect(
+      messages[messages.length - 2],
+      containsPair('tool_call_id', 'screenshot-call'),
+    );
+    expect(
+      jsonEncode(messages.last),
+      contains('data:image/png;base64,${DesktopFixture.image}'),
+    );
+    expect(logs, hasLength(2));
+    expect(jsonEncode(logs), isNot(contains(DesktopFixture.image)));
+    expect(desktop.view.active, isFalse);
+  });
+
   for (final format in AiApiFormat.values) {
     test('$format 通过真实 HTTP 逐步显示文字，完成后使用工具并继续回复', () async {
       final gemini = format == AiApiFormat.gemini;

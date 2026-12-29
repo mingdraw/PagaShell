@@ -380,7 +380,11 @@ async fn frame_once(session_id: u32, after_sequence: u32) -> Result<Option<Deskt
                 Ok(frame)
             };
             match presented {
-                Ok(frame) if !native || frame.texture_id.is_some() => Some(frame),
+                // Cursor-only metadata neither replaces the native base nor
+                // carries an incremental CPU patch that needs a full redraw.
+                Ok(frame) if !native || frame.texture_id.is_some() || frame.rgba.is_empty() => {
+                    Some(frame)
+                }
                 _ => return full_atlas(session_id).await,
             }
         }
@@ -456,7 +460,11 @@ pub async fn desktop_frame_stream(
                 after = frame.sequence;
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 {
-                    texture_was_used = frame.texture_id.is_some();
+                    if frame.texture_id.is_some() {
+                        texture_was_used = true;
+                    } else if !frame.rgba.is_empty() {
+                        texture_was_used = false;
+                    }
                 }
                 if !stream.delivered(after) || sink.add(frame).is_err() {
                     return;

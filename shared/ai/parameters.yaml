@@ -1,0 +1,63 @@
+sshSession:
+  type: string
+  mcpDescription: >-
+    Target SSH session ID from list_sessions or connect_host. Optional when exactly one ready SSH session
+    is open.
+
+sshHost:
+  description: >-
+    Exact saved SSH host ID from list_hosts instead of session_id. Reuses or connects that trusted host
+    automatically.
+  type: string
+  only: mcp
+
+codeSession:
+  type: string
+  minLength: 1
+  description: Referenced SSH session from CURRENT_CONTEXT. Required for multiple references.
+  mcpDescription: SSH session from list_sessions. Required if several are ready.
+
+codePath:
+  type: string
+  maxLength: 1500
+  description: Absolute POSIX path on the selected SSH server.
+
+encoding: {type: string, enum: [utf-8, gb18030, big5, windows-1252]}
+
+sha256:
+  type: string
+  minLength: 64
+  maxLength: 64
+  description: SHA-256 of the original bytes, lowercase hex.
+
+globs:
+  type: array
+  maxItems: 32
+  description: Basename or relative globs, e.g. **/*.dart, !test/**. ** spans directories.
+  items: {type: string, minLength: 1, maxLength: 256}
+
+codeEdits:
+  type: array
+  minItems: 1
+  maxItems: 32
+  items:
+    type: object
+    properties:
+      oldText: {type: string, minLength: 1}
+      newText: {type: string}
+      replace_all: {type: boolean, description: Default false requires a unique match.}
+      expected_count: {type: integer, minimum: 1, maximum: 10000}
+    required: [oldText, newText]
+
+desktopSession: {type: string, description: Exact ready RDP/VNC session ID.}
+
+desktopPurpose:
+  type: string
+  maxLength: 256
+  description: Short explanation to display to the user. No secrets.
+
+pixel: {type: integer, minimum: 0, maximum: 1599}
+
+extent: {type: integer, minimum: 1, maximum: 1600}
+
+maxEdge: {type: integer, minimum: 320, maximum: 1600}

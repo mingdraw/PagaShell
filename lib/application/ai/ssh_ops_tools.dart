@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:pagashell/terminal/core.dart';
 
 import '../../domain/ai/agent_diff.dart';
+import '../../domain/ai/ai_catalog.dart' show OpsTool;
 import '../../domain/ai/command_classifier.dart';
 import '../../domain/ssh/agent_ops.dart';
 import '../../domain/ssh/docker_manager.dart';
@@ -796,7 +797,7 @@ TerminalObservation observeTerminalOutput(
 
 /// 运行固定只读巡检工具（系统基线、进程、端口、Docker、远程目录）。
 Future<({String? error, String? json})> runSshInspectionTool(
-  String toolName,
+  OpsTool operation,
   Map<String, dynamic> args,
   Session target, {
   required Session? Function() resolveLiveSession,
@@ -806,11 +807,11 @@ Future<({String? error, String? json})> runSshInspectionTool(
   final source = resolveLiveSession()?.engineSession;
   if (source == null) return (error: missingTargetMessage, json: null);
   Object? result;
-  switch (toolName) {
-    case 'inspect_server_profile' when source is ServerProfileSource:
+  switch (operation) {
+    case OpsTool.profile when source is ServerProfileSource:
       final profile = await (source as ServerProfileSource).readServerProfile();
       result = profile.toJson();
-    case 'get_processes' when source is ProcessManagerSource:
+    case OpsTool.processes when source is ProcessManagerSource:
       final snapshot = await (source as ProcessManagerSource).readProcesses();
       final byMemory = args['sort'] == 'memory';
       final processes = snapshot is IndexedProcessSnapshot
@@ -837,7 +838,7 @@ Future<({String? error, String? json})> runSshInspectionTool(
             },
         ],
       };
-    case 'get_network_ports' when source is NetworkPortsSource:
+    case OpsTool.ports when source is NetworkPortsSource:
       final snapshot = await (source as NetworkPortsSource).readNetworkPorts();
       result = {
         'limited': snapshot.limited,
@@ -858,7 +859,7 @@ Future<({String? error, String? json})> runSshInspectionTool(
             },
         ],
       };
-    case 'get_docker_resources' when source is DockerManagerSource:
+    case OpsTool.docker when source is DockerManagerSource:
       final kind = DockerResourceKind.values
           .where((kind) => kind.name == (args['kind'] ?? 'container'))
           .firstOrNull;
@@ -887,7 +888,7 @@ Future<({String? error, String? json})> runSshInspectionTool(
           'resources': resources.take(50).map(_dockerResourceSummary).toList(),
         };
       }
-    case 'list_remote_dir':
+    case OpsTool.listDir:
       final path = args['path'];
       if (!isValidAgentPath(path, directory: true)) {
         return (error: 'An absolute directory path is required.', json: null);

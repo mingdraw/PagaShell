@@ -1,0 +1,89 @@
+list_remote_dir:
+  member: listDir
+  agent: 10
+  mcp: 10
+  access: remoteRead
+  label: 读取远程目录
+  description: List a bounded remote directory via SFTP.
+  sessionHint: true
+  properties:
+    session_id: sshSession
+    path: {type: string, mcpDescription: Absolute POSIX directory path.}
+  required: [path]
+
+read_remote_file:
+  member: readFile
+  agent: 11
+  mcp: 11
+  access: remoteRead
+  label: 读取远程配置
+  description: >-
+    Read a paginated UTF-8 text/configuration file and its SHA-256. Credential files and private keys
+    are blocked and sensitive assignments are redacted.
+  agentDescription: >-
+    Read a page of a UTF-8 configuration file and its SHA-256. Use an absolute path. Credential files
+    and private keys are blocked. Set use_sudo only for a justified noninteractive elevated read.
+  sessionHint: true
+  properties:
+    session_id: sshSession
+    path: {type: string, mcpDescription: Absolute POSIX file path.}
+    start_line: {type: integer, minimum: 1}
+    max_lines: {type: integer, minimum: 1, maximum: 500}
+    use_sudo: {type: boolean}
+  required: [path]
+
+edit_remote_file:
+  member: edit
+  agent: 13
+  mcp: 15
+  access: write
+  label: 准备远程配置变更
+  description: >-
+    Safely edit or create a UTF-8 remote configuration file with SHA-256 verification, automatic timestamped
+    backup, sensitive-content blocking, and optional supported validation_command. Supply either exact
+    edits or full content.
+  agentDescription: >-
+    Propose a UTF-8 configuration change with Diff approval and backup. Give either exact edits or full
+    content; an existing target is checked against its preview hash. Set create_if_missing explicitly
+    for a new file. Optional validation_command must be a supported syntax check.
+  sessionHint: true
+  properties:
+    session_id: sshSession
+    path: {type: string}
+    purpose: {type: string}
+    edits:
+      type: array
+      minItems: 1
+      maxItems: 32
+      items:
+        type: object
+        properties:
+          oldText: {type: string}
+          newText: {type: string}
+        required: [oldText, newText]
+    content: {type: string}
+    expected_sha256:
+      description: Optional SHA-256 from read_remote_file to enforce optimistic locking across calls.
+      type: string
+      only: mcp
+    create_if_missing: {type: boolean}
+    create_parent_dirs: {type: boolean}
+    use_sudo: {type: boolean}
+    validation_command: {type: string}
+  required: [path, purpose]
+
+rollback_remote_file:
+  member: rollback
+  mcp: 16
+  access: write
+  description: >-
+    Restore a remote configuration file from a backup created by edit_remote_file (or delete a newly created
+    file when backup_path is omitted), verified by SHA-256.
+  properties:
+    session_id: sshSession
+    path: {type: string}
+    current_sha256: {type: string}
+    backup_path: {type: string}
+    backup_sha256: {type: string}
+    use_sudo: {type: boolean}
+  required: [path, current_sha256]

@@ -14,7 +14,6 @@ class WorkspaceSideSplit extends StatefulWidget {
     required this.leading,
     required this.overHeader,
     required this.visible,
-    required this.fullscreen,
     required this.width,
     required this.minWidth,
     required this.maxWidth,
@@ -32,7 +31,6 @@ class WorkspaceSideSplit extends StatefulWidget {
   final bool leading;
   final ValueListenable<bool> overHeader;
   final bool visible;
-  final bool fullscreen;
   final bool animate;
 
   /// 内容跟随分隔线从窗口边缘滑入，默认固定在原位、只收放可见范围。
@@ -93,8 +91,6 @@ class _WorkspaceSideSplitState extends State<WorkspaceSideSplit>
     if (!widget.animate ||
         !oldWidget.animate ||
         widget.overlay != oldWidget.overlay ||
-        widget.fullscreen ||
-        oldWidget.fullscreen ||
         (toggled && target == _pane.value) ||
         MediaQuery.disableAnimationsOf(context) ||
         (!toggled &&
@@ -157,8 +153,7 @@ class _WorkspaceSideSplitState extends State<WorkspaceSideSplit>
             key: ValueKey(
               leading ? 'sidebar-viewport' : 'agent-sidebar-viewport',
             ),
-            offstage:
-                widget.fullscreen || ((!leading || widget.slide) && dismissed),
+            offstage: (!leading || widget.slide) && dismissed,
             child: TickerMode(
               enabled: !dismissed,
               child: OverflowBox(

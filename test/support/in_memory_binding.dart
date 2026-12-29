@@ -22,6 +22,7 @@ import 'package:pagashell/application/network/app_connect.dart';
 import 'package:pagashell/application/projects/code_projects_controller.dart';
 import 'package:pagashell/application/projects/project_connector.dart';
 import 'package:pagashell/application/proxy/global_dynamic_proxy_controller.dart';
+import 'package:pagashell/application/rdp/desktop_tools.dart';
 import 'package:pagashell/application/session/recording_library.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
@@ -265,6 +266,9 @@ class InMemoryBinding extends Bindings {
       ),
     );
     Get.lazyPut<GetConnect>(AppConnect.new, tag: 'ai');
+    final desktop = Get.put(
+      DesktopTools(settings.experimentalDesktopControl, sessions),
+    );
     final remoteCode = Get.put(
       RemoteCodeTools(settings.experimentalRemoteCode, sessions),
     );
@@ -273,6 +277,7 @@ class InMemoryBinding extends Bindings {
         shouldNameConversations: () => settings.isAiMode,
         onModelCall: Get.find<CallStatistics>().recordAgent,
         remoteCode: remoteCode,
+        desktop: desktop,
         projects: Get.find<CodeProjectsController>(),
         connect: Get.find<GetConnect>(tag: 'ai'),
         settings: aiSettings,
@@ -395,6 +400,7 @@ class InMemoryBinding extends Bindings {
       McpServerController(
         aiSettings: aiSettings,
         remoteCode: remoteCode,
+        desktop: desktop,
         sessions: sessions,
         hosts: hosts,
         gateways: gateways,
@@ -433,7 +439,7 @@ class InMemoryBinding extends Bindings {
       ),
     );
     if (daemonClient != null && secretSync != null) {
-      Get.put<DaemonSyncService>(
+      final daemonSync = Get.put<DaemonSyncService>(
         DaemonSyncService(
           daemon: daemonClient,
           hostRepository: hostRepository,
@@ -454,6 +460,7 @@ class InMemoryBinding extends Bindings {
           codeProjects: projects,
         ),
       );
+      mcp.syncUiSessions = daemonSync.syncUiSessionsNow;
     }
   }
 }

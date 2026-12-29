@@ -1043,6 +1043,18 @@ class const _ExperimentalSettings(final SettingsController settings)
               ),
             ),
           ],
+          const SizedBox(height: 24),
+          SettingsSwitch(
+            id: 'experimental-desktop-control',
+            label: 'AI 远程桌面控制'.tr,
+            description:
+                '允许 Agent 和运维 MCP 诊断 RDP/VNC。共享画面或操作键鼠前需在目标桌面授权。关闭后立即撤销授权。'.tr,
+            value: settings.experimentalDesktopControl.value,
+            onChanged:
+                loading || settings.savingExperimentalDesktopControl.value
+                ? null
+                : settings.setExperimentalDesktopControl,
+          ),
         ],
       ),
     );

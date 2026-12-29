@@ -9,6 +9,7 @@ import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
+import '../../application/rdp/desktop_tools.dart';
 import '../../application/rdp/rdp_clipboard_controller.dart';
 import '../../application/rdp/rdp_scan_codes.dart';
 import '../../domain/entities/shortcut_chord.dart';
@@ -27,6 +28,8 @@ import '../settings/shortcut_bindings.dart';
 import '../shell/workspace_visibility.dart';
 import '../theme/app_theme.dart';
 import '../vnc/vnc_keyboard.dart';
+import 'desktop_access_overlay.dart';
+import 'desktop_capture.dart';
 import 'rdp_audio_menu.dart';
 import 'rdp_fullscreen_toolbar.dart';
 import 'rdp_input_queue.dart';
@@ -46,6 +49,9 @@ class const RdpDesktopPanel({
   required final ValueChanged<String> onError,
   final bool fullscreen = false,
   final bool fullscreenBusy = false,
+  final bool windowFocused = true,
+  final RdpClipboardFocus? clipboardFocus,
+  final VoidCallback? onShowMain,
   final VoidCallback? onToggleFullscreen,
   final VoidCallback? onCloseFullscreenTab,
   final Future<void> Function(bool enabled)? onReconnectAudio,
@@ -75,6 +81,14 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   StreamSubscription<RdpNetworkStats>? _networkSub;
   final _networkStats = ValueNotifier<RdpNetworkStats?>(null);
   final _surface = RdpSurface();
+  DesktopTools? _desktopTools;
+  DesktopView? _desktopView;
+  // Only set during a prompt or a grant. Idle input never calls the tools.
+  DesktopView? _activeShare;
+  final _toolCursor = ValueNotifier(false);
+  final _toolPoint = ValueNotifier<Offset?>(null);
+  int _localInputGeneration = 0;
+  int _revision = 0;
   final _cursorPosition = ValueNotifier<Offset?>(null);
   bool _cursorInside = false;
   final _nativeCursors = RdpWindowsCursorCache();
@@ -120,8 +134,17 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   bool get _windowVisible =>
       workspaceVisible &&
       (_appResumed || _lifecycle == AppLifecycleState.inactive);
-  bool get _acceptsInput =>
-      widget.active && _appResumed && workspaceVisible && !_failed;
+  // Updated synchronously on grant, tab, window and app visibility changes.
+  // Avoid consulting the workspace notifier for every raw pointer event.
+  bool _acceptsInput = false;
+  bool get _desktopReady =>
+      _alive &&
+      _lifecycle != AppLifecycleState.detached &&
+      (!widget.fullscreenBusy || _activeShare?.authorized == true) &&
+      !_framesPaused &&
+      !_failed &&
+      !_resizeBusy &&
+      (_openMenus == 0 || _activeShare?.authorized == true);
   bool get _isVnc => widget.session is VncEngineSession;
   RdpResolution get _currentResolution =>
       RdpResolution(_surface.width, _surface.height);
@@ -140,6 +163,34 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       onLost: _release,
     );
     _inputs = RdpInputQueue(onError: _fail, sendBatch: _writeInputs);
+    if (Get.isRegistered<DesktopTools>()) {
+      final tools = _desktopTools = Get.find<DesktopTools>();
+      final capture = DesktopCapture(_surface);
+      final view = _desktopView = DesktopView(
+        visible: () => widget.active && _windowVisible && _desktopReady,
+        backgroundReady: () => _desktopReady,
+        preparing: () =>
+            _alive &&
+            widget.active &&
+            _windowVisible &&
+            !_failed &&
+            !widget.fullscreenBusy &&
+            (_resizeBusy || !_surface.hasImage),
+        size: () => _surface.hasImage
+            ? (width: _surface.width, height: _surface.height)
+            : null,
+        revision: () => _revision,
+        capture: capture.capture,
+        sample: capture.sample,
+        send: _sendDesktopInput,
+        onAccessChanged: _shareChanged,
+        onGranted: () {
+          _syncFrames();
+          _syncClipboard();
+        },
+      );
+      tools.attach(widget.session, view);
+    }
     _bindFrames();
     _focus.addListener(_focusChanged);
     final clipboardSession = widget.session;
@@ -153,11 +204,40 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       _syncClipboard();
     }
     _syncNetworkStats();
-    if (widget.active) {
+    if (widget.active && widget.windowFocused) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _focus.requestFocus();
+        if (mounted && widget.active && widget.windowFocused) {
+          _focus.requestFocus();
+        }
       });
     }
+  }
+
+  void _shareChanged(DesktopView? active) {
+    final previous = _activeShare;
+    _activeShare = active;
+    if (active == null) {
+      _inputs.cancelSubmissions();
+      if (previous != null) _desktopTools?.setBackground(previous, false);
+    }
+    if (!_alive) return;
+    _toolPoint.value = null;
+    _toolCursor.value = active != null;
+    if (active != null) {
+      // Cancel local work already waiting behind slow I/O. Only release
+      // keys/buttons that might still be held on the remote desktop.
+      _localInputGeneration++;
+      _inputs.discardLocalInput();
+      _release();
+      if (!_resizeBusy) _resizeTimer?.cancel();
+    } else if (!_failed) {
+      _syncFrames();
+      _syncClipboard();
+      _syncKeyboard();
+      _scheduleAutomaticResize();
+    }
+    _syncLocalTextInput();
+    _syncRemoteKeyboard();
   }
 
   void _bindFrames() {
@@ -196,6 +276,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     try {
       await _surface.apply(frame);
       if (!_acceptsFrame(binding)) return;
+      if (frame.textureId != null || frame.rgba.isNotEmpty) _revision++;
       final cursor = frame.cursor;
       if (cursor?.kind == RdpCursorKind.bitmap) {
         if (cursor!.width < 1 ||
@@ -232,6 +313,13 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       }
       if (cursor != null) {
         final previous = _cursorState.value;
+        // Native and system cursors follow the OS directly. Seed a newly
+        // displayed software cursor from the most recent pointer position.
+        if (cursorImage != null && previous.image == null) {
+          _cursorPosition.value = _cursorInside && _acceptsInput
+              ? _position
+              : null;
+        }
         _cursorState.value = _CursorState(cursor, cursorImage, nativeCursor);
         cursorImage = null;
         nativeCursor = null;
@@ -247,6 +335,10 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         setState(() {});
       }
       if (layoutChanged || resizeConfirmed) {
+        if (_activeShare case final share?) {
+          share.resetObservation();
+          _toolPoint.value = null;
+        }
         _restoreDefaultIfNeeded();
         _scheduleAutomaticResize();
       }
@@ -262,7 +354,9 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     final message = error is SshEngineException
         ? error.message
         : '远程桌面已断开，请重新连接';
+    _acceptsInput = false;
     setState(() => _failed = true);
+    _activeShare?.stop();
     unawaited(_stopFrames());
     _inputs.cancel();
     _localTextInput.close();
@@ -270,6 +364,31 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _cancelResize();
     _clipboard?.setActive(false);
     widget.onError(message);
+  }
+
+  // A barrier in the viewer queue preserves input ordering. Revalidate at
+  // the queue head so stopping control cancels a not-yet-sent gesture.
+  Future<bool> _sendDesktopInput(DesktopInput input, DesktopCheck valid) {
+    return _inputs.submit(() async {
+      if (!valid() ||
+          !_alive ||
+          _failed ||
+          _pressed.isNotEmpty ||
+          _vncPressed.isNotEmpty ||
+          _buttons.isNotEmpty ||
+          _macMeta.isNotEmpty) {
+        return false;
+      }
+      if (input.text case final text?) {
+        await widget.session.text(text);
+      } else {
+        if (input.events.lastOrNull case final RdpPointerInput point) {
+          _toolPoint.value = Offset(point.x.toDouble(), point.y.toDouble());
+        }
+        await _writeInputs(input.events);
+      }
+      return true;
+    });
   }
 
   Future<void> _writeInputs(List<RdpInputEvent> events) async {
@@ -306,13 +425,34 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   void _syncFrames() {
     if (!_alive) return;
-    final mode = !_windowVisible
+    final shared = _activeShare;
+    // This flag gates physical input only. Tool events enter through
+    // _sendDesktopInput after checking the caller and the observed frame.
+    _acceptsInput =
+        widget.active &&
+        widget.windowFocused &&
+        _appResumed &&
+        workspaceVisible &&
+        !_failed &&
+        shared?.blocksLocalInput != true;
+    final background =
+        shared != null &&
+        shared.authorized &&
+        _lifecycle != AppLifecycleState.detached &&
+        (!widget.active ||
+            !_windowVisible ||
+            (widget.fullscreen && !widget.windowFocused));
+    if (shared != null) _desktopTools?.setBackground(shared, background);
+    final mode = background
+        ? _Presentation.visible
+        : !_windowVisible
         ? _Presentation.suspended
         : widget.active
         ? _Presentation.visible
         : _Presentation.paused;
     if (mode == _presentation) return;
     _presentation = mode;
+    if (_framesPaused) _activeShare?.stop();
     unawaited(
       _visibilityWork.run(() async {
         try {
@@ -389,9 +529,25 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _syncKeyboard();
   }
 
+  // Ignore incidental hover and local app-switching shortcuts during a share.
+  // An intentional click or key can resume normal input while the tool watches.
+  void _resumeManualInput() {
+    final share = _activeShare;
+    if (share == null || !_toolCursor.value || share.blocksLocalInput) return;
+    if (!share.authorized) {
+      share.stop();
+      return;
+    }
+    _toolCursor.value = false;
+    _syncLocalTextInput();
+    _syncRemoteKeyboard();
+    _syncKeyboard();
+  }
+
   void _syncKeyboard() {
     final session = widget.session;
     if (session is! RdpKeyboardSyncSession ||
+        _toolCursor.value ||
         !_acceptsInput ||
         !_focus.hasFocus) {
       return;
@@ -405,7 +561,10 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   void _syncLocalTextInput() {
-    if (!_useLocalIme || !_acceptsInput || !_focus.hasFocus) {
+    if (!_useLocalIme ||
+        !_acceptsInput ||
+        !_focus.hasFocus ||
+        _toolCursor.value) {
       _localTextInput.close();
       return;
     }
@@ -420,6 +579,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   bool get _captureKeyboard =>
       !_useLocalIme &&
+      !_toolCursor.value &&
       _acceptsInput &&
       widget.fullscreen &&
       !widget.fullscreenBusy &&
@@ -427,7 +587,13 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       _openMenus == 0 &&
       widget.session is! VncEngineSession;
 
-  void _syncRemoteKeyboard() => _windowsKeyboard.setEnabled(_captureKeyboard);
+  void _syncRemoteKeyboard() {
+    final capture = _captureKeyboard;
+    _windowsKeyboard.setEnabled(
+      capture,
+      viewId: capture ? View.of(context).viewId : 0,
+    );
+  }
 
   void _captureScan(int scan, bool down) {
     if (!_captureKeyboard) return;
@@ -466,7 +632,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   void _commitLocalText(String text) {
-    if (!_acceptsInput || !_focus.hasFocus) return;
+    if (!_acceptsInput || !_focus.hasFocus || _toolCursor.value) return;
     final session = widget.session;
     for (var offset = 0; offset < text.length;) {
       var end = math.min(offset + _imeTextChunk, text.length);
@@ -521,8 +687,17 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   void _syncClipboard() {
-    _clipboard?.setActive(widget.active && _clipboardAvailable);
-    _clipboard?.setForeground(_appResumed);
+    if (!widget.active ||
+        !_clipboardAvailable ||
+        _failed ||
+        _activeShare?.blocksLocalInput == true) {
+      widget.clipboardFocus?.release(_clipboard);
+      _clipboard?.setActive(false);
+    } else if (widget.windowFocused) {
+      widget.clipboardFocus?.claim(_clipboard);
+      _clipboard?.setActive(true);
+    }
+    _clipboard?.setForeground(_appResumed && widget.windowFocused);
   }
 
   @override
@@ -534,11 +709,15 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   @override
   void didUpdateWidget(RdpDesktopPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(widget.session, oldWidget.session) && _desktopView != null) {
+      _desktopTools?.detach(oldWidget.session, _desktopView!);
+      _desktopTools?.attach(widget.session, _desktopView!);
+    }
     _syncFrames();
     _syncClipboard();
     _syncNetworkStats(rebind: !identical(widget.session, oldWidget.session));
     if (widget.active && !oldWidget.active) {
-      _focus.requestFocus();
+      if (widget.windowFocused) _focus.requestFocus();
       _restoreDefaultIfNeeded();
       _scheduleAutomaticResize();
     }
@@ -548,10 +727,15 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       _cancelResize();
       _resizeSerial++;
     }
-    if (widget.fullscreen != oldWidget.fullscreen) {
+    if (widget.fullscreen != oldWidget.fullscreen ||
+        widget.windowFocused != oldWidget.windowFocused) {
+      if (widget.fullscreen != oldWidget.fullscreen) {
+        _activeShare?.cancelPendingApproval();
+        _localTextInput.close();
+      }
       _release();
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && widget.active) {
+        if (mounted && widget.active && widget.windowFocused) {
           _focus.requestFocus();
           _syncRemoteKeyboard();
         }
@@ -592,6 +776,20 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
     if (!_acceptsInput) return KeyEventResult.ignored;
+    if (_toolCursor.value) {
+      // Alt/Command+Tab, workspace shortcuts and synthesized modifier releases
+      // belong to this computer. Never forward part of a local chord.
+      final keyboard = HardwareKeyboard.instance;
+      if (event is! KeyDownEvent ||
+          event.synthesized ||
+          keyboard.isAltPressed ||
+          keyboard.isMetaPressed ||
+          keyboard.isControlPressed ||
+          keyboard.isShiftPressed) {
+        return KeyEventResult.ignored;
+      }
+      _resumeManualInput();
+    }
     if (_fullscreenShortcutKey == event.physicalKey) {
       if (event is! KeyRepeatEvent) _fullscreenShortcutKey = null;
       if (event is! KeyDownEvent) return KeyEventResult.handled;
@@ -642,10 +840,12 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           event is KeyDownEvent) {
         _clipboardShortcutKeys.add(physical);
         final scan = rdpScanCode(physical)!;
+        final generation = _localInputGeneration;
         _inputs.add(() async {
           if (physical == PhysicalKeyboardKey.keyV) {
             if (!await _clipboard!.syncBeforePaste()) return;
           }
+          if (generation != _localInputGeneration) return;
           await _writeInputs([
             const RdpKeyInput(0x1d, down: true),
             RdpKeyInput(scan, down: true),
@@ -711,8 +911,12 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       _inputs.addEvent(key);
       return;
     }
+    final generation = _localInputGeneration;
     _inputs.add(() async {
-      if (await clipboard.syncBeforePaste()) await _writeInputs([key]);
+      if (await clipboard.syncBeforePaste() &&
+          generation == _localInputGeneration) {
+        await _writeInputs([key]);
+      }
     });
   }
 
@@ -758,12 +962,15 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     // VNC rounds each packet up to whole button pulses, at most eight.
     // RDP encodes the signed amount with eight magnitude bits.
     final maxStep = _isVnc ? 8 * _wheelUnit : 255;
+    final generation = _localInputGeneration;
     _inputs.addWheel(dx, dy, (horizontal, vertical) async {
       var events = <RdpInputEvent>[];
       Future<void> sendAxis(int delta, int axis) async {
         final flags = axis | (delta > 0 ? 0x0100 : 0);
         var remaining = delta.abs();
-        while (remaining > 0 && !_failed) {
+        while (remaining > 0 &&
+            !_failed &&
+            generation == _localInputGeneration) {
           final step = math.min(remaining, maxStep);
           events.add(RdpPointerInput(x, y, flags, wheel: step));
           if (events.length == RdpInputQueue.maxBatchSize) {
@@ -776,14 +983,16 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
       await sendAxis(vertical, 0x0200);
       await sendAxis(horizontal, 0x0400);
-      if (events.isNotEmpty) await _writeInputs(events);
+      if (events.isNotEmpty && generation == _localInputGeneration) {
+        await _writeInputs(events);
+      }
     });
   }
 
   void _moving(PointerEvent event) {
-    if (!_acceptsInput) return;
+    if (!_acceptsInput || _toolCursor.value) return;
     _position = event.localPosition;
-    _cursorPosition.value = _position;
+    if (_cursorState.value.image != null) _cursorPosition.value = _position;
     _cursorInside = true;
     _move = _position;
     // Send the first position now, then sample only the latest move per tick.
@@ -792,6 +1001,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   void _button(PointerEvent event, bool down) {
     if (!_acceptsInput) return;
+    if (!down && _toolCursor.value) return;
+    _resumeManualInput();
     if (down && _useLocalIme) {
       _imeAnchor = event.position;
       _syncLocalTextInput();
@@ -821,7 +1032,9 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   void _scroll(PointerSignalEvent event) {
     if (!_acceptsInput || event is! PointerScrollEvent) return;
+    _resumeManualInput();
     GestureBinding.instance.pointerSignalResolver.register(event, (resolved) {
+      if (!_acceptsInput || _toolCursor.value) return;
       _flushMove();
       _wheelPosition = event.localPosition;
       _wheelDeltaY += event.scrollDelta.dy;
@@ -843,7 +1056,11 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   bool get _canResize =>
-      widget.dynamicResolution && !_resizeBusy && widget.active && !_failed;
+      widget.dynamicResolution &&
+      !_resizeBusy &&
+      widget.active &&
+      !_failed &&
+      _activeShare == null;
 
   void _scheduleAutomaticResize() {
     if (_resizeBusy) return;
@@ -991,6 +1208,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   void _secureAttention() {
+    if (_activeShare?.blocksLocalInput == true) return;
+    _resumeManualInput();
     _release();
     final session = widget.session;
     final keys = session is VncEngineSession
@@ -999,7 +1218,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     for (final down in [true, false]) {
       for (final key in down ? keys : keys.reversed) {
         if (session is VncEngineSession) {
-          _inputs.add(() => session.keySymbol(key, down: down));
+          _inputs.addEvent(RdpKeyInput(key, down: down));
         } else {
           _sendScan(key, down: down);
         }
@@ -1008,29 +1227,58 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _focus.requestFocus();
   }
 
+  Widget _secureAttentionButton({bool locked = false}) => shadcn.OutlineButton(
+    onPressed: locked ? null : _secureAttention,
+    size: widget.fullscreen
+        ? shadcn.ButtonSize.small
+        : shadcn.ButtonSize.normal,
+    child: const Text('Ctrl+Alt+Del'),
+  );
+
   void _menuVisibilityChanged(bool open) {
     if (!mounted) return;
+    if (open && _activeShare?.authorized == false) _activeShare?.stop();
     setState(() => _openMenus = math.max(0, _openMenus + (open ? 1 : -1)));
     if (open) _release();
     _syncRemoteKeyboard();
-    if (_openMenus == 0 && widget.active) _focus.requestFocus();
+    if (_openMenus == 0 && widget.active && widget.windowFocused) {
+      _focus.requestFocus();
+    }
   }
 
-  Widget _toolbar(BuildContext context) => Container(
-    key: const ValueKey('rdp-toolbar'),
-    width: double.infinity,
-    decoration: BoxDecoration(
-      color: AppTheme.surface(context),
-      border: Border(bottom: BorderSide(color: AppTheme.border(context))),
-    ),
-    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-    child: Wrap(
+  Widget _toolbar(BuildContext context) {
+    final controls = Wrap(
       spacing: 8,
       runSpacing: 8,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: _toolbarControls(),
-    ),
-  );
+    );
+    final view = _desktopView;
+    return Container(
+      key: const ValueKey('rdp-toolbar'),
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: AppTheme.surface(context),
+        border: Border(bottom: BorderSide(color: AppTheme.border(context))),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: view == null
+          ? controls
+          : Obx(
+              () => Wrap(
+                spacing: 12,
+                runSpacing: 6,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  controls,
+                  if (view.grant.value != null && view.prompt.value == null)
+                    DesktopAccessStatus(view),
+                ],
+              ),
+            ),
+    );
+  }
 
   List<Widget> _toolbarControls() {
     final image = _surface;
@@ -1124,20 +1372,29 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
           onMenuVisibilityChanged: _menuVisibilityChanged,
           onReconnect: widget.onReconnectAudio,
         ),
-      shadcn.OutlineButton(
-        onPressed: _secureAttention,
-        size: widget.fullscreen
-            ? shadcn.ButtonSize.small
-            : shadcn.ButtonSize.normal,
-        child: const Text('Ctrl+Alt+Del'),
-      ),
+      if (_desktopView case final view?)
+        Obx(
+          () => _secureAttentionButton(
+            locked: view.grant.value?.controlsInput == true,
+          ),
+        )
+      else
+        _secureAttentionButton(),
       if (widget.fullscreen) ...[
-        shadcn.OutlineButton(
+        if (widget.onShowMain != null)
+          AppIconButton(
+            key: const ValueKey('rdp-show-main'),
+            semanticLabel: '返回 PagaShell 主窗口'.tr,
+            tooltip: '返回 PagaShell 主窗口'.tr,
+            icon: const AppIcon(AppIcons.home, size: 16),
+            onPressed: widget.fullscreenBusy ? null : widget.onShowMain,
+          ),
+        AppIconButton(
           key: const ValueKey('rdp-exit-fullscreen'),
+          semanticLabel: '退出全屏'.tr,
+          tooltip: '退出全屏'.tr,
+          icon: const AppIcon(AppIcons.minimize, size: 16),
           onPressed: widget.fullscreenBusy ? null : widget.onToggleFullscreen,
-          size: shadcn.ButtonSize.small,
-          leading: const AppIcon(AppIcons.minimize, size: 15),
-          child: Text('退出全屏'.tr),
         ),
         if (widget.onCloseFullscreenTab != null)
           AppIconButton(
@@ -1194,11 +1451,16 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   @override
   void dispose() {
     _disposed = true;
+    _acceptsInput = false;
+    if (_desktopView case final view?) {
+      _desktopTools?.detach(widget.session, view);
+    }
     WidgetsBinding.instance.removeObserver(this);
     _windowsKeyboard.setEnabled(false);
     _cancelResize();
     _release();
     _localTextInput.close();
+    widget.clipboardFocus?.release(_clipboard);
     _clipboard?.dispose();
     _focus.removeListener(_focusChanged);
     _focus.dispose();
@@ -1210,6 +1472,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     _cursorState.dispose();
     _nativeCursors.dispose();
     _cursorPosition.dispose();
+    _toolPoint.dispose();
+    _toolCursor.dispose();
     _networkStats.dispose();
     super.dispose();
   }
@@ -1227,87 +1491,91 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      if (!widget.fullscreen) _toolbar(context),
+      Expanded(child: _display(context)),
+    ],
+  );
+
+  // The approval prompt is always outside the captured remote pixels.
+  Widget _display(BuildContext context) {
     final image = _surface;
     return Stack(
       fit: StackFit.expand,
       children: [
-        Column(
-          children: [
-            if (!widget.fullscreen) _toolbar(context),
-            Expanded(
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  _updateViewport(constraints.biggest);
-                  return Focus(
-                    focusNode: _focus,
-                    onKeyEvent: _key,
-                    child: ColoredBox(
-                      color: const Color(0xff000000),
-                      child: SizedBox.expand(
-                        child: !image.hasImage
-                            ? Center(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const shadcn.CircularProgressIndicator(),
-                                    const SizedBox(height: 12),
-                                    Text(
-                                      '正在等待远程桌面画面…'.tr,
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        color: Color(0xFFB8C0CC),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              )
-                            : FittedBox(
-                                fit: BoxFit.contain,
-                                child: SizedBox(
-                                  width: image.width.toDouble(),
-                                  height: image.height.toDouble(),
-                                  child: Listener(
-                                    behavior: HitTestBehavior.opaque,
-                                    onPointerDown: (e) => _button(e, true),
-                                    onPointerUp: (e) =>
-                                        _button(e, e.buttons != 0),
-                                    onPointerCancel: (_) => _release(),
-                                    onPointerHover: _moving,
-                                    onPointerMove: _moving,
-                                    onPointerSignal: _scroll,
-                                    child: _desktopWithCursor(),
-                                  ),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            _updateViewport(constraints.biggest);
+            return Focus(
+              focusNode: _focus,
+              onKeyEvent: _key,
+              child: ColoredBox(
+                color: const Color(0xff000000),
+                child: SizedBox.expand(
+                  child: !image.hasImage
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const shadcn.CircularProgressIndicator(),
+                              const SizedBox(height: 12),
+                              Text(
+                                '正在等待远程桌面画面…'.tr,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: Color(0xFFB8C0CC),
                                 ),
                               ),
-                      ),
-                    ),
-                  );
-                },
+                            ],
+                          ),
+                        )
+                      : FittedBox(
+                          fit: BoxFit.contain,
+                          child: SizedBox(
+                            width: image.width.toDouble(),
+                            height: image.height.toDouble(),
+                            child: Listener(
+                              behavior: HitTestBehavior.opaque,
+                              onPointerDown: (e) => _button(e, true),
+                              onPointerUp: (e) => _button(e, e.buttons != 0),
+                              onPointerCancel: (_) => _release(),
+                              onPointerHover: _moving,
+                              onPointerMove: _moving,
+                              onPointerSignal: _scroll,
+                              child: _desktopWithCursor(constraints.biggest),
+                            ),
+                          ),
+                        ),
+                ),
               ),
-            ),
-          ],
+            );
+          },
         ),
         if (widget.fullscreen)
-          Positioned(
+          Positioned.fill(
             top: math.max(
               MediaQuery.paddingOf(context).top,
               shadcn.Theme.of(context).platform == TargetPlatform.macOS
                   ? 24
                   : 0,
             ),
-            left: 0,
-            right: 0,
-            child: Align(
-              alignment: Alignment.topCenter,
-              child: RdpFullscreenToolbar(
-                controls: _toolbarControls(),
-                holdOpen: _openMenus > 0,
-                notice: _resolutionFallbackNotice,
-                onRefocus: _focus.requestFocus,
-              ),
+            left: MediaQuery.paddingOf(context).left,
+            right: MediaQuery.paddingOf(context).right,
+            bottom: MediaQuery.paddingOf(context).bottom,
+            child: RdpFullscreenToolbar(
+              controls: _toolbarControls(),
+              holdOpen: _openMenus > 0,
+              notice: _resolutionFallbackNotice,
+              onRefocus: _focus.requestFocus,
+              status: _desktopView == null
+                  ? null
+                  : _fullscreenStatus(_desktopView!),
             ),
           ),
+        if (_desktopView case final view?)
+          Positioned.fill(child: DesktopAccessOverlay(view)),
         if (_clipboard != null)
           Positioned(
             left: 16,
@@ -1358,7 +1626,20 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
     );
   }
 
-  Widget _desktopWithCursor() {
+  Widget _fullscreenStatus(DesktopView view) => Obx(() {
+    if (view.grant.value == null || view.prompt.value != null) {
+      return const SizedBox.shrink();
+    }
+    return SingleChildScrollView(
+      child: shadcn.Card(
+        key: const ValueKey('desktop-fullscreen-status'),
+        theme: const shadcn.CardTheme(padding: EdgeInsets.all(6)),
+        child: DesktopAccessStatus(view),
+      ),
+    );
+  });
+
+  Widget _desktopWithCursor(Size viewport) {
     final id = _surface.textureId;
     return ValueListenableBuilder<_CursorState>(
       valueListenable: _cursorState,
@@ -1382,39 +1663,52 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
                 ),
         ),
       ),
-      builder: (_, state, desktop) => MouseRegion(
-        cursor: state.mouseCursor,
-        onEnter: (event) {
-          _cursorPosition.value = event.localPosition;
-          _cursorInside = true;
-        },
-        onExit: (_) {
-          _cursorPosition.value = null;
-          _cursorInside = false;
-        },
-        child: Stack(
-          children: [
-            desktop!,
-            if (state.image case final image?)
-              IgnorePointer(
-                child: Flow(
-                  clipBehavior: Clip.none,
-                  delegate: _CursorFlow(
-                    _cursorPosition,
-                    Offset(
-                      state.cursor!.hotspotX.toDouble(),
-                      state.cursor!.hotspotY.toDouble(),
-                    ),
+      builder: (_, state, desktop) => ValueListenableBuilder<bool>(
+        valueListenable: _toolCursor,
+        child: desktop,
+        builder: (_, toolCursor, imageLayer) => MouseRegion(
+          cursor: toolCursor ? SystemMouseCursors.basic : state.mouseCursor,
+          onEnter: (event) {
+            _position = event.localPosition;
+            _cursorPosition.value = _position;
+            _cursorInside = true;
+          },
+          onExit: (_) {
+            _cursorPosition.value = null;
+            _cursorInside = false;
+          },
+          child: Stack(
+            children: [
+              imageLayer!,
+              if (toolCursor)
+                Positioned.fill(
+                  child: DesktopToolPointer(
+                    position: _toolPoint,
+                    viewport: viewport,
+                    mcp: _activeShare?.caller?.mcp == true,
                   ),
-                  children: [
-                    RawImage(
-                      key: const ValueKey('rdp-cursor-image'),
-                      image: image,
+                )
+              else if (state.image case final image?)
+                IgnorePointer(
+                  child: Flow(
+                    clipBehavior: Clip.none,
+                    delegate: _CursorFlow(
+                      _cursorPosition,
+                      Offset(
+                        state.cursor!.hotspotX.toDouble(),
+                        state.cursor!.hotspotY.toDouble(),
+                      ),
                     ),
-                  ],
+                    children: [
+                      RawImage(
+                        key: const ValueKey('rdp-cursor-image'),
+                        image: image,
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );

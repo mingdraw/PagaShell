@@ -279,6 +279,8 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
       - run: flutter pub get
+      - name: Check shared Agent and MCP catalog
+        run: dart scripts/generate_ai_catalog.dart --check
       - run: flutter analyze
       - run: flutter test
       - name: Verify Windows proxy settings and recovery

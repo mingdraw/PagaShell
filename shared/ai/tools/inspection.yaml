@@ -1,0 +1,80 @@
+get_server_status:
+  member: status
+  agent: 5
+  mcp: 6
+  access: remoteRead
+  label: 读取 SSH 服务器状态
+  description: >-
+    Read a live resource snapshot (CPU, load average, memory, swap, disks, filesystems) from a ready SSH
+    session.
+  agentDescription: >-
+    Read a resource snapshot from one referenced, ready SSH session. Specify session_id from workspace
+    context; required when multiple sessions are referenced. Not available for RDP. No shell mutation.
+  properties:
+    session_id: sshSession
+
+inspect_server_profile:
+  member: profile
+  agent: 6
+  mcp: 5
+  access: remoteRead
+  label: 采集服务器基线
+  description: >-
+    Read the OS, CPU/memory/Swap, disk media, package managers, noninteractive sudo availability, file
+    limits, selected sysctl values, and installed services.
+  agentDescription: >-
+    Read the OS, CPU/memory/Swap, disk media, package managers, noninteractive sudo availability, file
+    limits, selected sysctl values and installed services. Run once per investigation.
+  sessionHint: true
+  properties:
+    session_id: sshSession
+  agentRequired: []
+
+get_processes:
+  member: processes
+  agent: 7
+  mcp: 7
+  access: remoteRead
+  label: 读取服务器进程
+  description: >-
+    Read a bounded process snapshot sorted by CPU or memory without exposing process arguments or environment.
+  agentDescription: Read a bounded process snapshot without process arguments or environment.
+  sessionHint: true
+  properties:
+    session_id: sshSession
+    sort: {type: string, enum: [cpu, memory]}
+    limit: {type: integer, minimum: 1, maximum: 100}
+  agentRequired: []
+
+get_network_ports:
+  member: ports
+  agent: 8
+  mcp: 8
+  access: remoteRead
+  label: 读取服务器监听端口
+  description: Read listening TCP/UDP ports and owning processes on the target SSH server.
+  agentDescription: >-
+    Read listening TCP/UDP ports on the selected server. A limited result may omit process associations.
+  sessionHint: true
+  properties:
+    session_id: sshSession
+  agentRequired: []
+
+get_docker_resources:
+  member: docker
+  agent: 9
+  mcp: 9
+  access: remoteRead
+  label: 读取 Docker 资源
+  description: >-
+    List Docker containers, images, networks, volumes, or compose projects, or inspect one resource by
+    exact resource_id. Never exposes container environment variables or secrets.
+  agentDescription: >-
+    Read Docker inventory or inspect a listed resource by exact ID. Does not return container environment
+    or credentials.
+  sessionHint: true
+  properties:
+    session_id: sshSession
+    kind: {type: string, enum: [container, image, network, volume, compose]}
+    resource_id: {type: string}
+  agentRequired: []

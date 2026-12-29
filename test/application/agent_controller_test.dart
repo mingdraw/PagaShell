@@ -10,6 +10,7 @@ import 'package:pagashell/application/ai/ai_settings_controller.dart';
 import 'package:pagashell/application/ai/remote_code_schema.dart';
 import 'package:pagashell/application/ai/remote_code_tools.dart';
 import 'package:pagashell/application/call_statistics.dart';
+import 'package:pagashell/application/rdp/desktop_tools.dart';
 import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/ai/agent_conversation.dart';
@@ -21,6 +22,7 @@ import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
 import '../support/agent_ssh_fixture.dart';
+import '../support/desktop_fixture.dart';
 import '../support/fake_ai_connect.dart';
 import '../support/fixture_terminal.dart';
 import '../support/in_memory_agent_conversation_repository.dart';
@@ -96,6 +98,7 @@ void main() {
       SessionController sessions,
       AiSettingsController settings,
       InMemoryAgentConversationRepository history,
+      DesktopFixture? desktop,
     })
   >
   setup(
@@ -108,6 +111,7 @@ void main() {
     InMemoryAgentConversationRepository? history,
     InMemoryAiSettingsRepository? preferences,
     RxBool? remoteDevelopment,
+    RxBool? desktopControl,
     void Function(CallSample)? onModelCall,
     void Function(AgentCallTrace)? onTrace,
     Future<void> Function()? flushModelCalls,
@@ -129,6 +133,9 @@ void main() {
           : {model: maxInputTokens},
     );
     final sessions = SessionController(engine: _Engine());
+    final desktop = desktopControl == null
+        ? null
+        : (DesktopTools(desktopControl, sessions)..onInit());
     final code = remoteDevelopment == null
         ? null
         : (RemoteCodeTools(remoteDevelopment, sessions)..onInit());
@@ -141,6 +148,7 @@ void main() {
       },
       flushModelCalls: flushModelCalls,
       remoteCode: code,
+      desktop: desktop,
       connect: connect,
       settings: settings,
       secretStore: store,
@@ -150,6 +158,7 @@ void main() {
     addTearDown(() {
       agent.onClose();
       code?.onClose();
+      desktop?.onClose();
       sessions.onClose();
       connect.dispose();
       settings.onClose();
@@ -159,6 +168,7 @@ void main() {
       sessions: sessions,
       settings: settings,
       history: conversations,
+      desktop: desktop == null ? null : DesktopFixture(sessions, desktop),
     );
   }
 
@@ -334,6 +344,249 @@ void main() {
       isNot(contains('late response')),
     );
     expect(traces.last.encode(samples.last), contains('next'));
+  });
+
+  for (final format in AiApiFormat.values) {
+    test('desktop ${format.name} 完整观察和输入流程不保留图像和输入内容', () async {
+      const typed = '图形诊断-unique-text';
+      var count = 0;
+      Response<dynamic> requestTool(
+        String name,
+        String id,
+        Map<String, Object> values,
+      ) {
+        final args = {
+          'session_id': 'desktop-1',
+          'purpose': 'Check service',
+          ...values,
+        };
+        final echo = name == 'desktop_type' ? 'Typing $typed' : '';
+        return switch (format) {
+          AiApiFormat.openai => openAiReply(
+            echo,
+            reasoning: echo.isNotEmpty ? 'Check focus for $typed' : null,
+            calls: [tool(name, args, id: id)],
+          ),
+          AiApiFormat.openaiResponses => responsesReply([
+            if (echo.isNotEmpty) responsesText(echo),
+            {
+              'type': 'function_call',
+              'call_id': id,
+              'name': name,
+              'arguments': jsonEncode(args),
+            },
+          ]),
+          AiApiFormat.anthropic => anthropicReply([
+            if (echo.isNotEmpty) {'type': 'text', 'text': echo},
+            {'type': 'tool_use', 'id': id, 'name': name, 'input': args},
+          ]),
+          AiApiFormat.gemini => geminiReply(
+            echo,
+            calls: [
+              {
+                'thoughtSignature': 'original-signature',
+                'functionCall': {'id': id, 'name': name, 'args': args},
+              },
+            ],
+          ),
+        };
+      }
+
+      final connect = FakeAiConnect(
+        (request) => switch (++count) {
+          1 => requestTool('desktop_screenshot', 'see', {}),
+          2 => requestTool('desktop_type', 'type', {
+            'text': typed,
+            'frame_id': RegExp(r'frame-[a-zA-Z0-9_-]{20}')
+                .firstMatch(jsonEncode(request.body))!
+                .group(0)!,
+          }),
+          _ => switch (format) {
+            AiApiFormat.openai => openAiReply('done'),
+            AiApiFormat.openaiResponses => responsesReply([
+              responsesText('done'),
+            ]),
+            AiApiFormat.anthropic => anthropicReply([
+              {'type': 'text', 'text': 'done'},
+            ]),
+            AiApiFormat.gemini => geminiReply('done'),
+          },
+        },
+      );
+      final traces = <AgentCallTrace>[];
+      final samples = <CallSample>[];
+      final app = await setup(
+        connect,
+        format: format,
+        desktopControl: true.obs,
+        onTrace: traces.add,
+        onModelCall: samples.add,
+      );
+      final desktop = app.desktop!;
+      app.agent.selectAccessMode(AgentAccessMode.fullAccess);
+      final run = app.agent.send(
+        'Check desktop',
+        referencedSessions: [desktop.session],
+      );
+      final prompt = await desktop.prompt();
+      expect(prompt.caller.mcp, isFalse);
+      expect(desktop.captures, isEmpty);
+      desktop.view.decide(prompt, DesktopGrant.ask);
+      final action = await desktop.prompt(after: prompt);
+      expect(action.preview, typed);
+      expect(desktop.sent, isEmpty);
+      desktop.view.decide(action, DesktopGrant.ask);
+      await run;
+      expect(app.agent.error.value, isNull);
+      expect(app.agent.entries.last.text, 'done');
+      expect(desktop.sent.single.text, typed);
+      expect(desktop.view.active, isFalse);
+      final posts = connect.requests.where((r) => r.method == 'POST').toList();
+      expect(posts, hasLength(3));
+      final tools = jsonEncode(posts.first.body['tools']);
+      for (final tool in DesktopTool.values) {
+        expect(tools, contains('"${tool.id}"'));
+      }
+      final vision = jsonEncode(posts[1].body);
+      expect(DesktopFixture.image.allMatches(vision), hasLength(1));
+      expect(vision, contains('frame-'));
+      expect(
+        vision,
+        contains(switch (format) {
+          AiApiFormat.openai => '"image_url"',
+          AiApiFormat.openaiResponses => '"input_image"',
+          AiApiFormat.anthropic => '"media_type":"image/png"',
+          AiApiFormat.gemini => '"inlineData"',
+        }),
+      );
+      final next = jsonEncode(posts.last.body);
+      expect(next, isNot(contains(DesktopFixture.image)));
+      expect(next, isNot(contains(typed)));
+      expect(next, contains('input_sent'));
+      if (format == AiApiFormat.openai) {
+        expect(
+          next,
+          contains('"reasoning_content":"Check focus for [redacted]"'),
+        );
+      }
+      if (format == AiApiFormat.gemini) {
+        expect(next, contains('original-signature'));
+      }
+      await app.agent.historySaved;
+      final saved = jsonEncode(app.history.items.values.single.toJson());
+      expect(saved, isNot(contains(DesktopFixture.image)));
+      expect(saved, isNot(contains(typed)));
+      expect(traces, hasLength(3));
+      for (var i = 0; i < traces.length; i++) {
+        final log = traces[i].encode(samples[i]);
+        expect(log, isNot(contains(DesktopFixture.image)));
+        expect(log, isNot(contains(typed)));
+        expect(log, isNot(contains('Check desktop')));
+      }
+    });
+  }
+
+  test('desktop 同批不能预猜截图标识，释放后不再发送图像', () async {
+    var step = 0;
+    final connect = FakeAiConnect(
+      (_) => ++step == 1
+          ? openAiReply(
+              '',
+              calls: [
+                tool('desktop_screenshot', {
+                  'session_id': 'desktop-1',
+                  'purpose': 'inspect',
+                }, id: 'observe'),
+                tool('desktop_type', {
+                  'session_id': 'desktop-1',
+                  'purpose': 'enter',
+                  'text': 'do not send',
+                  'frame_id': 'frame-1',
+                }, id: 'premature'),
+                tool('desktop_release', {
+                  'session_id': 'desktop-1',
+                }, id: 'stop'),
+              ],
+            )
+          : openAiReply('done'),
+    );
+    final app = await setup(connect, desktopControl: true.obs);
+    final desktop = app.desktop!;
+    final run = app.agent.send('Check', referencedSessions: [desktop.session]);
+    desktop.view.decide(await desktop.prompt(), DesktopGrant.control);
+    await run;
+    expect(app.agent.error.value, isNull);
+    expect(app.agent.entries.last.text, 'done');
+    expect(desktop.sent, isEmpty);
+    expect(desktop.captures, hasLength(1));
+    expect(desktop.view.active, isFalse);
+    final next = jsonEncode(connect.requests.last.body);
+    expect(next, contains('stale_frame_take_screenshot'));
+    expect(next, isNot(contains(DesktopFixture.image)));
+    expect(next, isNot(contains('do not send')));
+  });
+
+  test('desktop 未引用、实验开关关闭及伪造目标均不开放桌面', () async {
+    var calls = 0;
+    final connect = FakeAiConnect(
+      (_) => ++calls == 3
+          ? openAiReply(
+              '',
+              calls: [
+                tool('desktop_screenshot', {
+                  'session_id': 'wrong',
+                  'purpose': 'inspect',
+                }),
+              ],
+            )
+          : openAiReply('ok'),
+    );
+    final enabled = false.obs;
+    final app = await setup(connect, desktopControl: enabled);
+    final desktop = app.desktop!;
+    await app.agent.send('disabled', referencedSessions: [desktop.session]);
+    enabled.value = true;
+    await app.agent.send('no reference');
+    await app.agent.send(
+      'wrong session',
+      referencedSessions: [desktop.session],
+    );
+    for (final req in connect.requests.take(2)) {
+      expect(
+        jsonEncode(req.body['tools']),
+        isNot(contains('desktop_screenshot')),
+      );
+    }
+    expect(
+      jsonEncode(connect.requests.last.body),
+      contains('desktop_access_denied'),
+    );
+    expect(desktop.view.active, isFalse);
+    expect(desktop.captures, isEmpty);
+  });
+
+  test('desktop 停止 Agent 立即中止等待中的审批', () async {
+    final connect = FakeAiConnect(
+      (_) => openAiReply(
+        '',
+        calls: [
+          tool('desktop_screenshot', {
+            'session_id': 'desktop-1',
+            'purpose': 'inspect',
+          }),
+        ],
+      ),
+    );
+    final app = await setup(connect, desktopControl: true.obs);
+    final desktop = app.desktop!;
+    final run = app.agent.send('Check', referencedSessions: [desktop.session]);
+    final prompt = await desktop.prompt();
+    app.agent.stop();
+    expect(desktop.view.active, isFalse);
+    desktop.view.decide(prompt, DesktopGrant.control);
+    await run;
+    expect(connect.requests, hasLength(1));
+    expect(desktop.captures, isEmpty);
   });
 
   test('四种 Agent 协议默认隐藏开发工具，启用时按相同参数声明工具', () async {
@@ -3351,6 +3604,335 @@ void main() {
     }
     expect(connect.requests, isEmpty);
   });
+
+  test('识图能力只取输入端声明，缓存保留明确的否定和未知，刷新时可更新', () async {
+    var revision = 0;
+    final connect = FakeAiConnect(
+      (_) => openAiReply('done'),
+      getHandler: (_) => Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'data': [
+            {
+              'id': 'custom-model',
+              'architecture': {
+                'input_modalities': ['text', if (revision > 0) 'image'],
+              },
+              'output_modalities': ['image'],
+            },
+            {
+              'id': 'vision',
+              'capabilities': {
+                'vision': {'supported': true},
+              },
+            },
+            {'id': 'only-id'},
+            {
+              'id': 'ambiguous',
+              'input_modalities': ['text', 'vendor-extension'],
+            },
+            {
+              'id': 'explicit',
+              'supports_vision': false,
+              'input_modalities': ['text', 'image'],
+            },
+            {
+              'id': 'nested',
+              'modalities': {
+                'input': ['text', 'image'],
+                'output': ['audio'],
+              },
+            },
+            {
+              'id': 'legacy',
+              'architecture': {'modality': 'text+image->text'},
+            },
+            {
+              'id': 'image-output',
+              'output_modalities': ['image'],
+            },
+          ],
+        },
+      ),
+    );
+    final app = await setup(connect);
+    await app.agent.ensureCachedModels();
+    final raw = jsonDecode(jsonEncode(app.agent.currentModel!.toJson()));
+    final saved = AiModelConfig.fromJson(raw)!;
+    for (final name in ['custom-model', 'explicit']) {
+      expect(saved.catalogModel(name).supportsVision, false);
+    }
+    for (final name in ['vision', 'nested', 'legacy']) {
+      expect(saved.catalogModel(name).supportsVision, true);
+    }
+    for (final name in ['only-id', 'ambiguous', 'image-output']) {
+      expect(saved.catalogModel(name).supportsVision, isNull);
+    }
+    revision++;
+    final refreshed = await app.agent.fetchModels(
+      format: saved.format,
+      baseUrl: saved.baseUrl,
+      modelConfigId: saved.id,
+    );
+    await app.settings.updateCachedModels(
+      saved.id,
+      saved.cachedModels,
+      reasoning: AiAvailableModel.reasoningCache(refreshed),
+      source: saved,
+    );
+    expect(
+      app.settings.state.value.selectedModel!
+          .catalogModel('custom-model')
+          .supportsVision,
+      true,
+    );
+  });
+
+  for (final scenario in ['text', 'vision', 'rejected']) {
+    test('桌面模型检查 $scenario，非视觉模型不申请截图，服务拒图时提示并撤销共享', () async {
+      var calls = 0;
+      final connect = FakeAiConnect(
+        (_) {
+          if (++calls == 1) {
+            return openAiReply(
+              '',
+              calls: [
+                tool('desktop_screenshot', {
+                  'session_id': 'desktop-1',
+                  'purpose': 'inspect',
+                }),
+              ],
+            );
+          }
+          if (scenario == 'rejected') {
+            return const Response<dynamic>(
+              statusCode: 422,
+              body: {'error': 'no image input'},
+            );
+          }
+          return openAiReply('done');
+        },
+        getHandler: (_) => Response<dynamic>(
+          statusCode: 200,
+          body: {
+            'data': [
+              {
+                'id': 'custom-model',
+                'supports_image_input': scenario != 'text',
+              },
+            ],
+          },
+        ),
+      );
+      final app = await setup(connect, desktopControl: true.obs);
+      await app.agent.ensureCachedModels();
+      final notices = <DesktopVisionNotice>[];
+      final sub = app.agent.visionWarnings.listen(notices.add);
+      addTearDown(sub.cancel);
+      final desktop = app.desktop!;
+      final run = app.agent.send('查看界面', referencedSessions: [desktop.session]);
+      if (scenario != 'text') {
+        desktop.view.decide(await desktop.prompt(), DesktopGrant.observe);
+      }
+      await run;
+      await Future<void>.delayed(Duration.zero);
+      expect(desktop.view.active, isFalse);
+      final request = connect.requests.firstWhere((r) => r.method == 'POST');
+      final advertised = jsonEncode(request.body['tools']);
+      for (final tool in DesktopTool.values) {
+        final available =
+            scenario != 'text' ||
+            tool == DesktopTool.status ||
+            tool == DesktopTool.release;
+        expect(advertised.contains('"${tool.id}"'), available, reason: tool.id);
+      }
+      expect(desktop.captures, hasLength(scenario == 'text' ? 0 : 1));
+      expect(calls, scenario == 'text' ? 1 : 2);
+      expect(notices.map((n) => n.warning), [
+        if (scenario == 'text') DesktopVisionWarning.unsupported,
+        if (scenario == 'rejected') DesktopVisionWarning.rejected,
+      ]);
+      if (notices.isNotEmpty) {
+        expect(notices.single.model, 'custom-model');
+        expect(app.agent.error.value, isNotNull);
+      } else {
+        expect(app.agent.error.value, isNull);
+      }
+    });
+  }
+
+  test('持续桌面观察不受 24 步限制，期间只授权一次，完成后释放', () async {
+    var count = 0;
+    final connect = FakeAiConnect(
+      (_) => ++count <= 32
+          ? openAiReply(
+              '',
+              calls: [
+                tool('desktop_screenshot', {
+                  'session_id': 'desktop-1',
+                  'purpose': 'Check desktop',
+                }, id: 'look-$count'),
+              ],
+            )
+          : openAiReply('done'),
+    );
+    final app = await setup(connect, desktopControl: true.obs);
+    final desktop = app.desktop!;
+    final warnings = <DesktopVisionNotice>[];
+    final sub = app.agent.visionWarnings.listen(warnings.add);
+    addTearDown(sub.cancel);
+    final run = app.agent.send('监控画面', referencedSessions: [desktop.session]);
+    desktop.view.decide(await desktop.prompt(), DesktopGrant.observe);
+    await run;
+    expect(app.agent.error.value, isNull);
+    expect(app.agent.canContinueTurn.value, isFalse);
+    expect(count, 33);
+    expect(warnings.single.warning, DesktopVisionWarning.unknown);
+    expect(desktop.captures, hasLength(32));
+    expect(desktop.view.active, isFalse);
+    expect(app.agent.entries.last.text, 'done');
+    expect(
+      DesktopFixture.image.allMatches(jsonEncode(connect.requests.last.body)),
+      hasLength(1),
+    );
+  });
+
+  test('连续控制随同一任务保留，插入指令后重新看图，任务结束解锁', () async {
+    var step = 0;
+    final waiting = Completer<void>();
+    final previous = Completer<Response<dynamic>>();
+    final connect = FakeAiConnect((request) {
+      step++;
+      if (step == 2) {
+        waiting.complete();
+        return previous.future;
+      }
+      if (step == 4) return openAiReply('done');
+      return openAiReply(
+        '',
+        calls: [
+          tool('desktop_screenshot', {
+            'session_id': 'desktop-1',
+            'purpose': 'Check desktop',
+          }, id: 'look-$step'),
+        ],
+      );
+    });
+    final app = await setup(connect, desktopControl: true.obs);
+    final desktop = app.desktop!;
+    final agent = app.agent;
+    final first = agent.send('监控画面', referencedSessions: [desktop.session]);
+    desktop.view.decide(await desktop.prompt(), DesktopGrant.control);
+    await waiting.future.timeout(const Duration(seconds: 3));
+    expect(desktop.view.blocksLocalInput, isTrue);
+    final second = agent.send('再检查一下任务管理器');
+    expect(agent.sendQueuedNow(agent.queuedItems.single.id), isTrue);
+    previous.complete(openAiReply('stale'));
+    await Future.wait([first, second]).timeout(const Duration(seconds: 3));
+    expect(agent.error.value, isNull);
+    expect(agent.entries.last.text, 'done');
+    expect(desktop.captures, hasLength(2));
+    expect(
+      jsonEncode(connect.requests[2].body),
+      isNot(contains(DesktopFixture.image)),
+    );
+    expect(
+      jsonEncode(connect.requests[3].body),
+      contains(DesktopFixture.image),
+    );
+    expect(desktop.view.active, isFalse);
+    expect(desktop.view.blocksLocalInput, isFalse);
+  });
+
+  test('停止已授权的任务立即解锁桌面，迟到的模型响应不能继续操作', () async {
+    final waiting = Completer<void>();
+    final pending = Completer<Response<dynamic>>();
+    var first = true;
+    final connect = FakeAiConnect((_) {
+      if (!first) {
+        waiting.complete();
+        return pending.future;
+      }
+      first = false;
+      return openAiReply(
+        '',
+        calls: [
+          tool('desktop_screenshot', {
+            'session_id': 'desktop-1',
+            'purpose': 'Check desktop',
+          }),
+        ],
+      );
+    });
+    final app = await setup(connect, desktopControl: true.obs);
+    final desktop = app.desktop!;
+    final run = app.agent.send('监控画面', referencedSessions: [desktop.session]);
+    desktop.view.decide(await desktop.prompt(), DesktopGrant.control);
+    await waiting.future.timeout(const Duration(seconds: 3));
+    expect(desktop.view.blocksLocalInput, isTrue);
+    app.agent.stop();
+    expect(desktop.view.active, isFalse);
+    expect(desktop.view.blocksLocalInput, isFalse);
+    pending.complete(
+      openAiReply(
+        '',
+        calls: [
+          tool('desktop_screenshot', {
+            'session_id': 'desktop-1',
+            'purpose': 'Check again',
+          }, id: 'stale'),
+        ],
+      ),
+    );
+    await run;
+    expect(desktop.captures, hasLength(1));
+    expect(desktop.view.active, isFalse);
+  });
+
+  for (final resume in [true, false]) {
+    test('混合任务仍受普通工具步数限制，${resume ? "继续时复用控制权" : "另发任务时解锁原桌面"}', () async {
+      var count = 0;
+      final connect = FakeAiConnect((_) {
+        count++;
+        if (count > 24 && (!resume || count > 25)) return openAiReply('done');
+        return openAiReply(
+          '',
+          calls: [
+            if (count == 1 || count == 25)
+              tool('desktop_screenshot', {
+                'session_id': 'desktop-1',
+                'purpose': 'Check desktop',
+              }, id: 'look-$count')
+            else
+              tool('desktop_status', {
+                'session_id': 'desktop-1',
+              }, id: 'desktop-$count'),
+            tool('get_workspace_context', {}, id: 'context-$count'),
+          ],
+        );
+      });
+      final app = await setup(connect, desktopControl: true.obs);
+      final desktop = app.desktop!;
+      final first = app.agent.send('检查', referencedSessions: [desktop.session]);
+      desktop.view.decide(await desktop.prompt(), DesktopGrant.control);
+      await first;
+      expect(count, 24);
+      expect(app.agent.canContinueTurn.value, isTrue);
+      expect(desktop.view.continuous, isTrue);
+      expect(desktop.captures, hasLength(1));
+      if (resume) {
+        await app.agent.continueLastTurn().timeout(const Duration(seconds: 3));
+        expect(desktop.captures, hasLength(2));
+      } else {
+        final next = app.agent.send('另一个任务');
+        expect(desktop.view.active, isFalse);
+        await next;
+      }
+      expect(app.agent.error.value, isNull);
+      expect(app.agent.entries.last.text, 'done');
+      expect(desktop.view.active, isFalse);
+    });
+  }
 
   test('24 批工具阶段已保存，续跑不重发消息或重跑之前工具', () async {
     var count = 0;

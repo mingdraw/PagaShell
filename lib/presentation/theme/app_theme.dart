@@ -30,6 +30,8 @@ abstract final class AppTheme {
   static const Color serverStatusMemoryColor = Color(0xFF83A9ED);
   static const Color serverStatusDiskColor = Color(0xFFB59BE3);
   static const Color serverStatusWarningColor = Color(0xFFE3B76A);
+  static const Color desktopToolPointer = Color(0xFF23E5C0);
+  static const Color desktopToolOutline = Color(0xFF082B2A);
   static const Color _darkDanger = Color(0xFFF87171);
 
   static final shadcn.ColorScheme terminalColors = shadcn.ColorSchemes.darkZinc
@@ -664,6 +666,7 @@ abstract final class AppTheme {
   static const double aiTitleHeight = 44;
   static const double aiTitleLeft = 18;
   static const double aiTitleFadeHeight = 68;
+  static const double desktopStatusInset = 24;
   static const double aiWorkspaceFraction = 0.42;
   static const double agentResizeWidth = 5;
   static const Duration sidebarTransitionDuration = Duration(milliseconds: 220);

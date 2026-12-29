@@ -6,6 +6,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
     show AnyhowException;
 
 import '../../domain/daemon/daemon_client.dart';
+import '../../src/desktop_payload.dart';
 import '../../src/rust/api/daemon.dart' as rust;
 
 /// 解析后的本地服务下行帧类型。
@@ -79,6 +80,7 @@ class RustDaemonClient implements DaemonClient, DaemonConnectionIdentity {
   Future<void>? _closing;
   Future<void>? _disposeFuture;
   int _disconnectEpoch = 0;
+  bool _hasConnected = false;
   DaemonException? _unavailable;
 
   bool get _disposed => _unavailable == _released;
@@ -205,7 +207,10 @@ class RustDaemonClient implements DaemonClient, DaemonConnectionIdentity {
           },
           onError: fail,
           onDone: () {
-            if (entryEpoch == _disconnectEpoch) _unavailable = _disconnected;
+            if (entryEpoch == _disconnectEpoch) {
+              _unavailable = _disconnected;
+              _notifyDisconnected();
+            }
             fail(_disconnected);
           },
         ),
@@ -214,6 +219,10 @@ class RustDaemonClient implements DaemonClient, DaemonConnectionIdentity {
       if (_unavailable != null || entryEpoch != _disconnectEpoch) {
         throw _disconnected;
       }
+      if (_hasConnected) {
+        _events.add(const DaemonEvent(event: 'daemon.reconnected', data: {}));
+      }
+      _hasConnected = true;
       return info;
     } on Object {
       if (entryEpoch == _disconnectEpoch && !_disposed) await disconnect();
@@ -264,16 +273,27 @@ class RustDaemonClient implements DaemonClient, DaemonConnectionIdentity {
   Future<void> replyCallback(
     int id, {
     Map<String, dynamic>? result,
+    bool Function()? authorizeResult,
     String? errorCode,
     String? errorMessage,
   }) async {
     if (_unavailable case final error?) throw error;
     try {
+      final epoch = _disconnectEpoch;
+      final json = result == null
+          ? null
+          : result['imagePng'] is String
+          ? await encodeDesktopPayload(result)
+          : jsonEncode(result);
+      if (epoch != _disconnectEpoch || _unavailable != null) {
+        throw _disconnected;
+      }
+      final allowed = authorizeResult?.call() ?? true;
       await _replyCallbackFn(
         id: BigInt.from(id),
-        resultJson: result == null ? null : jsonEncode(result),
-        errorCode: errorCode,
-        errorMessage: errorMessage,
+        resultJson: allowed ? json : null,
+        errorCode: allowed ? errorCode : 'cancelled',
+        errorMessage: allowed ? errorMessage : '桌面共享已停止',
       );
     } on AnyhowException catch (e) {
       throw DaemonException.fromErrorMessage(e.message);
@@ -283,7 +303,16 @@ class RustDaemonClient implements DaemonClient, DaemonConnectionIdentity {
   Future<void> _closeConnection() =>
       _closing ??= _performClose().whenComplete(() => _closing = null);
 
+  void _notifyDisconnected() {
+    if (!_events.isClosed) {
+      _events.add(const DaemonEvent(event: 'daemon.disconnected', data: {}));
+    }
+  }
+
   Future<void> _performClose() async {
+    if (_connection != null && _unavailable != _disconnected) {
+      _notifyDisconnected();
+    }
     _unavailable ??= _disconnected;
     final connection = _connection;
     _connection = null;
@@ -310,7 +339,6 @@ class RustDaemonClient implements DaemonClient, DaemonConnectionIdentity {
   Future<void> _disconnect() async {
     _disconnectEpoch++;
     _connecting = null;
-    _unavailable ??= _disconnected;
     await _closeConnection();
   }
 

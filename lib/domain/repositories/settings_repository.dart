@@ -13,7 +13,8 @@ import '../window/window_placement.dart';
 
 enum ExperimentalFeature {
   mosh(enabledByDefault: true),
-  remoteCode(enabledByDefault: true);
+  remoteCode(enabledByDefault: true),
+  desktopControl(enabledByDefault: true);
 
   const ExperimentalFeature({required this.enabledByDefault});
   final bool enabledByDefault;

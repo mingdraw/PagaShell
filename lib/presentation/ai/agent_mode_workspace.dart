@@ -5,7 +5,6 @@ class const _AiModeWorkspace({
   required final GlobalKey<AgentPanelState> panelKey,
   required final ValueNotifier<bool> overHeader,
   required final double windowWidth,
-  required final bool fullscreen,
   required final Widget sidebar,
   required final Widget child,
   required final ValueChanged<String>? onShowStatus,
@@ -18,10 +17,7 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
   final _settings = Get.find<SettingsController>();
   final _sessions = Get.find<SessionController>();
   final _agent = Get.find<AgentController>();
-  // 远程桌面进出全屏时，保留分栏和对话位置。
-  final _bodyKey = GlobalKey();
   late final StreamSubscription<WorkspaceSelection> _requests;
-  late final Worker _selection;
   bool _resources = false;
   bool _open = false;
   bool _maximized = false;
@@ -34,15 +30,12 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
   static const _splitMin =
       AppTheme.aiChatMinWidth + AppTheme.agentMinWorkspaceWidth;
   bool get _compact => widget.windowWidth < _splitMin;
-  bool get _exclusive =>
-      widget.fullscreen || _page != null || (_open && _maximized);
+  bool get _exclusive => _page != null || (_open && _maximized);
   bool get _focused => _exclusive || (_open && _compact);
   bool get _noSidebarSpace =>
-      widget.fullscreen ||
-      (_page == null &&
-          _open &&
-          (_maximized ||
-              widget.windowWidth < _splitMin + AppTheme.sidebarMinWidth));
+      _page == null &&
+      _open &&
+      (_maximized || widget.windowWidth < _splitMin + AppTheme.sidebarMinWidth);
   bool get _sidebarVisible =>
       !_noSidebarSpace &&
       (_settings.workspacePreferences.value.aiSidebarVisible || _revealForDrop);
@@ -52,27 +45,6 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
   void initState() {
     super.initState();
     _requests = _sessions.workspaceRequests.listen(_onSelection);
-    _selection = ever(_agent.currentConversationId, _rememberConversation);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final id = _agent.currentConversationId.value;
-      if (id != null) {
-        _rememberConversation(id);
-        return;
-      }
-      unawaited(
-        _agent.restoreLastConversation(
-          _settings.workspacePreferences.value.lastConversationId,
-          canApply: () => mounted && _panel?.canRestoreConversation == true,
-        ),
-      );
-    });
-  }
-
-  void _rememberConversation(String? id) {
-    if (mounted && id != null) {
-      _save(_settings.setWorkspacePreferences(lastConversationId: id));
-    }
   }
 
   // 控制器按完整标签顺序选邻项。若选到了另一栏，继续向右找同栏标签，
@@ -108,7 +80,6 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
       if (next != event.id) _sessions.restoreWorkspaceSelection(next);
       if (!inTools) return;
     }
-    if (widget.fullscreen) return;
     final target = _sessions.activeSession;
     if (target != null && target.isManagementPage) {
       setState(() {
@@ -190,7 +161,6 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
 
   @override
   void dispose() {
-    _selection.dispose();
     unawaited(_requests.cancel());
     super.dispose();
   }
@@ -286,13 +256,11 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
     final focused = _focused;
     // 窄窗口仍由同一条分隔线控制工作区的进出。只有独占页面需要移出分栏。
     final exclusive = _exclusive;
-    final shown = _open || _page != null || widget.fullscreen;
+    final shown = _open || _page != null;
     final pages = _sessions.managementTabs;
     final floatingTitle =
         pages.isNotEmpty && _agent.currentConversationId.value != null;
-    final space =
-        widget.windowWidth -
-        (widget.fullscreen ? 0 : 2 * shadcn.Theme.of(context).scaling);
+    final space = widget.windowWidth - 2 * shadcn.Theme.of(context).scaling;
     const sideMin = AppTheme.sidebarMinWidth;
     const workMin = AppTheme.agentMinWorkspaceWidth;
     final contentMin = _page != null
@@ -333,7 +301,6 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
     );
     final header = _header(context, visible);
     final body = Stack(
-      key: _bodyKey,
       fit: StackFit.expand,
       children: [
         ExcludeFocus(
@@ -346,7 +313,6 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
                 leading: false,
                 overHeader: const AlwaysStoppedAnimation(false),
                 visible: _open && !exclusive,
-                fullscreen: widget.fullscreen,
                 animate: !exclusive,
                 slide: true,
                 oppositeVisible: visible,
@@ -400,7 +366,6 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
             leading: true,
             overHeader: widget.overHeader,
             visible: visible,
-            fullscreen: widget.fullscreen,
             animate: !exclusive || _page != null,
             slide: true,
             oppositeVisible: _open,
@@ -410,34 +375,30 @@ class _AiModeWorkspaceState extends State<_AiModeWorkspace> {
             onResizeEnd: (width) =>
                 _save(_settings.setWorkspacePreferences(aiSidebarWidth: width)),
             side: _navigation(context),
-            child: widget.fullscreen
-                ? body
-                : _AiModeTabs(
-                    pages: pages,
-                    selectedId: _page?.id,
-                    windowWidth: widget.windowWidth,
-                    leadingWidth: header.leadingWidth,
-                    trailingWidth: header.trailingWidth,
-                    title: _conversationTitle(floating: false),
-                    onChat: _selectChatTab,
-                    child: body,
-                  ),
+            child: _AiModeTabs(
+              pages: pages,
+              selectedId: _page?.id,
+              windowWidth: widget.windowWidth,
+              leadingWidth: header.leadingWidth,
+              trailingWidth: header.trailingWidth,
+              title: _conversationTitle(floating: false),
+              onChat: _selectChatTab,
+              child: body,
+            ),
           ),
           _HeaderMouseRegion(widget.overHeader),
-          if (!widget.fullscreen) ...[
-            Positioned(
-              left: 0,
-              top: 0,
-              height: AppTheme.windowHeaderHeight,
-              child: header.leading,
-            ),
-            Positioned(
-              right: 0,
-              top: 0,
-              height: AppTheme.windowHeaderHeight,
-              child: header.trailing,
-            ),
-          ],
+          Positioned(
+            left: 0,
+            top: 0,
+            height: AppTheme.windowHeaderHeight,
+            child: header.leading,
+          ),
+          Positioned(
+            right: 0,
+            top: 0,
+            height: AppTheme.windowHeaderHeight,
+            child: header.trailing,
+          ),
         ],
       ),
     );

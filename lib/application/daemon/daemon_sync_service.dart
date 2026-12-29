@@ -6,6 +6,7 @@ import 'package:get/get.dart';
 import '../../domain/daemon/daemon_client.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
+import '../../domain/rdp/desktop_tool.dart';
 import '../../domain/repositories/host_repository.dart';
 import '../../domain/repositories/identity_repository.dart';
 import '../../domain/repositories/known_host_repository.dart';
@@ -53,6 +54,9 @@ class DaemonSyncService({
   required final CodeProjectsController _codeProjects,
 }) extends GetxController {
   static const _syncDebounce = Duration(milliseconds: 50);
+  static final _desktopTools = [
+    for (final tool in DesktopTool.values) tool.mcp.toJson(),
+  ];
 
   late final Future<void> ready = _initialize();
   final _workers = <Worker>[];
@@ -66,6 +70,7 @@ class DaemonSyncService({
   bool _focusChanged = false;
   bool _applyingDaemonMinimizeToTray = false;
   bool _uiAttachRequested = false;
+  bool _retryDesktopConfig = false;
   bool _disposed = false;
   Object? _snapshotConnection;
 
@@ -112,6 +117,10 @@ class DaemonSyncService({
         _globalProxy.config,
         _codeProjects.projects,
       ], (_) => _scheduleSnapshotSync()),
+      ever(_settings.experimentalDesktopControl, (_) {
+        _retryDesktopConfig = true;
+        _scheduleSnapshotSync();
+      }),
       everAll([
         _settings.languageCode,
         _settings.savingMinimizeToTrayOnClose,
@@ -358,6 +367,9 @@ class DaemonSyncService({
             ...ai.mcp.toJson(),
             // Older daemons otherwise default to the interactive terminal.
             'useSshTerminal': false,
+            'desktopTools': _settings.experimentalDesktopControl.value
+                ? _desktopTools
+                : const <Map<String, Object?>>[],
           },
           'codeProjects': projectsJson,
         },
@@ -367,9 +379,17 @@ class DaemonSyncService({
         'knownHosts': [for (final kh in knownHosts) _encodeKnownHost(kh)],
         'uiSessions': _encodeUiSessions(),
       });
-      if (result['ok'] == true) _snapshotConnection = connection;
+      if (result['ok'] == true) {
+        _snapshotConnection = connection;
+        _retryDesktopConfig = false;
+        return;
+      }
     } on Object {
       // 本地服务暂未连接或已断开时忽略后台同步错误。
+    }
+    if (_retryDesktopConfig) {
+      _retryDesktopConfig = false;
+      _scheduleSnapshotSync();
     }
   }
 
@@ -476,6 +496,11 @@ class DaemonSyncService({
             'protocol': s.host.serviceType.name,
             if (s.host.gatewayId != null) 'viaGateway': true,
             if (s.id == activeId) 'active': true,
+            if (_settings.experimentalDesktopControl.value &&
+                s.kind == SessionKind.remoteDesktop &&
+                s.phase == SessionPhase.ready &&
+                s.desktopSession != null)
+              'supportsDesktop': true,
             if (ready) 'supportsOps': true,
             if (ready && s.engineSession is SshExecSource) 'supportsExec': true,
             if (files) 'supportsFileOps': true,
@@ -514,6 +539,14 @@ class DaemonSyncService({
   void _handleDaemonEvent(DaemonEvent event) {
     if (_disposed) return;
     switch (event.event) {
+      case 'daemon.reconnected':
+        if (_started) {
+          _scheduleSnapshotSync();
+          if (_uiAttachRequested) {
+            _uiAttachRequested = false;
+            unawaited(markUiReady());
+          }
+        }
       case 'settings.minimize_to_tray_changed':
         final next = event.data['minimizeToTrayOnClose'];
         if (next is bool) {

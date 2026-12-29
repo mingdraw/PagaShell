@@ -887,11 +887,13 @@ impl McpDelegate for ProjectMcpDelegate {
                     text: val.to_string(),
                     is_error: val.get("error").is_some_and(|v| !v.is_null()),
                     structured_content: None,
+                    image_png: None,
                 },
                 Err(code) => McpToolResult {
                     text: code,
                     is_error: true,
                     structured_content: None,
+                    image_png: None,
                 },
             };
             if let Some(hub) = client.hub.upgrade() {

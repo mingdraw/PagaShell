@@ -12,12 +12,12 @@ pub(crate) fn valid_project_id(id: &str) -> bool {
 }
 
 use futures_util::future::BoxFuture;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpToolAnnotations {
     pub read_only_hint: bool,
@@ -26,7 +26,7 @@ pub(crate) struct McpToolAnnotations {
     pub open_world_hint: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpToolDefinition {
     pub name: String,
@@ -35,34 +35,12 @@ pub(crate) struct McpToolDefinition {
     pub annotations: McpToolAnnotations,
 }
 
-pub(super) fn object_schema(properties: Value, required: &[&str]) -> Value {
-    let mut schema = json!({"type": "object"});
-    schema["properties"] = properties;
-    if !required.is_empty() {
-        schema["required"] = json!(required);
-    }
-    schema["additionalProperties"] = Value::Bool(false);
-    schema
-}
-
-pub(super) fn object_array(properties: Value, required: &[&str], max: usize) -> Value {
-    let mut array = json!({"type": "array", "minItems": 1, "maxItems": max});
-    array["items"] = object_schema(properties, required);
-    array
-}
-
-pub(super) fn file_encoding_schema() -> Value {
-    json!({
-        "type": "string",
-        "enum": ["utf-8", "gb18030", "big5", "windows-1252"]
-    })
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct McpToolResult {
     pub text: String,
     pub is_error: bool,
     pub structured_content: Option<Value>,
+    pub image_png: Option<Box<str>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -125,18 +103,33 @@ pub(crate) struct McpPromptResult {
     pub messages: Vec<McpPromptMessage>,
 }
 
-pub(crate) struct McpSessionHandle(CancellationToken);
+type ProgressReporter = Box<dyn Fn(&str) + Send + Sync>;
+
+pub(crate) struct McpSessionHandle {
+    cancel: CancellationToken,
+    client_id: u64,
+    progress: Option<ProgressReporter>,
+}
 
 impl McpSessionHandle {
+    pub(crate) fn client_id(&self) -> u64 {
+        self.client_id
+    }
     pub(crate) fn is_active(&self) -> bool {
-        !self.0.is_cancelled()
+        !self.cancel.is_cancelled()
     }
     pub(crate) fn cancellation_token(&self) -> CancellationToken {
-        self.0.clone()
+        self.cancel.clone()
+    }
+    pub(crate) fn progress(&self, message: &str) {
+        if let Some(report) = &self.progress {
+            report(message);
+        }
     }
 }
 
 pub(crate) trait McpDelegate: Send + Sync + 'static {
+    fn client_closed(&self, _client_id: u64) {}
     /// Optional serialized copy of a public, immutable result. The envelope
     /// and its request ID are always written separately for each client.
     fn encoded_result(&self, _result: &Value) -> Option<Arc<serde_json::value::RawValue>> {

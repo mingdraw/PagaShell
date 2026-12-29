@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
@@ -11,6 +12,7 @@ class const RdpFullscreenToolbar({
   required final List<Widget> controls,
   required final bool holdOpen,
   required final VoidCallback onRefocus,
+  final Widget? status,
   final String? notice,
   super.key,
 }) extends StatefulWidget {
@@ -56,7 +58,16 @@ class _RdpFullscreenToolbarState extends State<RdpFullscreenToolbar> {
   }
 
   @override
-  Widget build(BuildContext context) => MouseRegion(
+  Widget build(BuildContext context) => CustomMultiChildLayout(
+    delegate: _FullscreenLayout(),
+    children: [
+      LayoutId(id: _Part.toolbar, child: _toolbar(context)),
+      if (widget.status case final status?)
+        LayoutId(id: _Part.status, child: status),
+    ],
+  );
+
+  Widget _toolbar(BuildContext context) => MouseRegion(
     onEnter: (_) {
       _hovered = true;
       if (!_visible) setState(() => _visible = true);
@@ -134,4 +145,37 @@ class _RdpFullscreenToolbarState extends State<RdpFullscreenToolbar> {
             ),
     ),
   );
+}
+
+enum _Part { toolbar, status }
+
+/// Measure the real toolbar, including wraps, localization and its collapsed
+/// handle. Only move the status below it when both occupy the same corner.
+class _FullscreenLayout extends MultiChildLayoutDelegate {
+  @override
+  void performLayout(Size size) {
+    final bar = layoutChild(_Part.toolbar, BoxConstraints.loose(size));
+    final left = (size.width - bar.width) / 2;
+    positionChild(_Part.toolbar, Offset(left, 0));
+    if (!hasChild(_Part.status)) return;
+    const inset = AppTheme.desktopStatusInset;
+    final status = layoutChild(
+      _Part.status,
+      BoxConstraints(
+        maxWidth: math.max(0, size.width - 2 * inset),
+        maxHeight: math.max(0, size.height - 2 * inset),
+      ),
+    );
+    final x = size.width - inset - status.width;
+    final y = x < left + bar.width + 12
+        ? math.max(inset, bar.height + 12)
+        : inset;
+    positionChild(
+      _Part.status,
+      Offset(x, math.min(y, size.height - status.height)),
+    );
+  }
+
+  @override
+  bool shouldRelayout(_FullscreenLayout oldDelegate) => false;
 }

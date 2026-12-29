@@ -42,8 +42,8 @@ class RdpFrame {
   final List<RdpTile> tiles;
   final RdpCursor? cursor;
 
-  /// Native desktop presentation. Such frames carry dimensions and cursor
-  /// metadata, without an RGBA payload.
+  /// Native pixel update, possibly reusing the previous texture ID. Cursor-only
+  /// updates have neither an ID nor RGBA data and preserve the previous image.
   final int? textureId;
 }
 

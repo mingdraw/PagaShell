@@ -11,6 +11,36 @@ import '../support/in_memory_daemon_client.dart';
 
 void main() {
   test(
+    'a revoked or disconnected callback cannot send a serialized image',
+    () async {
+      final replies = <(String?, String?)>[];
+      final client = RustDaemonClient(
+        replyCallbackFn:
+            ({required id, resultJson, errorCode, errorMessage}) async {
+              replies.add((resultJson, errorCode));
+            },
+        disconnectFn: () async {},
+      );
+      addTearDown(client.dispose);
+      const payload = {'imagePng': 'sample'};
+      var allowed = true;
+      final pending = client.replyCallback(
+        1,
+        result: payload,
+        authorizeResult: () => allowed,
+      );
+      allowed = false;
+      await pending;
+      expect(replies.single, (null, 'cancelled'));
+      final interrupted = client.replyCallback(2, result: payload);
+      final failure = expectLater(interrupted, throwsA(isA<DaemonException>()));
+      await client.disconnect();
+      await failure;
+      expect(replies, hasLength(1));
+    },
+  );
+
+  test(
     'DaemonException parses structured IPC error codes and fallback text',
     () {
       final coded = DaemonException.fromErrorMessage(

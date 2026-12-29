@@ -1,4 +1,5 @@
 #include "flutter_window.h"
+#include "desktop_windows.h"
 #include "rdp_cursor.h"
 #include "rdp_keyboard.h"
 #include "rdp_texture.h"
@@ -604,12 +605,27 @@ bool FlutterWindow::OnCreate() {
   rdp_keyboard_channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<Value>& call, std::unique_ptr<Result> result) {
         if (call.method_name() == "captureStart" || call.method_name() == "captureStop") {
+          const auto* args = call.arguments() ? std::get_if<Map>(call.arguments()) : nullptr;
           const auto* owner = call.arguments() ? std::get_if<int32_t>(call.arguments()) : nullptr;
+          int64_t view_id = 0;
+          if (args) {
+            const auto id = args->find(Value("owner"));
+            const auto view = args->find(Value("viewId"));
+            if (id != args->end()) owner = std::get_if<int32_t>(&id->second);
+            if (view == args->end() || !(std::holds_alternative<int32_t>(view->second) ||
+                                         std::holds_alternative<int64_t>(view->second))) {
+              result->Success(Value(false));
+              return;
+            }
+            view_id = view->second.LongValue();
+          }
           if (!owner || !rdp_keyboard_) { result->Success(Value(false)); return; }
           if (call.method_name() == "captureStart") {
-            result->Success(Value(rdp_keyboard_->Start(*owner)));
+            result->Success(Value(view_id == 0 ? rdp_keyboard_->Start(*owner) :
+                desktops_ && desktops_->StartCapture(view_id, *owner)));
           } else {
             rdp_keyboard_->Stop(*owner, false);
+            if (desktops_) desktops_->StopCapture(*owner);
             result->Success();
           }
           return;
@@ -655,6 +671,9 @@ bool FlutterWindow::OnCreate() {
   rdp_cursors_ = std::make_unique<RdpCursorRegistry>(
       flutter_controller_->engine()->messenger(),
       flutter_controller_->view()->GetNativeWindow());
+  desktops_ = std::make_unique<DesktopWindows>(
+      GetHandle(), flutter_controller_->engine()->messenger(),
+      rdp_keyboard_channel_.get(), rdp_cursors_.get());
 
   flutter_controller_->engine()->SetNextFrameCallback([this]() {
     first_frame_presented_ = true;
@@ -718,6 +737,7 @@ void FlutterWindow::StopClipboardListener() {
 
 void FlutterWindow::OnDestroy() {
   StopFontScan();
+  desktops_.reset();
   rdp_keyboard_.reset();
   rdp_cursors_.reset();
   rdp_textures_.reset();

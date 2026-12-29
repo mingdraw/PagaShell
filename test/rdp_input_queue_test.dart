@@ -55,6 +55,30 @@ void main() {
     expect(errors, isEmpty);
   });
 
+  test('开始桌面控制时丢弃未发送的本地输入，仅保留释放事件与工具提交', () async {
+    final sent = <RdpInputEvent>[];
+    final gate = Completer<void>();
+    final queue = RdpInputQueue(
+      onError: (error) => fail(error.toString()),
+      sendBatch: (events) async => sent.addAll(events),
+    );
+    queue.add(() => gate.future);
+    queue.addEvent(const RdpPointerInput(2, 1, 0x0800));
+    queue.add(() async => fail('unexpected paste or IME input'));
+    queue.addEvent(const RdpKeyInput(14, down: true));
+    queue.addEvent(const RdpPointerInput(6, 7, 0x9000));
+    queue.addEvent(const RdpKeyInput(12, down: false));
+    queue.addWheel(0, 120, (_, _) async => fail('unexpected wheel'));
+    queue.addEvent(const RdpPointerInput(6, 7, 0x1000));
+    final tool = queue.submit(() async => true);
+    queue.discardLocalInput();
+    gate.complete();
+    expect(await tool, true);
+    expect(sent, [isA<RdpKeyInput>(), isA<RdpPointerInput>()]);
+    expect((sent.first as RdpKeyInput).down, false);
+    expect((sent.last as RdpPointerInput).flags, 0x1000);
+  });
+
   test('输入分批有上限，保留同一事件循环内的每个按键', () async {
     final batches = <List<int>>[];
     final queue = RdpInputQueue(

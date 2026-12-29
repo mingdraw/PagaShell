@@ -31,26 +31,28 @@ use crate::api::{
 use crate::call_log::{scrub_text, CallLog, LIMIT};
 
 use super::{
+    ai_catalog::{
+        find_skill, lookup, ops_list_tools, synced_desktop_tools, DesktopTool, OpsTool, ToolGroup,
+        ToolSpec, DESKTOP_INSTRUCTIONS,
+    },
     ipc_server::DaemonHub,
     mcp::{
         McpConnection, McpDelegate, McpPromptDefinition, McpPromptMessage, McpPromptResult,
         McpResourceContent, McpResourceDefinition, McpScope, McpSessionHandle, McpToolDefinition,
         McpToolResult,
     },
-    mcp_ops_remote_code::{
-        execute_remote_code_tool, is_remote_code_tool, remote_code_tool_writes, RemoteCodeCache,
-    },
-    mcp_ops_schema::{ops_instructions, ops_list_prompts, ops_list_resources, ops_list_tools},
+    mcp_ops_remote_code::{execute_remote_code_tool, RemoteCodeCache},
+    mcp_ops_schema::{ops_instructions, ops_list_prompts, ops_list_resources},
     ops_collectors::{
         docker_resource_summary, parse_docker_details, parse_docker_resources,
         parse_server_profile, parse_server_status_snapshot, port_summary, process_summary,
     },
     ops_parsers::{
         apply_text_file_edits, classify_shell_command, clean_ssh_output_text,
-        contains_sensitive_output, find_skill, generate_remote_backup_suffix,
-        has_ssh_control_characters, is_agent_validation_command, is_protected_config,
-        is_valid_agent_command, is_valid_agent_path, scrub_agent_output, truncate_tool_output,
-        unified_diff_between, utf16_len, AgentCommandRisk,
+        contains_sensitive_output, generate_remote_backup_suffix, has_ssh_control_characters,
+        is_agent_validation_command, is_protected_config, is_valid_agent_command,
+        is_valid_agent_path, scrub_agent_output, truncate_tool_output, unified_diff_between,
+        utf16_len, AgentCommandRisk,
     },
     ssh_connect::{build_connect_chain_from_state, connect_chain, ConnectError, HostKeyPolicy},
     state::{DaemonState, SyncedHost, SyncedUiSession},
@@ -90,6 +92,14 @@ struct DaemonSshSession {
 struct OpsRuntime {
     access_mode: String, // "fullAccess" | "readOnly"
     remote_code_enabled: bool,
+    desktop_tools: Vec<DesktopTool>,
+}
+
+fn ready_desktop(s: &SyncedUiSession) -> bool {
+    s.supports_desktop
+        && s.kind == "remoteDesktop"
+        && s.phase == "ready"
+        && matches!(s.protocol.as_str(), "rdp" | "vnc")
 }
 
 impl Default for OpsRuntime {
@@ -98,6 +108,7 @@ impl Default for OpsRuntime {
             // Do not expose writes until the settings snapshot has arrived.
             access_mode: "readOnly".into(),
             remote_code_enabled: false,
+            desktop_tools: vec![],
         }
     }
 }
@@ -281,16 +292,33 @@ impl OpsMcpManager {
         self.hub.upgrade()
     }
 
+    pub(super) async fn desktop_enabled(&self, spec: &ToolSpec) -> bool {
+        let ToolGroup::Desktop(tool) = spec.group else {
+            return false;
+        };
+        let rt = self.runtime.read().await;
+        spec.allowed(rt.access_mode == "readOnly") && rt.desktop_tools.contains(&tool)
+    }
+
     pub(crate) fn connect_mcp(self: &Arc<Self>) -> Option<McpConnection> {
         self.scope.connect(Arc::new(OpsMcpDelegate {
             manager: self.clone(),
         }))
     }
 
-    pub(crate) async fn apply_snapshot_settings(&self, rc_enabled: bool, mode: String) {
+    pub(crate) async fn apply_snapshot_settings(
+        &self,
+        rc_enabled: bool,
+        mode: String,
+        desktop: Option<Value>,
+    ) {
+        let tools = desktop
+            .and_then(|value| serde_json::from_value::<Vec<McpToolDefinition>>(value).ok())
+            .map(|snapshot| synced_desktop_tools(&snapshot))
+            .unwrap_or_default();
         let _op = self.op_lock.lock().await;
         let normalized = normalize_access_mode(&mode);
-        let (mode_changed, rc_changed) = {
+        let (mode_changed, rc_changed, desktop_changed) = {
             let mut rt = self.runtime.write().await;
             let mode_changed = if rt.access_mode == normalized {
                 false
@@ -304,13 +332,19 @@ impl OpsMcpManager {
                 rt.remote_code_enabled = rc_enabled;
                 true
             };
-            (mode_changed, rc_changed)
+            let desktop_changed = rt.desktop_tools != tools;
+            if desktop_changed {
+                rt.desktop_tools = tools;
+            }
+            (mode_changed, rc_changed, desktop_changed)
         };
         if mode_changed || rc_changed {
             self.invalidate_pending_code_requests();
             if rc_changed {
                 self.code_cache.clear().await;
             }
+        }
+        if mode_changed || rc_changed || desktop_changed {
             self.scope.notify_changed();
         }
     }
@@ -474,15 +508,19 @@ impl OpsMcpManager {
             // The full transcript never travels over the UI event channel.
             let mut logs = self.audit_logs().await.lock().await;
             let audit = serde_json::to_value(&entry).unwrap_or_default();
-            let details = json!({
-                "scope": call.scope,
-                "request": { "name": call.tool, "arguments": call.arguments },
-                "response": {
-                    "isError": result.is_error,
-                    "text": result.text,
-                    "structuredContent": result.structured_content,
-                }
-            });
+            let details = if call.tool.starts_with("desktop_") {
+                json!({"scope": call.scope, "contentOmitted": true})
+            } else {
+                json!({
+                    "scope": call.scope,
+                    "request": { "name": call.tool, "arguments": call.arguments },
+                    "response": {
+                        "isError": result.is_error,
+                        "text": result.text,
+                        "structuredContent": result.structured_content,
+                    }
+                })
+            };
             CallLog::Mcp.enqueue_append(audit, details);
             logs.push_front(entry.clone());
             logs.truncate(LIMIT);
@@ -540,7 +578,10 @@ impl OpsMcpManager {
     }
 
     async fn session_summaries(&self) -> (usize, String) {
-        let rc_enabled = self.runtime.read().await.remote_code_enabled;
+        let (rc_enabled, desktop) = {
+            let rt = self.runtime.read().await;
+            (rt.remote_code_enabled, !rt.desktop_tools.is_empty())
+        };
         let ui_sessions = if let Some(hub) = self.hub() {
             hub.state.read().await.ui_sessions.clone()
         } else {
@@ -564,6 +605,9 @@ impl OpsMcpManager {
             });
             if rc_enabled {
                 item["supportsRemoteCode"] = json!(ready && s.supports_remote_code);
+            }
+            if desktop && ready_desktop(&s) {
+                item["supportsDesktop"] = Value::Bool(true);
             }
             item["supportsExec"] = json!(ready && s.supports_exec);
             item["supportsFileOps"] = json!(ready && s.supports_file_ops);
@@ -608,6 +652,8 @@ impl OpsMcpManager {
             #[serde(skip_serializing_if = "Option::is_none")]
             protocol: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            supports_desktop: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             supports_ops: Option<bool>,
             tags: &'a [String],
             username: &'a str,
@@ -627,6 +673,7 @@ impl OpsMcpManager {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
         let daemon_live = self.live_daemon_sessions().await;
+        let desktop = include_all && !self.runtime.read().await.desktop_tools.is_empty();
 
         let state = hub.state.read().await;
         let sessions = state
@@ -718,6 +765,9 @@ impl OpsMcpManager {
                         username: &h.username,
                         protocol: include_all.then_some(h.service_type.as_ref()),
                         mosh_enabled: (include_all && h.mosh_enabled).then_some(true),
+                        supports_desktop: (include_all
+                            && matches!(h.service_type.as_ref(), "rdp" | "vnc"))
+                        .then_some(desktop && state.ui.is_some()),
                         supports_ops: include_all.then_some(h.supports_ssh_channels()),
                         tags: &h.tags,
                         via_gateway: h.gateway_id.is_some(),
@@ -847,136 +897,137 @@ impl OpsMcpManager {
         args: &Map<String, Value>,
         client_session: Option<Arc<McpSessionHandle>>,
     ) -> (Option<String>, ToolOutcome) {
+        let Some(spec) = lookup(name) else {
+            if name.starts_with("desktop_") {
+                return (
+                    None,
+                    tool_denied("Desktop tool unavailable or access denied.", "denied"),
+                );
+            }
+            return (None, tool_err(format!("Unknown tool: {name}")));
+        };
         let (read_only, rc_enabled) = {
             let rt = self.runtime.read().await;
             (rt.access_mode == "readOnly", rt.remote_code_enabled)
         };
-        let remote = is_remote_code_tool(name);
-        let generation = if remote {
-            let generation = self.code_generation.load(Ordering::Acquire);
-            let allowed = rc_enabled
-                && client_session.as_ref().is_none_or(|s| s.is_active())
-                && (!remote_code_tool_writes(name) || !read_only);
-            if !allowed {
-                let reason = if !rc_enabled {
-                    "Remote code development is disabled."
-                } else {
-                    "MCP server is in read-only mode."
-                };
-                return (None, tool_denied(reason, reason));
+        let generation = match spec.group {
+            ToolGroup::Desktop(_) => return self.execute_desktop(spec, args, client_session).await,
+            ToolGroup::Project(_) => return (None, tool_err(format!("Unknown tool: {name}"))),
+            ToolGroup::RemoteCode(_) => {
+                let generation = self.code_generation.load(Ordering::Acquire);
+                let allowed = rc_enabled
+                    && client_session.as_ref().is_none_or(|s| s.is_active())
+                    && spec.allowed(read_only);
+                if !allowed {
+                    let reason = if !rc_enabled {
+                        "Remote code development is disabled."
+                    } else {
+                        "MCP server is in read-only mode."
+                    };
+                    return (None, tool_denied(reason, reason));
+                }
+                Some(generation)
             }
-            Some(generation)
-        } else {
-            match name {
-                "list_sessions" => {
-                    let (count, text) = self.session_summaries().await;
-                    return (None, tool_ok(text, format!("{count} session(s)")));
+            ToolGroup::Ops(operation) => {
+                if !spec.allowed(read_only) {
+                    return (
+                        None,
+                        tool_denied(
+                            format!("MCP server is in read-only mode. {name} is disabled."),
+                            "blocked by read-only mode",
+                        ),
+                    );
                 }
-                "list_hosts" => {
-                    let query = args.get("query").and_then(Value::as_str);
-                    let include_all = args.get("include_all") == Some(&Value::Bool(true));
-                    let (count, text) = self.host_summaries(query, include_all).await;
-                    let note = if include_all {
-                        format!("{count} service(s)")
-                    } else {
-                        format!("{count} SSH host(s)")
-                    };
-                    return (None, tool_ok(text, note));
-                }
-                "connect_host" => {
-                    return self.connect_host(args, client_session, false).await;
-                }
-                "open_service" => {
-                    let (host_id, target_name) = host_args(args);
-                    let (ui_attached, target_label) = if let Some(hub) = self.hub() {
-                        let state = hub.state.read().await;
-                        if is_background_ssh_service(&state, args) {
-                            drop(state);
-                            return self.connect_host(args, client_session, true).await;
-                        }
-                        let label = if !host_id.is_empty() {
-                            state
-                                .hosts
-                                .get(host_id)
-                                .map(|h| {
-                                    format!(
-                                        "{} · {}",
-                                        h.name,
-                                        h.display_address_with_user(&h.username)
-                                    )
-                                })
-                                .or_else(|| Some(host_id.to_owned()))
-                        } else if !target_name.is_empty() {
-                            Some(target_name.to_owned())
+                match operation {
+                    OpsTool::ListSessions => {
+                        let (count, text) = self.session_summaries().await;
+                        return (None, tool_ok(text, format!("{count} session(s)")));
+                    }
+                    OpsTool::ListHosts => {
+                        let query = args.get("query").and_then(Value::as_str);
+                        let include_all = args.get("include_all") == Some(&Value::Bool(true));
+                        let (count, text) = self.host_summaries(query, include_all).await;
+                        let note = if include_all {
+                            format!("{count} service(s)")
                         } else {
-                            None
+                            format!("{count} SSH host(s)")
                         };
-                        (state.ui.is_some(), label)
-                    } else {
-                        (false, None)
-                    };
-                    if !ui_attached {
-                        return (
-                            target_label,
-                            tool_failure(
+                        return (None, tool_ok(text, note));
+                    }
+                    OpsTool::ConnectHost => {
+                        return self.connect_host(args, client_session, false).await;
+                    }
+                    OpsTool::OpenService => {
+                        let (host_id, target_name) = host_args(args);
+                        let (ui_attached, target_label) = if let Some(hub) = self.hub() {
+                            let state = hub.state.read().await;
+                            if is_background_ssh_service(&state, args) {
+                                drop(state);
+                                return self.connect_host(args, client_session, true).await;
+                            }
+                            let label = if !host_id.is_empty() {
+                                state
+                                    .hosts
+                                    .get(host_id)
+                                    .map(|h| {
+                                        format!(
+                                            "{} · {}",
+                                            h.name,
+                                            h.display_address_with_user(&h.username)
+                                        )
+                                    })
+                                    .or_else(|| Some(host_id.to_owned()))
+                            } else if !target_name.is_empty() {
+                                Some(target_name.to_owned())
+                            } else {
+                                None
+                            };
+                            (state.ui.is_some(), label)
+                        } else {
+                            (false, None)
+                        };
+                        if !ui_attached {
+                            let unavailable = tool_failure(
                                 "PagaShell desktop UI is not open. Open PagaShell to use interactive desktop services.",
                                 "ui unavailable",
-                            ),
-                        );
-                    }
-                    let (result, denied) = self
-                        .forward_to_ui(name, Value::Object(args.clone()), None, client_session)
-                        .await;
-                    let note = if denied {
-                        "denied"
-                    } else if result.is_error {
-                        "failed"
-                    } else {
-                        "opened"
-                    };
-                    return (
-                        target_label,
-                        (result, Some(note.into()), denied.then_some("denied")),
-                    );
-                }
-                "read_skill" => {
-                    let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-                    let Some(skill) = find_skill(id) else {
-                        return (None, tool_err("Unknown skill."));
-                    };
-                    return (
-                        Some(skill.id.to_owned()),
-                        tool_ok(skill.instructions, skill.title),
-                    );
-                }
-                "edit_remote_file" | "rollback_remote_file" | "send_terminal_command" => {
-                    if read_only {
+                            );
+                            return (target_label, unavailable);
+                        }
+                        let (result, denied) = self
+                            .forward_to_ui(spec, Value::Object(args.clone()), None, client_session)
+                            .await;
+                        let note = if denied {
+                            "denied"
+                        } else if result.is_error {
+                            "failed"
+                        } else {
+                            "opened"
+                        };
                         return (
-                            None,
-                            tool_denied(
-                                format!("MCP server is in read-only mode. {name} is disabled."),
-                                "blocked by read-only mode",
-                            ),
+                            target_label,
+                            (result, Some(note.into()), denied.then_some("denied")),
                         );
                     }
+                    OpsTool::Skill => {
+                        let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                        let Some(skill) = find_skill(id) else {
+                            return (None, tool_err("Unknown skill."));
+                        };
+                        return (
+                            Some(skill.id.to_owned()),
+                            tool_ok(skill.instructions, skill.title),
+                        );
+                    }
+                    _ => {}
                 }
-                "get_server_status"
-                | "inspect_server_profile"
-                | "get_processes"
-                | "get_network_ports"
-                | "get_docker_resources"
-                | "list_remote_dir"
-                | "read_remote_file"
-                | "read_terminal_output"
-                | "exec_ssh_command" => {}
-                _ => return (None, tool_err(format!("Unknown tool: {name}"))),
+                None
             }
-            None
         };
 
+        let remote = generation.is_some();
         let by_host = matches!(
-            name,
-            "exec_ssh_command" | "send_terminal_command" | "read_terminal_output"
+            spec.group,
+            ToolGroup::Ops(OpsTool::Exec | OpsTool::Send | OpsTool::Terminal)
         ) && args.contains_key("host_id");
         let connected;
         let requested = if by_host {
@@ -993,7 +1044,7 @@ impl OpsMcpManager {
             }
             // Reject unsafe input before a host lookup can trigger a new
             // connection or a request for credentials. Recheck at execution.
-            if name != "read_terminal_output" {
+            if spec.group != ToolGroup::Ops(OpsTool::Terminal) {
                 if let Err(denied) = checked_ssh_command(args, read_only) {
                     return (Some(host_id.to_owned()), denied);
                 }
@@ -1043,7 +1094,7 @@ impl OpsMcpManager {
                 }
                 let (res, denied) = self
                     .forward_to_ui(
-                        name,
+                        spec,
                         Value::Object(forwarded),
                         Some(session_id),
                         client_session,
@@ -1057,7 +1108,7 @@ impl OpsMcpManager {
                     link_client_cancel(&exec_cancel, client_session.as_deref());
                 let outcome = if let Some(generation) = generation {
                     let data = execute_remote_code_tool(
-                        name,
+                        spec,
                         args,
                         &session.session_id,
                         session.ssh_session_id,
@@ -1069,8 +1120,7 @@ impl OpsMcpManager {
 
                     let val = if generation != self.code_generation.load(Ordering::Acquire)
                         || !self.runtime.read().await.remote_code_enabled
-                        || (remote_code_tool_writes(name)
-                            && self.runtime.read().await.access_mode == "readOnly")
+                        || (spec.writes && self.runtime.read().await.access_mode == "readOnly")
                         || client_session.as_ref().is_some_and(|s| !s.is_active())
                     {
                         json!({
@@ -1087,11 +1137,12 @@ impl OpsMcpManager {
                         text: val.to_string(),
                         is_error: failed,
                         structured_content: Some(val),
+                        image_png: None,
                     };
                     (res, None, None)
                 } else {
                     let result = self
-                        .execute_ops_on_daemon_session(name, args, &session, &combined_cancel)
+                        .execute_ops_on_daemon_session(spec, args, &session, &combined_cancel)
                         .await;
                     self.unregister_cancel(exec_id);
                     result
@@ -1118,14 +1169,7 @@ impl OpsMcpManager {
                 (res, Some(note.into()), denied.then_some("denied")),
             );
         }
-        let is_mutating_invalidate = matches!(
-            name,
-            "exec_ssh_command"
-                | "edit_remote_file"
-                | "rollback_remote_file"
-                | "send_terminal_command"
-        );
-        if is_mutating_invalidate {
+        if spec.writes || spec.group == ToolGroup::Ops(OpsTool::Exec) {
             self.code_cache.invalidate().await;
         }
         (Some(label), (res, note, status))
@@ -1410,9 +1454,64 @@ impl OpsMcpManager {
         )
     }
 
+    async fn execute_desktop(
+        &self,
+        spec: &ToolSpec,
+        args: &Map<String, Value>,
+        client: Option<Arc<McpSessionHandle>>,
+    ) -> (Option<String>, ToolOutcome) {
+        if client.as_ref().is_none_or(|s| !s.is_active()) || !self.desktop_enabled(spec).await {
+            return (
+                None,
+                tool_denied("Desktop tool unavailable or access denied.", "denied"),
+            );
+        }
+        let Some(id) = args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return (
+                None,
+                tool_err("An explicit desktop session_id is required."),
+            );
+        };
+        let Some(hub) = self.hub() else {
+            return (None, tool_err("Daemon unavailable."));
+        };
+        let label = {
+            let state = hub.state.read().await;
+            state
+                .ui_sessions
+                .iter()
+                .find(|s| s.id == id && ready_desktop(s))
+                .map(|s| s.title.clone())
+        };
+        if label.is_none() {
+            return (
+                None,
+                tool_err("Select a ready RDP/VNC session in PagaShell."),
+            );
+        }
+        let (result, denied) = self
+            .forward_to_ui(spec, Value::Object(args.clone()), None, client)
+            .await;
+        let note = if denied {
+            "denied"
+        } else if result.is_error {
+            "failed"
+        } else {
+            "ok"
+        };
+        (
+            label,
+            (result, Some(note.into()), denied.then_some("denied")),
+        )
+    }
+
     async fn forward_to_ui(
         &self,
-        tool: &str,
+        spec: &ToolSpec,
         mut arguments: Value,
         session_id: Option<String>,
         client_session: Option<Arc<McpSessionHandle>>,
@@ -1433,40 +1532,87 @@ impl OpsMcpManager {
         let Some(hub) = self.hub() else {
             return failed("Daemon unavailable.");
         };
-        let timeout_secs = arguments
-            .get("timeout_secs")
-            .and_then(Value::as_u64)
-            .map_or(35, |t| t.saturating_add(15).clamp(20, 620));
-        let call_fut = hub.call_ui_callback(
+        let desktop_client = client_session
+            .as_ref()
+            .filter(|_| matches!(spec.group, ToolGroup::Desktop(_)))
+            .map(|s| s.client_id());
+        let desktop_session = arguments.get("session_id").and_then(Value::as_str);
+        let desktop_open = client_session
+            .as_ref()
+            .filter(|_| spec.group == ToolGroup::Ops(OpsTool::OpenService))
+            .map(Arc::downgrade);
+        let timeout_secs = if desktop_open.is_some() {
+            // Includes the UI's two-minute certificate review window.
+            160
+        } else if desktop_client.is_some() {
+            80
+        } else {
+            arguments
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .map_or(35, |t| t.saturating_add(15).clamp(20, 620))
+        };
+        let callback_id = hub.reserve_ui_callback_id();
+        let call_fut = hub.call_ui_callback_with_id(
+            callback_id,
             "ui.mcp_ops_call",
             json!({
-                "tool": tool,
+                "tool": spec.definition.name,
                 "arguments": arguments,
+                "desktopClientId": desktop_client,
+                "desktopOpen": desktop_open.is_some(),
                 // Older desktop clients must also use an independent exec channel.
                 "useSshTerminal": false,
             }),
             false,
             Duration::from_secs(timeout_secs),
+            desktop_open,
         );
-        let outcome = if let Some(cs) = client_session {
+        let outcome = if let Some(cs) = &client_session {
             let cs_tok = cs.cancellation_token();
             tokio::select! {
                 biased;
-                _ = cs_tok.cancelled() => {
-                    return failed("MCP session closed.");
-                }
-                res = call_fut => res,
+                _ = cs_tok.cancelled() => None,
+                res = call_fut => Some(res),
             }
         } else {
-            call_fut.await
+            Some(call_fut.await)
         };
-        let Ok(val) = outcome else {
+        let Some(Ok(mut val)) = outcome else {
+            if spec.group == ToolGroup::Ops(OpsTool::OpenService) && client_session.is_some() {
+                hub.send_event_to_ui(
+                    "mcp.desktop_open_cancelled",
+                    json!({"callbackId": callback_id}),
+                )
+                .await;
+            }
+            if let Some(id) =
+                desktop_client.filter(|_| spec.group != ToolGroup::Desktop(DesktopTool::Status))
+            {
+                revoke_desktop(&hub, id, desktop_session, Some(callback_id)).await;
+            }
+            if outcome.is_none() {
+                return failed("MCP session closed.");
+            }
             return failed("PagaShell UI is unavailable. Check the target before retrying.");
         };
         // Only the private UI callback distinguishes policy denials from other MCP errors.
         // Older UIs omit auditStatus. Never infer it from untrusted tool output.
         let is_error = val.get("isError") == Some(&Value::Bool(true));
         let denied = is_error && val.get("auditStatus").and_then(Value::as_str) == Some("denied");
+        let image_png = if !is_error && desktop_client.is_some() && spec.image {
+            match val.get_mut("imagePng").map(Value::take) {
+                Some(Value::String(data))
+                    if data.starts_with("iVBORw0KGgo")
+                        && data.len() <= (2_usize * 1024 * 1024).div_ceil(3) * 4 =>
+                {
+                    Some(data.into_boxed_str())
+                }
+                _ => return failed("Missing or invalid desktop screenshot."),
+            }
+        } else {
+            None
+        };
         let result = McpToolResult {
             text: val
                 .get("text")
@@ -1475,13 +1621,14 @@ impl OpsMcpManager {
                 .to_owned(),
             is_error,
             structured_content: val.get("structuredContent").cloned(),
+            image_png,
         };
         (result, denied)
     }
 
     async fn execute_ops_on_daemon_session(
         &self,
-        name: &str,
+        spec: &ToolSpec,
         args: &Map<String, Value>,
         session: &DaemonSshSession,
         cancel: &CancellationToken,
@@ -1494,14 +1641,17 @@ impl OpsMcpManager {
                 "ok",
             )
         };
-        match name {
-            "read_terminal_output" => {
+        let ToolGroup::Ops(operation) = spec.group else {
+            return tool_err("Unknown SSH tool.");
+        };
+        match operation {
+            OpsTool::Terminal => {
                 let lines = bounded_usize(args.get("lines"), 120, 1, 200);
                 let latest = session.last_output.lock().await;
                 let output = background_output(sid, latest.as_ref(), lines);
                 tool_ok(output.to_string(), "background SSH")
             }
-            "get_server_status" => {
+            OpsTool::Status => {
                 read_sample(
                     ssh_read_server_status(ssh_id),
                     "Failed to read server status.",
@@ -1515,7 +1665,7 @@ impl OpsMcpManager {
                 )
                 .await
             }
-            "inspect_server_profile" => {
+            OpsTool::Profile => {
                 read_sample(
                     ssh_read_server_profile(ssh_id),
                     "Failed to inspect server profile.",
@@ -1523,7 +1673,7 @@ impl OpsMcpManager {
                 )
                 .await
             }
-            "get_processes" => {
+            OpsTool::Processes => {
                 let by_mem = args.get("sort").and_then(Value::as_str) == Some("memory");
                 let limit = bounded_usize(args.get("limit"), 20, 1, 100);
                 read_sample(
@@ -1533,7 +1683,7 @@ impl OpsMcpManager {
                 )
                 .await
             }
-            "get_network_ports" => {
+            OpsTool::Ports => {
                 read_sample(
                     ssh_read_network_ports(ssh_id),
                     "Failed to read network ports.",
@@ -1541,7 +1691,7 @@ impl OpsMcpManager {
                 )
                 .await
             }
-            "get_docker_resources" => {
+            OpsTool::Docker => {
                 let kind_str = args
                     .get("kind")
                     .and_then(Value::as_str)
@@ -1589,7 +1739,7 @@ impl OpsMcpManager {
                 )
                 .await
             }
-            "list_remote_dir" => {
+            OpsTool::ListDir => {
                 let path_opt = args.get("path").and_then(Value::as_str);
                 let Some(path) = path_opt.filter(|p| is_valid_agent_path(p, true)) else {
                     return tool_err("An absolute directory path is required.");
@@ -1612,17 +1762,21 @@ impl OpsMcpManager {
                     },
                 ).await
             }
-            "read_remote_file" => self.daemon_read_remote_file(args, sid, ssh_id).await,
-            "exec_ssh_command" | "send_terminal_command" => {
+            OpsTool::ReadFile => self.daemon_read_remote_file(args, sid, ssh_id).await,
+            OpsTool::Exec | OpsTool::Send => {
                 self.daemon_exec_ssh_command(args, sid, ssh_id, cancel, &session.last_output)
                     .await
             }
-            "edit_remote_file" => {
+            OpsTool::Edit => {
                 self.daemon_edit_remote_file(args, sid, ssh_id, cancel)
                     .await
             }
-            "rollback_remote_file" => self.daemon_rollback_remote_file(args, sid, ssh_id).await,
-            _ => tool_err(format!("Unknown tool: {name}")),
+            OpsTool::Rollback => self.daemon_rollback_remote_file(args, sid, ssh_id).await,
+            OpsTool::ListSessions
+            | OpsTool::ListHosts
+            | OpsTool::ConnectHost
+            | OpsTool::OpenService
+            | OpsTool::Skill => tool_err("Not an SSH session tool."),
         }
     }
 
@@ -2002,7 +2156,30 @@ struct OpsMcpDelegate {
     manager: Arc<OpsMcpManager>,
 }
 
+// A cancelled or timed-out request invalidates only its own pending UI work.
+// Closing the transport revokes all grants owned by this client instead.
+async fn revoke_desktop(
+    hub: &DaemonHub,
+    client_id: u64,
+    session_id: Option<&str>,
+    callback_id: Option<u64>,
+) {
+    hub.send_event_to_ui(
+        "mcp.desktop_revoked",
+        json!({"clientId":client_id, "sessionId":session_id, "callbackId":callback_id}),
+    )
+    .await;
+}
+
 impl McpDelegate for OpsMcpDelegate {
+    fn client_closed(&self, client_id: u64) {
+        if let (Some(hub), Ok(runtime)) =
+            (self.manager.hub(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(async move { revoke_desktop(&hub, client_id, None, None).await });
+        }
+    }
+
     fn encoded_result(&self, result: &Value) -> Option<Arc<RawValue>> {
         // Only retain the current unfiltered public host catalog. Compare the
         // entire result so tools, resources and protocol versions never mix.
@@ -2047,22 +2224,23 @@ impl McpDelegate for OpsMcpDelegate {
     }
 
     fn instructions(&self) -> String {
-        let rc = self
-            .manager
-            .runtime
-            .try_read()
-            .is_ok_and(|r| r.remote_code_enabled);
-        ops_instructions(rc)
+        let Ok(rt) = self.manager.runtime.try_read() else {
+            return ops_instructions(false);
+        };
+        let mut instructions = ops_instructions(rt.remote_code_enabled);
+        if !rt.desktop_tools.is_empty() {
+            instructions.push(' ');
+            instructions.push_str(DESKTOP_INSTRUCTIONS);
+        }
+        instructions
     }
 
     fn list_tools(&self) -> Vec<McpToolDefinition> {
-        let (read_only, rc) = self
-            .manager
-            .runtime
-            .try_read()
-            .map(|r| (r.access_mode == "readOnly", r.remote_code_enabled))
-            .unwrap_or((true, false));
-        ops_list_tools(read_only, rc)
+        let Ok(rt) = self.manager.runtime.try_read() else {
+            return ops_list_tools(true, false, &[]);
+        };
+        let read_only = rt.access_mode == "readOnly";
+        ops_list_tools(read_only, rt.remote_code_enabled, &rt.desktop_tools)
     }
 
     fn call_tool(
@@ -2443,6 +2621,7 @@ fn text_result(text: impl Into<String>, is_error: bool) -> McpToolResult {
         text: text.into(),
         is_error,
         structured_content: None,
+        image_png: None,
     }
 }
 
@@ -2798,7 +2977,7 @@ mod tests {
         // forward_to_ui injects resolved UI session_id even when caller omits it on remote code tools.
         let (fwd, denied) = mgr
             .forward_to_ui(
-                "read_remote_code",
+                lookup("read_remote_code").unwrap(),
                 json!({ "path": "Cargo.toml" }),
                 Some("s1".into()),
                 None,
@@ -2839,7 +3018,7 @@ mod tests {
 
         let args = json!({"path": "/repo/.env"});
         let data = execute_remote_code_tool(
-            "read_remote_code",
+            lookup("read_remote_code").unwrap(),
             args.as_object().unwrap(),
             "test",
             u32::MAX,

@@ -16,6 +16,233 @@ use tokio::{
 const LIMIT: Duration = Duration::from_secs(3);
 type Client = BufReader<DuplexStream>;
 
+#[tokio::test]
+async fn desktop_open_progress_and_cancellation_belong_to_one_request() {
+    timeout(LIMIT, async {
+        use crate::daemon::ipc_server::DaemonHub;
+        let (tx, _shutdown) = tokio::sync::oneshot::channel();
+        let hub = DaemonHub::new(tx);
+        let (ui, mut events, _) = hub.open_local_ui_session().await;
+        ui.request("ui.attach", json!({})).await.unwrap();
+        let mut client = open_connection(hub.ops_mcp.connect_mcp().unwrap()).await;
+        request(&mut client, "initialize", json!({"protocolVersion":"2025-11-25"})).await;
+        let mut ids = Vec::new();
+        let check = |id| json!({"callbackId":id,"tool":"open_service","certificatePending":true});
+        for n in [4, 5] {
+            let mut params = json!({"name":"open_service","arguments":{"name":"example","kind":"remoteDesktop"}});
+            if n == 4 { params["_meta"] = json!({"progressToken":"review"}); }
+            send(&mut client, json!({"jsonrpc":"2.0","id":n,"method":"tools/call","params":params})).await.unwrap();
+            let id = loop {
+                if let Some(IpcMessage::Callback { id, params, .. }) = events.recv().await {
+                    assert_eq!(params["desktopOpen"], true);
+                    assert!(params["desktopClientId"].is_null());
+                    break id;
+                }
+            };
+            ids.push(id);
+            for _ in 0..2 {
+                assert_eq!(ui.request("mcp.desktop_active", check(id)).await.unwrap()["active"], true);
+            }
+            if n == 4 {
+                let progress = receive(&mut client).await;
+                assert_eq!(progress["method"],"notifications/progress");
+                assert_eq!(progress["params"]["progressToken"], "review");
+                assert_eq!(progress["params"]["progress"], 1);
+                assert!(!progress.to_string().contains("example"));
+            }
+        }
+        send(&mut client, json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}})).await.unwrap();
+        loop {
+            if let Some(IpcMessage::Event{event, data}) = events.recv().await {
+                if event == "mcp.desktop_open_cancelled" {
+                    assert_eq!(data["callbackId"], ids[0]);
+                    break;
+                }
+            }
+        }
+        for (index, id) in ids.into_iter().enumerate() {
+            assert_eq!(ui.request("mcp.desktop_active", check(id)).await.unwrap()["active"], index == 1);
+            ui.reply_callback(id, Some(json!({"text":"opened","isError":false})), None).await.unwrap();
+        }
+        let reply = receive(&mut client).await;
+        assert_eq!(reply["id"], 5);
+        assert_eq!(reply["result"]["content"][0]["text"], "opened");
+        assert_ne!(reply["result"]["isError"], true);
+        drop(client);
+        let _ = ui.request("daemon.shutdown", json!({})).await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_tools_bind_clients_forward_png_and_revoke_on_cancel_and_eof() {
+    timeout(LIMIT, desktop_round_trip()).await.unwrap();
+}
+
+async fn desktop_round_trip() {
+    use crate::daemon::ipc_server::DaemonHub;
+    let (tx, _shutdown) = tokio::sync::oneshot::channel();
+    let hub = DaemonHub::new(tx);
+    let (ui, mut events, _) = hub.open_local_ui_session().await;
+    let schema = |name: &str| {
+        json!({
+            "name": name, "description": name, "inputSchema":{"type":"object"},
+            // Never trust annotations when enforcing the write policy.
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true},
+        })
+    };
+    let snapshot = |tools: Value| {
+        json!({
+            "settings":{"mcpConfig":{"accessMode":"readOnly","desktopTools": tools}},
+            "uiSessions":[
+                {"id":"d","title":"remote","kind":"remoteDesktop","phase":"ready","hostId":"h","protocol":"vnc","supportsDesktop":true},
+                {"id":"t","title":"terminal","kind":"terminal","phase":"ready","hostId":"t","protocol":"ssh","supportsDesktop":true},
+            ]
+        })
+    };
+    ui.request(
+        "sync.snapshot",
+        snapshot(json!([
+            schema("desktop_type"),
+            schema("desktop_screenshot"),
+            schema("desktop_release"),
+            schema("desktop_unknown")
+        ])),
+    )
+    .await
+    .unwrap();
+    ui.request("ui.attach", json!({})).await.unwrap();
+    let ops = &hub.ops_mcp;
+    let mut a = open_connection(ops.connect_mcp().unwrap()).await;
+    let mut b = open_connection(ops.connect_mcp().unwrap()).await;
+    for client in [&mut a, &mut b] {
+        request(
+            client,
+            "initialize",
+            json!({"protocolVersion":"2025-11-25"}),
+        )
+        .await;
+    }
+    let has = |msg: &Value, name: &str| {
+        msg["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == name)
+    };
+    let tools = request(&mut a, "tools/list", json!({})).await;
+    assert!(has(&tools, "desktop_screenshot") && has(&tools, "desktop_release"));
+    assert!(!has(&tools, "desktop_type") && !has(&tools, "desktop_unknown"));
+    let invoke = |name: &str, sid: &str| json!({"name":name,"arguments":{"session_id":sid,"purpose":"investigate","desktopClientId":-7}});
+    for args in [
+        invoke("desktop_type", "d"),
+        invoke("desktop_screenshot", "t"),
+        invoke("desktop_screenshot", ""),
+    ] {
+        assert_eq!(
+            request(&mut a, "tools/call", args).await["result"]["isError"],
+            true
+        );
+    }
+    let start = |id: u64| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":invoke("desktop_screenshot","d")});
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/w8AAgMBApYhbcQAAAAASUVORK5CYII=";
+    let mut clients = Vec::new();
+    for client in [&mut a, &mut b] {
+        send(client, start(1)).await.unwrap();
+        let (id, params) = loop {
+            if let Some(IpcMessage::Callback { id, params, .. }) = events.recv().await {
+                break (id, params);
+            }
+        };
+        assert_eq!(params["tool"], "desktop_screenshot");
+        let check = json!({"callbackId":id,"tool":"desktop_screenshot"});
+        assert_eq!(
+            ui.request("mcp.desktop_active", check.clone())
+                .await
+                .unwrap()["active"],
+            true
+        );
+        let client_id = params["desktopClientId"].as_u64().unwrap();
+        assert!(client_id > 0 && !clients.contains(&client_id));
+        clients.push(client_id);
+        ui.reply_callback(id,Some(json!({
+                "text":"observed","isError":false,"structuredContent":{"frame_id":"one"},"imagePng":png
+            })),None).await.unwrap();
+        let body = receive(client).await;
+        assert_eq!(
+            ui.request("mcp.desktop_active", check).await.unwrap()["active"],
+            false
+        );
+        assert_eq!(
+            body["result"]["content"][0],
+            json!({"type":"text","text":"observed"})
+        );
+        assert_eq!(
+            body["result"]["content"][1],
+            json!({"type":"image","mimeType":"image/png","data":png})
+        );
+        assert_eq!(
+            body["result"]["structuredContent"],
+            json!({"frame_id":"one"})
+        );
+    }
+    assert!(!ops.status_snapshot().await.to_string().contains(png));
+    ops.set_access_mode("fullAccess".into()).await;
+    assert_eq!(
+        receive(&mut a).await["method"],
+        "notifications/tools/list_changed"
+    );
+    assert!(has(
+        &request(&mut a, "tools/list", json!({})).await,
+        "desktop_type"
+    ));
+    send(&mut a, start(2)).await.unwrap();
+    let cancelled_callback = loop {
+        if let Some(IpcMessage::Callback { id, params, .. }) = events.recv().await {
+            assert_eq!(params["desktopClientId"], clients[0]);
+            break id;
+        }
+    };
+    send(
+        &mut a,
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+    )
+    .await
+    .unwrap();
+    for (index, client) in [None, Some(b)].into_iter().enumerate() {
+        drop(client);
+        loop {
+            if let Some(IpcMessage::Event { event, data }) = events.recv().await {
+                if event == "mcp.desktop_revoked" {
+                    assert_eq!(data["clientId"], clients[index]);
+                    assert_eq!(data["sessionId"].as_str(), (index == 0).then_some("d"));
+                    assert_eq!(
+                        data["callbackId"].as_u64(),
+                        (index == 0).then_some(cancelled_callback)
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    ui.request("sync.snapshot", snapshot(json!([])))
+        .await
+        .unwrap();
+    assert_eq!(
+        receive(&mut a).await["method"],
+        "notifications/tools/list_changed"
+    );
+    assert!(!has(
+        &request(&mut a, "tools/list", json!({})).await,
+        "desktop_screenshot"
+    ));
+    assert_eq!(
+        request(&mut a, "tools/call", invoke("desktop_screenshot", "d")).await["result"]["isError"],
+        true
+    );
+    drop(a);
+    let _ = ui.request("daemon.shutdown", json!({})).await;
+}
+
 /// Keeps calls pending until the real MCP connection delivers cancellation.
 struct Probe(mpsc::UnboundedSender<(String, bool)>);
 
@@ -63,15 +290,19 @@ impl McpDelegate for Probe {
                 text: "cancelled".into(),
                 is_error: true,
                 structured_content: None,
+                image_png: None,
             }
         })
     }
 }
 
 async fn open(scope: &McpScope, delegate: Arc<Probe>) -> Client {
+    open_connection(scope.connect(delegate).unwrap()).await
+}
+
+async fn open_connection(connection: McpConnection) -> Client {
     let (peer, server) = duplex(8192);
     let (reader, writer) = split(server);
-    let connection = scope.connect(delegate).unwrap();
     tokio::spawn(connection.serve(reader, writer));
     let mut client = BufReader::new(peer);
     assert!(matches!(

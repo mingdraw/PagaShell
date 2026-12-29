@@ -102,8 +102,10 @@ class SettingsController extends GetxController {
   // 加载完成前不开放实验功能，避免短暂覆盖用户已保存的关闭选择。
   final experimentalMosh = false.obs;
   final experimentalRemoteCode = false.obs;
+  final experimentalDesktopControl = false.obs;
   final savingExperimentalMosh = false.obs;
   final savingExperimentalRemoteCode = false.obs;
+  final savingExperimentalDesktopControl = false.obs;
   final RxBool rdpPerformanceMode;
   final RxBool rdpHardwareAcceleration;
   final RxBool rdpAudioPlayback;
@@ -260,6 +262,10 @@ class SettingsController extends GetxController {
       flag(
         repository.readExperimentalFeature(ExperimentalFeature.remoteCode),
         experimentalRemoteCode,
+      ),
+      flag(
+        repository.readExperimentalFeature(ExperimentalFeature.desktopControl),
+        experimentalDesktopControl,
       ),
       flag(repository.readRdpPerformanceMode(), rdpPerformanceMode),
       flag(repository.readRdpHardwareAcceleration(), rdpHardwareAcceleration),
@@ -544,6 +550,16 @@ class SettingsController extends GetxController {
     savingExperimentalRemoteCode,
     (value) => _repository.saveExperimentalFeature(
       ExperimentalFeature.remoteCode,
+      value,
+    ),
+  );
+
+  Future<void> setExperimentalDesktopControl(bool enabled) => _setFlag(
+    enabled,
+    experimentalDesktopControl,
+    savingExperimentalDesktopControl,
+    (value) => _repository.saveExperimentalFeature(
+      ExperimentalFeature.desktopControl,
       value,
     ),
   );

@@ -1,4 +1,5 @@
 //! Background services hosted by the desktop application's Rust runtime.
+mod ai_catalog;
 pub(crate) mod forward;
 pub(crate) mod ipc_client;
 pub(crate) mod ipc_server;

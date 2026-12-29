@@ -32,6 +32,10 @@ abstract final class AppNotice {
     _show(message.tr, AppIcons.check, StatusColors.ready);
   }
 
+  static void warning(String message) {
+    _show(message, AppIcons.circleAlert, StatusColors.connecting);
+  }
+
   static void _show(String message, AppIcons icon, Color accent) {
     final context = Get.key.currentState?.overlay?.context;
     if (context == null) return;

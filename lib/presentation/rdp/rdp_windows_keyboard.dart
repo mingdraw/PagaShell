@@ -13,7 +13,7 @@ class RdpWindowsKeyboard {
   final VoidCallback onLost;
   int? _id;
 
-  void setEnabled(bool enabled) {
+  void setEnabled(bool enabled, {int viewId = 0}) {
     if (!enabled) {
       final id = _id;
       if (id == null) return;
@@ -27,7 +27,7 @@ class RdpWindowsKeyboard {
     final id = _id = _nextId;
     _current = this;
     _channel.setMethodCallHandler(_receive);
-    unawaited(_start(id));
+    unawaited(_start(id, viewId));
   }
 
   static Future<void> _receive(MethodCall call) async {
@@ -47,9 +47,12 @@ class RdpWindowsKeyboard {
     }
   }
 
-  Future<void> _start(int id) async {
+  Future<void> _start(int id, int viewId) async {
     try {
-      if (await _channel.invokeMethod<bool>('captureStart', id) == true) return;
+      final args = viewId == 0 ? id : {'owner': id, 'viewId': viewId};
+      if (await _channel.invokeMethod<bool>('captureStart', args) == true) {
+        return;
+      }
     } on PlatformException {
       // Normal Flutter keyboard handling is still available.
     } on MissingPluginException {

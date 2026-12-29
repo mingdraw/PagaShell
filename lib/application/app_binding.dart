@@ -75,6 +75,7 @@ import 'network/app_proxy_resolver.dart';
 import 'projects/code_projects_controller.dart';
 import 'projects/project_connector.dart';
 import 'proxy/global_dynamic_proxy_controller.dart';
+import 'rdp/desktop_tools.dart';
 import 'session/recording_library.dart';
 import 'session/session_controller.dart';
 import 'settings/app_password_controller.dart';
@@ -336,6 +337,10 @@ class AppBinding({
       tag: 'ai',
       fenix: true,
     );
+    final desktop = Get.put(
+      DesktopTools(settings.experimentalDesktopControl, sessions),
+      permanent: true,
+    );
     final remoteCode = Get.put(
       RemoteCodeTools(settings.experimentalRemoteCode, sessions),
       permanent: true,
@@ -443,6 +448,7 @@ class AppBinding({
       McpServerController(
         aiSettings: aiSettings,
         remoteCode: remoteCode,
+        desktop: desktop,
         sessions: sessions,
         hosts: hosts,
         gateways: gateways,
@@ -485,6 +491,7 @@ class AppBinding({
         flushModelCalls: calls.flush,
         projects: codeProjects,
         remoteCode: remoteCode,
+        desktop: desktop,
         connect: Get.find<GetConnect>(tag: 'ai'),
         settings: aiSettings,
         secretStore: secretStore,

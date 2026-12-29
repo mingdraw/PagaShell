@@ -1215,8 +1215,8 @@ abstract class _RustDesktopSession
               ),
       ),
     );
-    if (frame.textureId == null) {
-      // Native upload already failed and Rust sent a fresh CPU frame.
+    if (frame.textureId == null && frame.rgba.isNotEmpty) {
+      // A CPU fallback supplies pixels. A cursor alone keeps the texture.
       unawaited(_detachTexture());
     }
   }

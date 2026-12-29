@@ -33,6 +33,7 @@ import 'package:pagashell/presentation/terminal/docker_manager_panel.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import 'support/fake_rdp_engine.dart';
+import 'support/fake_rdp_windows.dart';
 import 'support/fixture_terminal.dart';
 import 'support/in_memory_binding.dart';
 import 'support/settings_page_driver.dart';
@@ -156,6 +157,7 @@ void main() {
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   testWidgets('RDP 全屏模式下全局快捷键不劫持远端输入', (tester) async {
+    FakeRdpWindows.install(tester);
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -206,6 +208,29 @@ void main() {
 
     await sessions.closeAll();
     await tester.pumpAndSettle();
+  });
+
+  test('取消尚未发送的桌面工具输入会立即完成等待并保留手动输入顺序', () async {
+    final gate = Completer<void>();
+    final events = <String>[];
+    final queue = RdpInputQueue(
+      onError: (e) => fail(e.toString()),
+      sendBatch: (_) async {},
+    );
+    queue.add(() => gate.future);
+    queue.add(() async => events.add('manual'));
+    final pending = queue.submit(() async => fail('cancelled input was sent'));
+    queue.cancelSubmissions();
+    expect(await pending, isFalse);
+    final approved = queue.submit(() async {
+      events.add('tool');
+      return true;
+    });
+    gate.complete();
+    expect(await approved, isTrue);
+    expect(events, ['manual', 'tool']);
+    queue.cancel();
+    expect(await queue.submit(() async => fail('queue closed')), isFalse);
   });
 
   test('RdpInputQueue 慢链路下合并连续滚轮事件，不因队列溢出断连', () async {

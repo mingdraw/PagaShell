@@ -77,8 +77,7 @@ HCURSOR CreateRdpCursor(const Map& args) {
 RdpCursorRegistry::RdpCursorRegistry(flutter::BinaryMessenger* messenger,
                                      HWND view)
     : view_(view),
-      installed_(SetWindowSubclass(view, CursorProc, 1,
-                                   reinterpret_cast<DWORD_PTR>(this)) != 0),
+      installed_(AttachView(view)),
       channel_(messenger, "pagashell/rdpCursor",
                &flutter::StandardMethodCodec::GetInstance()) {
   channel_.SetMethodCallHandler([this](const flutter::MethodCall<Value>& call,
@@ -132,14 +131,26 @@ RdpCursorRegistry::~RdpCursorRegistry() {
   while (!cursors_.empty()) Release(cursors_.begin()->first);
 }
 
-bool RdpCursorRegistry::Apply() {
+bool RdpCursorRegistry::AttachView(HWND view) {
+  return SetWindowSubclass(view, CursorProc, 1,
+                           reinterpret_cast<DWORD_PTR>(this)) != 0;
+}
+
+bool RdpCursorRegistry::Apply(HWND target) {
   const auto found = cursors_.find(active_);
-  if (found == cursors_.end() ||
-      GetForegroundWindow() != GetAncestor(view_, GA_ROOT))
-    return false;
-  POINT position{};
-  if (!GetCursorPos(&position) || WindowFromPoint(position) != view_)
-    return false;
+  if (found == cursors_.end()) return false;
+  // WM_SETCURSOR already identifies the registered view under the pointer.
+  // Only an asynchronous cursor activation needs to perform a fresh hit test.
+  if (!target) {
+    POINT position{};
+    if (!GetCursorPos(&position)) return false;
+    target = WindowFromPoint(position);
+    DWORD_PTR registry = 0;
+    if (!target || !GetWindowSubclass(target, CursorProc, 1, &registry) ||
+        registry != reinterpret_cast<DWORD_PTR>(this))
+      return false;
+  }
+  if (GetForegroundWindow() != GetAncestor(target, GA_ROOT)) return false;
   SetCursor(found->second);
   return true;
 }
@@ -157,10 +168,11 @@ LRESULT CALLBACK RdpCursorRegistry::CursorProc(HWND hwnd, UINT message,
                                                WPARAM wparam, LPARAM lparam,
                                                UINT_PTR id, DWORD_PTR self) {
   auto& cursors = *reinterpret_cast<RdpCursorRegistry*>(self);
-  if (message == WM_SETCURSOR && LOWORD(lparam) == HTCLIENT && cursors.Apply())
+  if (message == WM_SETCURSOR && LOWORD(lparam) == HTCLIENT &&
+      reinterpret_cast<HWND>(wparam) == hwnd && cursors.Apply(hwnd))
     return TRUE;
   if (message == WM_NCDESTROY) {
-    cursors.installed_ = false;
+    if (hwnd == cursors.view_) cursors.installed_ = false;
     RemoveWindowSubclass(hwnd, CursorProc, id);
   }
   return DefSubclassProc(hwnd, message, wparam, lparam);

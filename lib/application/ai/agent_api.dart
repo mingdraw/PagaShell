@@ -22,6 +22,7 @@ extension _AgentApiOperations on AgentController {
     AiAvailableModel? capabilities,
     String? anthropicScope,
     String? terminalSnapshot,
+    Map<AgentTurn, _DesktopImage> observations = const {},
     List<Map<String, Object>>? projectTools,
     void Function(String text, bool reasoning)? onDelta,
   }) async {
@@ -64,7 +65,17 @@ extension _AgentApiOperations on AgentController {
       hints['stream_options'] = const {'include_usage': true};
     }
     hints.removeWhere((name, _) => disabled.contains(name));
-    Map<String, Object> body({bool stream = false}) {
+    void checkSharing() {
+      if (observations.isNotEmpty &&
+          (!_desktopAvailable ||
+              !_sameDesktopModel(model) ||
+              observations.values.any((o) => !o.allowed()))) {
+        throw const AgentApiException('桌面共享已停止，请重新查看目标会话');
+      }
+    }
+
+    Map<String, Object> body({required bool stream}) {
+      checkSharing();
       final payload = AgentApiCodec.request(
         model,
         system,
@@ -75,6 +86,10 @@ extension _AgentApiOperations on AgentController {
         anthropicScope: anthropicScope,
         stream: stream,
         remoteCode: _codeAvailable,
+        desktop: _desktopAvailable && onDelta != null,
+        desktopImages: observations.map(
+          (turn, observation) => MapEntry(turn, observation.data),
+        ),
         projectTools: projectTools,
         terminalSnapshot: terminalSnapshot,
         includeChatReasoning: sendReasoning,
@@ -101,58 +116,66 @@ extension _AgentApiOperations on AgentController {
     final geminiScope = model.format == AiApiFormat.gemini
         ? AgentApiCodec.geminiScope(model)
         : null;
-    Future<Response<dynamic>> buffered() => _connect
-        .post<dynamic>(
-          endpoint,
-          body(),
-          contentType: 'application/json',
-          headers: headers,
-        )
-        .timeout(const Duration(seconds: 120));
     final reader = onDelta != null && _connect is AppConnect
         ? AgentStreamReader()
         : null;
     if (reader != null) _api.activeStream = reader;
     try {
-      Future<Response<dynamic>> send() => reader == null
-          ? buffered()
-          : _connect.httpClient.post<dynamic>(
-              model.requestEndpoint(stream: true).toString(),
-              body: body(stream: true),
-              contentType: 'application/json',
-              headers: {
-                ...headers,
-                'Accept': 'text/event-stream, application/json',
-              },
-              responseInterceptor: (request, _, raw) async {
-                if (reader.cancelled) {
-                  await raw.listen((_) {}).cancel();
-                  return const Response<dynamic>(statusCode: 499);
-                }
-                final type = raw.headers
-                    .value('content-type')
-                    ?.split(';')
-                    .first
-                    .trim();
-                if (type?.toLowerCase() != 'text/event-stream') return null;
-                if (raw.statusCode < 200 || raw.statusCode >= 300) {
-                  await raw.listen((_) {}).cancel();
-                  return Response<dynamic>(statusCode: raw.statusCode);
-                }
-                return Response<dynamic>(
-                  request: request,
-                  statusCode: raw.statusCode,
-                  bodyBytes: raw,
-                  headers: const {'content-type': 'text/event-stream'},
-                );
-              },
+      Future<Response<dynamic>> send(bool stream) async {
+        final payload = body(stream: stream);
+        final Object data = observations.isNotEmpty && _connect is AppConnect
+            ? await encodeDesktopPayload(payload)
+            : payload;
+        checkSharing();
+        if (!stream || reader == null) {
+          return _connect
+              .post<dynamic>(
+                endpoint,
+                data,
+                contentType: 'application/json',
+                headers: headers,
+              )
+              .timeout(const Duration(seconds: 120));
+        }
+        return _connect.httpClient.post<dynamic>(
+          model.requestEndpoint(stream: true).toString(),
+          body: data,
+          contentType: 'application/json',
+          headers: {
+            ...headers,
+            'Accept': 'text/event-stream, application/json',
+          },
+          responseInterceptor: (request, _, raw) async {
+            if (reader.cancelled) {
+              await raw.listen((_) {}).cancel();
+              return const Response<dynamic>(statusCode: 499);
+            }
+            final type = raw.headers
+                .value('content-type')
+                ?.split(';')
+                .first
+                .trim();
+            if (type?.toLowerCase() != 'text/event-stream') return null;
+            if (raw.statusCode < 200 || raw.statusCode >= 300) {
+              await raw.listen((_) {}).cancel();
+              return Response<dynamic>(statusCode: raw.statusCode);
+            }
+            return Response<dynamic>(
+              request: request,
+              statusCode: raw.statusCode,
+              bodyBytes: raw,
+              headers: const {'content-type': 'text/event-stream'},
             );
+          },
+        );
+      }
+
       // Unknown fields are sometimes rejected by otherwise compatible gateways.
       // Retry only a rejected request, never a partial reply or a timed-out POST.
       var streaming = reader != null;
       late Response<dynamic> response;
       while (true) {
-        response = await (streaming ? send() : buffered());
+        response = await send(streaming);
         trace?.response(response.statusCode, response.body);
         if (reader?.cancelled == true) break;
         final status = response.statusCode;
@@ -214,6 +237,10 @@ extension _AgentApiOperations on AgentController {
             ).hasMatch(detail)) {
           throw const _ContextRejected();
         }
+      }
+      if (observations.isNotEmpty &&
+          const {400, 415, 422}.contains(response.statusCode)) {
+        throw AgentController._imageRejected;
       }
       _checkReplyStatus(model, response, anthropicMaxTokens, effort);
       final bytes = response.bodyBytes;
@@ -513,6 +540,7 @@ extension _AgentApiOperations on AgentController {
       maxOutputTokens: limit is int && limit > 0 ? limit : null,
       maxInputTokens: _inputLimit(data),
       supportsCompaction: _supported(compact),
+      supportsVision: _imageInput(data),
       efforts:
           _readEfforts(data) ??
           (disabled
@@ -530,6 +558,62 @@ extension _AgentApiOperations on AgentController {
     {'supported': final bool flag} => flag,
     _ => null,
   };
+
+  // Only input modalities are authoritative. An image generation endpoint
+  // may produce images while accepting text alone.
+  bool? _imageInput(Map<String, dynamic> data) {
+    final capabilities = data['capabilities'];
+    final architecture = data['architecture'];
+    final sources = [
+      data,
+      if (capabilities is Map) capabilities,
+      if (architecture is Map) architecture,
+    ];
+    for (final source in sources) {
+      for (final key in const [
+        'supports_image_input',
+        'supportsImageInput',
+        'image_input',
+        'supports_vision',
+        'supportsVision',
+        'vision',
+      ]) {
+        if (_supported(source[key]) case final flag?) return flag;
+      }
+    }
+    bool? inputs(Object? raw) {
+      if (raw is Map) return _supported(raw['image']);
+      if (raw is! List) return null;
+      final types = raw
+          .whereType<String>()
+          .map((v) => v.trim().toLowerCase())
+          .toSet();
+      const images = {'image', 'images', 'vision', 'image_url', 'input_image'};
+      const others = {'text', 'audio', 'video', 'file', 'input_text'};
+      if (types.any(images.contains)) return true;
+      return types.isNotEmpty &&
+              raw.every((item) => item is String) &&
+              types.every(others.contains)
+          ? false
+          : null;
+    }
+
+    for (final source in sources) {
+      final modalities = source['modalities'];
+      final supported =
+          inputs(source['input_modalities']) ??
+          inputs(source['inputModalities']) ??
+          (modalities is Map ? inputs(modalities['input']) : null);
+      if (supported != null) return supported;
+      // An undirected list cannot reliably rule out image input.
+      if (inputs(modalities) == true) return true;
+    }
+    if (architecture is Map && architecture['modality'] is String) {
+      final parts = (architecture['modality'] as String).split('->');
+      if (parts.length == 2) return inputs(parts.first.split('+'));
+    }
+    return capabilities is List && inputs(capabilities) == true ? true : null;
+  }
 
   // Gateways expose either an enum, a list of {effort: ...} objects, or
   // Anthropic-style capability flags. A missing list differs from an empty one.

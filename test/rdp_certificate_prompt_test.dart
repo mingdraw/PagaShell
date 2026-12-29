@@ -87,6 +87,7 @@ void main() {
     Locale? locale,
     _KnownHosts? known,
     FakeRdpEngine? rdpEngine,
+    bool? toolIsMcp,
     Size size = const Size(800, 600),
   }) async {
     tester.view.physicalSize = size;
@@ -99,6 +100,7 @@ void main() {
       rdpEngine: engine,
       knownHosts: known ?? _KnownHosts(),
     );
+    if (toolIsMcp != null) Get.put(controller);
     addTearDown(controller.closeAll);
     await tester.pumpWidget(
       ShadcnTestApp(
@@ -107,13 +109,57 @@ void main() {
           () => RdpCertificatePrompts(
             sessions: controller.sessions.toList(),
             controller: controller,
-            child: const Text('workspace'),
+            child:
+                toolIsMcp != null &&
+                    controller.activeSession?.phase ==
+                        SessionPhase.hostKeyPending
+                ? RdpToolCertificateCard(
+                    controller.activeSession!,
+                    inChat: !toolIsMcp,
+                  )
+                : const Text('workspace'),
           ),
         ),
       ),
     );
     await tester.pumpAndSettle();
     return (controller, engine);
+  }
+
+  for (final mcp in [true, false]) {
+    testWidgets('工具连接在${mcp ? "MCP 桌面" : "Agent 对话"}内确认且不再弹全局对话框', (
+      tester,
+    ) async {
+      final known = _KnownHosts();
+      final (sessions, engine) = await pump(
+        tester,
+        known: known,
+        toolIsMcp: mcp,
+        size: const Size(334, 304),
+      );
+      final request = DesktopOpenRequest(mcp: mcp, active: () => true);
+      final connected = sessions.open(
+        _host,
+        _credentials,
+        desktopOpen: request,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(RdpCertificateDialog), findsNothing);
+      expect(find.byType(RdpToolCertificateCard), findsOneWidget);
+      expect(find.textContaining(mcp ? 'MCP ·' : 'Agent ·'), findsOneWidget);
+      expect(find.textContaining('SHA256:new'), findsOneWidget);
+      expect(engine.authentications, 0);
+      final button = find.byKey(
+        ValueKey(mcp ? 'desktop-rdp-deny' : 'agent-rdp-approve'),
+      );
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await connected;
+      expect(engine.authentications, mcp ? 0 : 1);
+      expect(known.saved, isNull);
+      expect(find.byType(RdpToolCertificateCard), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
   }
 
   for (final english in [false, true]) {

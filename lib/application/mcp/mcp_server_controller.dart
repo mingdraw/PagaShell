@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:get/get.dart';
 
+import '../../domain/ai/ai_catalog.dart' show OpsTool;
 import '../../domain/daemon/daemon_client.dart';
 import '../../domain/mcp/mcp_models.dart';
 import '../../domain/mcp/mcp_server_transport.dart';
@@ -12,6 +13,7 @@ import '../ai/remote_code_tools.dart';
 import '../gateways/gateway_controller.dart';
 import '../hosts/host_controller.dart';
 import '../identities/identity_controller.dart';
+import '../rdp/desktop_tools.dart';
 import '../session/session_controller.dart';
 import 'mcp_tool_executor.dart';
 
@@ -24,6 +26,7 @@ class McpServerController extends GetxController {
     required GatewayController gateways,
     required IdentityController identities,
     this._remoteCode,
+    this._desktop,
     KnownHostRepository? knownHosts,
     this._daemon,
     this.syncUiSessions,
@@ -35,6 +38,7 @@ class McpServerController extends GetxController {
       identities: identities,
       knownHosts: knownHosts,
       remoteCode: _remoteCode,
+      desktop: _desktop,
       accessMode: () => _aiSettings.state.value.mcp.accessMode,
       onAudit: _recordAudit,
     );
@@ -44,9 +48,12 @@ class McpServerController extends GetxController {
 
   final AiSettingsController _aiSettings;
   final RemoteCodeTools? _remoteCode;
+  final DesktopTools? _desktop;
   final DaemonClient? _daemon;
   Future<void> Function()? syncUiSessions;
   Worker? _codeWorker;
+  Worker? _desktopWorker;
+  final _desktopOpens = <int, DesktopOpenRequest>{};
   late final McpToolExecutor _executor;
 
   final busy = false.obs;
@@ -81,12 +88,26 @@ class McpServerController extends GetxController {
         }
       });
     }
+    if (_desktop case final desktop?) {
+      _desktopWorker = ever(desktop.enabled, (_) => _cancelDesktopOpens());
+    }
     unawaited(ready);
+  }
+
+  void _cancelDesktopOpens() {
+    final pending = _desktopOpens.values.toList();
+    _desktopOpens.clear();
+    for (final request in pending) {
+      unawaited(request.cancel());
+    }
   }
 
   @override
   void onClose() {
     _closing = true;
+    _cancelDesktopOpens();
+    _desktop?.revokeMcp();
+    _desktopWorker?.dispose();
     _codeWorker?.dispose();
     _executor.resetBackgroundSsh();
     _executor.invalidatePendingCodeRequests();
@@ -115,6 +136,8 @@ class McpServerController extends GetxController {
       await _aiSettings.ready;
       final previousMode = config.accessMode;
       if (previousMode == mode) return;
+      _cancelDesktopOpens();
+      _desktop?.revokeMcp();
       if (_daemon case final daemon?) {
         try {
           final status = await daemon.request('mcp.set_access_mode', {
@@ -161,6 +184,21 @@ class McpServerController extends GetxController {
   void _handleDaemonEvent(DaemonEvent event) {
     if (isClosed) return;
     switch (event.event) {
+      case 'daemon.disconnected':
+        _cancelDesktopOpens();
+        _desktop?.revokeMcp();
+      case 'mcp.desktop_open_cancelled':
+        if (event.data['callbackId'] case final int id) {
+          unawaited(_desktopOpens.remove(id)?.cancel());
+        }
+      case 'mcp.desktop_revoked':
+        if (event.data['clientId'] case final int id) {
+          _desktop?.revoke(
+            (mcp: true, identity: id),
+            sessionId: event.data['sessionId'] as String?,
+            callbackId: event.data['callbackId'] as int?,
+          );
+        }
       case 'mcp.state':
         _applyDaemonState(event.data);
       case 'mcp.audit':
@@ -186,14 +224,59 @@ class McpServerController extends GetxController {
           );
           return;
         }
+        Object? connection() => switch (daemon) {
+          final DaemonConnectionIdentity client => client.connectionIdentity,
+          _ => daemon,
+        };
+        final original = connection();
+        bool active() =>
+            !_closing &&
+            !busy.value &&
+            original != null &&
+            identical(original, connection());
+        Future<bool> verify({bool certificatePending = false}) async {
+          if (!active()) return false;
+          try {
+            final state = await daemon
+                .request('mcp.desktop_active', {
+                  'callbackId': callback.id,
+                  'tool': tool,
+                  if (certificatePending) 'certificatePending': true,
+                })
+                .timeout(const Duration(seconds: 2));
+            return state['active'] == true && active();
+          } on Object {
+            return false;
+          }
+        }
+        DesktopOpenRequest? opening;
+        final operation = OpsTool.named(tool);
+        if (operation == OpsTool.openService &&
+            callback.params['desktopOpen'] == true) {
+          opening = DesktopOpenRequest(
+            mcp: true,
+            active: active,
+            verify: verify,
+            onCertificate: (session) {
+              if (session != null) unawaited(verify(certificatePending: true));
+            },
+          );
+          _desktopOpens[callback.id] = opening;
+        }
         try {
           final args = Map<String, dynamic>.from(rawArgs);
+          final clientId = callback.params['desktopClientId'];
           final (:result, :audit) = await _executor.callToolWithAudit(
             tool,
             args,
+            desktopClientId: clientId is int && clientId > 0 ? clientId : null,
+            desktopCallbackId: callback.id,
+            desktopActive: active,
+            verifyDesktopRequest: verify,
+            desktopOpen: opening,
           );
-          if ((tool == 'open_service' ||
-                  tool == 'connect_host' ||
+          if ((operation == OpsTool.openService ||
+                  operation == OpsTool.connectHost ||
                   args.containsKey('host_id')) &&
               !result.isError) {
             try {
@@ -203,22 +286,49 @@ class McpServerController extends GetxController {
               // synchronization without asking the client to repeat the command.
             }
           }
+          if (!identical(original, connection())) return;
+          bool maySendImage() {
+            final id = args['session_id'];
+            final token = result.structuredContent?['frame_id'];
+            final target = id is String
+                ? _executor.sessions.sessionById(id)
+                : null;
+            return active() &&
+                clientId is int &&
+                target != null &&
+                token is String &&
+                _desktop?.mayShare(
+                      (mcp: true, identity: clientId),
+                      target,
+                      token,
+                    ) ==
+                    true;
+          }
+
           await daemon.replyCallback(
             callback.id,
+            authorizeResult: result.imagePng == null ? null : maySendImage,
             result: {
               'text': result.text,
               'isError': result.isError,
               'auditStatus': audit.status.name,
+              'imagePng': ?result.imagePng,
               if (result.structuredContent != null)
                 'structuredContent': result.structuredContent,
             },
           );
         } on Object {
+          if (!identical(original, connection())) return;
           await daemon.replyCallback(
             callback.id,
             errorCode: 'ui_ops_failed',
             errorMessage: '交互会话工具调用失败',
           );
+        } finally {
+          if (opening != null &&
+              identical(_desktopOpens[callback.id], opening)) {
+            _desktopOpens.remove(callback.id);
+          }
         }
     }
   }

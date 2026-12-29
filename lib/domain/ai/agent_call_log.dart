@@ -26,9 +26,18 @@ class AgentCallTrace({
   StringBuffer? _partial;
   String? _error;
   bool _finished = false;
+  bool _private = false;
+
+  /// Keep timing and status only for desktop conversations. Neither images
+  /// nor arbitrary keystrokes can be safely scrubbed as free-form text.
+  void omitContent() {
+    _private = true;
+    _attempts.clear();
+    _partial = null;
+  }
 
   void request(Uri endpoint, Map<String, Object> body, {bool stream = false}) {
-    if (_finished) return;
+    if (_finished || _private) return;
     _attempts.add({
       'endpoint': Uri(
         scheme: endpoint.scheme,
@@ -49,7 +58,9 @@ class AgentCallTrace({
   }
 
   void delta(String text, bool reasoning) {
-    if (!_finished && !reasoning) (_partial ??= StringBuffer()).write(text);
+    if (!_finished && !_private && !reasoning) {
+      (_partial ??= StringBuffer()).write(text);
+    }
   }
 
   void streamError(Map<String, dynamic> event) {
@@ -99,6 +110,7 @@ class AgentCallTrace({
         'kind': kind,
         'model': redact(model),
         'protocol': protocol,
+        if (_private) 'contentOmitted': true,
         'attempts': clean(_attempts),
         if (_error case final error?) 'error': redact(error),
       },

@@ -22,7 +22,7 @@ import 'support/settings_page_driver.dart';
 void main() {
   tearDown(Get.reset);
 
-  testWidgets('两个实验性开关默认开启，手动关闭后独立保存', (tester) async {
+  testWidgets('实验性开关默认开启，手动关闭后独立保存', (tester) async {
     final binding = InMemoryBinding();
     await tester.pumpWidget(PagaShellApp(binding: binding));
     await tester.pumpAndSettle();
@@ -31,18 +31,24 @@ void main() {
     final settings = Get.find<SettingsController>();
     expect(settings.experimentalMosh.value, isTrue);
     expect(settings.experimentalRemoteCode.value, isTrue);
-    for (final id in ['mosh', 'remote-code']) {
+    expect(settings.experimentalDesktopControl.value, isTrue);
+    for (final id in ['mosh', 'remote-code', 'desktop-control']) {
       final toggle = find.byKey(ValueKey('experimental-$id'));
       await tester.ensureVisible(toggle);
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       expect(settings.experimentalMosh.value, isFalse);
       expect(settings.experimentalRemoteCode.value, id == 'mosh');
+      expect(
+        settings.experimentalDesktopControl.value,
+        id != 'desktop-control',
+      );
     }
     final restored = SettingsController(repository: binding.settingsRepository);
     await restored.ready;
     expect(restored.experimentalMosh.value, isFalse);
     expect(restored.experimentalRemoteCode.value, isFalse);
+    expect(restored.experimentalDesktopControl.value, isFalse);
     expect(tester.takeException(), isNull);
   });
 

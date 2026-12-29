@@ -1,0 +1,87 @@
+get_workspace_context:
+  member: workspace
+  agent: 2
+  access: localRead
+  label: 读取所选会话信息
+  description: >-
+    Read metadata and session_id for all sessions referenced with @ for this turn. No credentials.
+  properties: {}
+
+list_sessions:
+  member: listSessions
+  mcp: 1
+  access: localRead
+  description: >-
+    List currently open sessions in PagaShell with session_id, host metadata, connection phase, and supported
+    capabilities. Never returns credentials.
+  properties: {}
+
+list_hosts:
+  member: listHosts
+  agent: 3
+  mcp: 2
+  access: localRead
+  label: 查询已配置服务
+  description: >-
+    List saved SSH hosts in PagaShell (or all protocols when include_all is true) with host_id, name,
+    address, tags, hostKeyTrusted and hasSavedCredentials. False means credentials are unconfirmed. With
+    the app open, connect_host or open_service can request them on demand. Never returns passwords, private
+    keys, or notes.
+  agentDescription: >-
+    List all saved services in PagaShell (SSH, Mosh, RDP, VNC, Telnet) with host_id, name, address, protocol,
+    tags, hostKeyTrusted, hasSavedCredentials, supportsOps (SSH), supportsDesktop (RDP/VNC) and connectedSessionIds.
+    Never returns passwords, private keys, fingerprints, or notes.
+  properties:
+    query:
+      type: string
+      description: Optional case-insensitive filter on name, hostname, username, protocol, or tags.
+      mcpDescription: Optional case-insensitive filter on name, hostname, username, or tags.
+    include_all:
+      description: >-
+        Include all configured service protocols (SSH, Mosh, RDP, VNC, Telnet) instead of SSH-only hosts
+        (default false).
+      type: boolean
+      only: mcp
+
+open_service:
+  member: openService
+  agent: 4
+  mcp: 3
+  access: connect
+  label: 打开已配置服务
+  description: >-
+    Connect to a saved service by host_id or exact name. SSH and SFTP use trusted background SSH. Mosh,
+    RDP, VNC and Telnet open tabs. For RDP/VNC use the returned session_id with desktop_status then desktop_screenshot
+    when supportsDesktop is true.
+  agentDescription: >-
+    Connect to a saved service by host_id or exact name. Ready SSH or desktop sessions are automatically
+    attached to this turn. For RDP/VNC use kind remoteDesktop and the returned session_id for desktop
+    tools when supportsDesktop is true.
+  properties:
+    host_id: {type: string, description: Exact host_id from list_hosts.}
+    name:
+      type: string
+      description: Exact saved service name when host_id is omitted.
+    kind:
+      type: string
+      enum: [terminal, fileTransfer, remoteDesktop]
+      description: Optional workspace session kind.
+    reuse_existing:
+      type: boolean
+      description: Reuse and focus an existing matching session if available (default true).
+      mcpDescription: >-
+        Reuse a matching session if available (default true). SSH tabs keep their current focus.
+
+connect_host:
+  member: connectHost
+  mcp: 4
+  access: connect
+  description: >-
+    Connect to a saved SSH host by host_id or exact name using PagaShell stored credentials, or reuse
+    an already-connected ready SSH session. Strictly requires a previously trusted SSH host key in PagaShell.
+  properties:
+    host_id: {description: Exact host_id from list_hosts., type: string}
+    name: {description: Exact saved host name when host_id is omitted., type: string}
+    reuse_existing:
+      description: Reuse an existing ready SSH session for this host if available (default true).
+      type: boolean

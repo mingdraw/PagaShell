@@ -60,17 +60,6 @@ extension _CodeBash on RemoteCodeTools {
     final budget = args['max_output_chars'] as int? ?? 8000;
     final output = args['output_id'] as String?;
     if (output != null) {
-      if (args.keys.any(
-        (k) => !const {
-          'session_id',
-          'output_id',
-          'offset',
-          'max_output_chars',
-          'purpose',
-        }.contains(k),
-      )) {
-        throw const RemoteCodeFailure('separate_command_and_output');
-      }
       final log = _lookup(target, 'log:$mcp:$output')?.data as _BuildLog?;
       if (log == null) throw const RemoteCodeFailure('output_expired');
       return log.page(
@@ -79,11 +68,6 @@ extension _CodeBash on RemoteCodeTools {
         budget,
         cached: true,
       );
-    }
-    if (args['command'] == null ||
-        args['cwd'] == null ||
-        args.containsKey('offset')) {
-      throw const RemoteCodeFailure('supply_cwd_and_command_or_output_id');
     }
     final cwd = _path(args['cwd'], directory: true);
     final script = args['command'] as String;

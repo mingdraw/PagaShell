@@ -19,6 +19,7 @@ class WindowsSystemTray;
 class RdpTextureRegistry;
 class RdpCursorRegistry;
 class RdpKeyboardCapture;
+class DesktopWindows;
 struct RemoteClipboardOffer;
 struct MonospaceFontScan;
 
@@ -69,6 +70,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<RdpTextureRegistry> rdp_textures_;
   std::unique_ptr<RdpCursorRegistry> rdp_cursors_;
   std::unique_ptr<RdpKeyboardCapture> rdp_keyboard_;
+  std::unique_ptr<DesktopWindows> desktops_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

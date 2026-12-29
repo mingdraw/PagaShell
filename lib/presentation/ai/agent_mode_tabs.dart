@@ -71,11 +71,9 @@ class const _AiConversationTitle({
 }) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Obx(() {
-    final id = agent.currentConversationId.value;
-    if (id == null) return const SizedBox.shrink();
-    final item = agent.conversations.firstWhereOrNull((item) => item.id == id);
+    final item = agent.currentConversation;
     if (item == null || item.title.isEmpty) return const SizedBox.shrink();
-    final title = Row(
+    return Row(
       key: ValueKey(floating ? 'ai-floating-title' : 'ai-window-title'),
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -106,43 +104,6 @@ class const _AiConversationTitle({
                 onNewChat();
               }
             },
-          ),
-        ),
-      ],
-    );
-    if (!floating) return title;
-    final background = AppTheme.isGlass(context)
-        ? AppTheme.workbenchCanvas(context).withValues(alpha: 1)
-        : AppTheme.workbenchHeader(context);
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: IgnorePointer(
-            child: DecoratedBox(
-              key: const ValueKey('ai-title-fade'),
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    background,
-                    background.withValues(alpha: 0.95),
-                    background.withValues(alpha: 0.25),
-                    background.withValues(alpha: 0),
-                  ],
-                  stops: const [0, 0.35, 0.8, 1],
-                ),
-              ),
-            ),
-          ),
-        ),
-        SizedBox(
-          height: AppTheme.aiTitleHeight,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: AppTheme.aiTitleLeft,
-            ),
-            child: Align(alignment: Alignment.centerLeft, child: title),
           ),
         ),
       ],

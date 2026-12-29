@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' show Platform;
 import 'dart:ui' as ui;
 
@@ -7,15 +8,21 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
+import 'package:pagashell/application/rdp/desktop_tools.dart';
+import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/rdp/rdp_network_stats.dart';
+import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
 import 'package:pagashell/presentation/rdp/rdp_surface.dart';
 import 'package:pagashell/presentation/shell/workspace_visibility.dart';
 
+import 'support/desktop_fixture.dart';
 import 'support/fake_rdp_engine.dart';
 import 'support/fake_vnc_engine.dart';
 import 'support/shadcn_test_app.dart';
+
+class _NoSsh extends Fake implements SshEngine {}
 
 class _TrackedSession extends FakeVncSession
     implements RdpFrameVisibilitySession {
@@ -124,8 +131,304 @@ void main() {
   bool hasDesktopImage(WidgetTester tester) =>
       desktopImage.evaluate().isNotEmpty && current(tester).hasImage;
 
+  for (final vnc in [false, true]) {
+    testWidgets('desktop ${vnc ? "VNC" : "RDP"} 连续控制仅接受工具输入，停止控制后恢复本机键鼠', (
+      tester,
+    ) async {
+      final engine = vnc ? FakeVncSession() : FakeRdpSession();
+      final target = desktopSession(engine);
+      final sessions = SessionController(engine: _NoSsh());
+      sessions.sessions.add(target);
+      sessions.activeSessionId.value = target.id;
+      final tools = Get.put(DesktopTools(true.obs, sessions));
+      final errors = <String>[];
+      Widget panel(bool active) => ShadcnTestApp(
+        home: RdpDesktopPanel(
+          key: ObjectKey(engine),
+          session: engine,
+          active: active,
+          onError: errors.add,
+          dynamicResolution: false,
+        ),
+      );
+      await tester.pumpWidget(panel(true));
+      engine.output.add(
+        RdpFrame(
+          width: 4,
+          height: 3,
+          rgba: Uint8List.fromList([
+            for (var n = 0; n < 12; n++) ...[n, 100, 150, 255],
+          ]),
+        ),
+      );
+      await waitForUpdate(tester, () => hasDesktopImage(tester));
+      final original = current(tester);
+      final generation = original.generation;
+      final caller = vnc ? DesktopFixture.mcp : DesktopFixture.agent;
+      Future<DesktopResult> call(
+        DesktopTool tool, [
+        Map<String, Object?> args = const {},
+      ]) => tools.call(
+        tool,
+        {
+          'session_id': target.id,
+          if (tool != DesktopTool.status && tool != DesktopTool.release)
+            'purpose': 'Check desktop',
+          ...args,
+        },
+        target: target,
+        caller: caller,
+        canControl: true,
+        valid: () => true,
+      );
+      final stop = find.byKey(const ValueKey('desktop-control-stop'));
+      final allow = find.byKey(const ValueKey('desktop-control-allow'));
+      final observe = find.byKey(const ValueKey('desktop-control-observe'));
+      expect(allow, findsNothing);
+      final pending = call(DesktopTool.screenshot);
+      await tester.pump();
+      expect(find.text('Check desktop'), findsOneWidget);
+      expect(
+        find.textContaining(vnc ? '当前 MCP 客户端断开' : '当前 Agent 任务结束'),
+        findsOneWidget,
+      );
+      expect(allow, findsOneWidget);
+      expect(observe, findsOneWidget);
+      expect(engine.pointers, isEmpty);
+      await tester.tap(allow);
+      DesktopResult? shot;
+      unawaited(
+        pending.then((r) {
+          shot = r;
+        }),
+      );
+      await waitForUpdate(tester, () => shot != null);
+      expect(shot!.isError, isFalse, reason: shot!.data.toString());
+      expect(stop, findsOneWidget);
+      expect(current(tester), same(original));
+      expect(original.generation, generation);
+      expect(engine.pointers, isEmpty);
+      final token = shot!.data['frame_id']! as String;
+      final zoom = call(DesktopTool.zoom, {
+        'frame_id': token,
+        'x': 2,
+        'y': 1,
+        'width': 2,
+        'height': 1,
+      });
+      DesktopResult? region;
+      unawaited(
+        zoom.then((r) {
+          region = r;
+        }),
+      );
+      await waitForUpdate(tester, () => region != null);
+      expect(region!.isError, isFalse, reason: region!.data.toString());
+      final pixels = await tester.runAsync(() async {
+        final codec = await ui.instantiateImageCodec(
+          base64Decode(region!.image!),
+        );
+        final image = (await codec.getNextFrame()).image;
+        try {
+          return Uint8List.sublistView((await image.toByteData())!);
+        } finally {
+          image.dispose();
+          codec.dispose();
+        }
+      });
+      expect(pixels, [6, 100, 150, 255, 7, 100, 150, 255]);
+      final key = call(DesktopTool.keyboard, {
+        'frame_id': region!.data['frame_id'],
+        'keys': ['Ctrl', 'Esc'],
+      });
+      await tester.pump();
+      expect((await key).data['input_sent'], isTrue);
+      if (engine is FakeVncSession) {
+        expect(engine.symbols, [
+          (0xffe3, true),
+          (0xff1b, true),
+          (0xff1b, false),
+          (0xffe3, false),
+        ]);
+      } else {
+        expect(engine.keys, [
+          (29, true, false),
+          (1, true, false),
+          (1, false, false),
+          (29, false, false),
+        ]);
+      }
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.pump();
+      expect(stop, findsOneWidget);
+      expect(
+        engine is FakeVncSession ? engine.symbols.length : engine.keys.length,
+        4,
+      );
+      await tester.pumpWidget(panel(false));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      addTearDown(() {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+      });
+      await tester.pump();
+      expect(
+        (await call(DesktopTool.status)).data,
+        containsPair('background', true),
+      );
+      expect(tools.background.single.target, target);
+      engine.output.add(
+        RdpFrame(
+          width: 4,
+          height: 3,
+          rgba: Uint8List.fromList(List.filled(4 * 3 * 4, 255)),
+        ),
+      );
+      await waitForUpdate(tester, () => original.generation > generation);
+      DesktopResult? background;
+      unawaited(
+        call(DesktopTool.screenshot).then((value) {
+          background = value;
+        }),
+      );
+      await waitForUpdate(tester, () => background != null);
+      expect(background!.image, isNotNull);
+      expect(background!.image, isNot(shot!.image));
+      final click = call(DesktopTool.mouse, {
+        'frame_id': background!.data['frame_id'],
+        'x': 2,
+        'y': 1,
+        'action': 'click',
+      });
+      await tester.pump();
+      expect((await click).data['input_sent'], isTrue);
+      expect(engine.pointers, hasLength(3));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(panel(true));
+      await tester.pump();
+      expect(stop, findsOneWidget);
+      expect(tools.background, isEmpty);
+      final toolPointer = find.byKey(const ValueKey('desktop-tool-pointer'));
+      expect(toolPointer, findsOneWidget);
+      expect(find.text('停止控制'), findsOneWidget);
+      final center = tester.getCenter(desktopImage);
+      await tester.tap(desktopImage);
+      await tester.drag(desktopImage, const Offset(60, 30));
+      tester.binding.handlePointerEvent(
+        PointerScrollEvent(position: center, scrollDelta: const Offset(0, 120)),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.tap(find.text('Ctrl+Alt+Del'), warnIfMissed: false);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(stop, findsOneWidget);
+      expect(toolPointer, findsOneWidget);
+      expect(engine.pointers, hasLength(3));
+      expect(engine.texts, isEmpty);
+      expect(
+        engine is FakeVncSession ? engine.symbols.length : engine.keys.length,
+        4,
+      );
+      await tester.tap(stop);
+      await tester.pump();
+      expect(stop, findsNothing);
+      expect(toolPointer, findsNothing);
+      await tester.tap(desktopImage);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+      await tester.pump();
+      expect(engine.pointers, hasLength(5));
+      expect(
+        engine is FakeVncSession ? engine.symbols.length : engine.keys.length,
+        6,
+      );
+      final count = engine.pointers.length;
+      expect(
+        (await call(DesktopTool.mouse, {
+          'frame_id': region!.data['frame_id'],
+          'x': 0,
+          'y': 0,
+          'action': 'click',
+        })).denied,
+        isTrue,
+      );
+      expect(engine.pointers, hasLength(count));
+      final next = call(DesktopTool.screenshot);
+      await tester.pump();
+      final pointer = await tester.createGesture(
+        kind: ui.PointerDeviceKind.mouse,
+      );
+      final corner = tester.getTopLeft(desktopImage);
+      await pointer.addPointer(location: corner + const Offset(30, 45));
+      await pointer.moveTo(corner + const Offset(45, 45));
+      await tester.pump();
+      // Moving to the consent card should not operate the remote desktop.
+      expect(engine.pointers, hasLength(count));
+      expect(observe, findsOneWidget);
+      await tester.tap(observe);
+      DesktopResult? again;
+      unawaited(
+        next.then((result) {
+          again = result;
+        }),
+      );
+      await waitForUpdate(tester, () => again != null);
+      expect(again!.isError, isFalse);
+      expect(stop, findsOneWidget);
+      await pointer.moveTo(corner + const Offset(80, 55));
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(stop, findsOneWidget);
+      expect(engine.pointers, hasLength(count));
+      await pointer.removePointer();
+      // Manual use is compatible with view-only monitoring. Neither side
+      // acquires the other's input permission.
+      await tester.tap(desktopImage);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.pump();
+      expect(engine.pointers, hasLength(count + 2));
+      expect(
+        engine is FakeVncSession ? engine.symbols.length : engine.keys.length,
+        8,
+      );
+      expect(stop, findsOneWidget);
+      expect(tools.attachedView(engine)!.grant.value, DesktopGrant.observe);
+      expect(
+        (await call(DesktopTool.mouse, {
+          'frame_id': again!.data['frame_id'],
+          'x': 0,
+          'y': 0,
+          'action': 'click',
+        })).denied,
+        isTrue,
+      );
+      await tester.tap(stop);
+      await tester.pump();
+      final revoked = call(DesktopTool.screenshot);
+      await tester.pump();
+      expect(allow, findsOneWidget);
+      await tester.pumpWidget(panel(false));
+      await tester.pump();
+      expect((await revoked).denied, isTrue);
+      expect(allow, findsNothing);
+      expect((await call(DesktopTool.screenshot)).denied, isTrue);
+      expect(errors, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+      sessions.onClose();
+      await engine.close();
+    });
+  }
+
   testWidgets('Windows 纹理元数据切换视口，完整像素帧可切回图集', (tester) async {
     final session = FakeRdpSession();
+    final sessions = SessionController(engine: _NoSsh());
+    final tools = Get.put(DesktopTools(true.obs, sessions));
     final errors = <String>[];
     await tester.pumpWidget(
       ShadcnTestApp(
@@ -149,6 +452,24 @@ void main() {
     await tester.pump();
     expect(tester.widget<Texture>(find.byType(Texture)).textureId, 123);
     expect(find.byKey(const ValueKey('rdp-desktop-image')), findsNothing);
+    final view = tools.attachedView(session)!;
+    final revision = view.revision();
+    for (final pixels in [false, true]) {
+      session.output.add(
+        RdpFrame(
+          width: 4,
+          height: 3,
+          rgba: Uint8List(0),
+          patchWidth: 0,
+          patchHeight: 0,
+          cursor: RdpCursor(kind: RdpCursorKind.hidden, rgba: Uint8List(0)),
+          textureId: pixels ? 123 : null,
+        ),
+      );
+      await tester.pump();
+      expect(tester.widget<Texture>(find.byType(Texture)).textureId, 123);
+      expect(view.revision(), revision + (pixels ? 1 : 0));
+    }
 
     session.output.add(
       RdpFrame(
@@ -160,8 +481,10 @@ void main() {
     await waitForUpdate(tester, () => hasDesktopImage(tester));
     expect(find.byType(Texture), findsNothing);
     expect(current(tester).hasImage, isTrue);
+    expect(view.revision(), revision + 2);
     expect(errors, isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
+    sessions.onClose();
     await session.close();
   });
 
@@ -269,6 +592,12 @@ void main() {
     final generation = current(tester).generation;
     final canvas = find.byKey(const ValueKey('rdp-desktop-image'));
     final viewport = tester.widget<CustomPaint>(canvas);
+    final mouse = await tester.createGesture(kind: ui.PointerDeviceKind.mouse);
+    final center = tester.getCenter(canvas);
+    // The first bitmap arrives after movement under the system cursor.
+    await mouse.addPointer(location: center - const Offset(50, 30));
+    await mouse.moveTo(center);
+    await tester.pump(const Duration(milliseconds: 16));
     session.output.add(
       RdpFrame(
         width: 64,
@@ -286,11 +615,6 @@ void main() {
         ),
       ),
     );
-    final mouse = await tester.createGesture(kind: ui.PointerDeviceKind.mouse);
-    final center = tester.getCenter(
-      find.byKey(const ValueKey('rdp-desktop-image')),
-    );
-    await mouse.addPointer(location: center);
     await waitForUpdate(tester, () => cursorImage.evaluate().isNotEmpty);
     expect(tester.widget<CustomPaint>(canvas), same(viewport));
     final oldPosition = tester.getTopLeft(

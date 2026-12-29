@@ -69,7 +69,8 @@ class _RdpCertificatePromptsState extends State<RdpCertificatePrompts> {
     final pending = widget.sessions.where(
       (s) =>
           (s.phase == SessionPhase.hostKeyPending &&
-              s.hostKeyReview?.presented.isRdp == true) ||
+              s.hostKeyReview?.presented.isRdp == true &&
+              widget.controller.desktopOpening(s.id) == null) ||
           (s.phase == SessionPhase.credentialsPending &&
               s.passwordRequest != null),
     );
@@ -154,17 +155,130 @@ class const RdpCertificateDialog({
   State<RdpCertificateDialog> createState() => _RdpCertificateDialogState();
 }
 
+String _reason(String code) => switch (code) {
+  'unknownIssuer' => '无法将此证书验证到受信任的根证书。'.tr,
+  'expired' => '服务器证书已过期。'.tr,
+  'notValidYet' => '服务器证书尚未生效。'.tr,
+  'nameMismatch' => '服务器证书中的名称与连接地址不匹配。'.tr,
+  'trustStoreUnavailable' => '无法读取本机受信任的根证书。'.tr,
+  _ => '服务器证书未通过验证。'.tr,
+};
+
+List<Widget> _certificateNotice(HostKeyReview review) {
+  final key = review.presented;
+  final warning = review.hasChanged || key.certificateError != null;
+  return [
+    if (key.certificateError != null) Text(_reason(key.certificateError!)),
+    if (review.hasChanged) Text('服务器证书与已保存记录不一致，可能存在中间人攻击或服务器重装。'.tr),
+    if (!warning) Text('尚未保存此服务器的证书，请通过可信渠道核对指纹。'.tr),
+    const SizedBox(height: 12),
+    Text(
+      (warning
+              ? '确认前不会发送 Windows 登录凭据。继续仅允许本次证书例外，不会覆盖已保存的证书。'
+              : '请通过可信渠道与服务器管理员核对 SHA-256 指纹。确认后保存可信记录，后续连接自动校验。')
+          .tr,
+    ),
+  ];
+}
+
+/// A local, transient decision, never a model-supplied tool argument. Both
+/// renderings are bound to exactly the same pending TLS handshake.
+class const RdpToolCertificateCard(
+  final Session session, {
+  final bool inChat = false,
+  super.key,
+}) extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final controller = Get.find<SessionController>();
+    final review = session.hostKeyReview!;
+    final origin = controller.desktopOpening(session.id);
+    if (origin == null) return const SizedBox.shrink();
+    final warning =
+        review.hasChanged || review.presented.certificateError != null;
+    final source = origin.mcp ? 'MCP' : 'Agent';
+    final prefix = inChat ? 'agent' : 'desktop';
+    void decide(bool accepted) => controller.confirmHostKey(
+      session.id,
+      trust: accepted,
+      expected: review,
+    );
+    return Align(
+      alignment: inChat ? Alignment.bottomCenter : Alignment.center,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 580),
+          child: shadcn.Card(
+            key: ValueKey('$prefix-rdp-certificate'),
+            theme: const shadcn.CardTheme(padding: EdgeInsets.all(14)),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '$source · ${(warning ? '无法验证 RDP 服务器身份' : '确认 RDP 服务器身份').tr}',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: warning
+                                ? shadcn.Theme.of(context)
+                                      .colorScheme
+                                      .destructive
+                                : null,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(session.title),
+                        const SizedBox(height: 8),
+                        ..._certificateNotice(review),
+                        const SizedBox(height: 12),
+                        ...hostKeyDetails(context, review, rdp: true),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    shadcn.OutlineButton(
+                      key: ValueKey('$prefix-rdp-deny'),
+                      onPressed: () => decide(false),
+                      child: Text('拒绝连接'.tr),
+                    ),
+                    if (warning)
+                      shadcn.DestructiveButton(
+                        key: ValueKey('$prefix-rdp-approve'),
+                        onPressed: () => decide(true),
+                        child: Text('仅本次连接'.tr),
+                      )
+                    else
+                      shadcn.PrimaryButton(
+                        key: ValueKey('$prefix-rdp-approve'),
+                        onPressed: () => decide(true),
+                        child: Text('信任并连接'.tr),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _RdpCertificateDialogState extends State<RdpCertificateDialog> {
   bool _details = false;
-
-  String _reason(String code) => switch (code) {
-    'unknownIssuer' => '无法将此证书验证到受信任的根证书。'.tr,
-    'expired' => '服务器证书已过期。'.tr,
-    'notValidYet' => '服务器证书尚未生效。'.tr,
-    'nameMismatch' => '服务器证书中的名称与连接地址不匹配。'.tr,
-    'trustStoreUnavailable' => '无法读取本机受信任的根证书。'.tr,
-    _ => '服务器证书未通过验证。'.tr,
-  };
 
   @override
   Widget build(BuildContext context) {
@@ -191,17 +305,7 @@ class _RdpCertificateDialogState extends State<RdpCertificateDialog> {
             }),
           ),
           const SizedBox(height: 12),
-          if (key.certificateError != null)
-            Text(_reason(key.certificateError!)),
-          if (review.hasChanged) Text('服务器证书与已保存记录不一致，可能存在中间人攻击或服务器重装。'.tr),
-          if (!warning) Text('尚未保存此服务器的证书，请通过可信渠道核对指纹。'.tr),
-          const SizedBox(height: 12),
-          Text(
-            (warning
-                    ? '确认前不会发送 Windows 登录凭据。继续仅允许本次证书例外，不会覆盖已保存的证书。'
-                    : '请通过可信渠道与服务器管理员核对 SHA-256 指纹。确认后保存可信记录，后续连接自动校验。')
-                .tr,
-          ),
+          ..._certificateNotice(review),
           if (_details) ...[
             const SizedBox(height: 16),
             ...hostKeyDetails(context, review, rdp: true),

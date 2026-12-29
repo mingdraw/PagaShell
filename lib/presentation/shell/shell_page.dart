@@ -63,7 +63,7 @@ typedef _ExitIssue = ({String? reason, String consequence});
 
 /// 应用主框架：左侧服务栏、中间会话工作区和独立 Agent 右栏。
 ///
-/// 远程桌面（RDP/VNC）全屏时放行所有全局快捷键给远端桌面。
+/// 仅在独立远程桌面窗口获得焦点时放行工作区快捷键。
 class ShellPage extends StatefulWidget {
   const ShellPage({super.key});
 
@@ -76,11 +76,8 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   static const _exitCleanupTimeout = Duration(seconds: 5);
   static const _tunExitCleanupTimeout = Duration(seconds: 70);
 
-  String? _fullscreenId;
-  bool _fullscreenBusy = false;
-  Session? _fullscreenOnConnect;
+  final _desktopWindows = GlobalKey<RdpDesktopWindowsState>();
   ({bool target, Completer<void> done})? _nativeTransition;
-  late final Worker _sessionChanges;
   late final StreamSubscription<Session> _desktopConnections;
   late final AppLifecycleListener _lifecycle;
   final _monitoringVisible = ValueNotifier(true);
@@ -116,16 +113,15 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     _windowChannel.setMethodCallHandler((call) async {
       switch (call.method) {
         case 'showSettings':
-          if (_hiddenInTray) await _showFromTray();
-          _openSettings();
+          await _openWorkspace(_openSettings);
         case 'showQuickConnect':
-          if (_hiddenInTray) await _showFromTray();
-          _openQuickConnect();
+          await _openWorkspace(_openQuickConnect);
         case 'newService':
-          if (_hiddenInTray) await _showFromTray();
-          _newService();
+          await _openWorkspace(_newService);
         case 'closeActiveTab':
-          _closeActiveTab();
+          if (_desktopWindows.currentState?.closeFocused() != true) {
+            _closeActiveTab();
+          }
         case 'windowReopened':
           if (!_destroying) _revealWindow();
         default:
@@ -146,13 +142,6 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
         return AppExitResponse.cancel;
       },
     );
-    _sessionChanges = everAll([_sessions.sessions, _sessions.activeSessionId], (
-      _,
-    ) {
-      final id = _fullscreenId;
-      if (id != null && !_isDesktopReady(id)) unawaited(_changeFullscreen());
-      _maybeEnterDefaultFullscreen();
-    });
     _desktopConnections = _sessions.desktopConnected.listen(
       _onDesktopConnected,
     );
@@ -196,7 +185,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   Future<bool> _waitForStartupDialog() async {
     while (mounted &&
         !_destroying &&
-        (_hiddenInTray || Get.isDialogOpen == true || _fullscreenId != null)) {
+        (_hiddenInTray || Get.isDialogOpen == true)) {
       await Future<void>.delayed(const Duration(milliseconds: 300));
     }
     return mounted && !_destroying;
@@ -227,30 +216,16 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     final settings = Get.find<SettingsController>();
     await settings.ready;
     if (!mounted || !settings.rdpStartFullscreen.value) return;
-    _fullscreenOnConnect = session;
-    _maybeEnterDefaultFullscreen();
-  }
-
-  void _maybeEnterDefaultFullscreen() {
-    final pending = _fullscreenOnConnect;
-    if (pending == null) return;
     final current = _activeDesktop;
     if (_destroying ||
         _windowMinimized ||
         _hiddenInTray ||
         _hidingToTray ||
-        current?.id != pending.id ||
-        !identical(current?.desktopSession, pending.desktopSession) ||
-        !Get.find<SettingsController>().rdpStartFullscreen.value) {
-      _fullscreenOnConnect = null;
+        current?.id != session.id ||
+        !identical(current?.desktopSession, session.desktopSession)) {
       return;
     }
-    // A reconnect may finish before the previous native exit animation does.
-    if (_fullscreenBusy) return;
-    _fullscreenOnConnect = null;
-    if (_fullscreenId == null) {
-      unawaited(_changeFullscreen(enterId: pending.id));
-    }
+    await _desktopWindows.currentState?.enter(session.id);
   }
 
   Future<void> _setNativeFullscreen(bool fullscreen) async {
@@ -275,61 +250,10 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     }
   }
 
-  Future<void> _changeFullscreen({
-    String? enterId,
-    String? closeSessionId,
-  }) async {
-    if (_fullscreenBusy) return;
-    if (enterId != null) {
-      if (!_isDesktopReady(enterId)) return;
-    } else if (_fullscreenId == null ||
-        (closeSessionId != null && _fullscreenId != closeSessionId)) {
-      return;
-    }
-    setState(() {
-      if (enterId != null) _fullscreenId = enterId;
-      _fullscreenBusy = true;
-    });
-    try {
-      await _setNativeFullscreen(enterId != null);
-      if (mounted && enterId == null) _fullscreenId = null;
-    } on Object {
-      if (mounted && (enterId == null || _fullscreenId == enterId)) {
-        if (enterId != null) _fullscreenId = null;
-        AppNotice.error((enterId != null ? '无法进入全屏，请重试' : '无法退出全屏，请重试').tr);
-      }
-      return;
-    } finally {
-      if (mounted) {
-        setState(() => _fullscreenBusy = false);
-        // 进入时连接可能已经断开，退出期间重连则由 pending 请求接管。
-        if (enterId != null &&
-            _fullscreenId != null &&
-            !_isDesktopReady(_fullscreenId!)) {
-          unawaited(_changeFullscreen());
-        }
-        if (closeSessionId != null &&
-            _fullscreenOnConnect?.id == closeSessionId) {
-          _fullscreenOnConnect = null;
-        }
-        _maybeEnterDefaultFullscreen();
-      }
-    }
-    if (mounted && !_destroying && closeSessionId != null) {
-      await requestSessionTabClose(_sessions, [closeSessionId]);
-    }
-  }
-
   @override
   void onWindowCloseRequested(AppWindowCloseRequest request) {
     request.cancel();
     if (_destroying || _promptingForTray || _hidingToTray) return;
-    final id = _fullscreenId;
-    if (id != null &&
-        shadcn.Theme.of(context).platform == TargetPlatform.macOS) {
-      unawaited(_changeFullscreen(closeSessionId: id));
-      return;
-    }
     final settings = _trayDisposing ? null : findOptional<SettingsController>();
     if (settings == null) {
       unawaited(_exitApplication());
@@ -377,9 +301,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     if (_destroying || _trayDisposing || _hiddenInTray || _hidingToTray) return;
     _hidingToTray = true;
     try {
-      if (_fullscreenId != null) {
-        await _changeFullscreen();
-      } else if (await _window.isFullScreen()) {
+      if (await _window.isFullScreen()) {
         await _setNativeFullscreen(false);
       }
       if (!mounted || _destroying) return;
@@ -395,7 +317,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   Future<bool> _reviewProject(ProjectReview review) async {
     if (_hiddenInTray) await _showFromTray();
-    if (!mounted || _destroying || _fullscreenId != null) return false;
+    if (!mounted || _destroying) return false;
     return showProjectReview(review);
   }
 
@@ -419,21 +341,26 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   Future<void> _openWorkspace(
     FutureOr<void> Function() open, {
     bool fromTray = false,
-    String? keepFullscreen,
   }) async {
-    if (fromTray || _hiddenInTray) await _showFromTray();
-    if (!mounted || _destroying) return;
-    if (_fullscreenId != null && _fullscreenId != keepFullscreen) {
-      await _changeFullscreen();
+    if (fromTray ||
+        _hiddenInTray ||
+        _windowMinimized ||
+        _desktopWindows.currentState?.remoteFocused == true) {
+      await _showFromTray();
     }
     if (mounted && !_destroying) await open();
   }
 
-  Future<void> _focusSessionFromTray(String sessionId) => _openWorkspace(
-    () => _sessions.activate(sessionId),
-    fromTray: true,
-    keepFullscreen: sessionId,
-  );
+  Future<void> _focusSessionFromTray(String sessionId) async {
+    if (_destroying ||
+        await _desktopWindows.currentState?.activateExisting(sessionId) ==
+            true) {
+      return;
+    }
+    if (mounted) {
+      await _openWorkspace(() => _sessions.activate(sessionId), fromTray: true);
+    }
+  }
 
   Future<void> _openQuickConnectFromTray() async {
     await _showFromTray();
@@ -750,7 +677,11 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     bool agentSave = false,
   }) async {
     if (!mounted) return false;
-    if (_hiddenInTray || _windowMinimized) await _showFromTray(forExit: true);
+    if (_hiddenInTray ||
+        _windowMinimized ||
+        _desktopWindows.currentState?.remoteFocused == true) {
+      await _showFromTray(forExit: true);
+    }
     if (!mounted) return false;
     return await AppNavigation.dialog<bool>(
           confirmationDialog(
@@ -792,10 +723,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   void onWindowEnterFullScreen() => _completeTransition(true);
 
   @override
-  void onWindowLeaveFullScreen() {
-    _completeTransition(false);
-    if (mounted && _fullscreenId != null) setState(() => _fullscreenId = null);
-  }
+  void onWindowLeaveFullScreen() => _completeTransition(false);
 
   @override
   void dispose() {
@@ -846,7 +774,6 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
     FocusManager.instance.removeEarlyKeyEventHandler(_handleShortcut);
     _lifecycle.dispose();
     _monitoringVisible.dispose();
-    _sessionChanges.dispose();
     unawaited(_desktopConnections.cancel());
     _window.removeListener(this);
     _completeTransition();
@@ -855,7 +782,6 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   bool get _canRunWorkspaceCommand =>
       mounted &&
-      _fullscreenId == null &&
       Get.isDialogOpen != true &&
       ModalRoute.of(context)?.isCurrent == true;
 
@@ -894,6 +820,9 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   @override
   void onWindowBlur() => _shortcutKeys.clear();
+
+  @override
+  void onWindowFocus() => _desktopWindows.currentState?.mainFocused();
 
   @override
   void onWindowMinimized() {
@@ -941,7 +870,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   Future<void> _showSidebar({String? locateId, bool gateway = false}) async {
     final sidebarContext = _sidebar.currentContext;
-    if (sidebarContext == null || (locateId != null && _fullscreenId != null)) {
+    if (sidebarContext == null) {
       return;
     }
     final scope = AgentSidebarScope.read(sidebarContext);
@@ -970,7 +899,7 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
   KeyEventResult _handleShortcut(KeyEvent event) {
     // Consume the complete shortcut key sequence, including repeats and key-up,
     // so terminal/RDP input cannot intercept or forward it to the remote host.
-    if (_fullscreenId != null) {
+    if (_desktopWindows.currentState?.remoteFocused == true) {
       _shortcutKeys.clear();
       return KeyEventResult.ignored;
     }
@@ -1028,28 +957,23 @@ class _ShellPageState extends State<ShellPage> with AppWindowListener {
 
   @override
   Widget build(BuildContext context) {
-    return Focus(
-      autofocus: true,
-      onKeyEvent: (_, event) {
-        final id = _sessions.activeSessionId.value;
-        if (!_workspaceVisible ||
-            id == null ||
-            !_isDesktopReady(id) ||
-            !shortcutBindingsOf(context)
-                .accepts(AppShortcut.desktopFullscreen, event)) {
-          return KeyEventResult.ignored;
-        }
-        unawaited(
-          _changeFullscreen(enterId: _fullscreenId == null ? id : null),
-        );
-        return KeyEventResult.handled;
-      },
-      child: RdpFullscreenScope(
-        sessionId: _fullscreenId,
-        busy: _fullscreenBusy,
-        enter: (id) => _changeFullscreen(enterId: id),
-        exit: _changeFullscreen,
-        closeTab: (id) => _changeFullscreen(closeSessionId: id),
+    return RdpDesktopWindows(
+      key: _desktopWindows,
+      showMain: _showFromTray,
+      child: Focus(
+        autofocus: true,
+        onKeyEvent: (_, event) {
+          final id = _sessions.activeSessionId.value;
+          if (!_workspaceVisible ||
+              id == null ||
+              !_isDesktopReady(id) ||
+              !shortcutBindingsOf(context)
+                  .accepts(AppShortcut.desktopFullscreen, event)) {
+            return KeyEventResult.ignored;
+          }
+          unawaited(_desktopWindows.currentState?.enter(id));
+          return KeyEventResult.handled;
+        },
         child: shadcn.Scaffold(
           backgroundColor: AppTheme.shellBackground(context),
           child: ValueListenableBuilder<bool>(

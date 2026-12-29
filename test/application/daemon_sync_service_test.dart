@@ -23,6 +23,7 @@ import 'package:pagashell/domain/entities/global_port_forward_config.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
+import 'package:pagashell/domain/rdp/desktop_tool.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/tray/system_tray.dart';
@@ -30,6 +31,8 @@ import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/infrastructure/daemon/daemon_system_tray.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
+import '../support/desktop_fixture.dart';
+import '../support/fake_rdp_engine.dart';
 import '../support/fake_system_tray.dart';
 import '../support/in_memory_binding.dart';
 import '../support/in_memory_daemon_client.dart';
@@ -122,6 +125,7 @@ void main() {
       Map<String, dynamic>? lastSnapshot;
       List<dynamic>? lastUiSessions;
       final methods = <String>[];
+      var failNextSnapshot = false;
 
       final daemon = InMemoryDaemonClient(
         onRequest: (method, params) async {
@@ -132,6 +136,10 @@ void main() {
               syncedSecrets.addAll(entries);
               return {'count': syncedSecrets.length};
             case 'sync.snapshot':
+              if (failNextSnapshot) {
+                failNextSnapshot = false;
+                throw const DaemonException('unavailable', 'temporary');
+              }
               lastSnapshot = params;
               return const {'ok': true};
             case 'sync.ui_sessions':
@@ -279,18 +287,34 @@ void main() {
       final settingsJson = lastSnapshot!['settings'] as Map<String, dynamic>;
       expect(settingsJson['languageCode'], 'en_US');
       expect(settingsJson['minimizeToTrayOnClose'], isFalse);
-      expect(settingsJson['mcpConfig'], {
+      final initialConfig = {
         'accessMode': 'fullAccess',
         'useSshTerminal': false,
-      });
+        'desktopTools': [
+          for (final tool in DesktopTool.values) tool.mcp.toJson(),
+        ],
+      };
+      expect(settingsJson['mcpConfig'], initialConfig);
       final beforeAgentToggle = lastSnapshot;
       await Get.find<AiSettingsController>().setUseSshTerminal(false);
       await Future<void>.delayed(const Duration(milliseconds: 150));
       expect(lastSnapshot, same(beforeAgentToggle));
+      expect((lastSnapshot!['settings'] as Map)['mcpConfig'], initialConfig);
+      sessions.sessions.add(desktopSession(FakeRdpSession()));
+      await sync.syncUiSessionsNow();
+      expect(lastUiSessions!.single, containsPair('supportsDesktop', true));
+      failNextSnapshot = true;
+      await settings.setExperimentalDesktopControl(false);
+      await Future<void>.delayed(const Duration(milliseconds: 250));
       expect((lastSnapshot!['settings'] as Map)['mcpConfig'], {
-        'accessMode': 'fullAccess',
-        'useSshTerminal': false,
+        ...initialConfig,
+        'desktopTools': isEmpty,
       });
+      expect(
+        (lastSnapshot!['uiSessions'] as List).single,
+        isNot(contains('supportsDesktop')),
+      );
+      sessions.sessions.clear();
       expect(settingsJson['x11ServiceIds'], ['h-x11']);
       expect(lastSnapshot!['hosts'] as List<dynamic>, hasLength(2));
       expect(lastSnapshot!['gateways'] as List<dynamic>, hasLength(2));

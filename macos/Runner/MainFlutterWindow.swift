@@ -141,6 +141,7 @@ class MainFlutterWindow: NSWindow {
   private var systemProxyChannel: FlutterMethodChannel?
   private var trayChannel: FlutterMethodChannel?
   private var rdpTextures: MacRdpTextureRegistry?
+  private var desktops: DesktopWindows?
   private let systemProxy = MacSystemProxy()
   private var systemTray: MacSystemTray?
   private var headerMouseDownEvent: NSEvent?
@@ -157,7 +158,7 @@ class MainFlutterWindow: NSWindow {
   }
 
   override func awakeFromNib() {
-    let flutterViewController = FlutterViewController()
+    let flutterViewController = DesktopWindows.mainController()
     let launchColor = MacLaunchOverlayView.canvasColor
     self.backgroundColor = launchColor
     flutterViewController.backgroundColor = launchColor
@@ -168,6 +169,7 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     rdpTextures = MacRdpTextureRegistry(controller: flutterViewController)
+    desktops = DesktopWindows(main: self, controller: flutterViewController)
 
     super.awakeFromNib()
     installLaunchOverlay()
@@ -477,7 +479,7 @@ class MainFlutterWindow: NSWindow {
     revealContent()
     isHiddenInTray = true
     orderOut(nil)
-    NSApp.setActivationPolicy(.accessory)
+    if desktops?.hasWindows != true { NSApp.setActivationPolicy(.accessory) }
   }
 
   func destroyWindowForExit() {
@@ -531,6 +533,8 @@ class MainFlutterWindow: NSWindow {
   }
 
   func cleanupRdpTextures() {
+    desktops?.closeAll()
+    desktops = nil
     rdpTextures?.close()
     rdpTextures = nil
   }

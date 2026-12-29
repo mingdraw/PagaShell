@@ -11,6 +11,7 @@ import '../../domain/ai/agent_conversation.dart';
 import '../../domain/ai/agent_diff.dart';
 import '../../domain/ai/agent_skill.dart';
 import '../../domain/ai/agent_usage.dart';
+import '../../domain/ai/ai_catalog.dart' show OpsTool, desktopInstructions;
 import '../../domain/ai/ai_model.dart';
 import '../../domain/ai/command_classifier.dart';
 import '../../domain/projects/code_project.dart';
@@ -19,6 +20,7 @@ import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/agent_ops.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/vault/secret_store.dart';
+import '../../src/desktop_payload.dart';
 import '../../src/serial_queue.dart';
 import '../gateways/gateway_controller.dart';
 import '../hosts/host_controller.dart';
@@ -27,6 +29,7 @@ import '../identities/identity_controller.dart';
 import '../network/app_connect.dart';
 import '../projects/code_projects_controller.dart';
 import '../projects/project_client.dart';
+import '../rdp/desktop_tools.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
 import 'agent_api_codec.dart';
@@ -134,6 +137,18 @@ class AgentEntry {
 }
 
 typedef _ModelCall = ({Stopwatch timer, AgentCallTrace trace});
+typedef _DesktopImage = ({String data, DesktopCheck allowed});
+
+enum DesktopVisionWarning {
+  unsupported('模型「@model」不支持图像输入，无法识别远程桌面。请切换到支持识图的多模态模型。'),
+  unknown('未能确认模型「@model」是否支持图像输入。操作远程桌面建议使用支持识图的多模态模型。'),
+  rejected('模型「@model」或网关拒绝了桌面截图。请检查图像输入和工具调用支持。');
+
+  const DesktopVisionWarning(this.message);
+  final String message;
+}
+
+typedef DesktopVisionNotice = ({DesktopVisionWarning warning, String model});
 
 class AgentController extends GetxController {
   AgentController({
@@ -146,6 +161,7 @@ class AgentController extends GetxController {
     this._onModelCall,
     this._flushModelCalls,
     this._remoteCode,
+    this._desktop,
     this.projects,
     this._hosts,
     this._gateways,
@@ -164,6 +180,29 @@ class AgentController extends GetxController {
   final Future<void> Function()? _flushModelCalls;
   _ModelCall? _modelCall;
   final RemoteCodeTools? _remoteCode;
+  final DesktopTools? _desktop;
+  DesktopOpenRequest? _desktopOpening;
+  final pendingDesktopCertificate = Rxn<Session>();
+  static const _imageRejected = AgentApiException(
+    '模型或网关拒绝了桌面截图，请检查图像输入和工具调用支持',
+  );
+  final _visionWarnings = StreamController<DesktopVisionNotice>.broadcast();
+  Stream<DesktopVisionNotice> get visionWarnings => _visionWarnings.stream;
+
+  void _warnVision(_AgentQueuedRequest request, DesktopVisionWarning warning) {
+    if (request.lastVisionWarning == warning || _visionWarnings.isClosed) {
+      return;
+    }
+    request.lastVisionWarning = warning;
+    _visionWarnings.add((warning: warning, model: request.model!.model));
+  }
+
+  bool get _hasDesktop => _tools.activeTargets.any(
+    (s) => s.kind == SessionKind.remoteDesktop && s.desktopSession != null,
+  );
+  bool get _desktopEnabled =>
+      project == null && _desktop?.enabled.value == true;
+  bool get _desktopAvailable => _desktopEnabled && _hasDesktop;
   final CodeProjectsController? projects;
   final HostController? _hosts;
   final GatewayController? _gateways;
@@ -217,6 +256,13 @@ class AgentController extends GetxController {
       canContinueTurn.value ? _queue.continuation?.currentEntry : null;
   RxList<AgentConversationSummary> get conversations => _storage.conversations;
   RxnString get currentConversationId => _storage.currentConversationId;
+  AgentConversationSummary? get currentConversation {
+    final id = currentConversationId.value;
+    return id == null
+        ? null
+        : conversations.firstWhereOrNull((item) => item.id == id);
+  }
+
   RxBool get loadingHistory => _storage.loadingHistory;
   RxBool get historyLoadFailed => _storage.historyLoadFailed;
   RxnString get historyError => _storage.historyError;
@@ -268,6 +314,12 @@ class AgentController extends GetxController {
     var terminal = useSshTerminal;
     _workers.add(
       ever(_settings.state, (_) {
+        final model = _queue.active?.model;
+        if ((_hasDesktop || _desktopOpening?.sessionId != null) &&
+            model != null &&
+            !_sameDesktopModel(model)) {
+          stop();
+        }
         if (terminal != useSshTerminal) {
           terminal = useSshTerminal;
           // An approval and its captured screen belong to the original route.
@@ -292,6 +344,15 @@ class AgentController extends GetxController {
               !identical(workspace.clients[client.target.id], client)) {
             clear();
             error.value = '远端项目连接已结束，临时对话已清空';
+          }
+        }),
+      );
+    }
+    if (_desktop case final desktop?) {
+      _workers.add(
+        ever(desktop.enabled, (enabled) {
+          if (!enabled && (_hasDesktop || _desktopOpening?.sessionId != null)) {
+            stop();
           }
         }),
       );
@@ -327,6 +388,13 @@ class AgentController extends GetxController {
   }
 
   AiModelConfig? get currentModel => _settings.state.value.apiConfig;
+  bool _sameDesktopModel(AiModelConfig model) {
+    final current = currentModel;
+    return current != null &&
+        current.model == model.model &&
+        _providerScope(current) == _providerScope(model);
+  }
+
   bool get useSshTerminal => _settings.state.value.useSshTerminal;
 
   RxBool get loadingModels => _api.loadingModels;
@@ -791,8 +859,17 @@ class AgentController extends GetxController {
 
       if (request.context?.effort != effort) request.context = buildContext();
 
+      // Images are transient, tied to the exact result object (IDs may be
+      // reused by compatible gateways), and excluded from every checkpoint.
+      final observations = <AgentTurn, _DesktopImage>{};
       void consumeSteered() {
         if (request.pendingSteered.isEmpty) return;
+        // Steering keeps the same task. Discard old frames, but keep continuous
+        // control bound to its original session. A new target needs approval.
+        if (_hasDesktop) {
+          _desktop?.resetObservations(request.desktopCaller);
+          observations.clear();
+        }
         final batch = List<_AgentQueuedRequest>.of(request.pendingSteered);
         request.pendingSteered.clear();
         request.currentEntry._turnTimer?.stop();
@@ -845,13 +922,17 @@ class AgentController extends GetxController {
         directExec: directExec,
         arguments: arguments,
       );
-      var toolSteps = 0;
+      var ordinarySteps = 0;
       var steerCount = 0;
       var recovered = false;
       var forceCompression = false;
-      while (toolSteps < maxToolSteps && steerCount < 64) {
+      while (ordinarySteps < maxToolSteps && steerCount < 64) {
         if (!_live(generation)) return;
         consumeSteered();
+        if (_desktopAvailable &&
+            _modelCapabilities(model).supportsVision == false) {
+          _warnVision(request, DesktopVisionWarning.unsupported);
+        }
         // The first project tool may narrow the grant during negotiation.
         final projectTools = _projectTools(client);
         await _prepareContext(
@@ -878,6 +959,12 @@ class AgentController extends GetxController {
         request.steerWaiter = steer;
         // 一轮对话可请求模型多次。流式回退计为同一次，连接测试和工具执行不计入。
         final trace = _startModelCall(model, key);
+        if (trace != null &&
+            (_desktopAvailable ||
+                observations.isNotEmpty ||
+                turns.any((turn) => turn.usesDesktop))) {
+          trace.omitContent();
+        }
         AgentReply? reply;
         try {
           final callFuture = _request(
@@ -891,6 +978,11 @@ class AgentController extends GetxController {
             capabilities: capabilities,
             anthropicScope: request.context!.scope,
             terminalSnapshot: request.context!.terminalSnapshot,
+            // A steered turn may clear or replace the queue while a previous
+            // request is encoding its image. Its guards must stay attached.
+            observations: observations.isEmpty
+                ? const {}
+                : Map.of(observations),
             projectTools: projectTools,
             onDelta: (delta, reasoning) {
               if (!steer.isCompleted) preview.add(delta, reasoning);
@@ -933,6 +1025,10 @@ class AgentController extends GetxController {
           steerCount++;
           continue;
         }
+        observations.clear();
+        if (reply.turn.usesDesktop) {
+          trace?.omitContent();
+        }
         _finishModelCall(CallOutcome.success);
         if (!_live(generation)) return;
         if (reply.usage case final usage?) {
@@ -947,7 +1043,7 @@ class AgentController extends GetxController {
         if (reply.truncated && turn.calls.isNotEmpty) {
           throw const AgentApiException('AI 回复达到服务商长度上限，请缩小问题或继续提问');
         }
-        turns.add(turn);
+        turns.add(turn.withoutDesktopInput());
         final sample = _sampleReply(reply);
         if (turn.calls.isEmpty) {
           if (request.pendingSteered.isNotEmpty) {
@@ -969,7 +1065,19 @@ class AgentController extends GetxController {
         _activeSample.value = sample;
         for (final call in turn.calls) {
           if (!_live(generation)) return;
+          final tool = DesktopTool.named(call.name);
+          if (tool != null && tool.needsVision && _desktopAvailable) {
+            final support = _modelCapabilities(model).supportsVision;
+            if (support == false) {
+              _warnVision(request, DesktopVisionWarning.unsupported);
+              throw const AgentApiException('当前模型不支持图像输入，请切换到支持识图的多模态模型');
+            }
+            if (support == null) {
+              _warnVision(request, DesktopVisionWarning.unknown);
+            }
+          }
           final beforeCount = request.activeTargets.length;
+          _DesktopImage? image;
           final result = await _tool(
             call,
             request.activeTargets,
@@ -977,19 +1085,38 @@ class AgentController extends GetxController {
             mode,
             request.activeLabels,
             checkCommand,
+            (value) => image = value,
           );
           if (!_live(generation)) return;
           if (request.activeTargets.length != beforeCount && client == null) {
             request.context = buildContext();
           }
-          turns.add(
-            AgentTurn('tool', _limitToolResult(result), toolCallId: call.id),
+          final output = AgentTurn(
+            'tool',
+            _limitToolResult(result),
+            toolCallId: call.id,
           );
+          turns.add(output);
+          if (image case final observation?) observations[output] = observation;
           request.inFlightResults++;
         }
+        // A later release (or zoom replacing the same observation) in the
+        // batch invalidates an earlier screenshot before the provider sees it.
+        observations.removeWhere((_, previous) => !previous.allowed());
         request.inFlightTurns = null;
         _checkpoint(request, turns, sample: sample);
-        toolSteps++;
+        // A visual task may need an arbitrary number of observe / act
+        // cycles. Mixed batches and unrelated or invented calls still consume
+        // the normal budget, even when a desktop is attached.
+        if (!_desktopAvailable ||
+            !turn.calls.every(
+              (call) =>
+                  DesktopTool.named(call.name) != null &&
+                  _toolTarget(call, request.activeTargets)?.desktopSession !=
+                      null,
+            )) {
+          ordinarySteps++;
+        }
         _setActivity(AgentActivityPhase.thinking);
       }
       if (!committed && _live(generation)) {
@@ -997,7 +1124,12 @@ class AgentController extends GetxController {
         paused = true;
       }
     } on AgentApiException catch (e) {
-      if (_live(generation)) error.value = e.message;
+      if (_live(generation)) {
+        if (identical(e, _imageRejected)) {
+          _warnVision(request, DesktopVisionWarning.rejected);
+        }
+        error.value = e.message;
+      }
     } on TimeoutException {
       if (_live(generation)) error.value = 'AI 请求超时，请重试';
     } on Object {
@@ -1005,6 +1137,11 @@ class AgentController extends GetxController {
       if (_live(generation)) error.value = 'AI 请求失败，请检查模型配置或凭据存储';
     } finally {
       request.steerWaiter = null;
+      if (paused) {
+        _desktop?.resetObservations(request.desktopCaller);
+      } else {
+        _desktop?.revoke(request.desktopCaller);
+      }
       if (_live(generation)) {
         _activeSample.value = null;
         _finishModelCall(CallOutcome.failed, failure: error.value);
@@ -1023,8 +1160,13 @@ class AgentController extends GetxController {
   void rejectCommand(AgentCommandProposal proposal) => _rejectCommand(proposal);
 
   void stop() {
-    project?.cancelApproval(ProjectCaller.agent);
+    final opening = _desktopOpening;
+    _desktopOpening = null;
+    pendingDesktopCertificate.value = null;
+    if (opening != null) unawaited(opening.cancel());
     final active = _queue.active;
+    if (active != null) _desktop?.revoke(active.desktopCaller);
+    project?.cancelApproval(ProjectCaller.agent);
     active?.entry._turnTimer?.stop();
     final wasBusy = busy.value || active != null;
     _discardContinuation();
@@ -1083,6 +1225,7 @@ class AgentController extends GetxController {
     }
     _workers.clear();
     stop();
+    unawaited(_visionWarnings.close());
     _cancelPendingSave();
     _cancelHistoryOpen();
     _setHistory([]);

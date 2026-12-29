@@ -153,9 +153,6 @@ extension _CodeFiles on RemoteCodeTools {
     void Function() check,
   ) async {
     final batch = args['files'] as List?;
-    if ((batch == null) == (args['path'] == null)) {
-      throw const RemoteCodeFailure('supply_path_or_files');
-    }
     final ranges = batch == null
         ? [args]
         : [

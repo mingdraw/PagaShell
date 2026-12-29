@@ -136,6 +136,7 @@ Future<List<Map<String, Object?>>> listSavedHostSummaries({
   KnownHostRepository? knownHosts,
   String? query,
   bool includeAll = false,
+  bool desktopEnabled = false,
 }) async {
   final normalizedQuery = query?.trim().toLowerCase() ?? '';
   final loaded = await hosts.loadAll(query: includeAll ? null : query);
@@ -196,6 +197,7 @@ Future<List<Map<String, Object?>>> listSavedHostSummaries({
           'protocol': host.serviceType.name,
           if (host.moshEnabled) 'moshEnabled': true,
           'supportsOps': host.supportsSshChannels,
+          if (host.isDesktop) 'supportsDesktop': desktopEnabled,
         },
         'tags': host.tags,
         'viaGateway': host.gatewayId != null,
@@ -222,6 +224,7 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
   bool reuseExisting = true,
   bool sshOnly = false,
   bool requireTrustedHostKey = true,
+  DesktopOpenRequest? desktopOpen,
   Object? backgroundSshOwner,
   bool Function()? cancelled,
   Duration timeout = const Duration(seconds: 30),
@@ -261,6 +264,12 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
   }
 
   final host = sessions.connectionHost(saved);
+  final desktopRequest = host.isDesktop ? desktopOpen : null;
+  // Allow the existing two-minute certificate review plus connection time.
+  // Other protocols retain their existing (shorter) timeout.
+  final deadline = desktopRequest == null
+      ? timeout
+      : timeout + const Duration(minutes: 2);
   OpenSavedHostOutcome failure(
     String message,
     String note, {
@@ -341,13 +350,27 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
       targetKind == SessionKind.terminal &&
       host.supportsSshChannels;
   // A saved host can be edited while its old login is still connected.
-  final user = background && reuseExisting && host.identityId != null
-      ? (await identities.findSaved(host.identityId))?.username
-      : host.username;
+  final checkLogin = background || host.isDesktop;
+  final bound = checkLogin && reuseExisting && host.identityId != null
+      ? await identities.findSaved(host.identityId)
+      : null;
+  final user = host.identityId == null ? host.username : bound?.username;
   bool matchesExisting(Session session) =>
       session.host.id == host.id &&
       session.kind == targetKind &&
-      (!background ||
+      (!host.isDesktop ||
+          (host.serviceType == session.host.serviceType &&
+              host.hostname == session.host.hostname &&
+              host.port == session.host.port &&
+              host.gatewayId == session.host.gatewayId &&
+              host.identityId == session.host.identityId &&
+              host.username == session.host.username &&
+              (host.identityId == null ||
+                  bound?.supports(host.serviceType) == true) &&
+              (!host.isRdp ||
+                  sessions.rdpLoginDomain(session) ==
+                      (bound?.rdpDomain ?? host.rdpDomain)))) &&
+      (!checkLogin ||
           (session.loginUsername ?? session.host.username) == user) &&
       (session.kind != SessionKind.terminal ||
           (session.host.moshEnabled == host.moshEnabled &&
@@ -383,6 +406,9 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
   }
 
   if (cancelled?.call() == true) return failure('Cancelled.', 'cancelled');
+  if (desktopRequest != null && !await desktopRequest.check()) {
+    return failure('Cancelled.', 'cancelled', denied: true);
+  }
   if (reuseExisting) {
     bool usable(Session session) =>
         matchesExisting(session) &&
@@ -410,6 +436,40 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
             session.phase == SessionPhase.hostKeyPending,
       );
       if (pending != null) {
+        if (desktopRequest != null) {
+          // A manually opened tab or another caller still owns its handshake.
+          // Observe only this session, without accepting or closing it.
+          sessions.activate(pending.id);
+          final finished = Completer<Session?>();
+          void check() {
+            final live = sessions.sessionById(pending.id);
+            if (!finished.isCompleted && (live == null || !live.phase.isBusy)) {
+              finished.complete(live);
+            }
+          }
+
+          final subscription = ever(sessions.sessions, (_) => check());
+          try {
+            check();
+            final live = await Future.any<Session?>([
+              finished.future,
+              desktopRequest.cancelled.then((_) => null),
+            ]).timeout(deadline, onTimeout: () => null);
+            if (live != null &&
+                live.phase == SessionPhase.ready &&
+                matchesExisting(live) &&
+                await desktopRequest.check()) {
+              return connected(live, reused: true);
+            }
+            return failure(
+              'Desktop connection not approved.',
+              'review incomplete',
+              denied: true,
+            );
+          } finally {
+            subscription.dispose();
+          }
+        }
         return changedKey(pending)
             ? rejectedKey()
             : pendingKey(pending, reused: true);
@@ -418,7 +478,7 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
   }
 
   OpenSavedHostOutcome timedOut({bool ssh = false}) => failure(
-    '${ssh ? 'SSH connection' : 'Connection'} timed out after ${timeout.inSeconds} seconds.',
+    '${ssh ? 'SSH connection' : 'Connection'} timed out after ${deadline.inSeconds} seconds.',
     'connection timeout',
   );
 
@@ -478,17 +538,27 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
   }
 
   final existingIds = sessions.sessions.map((s) => s.id).toSet();
+  if (desktopRequest != null && !await desktopRequest.check()) {
+    return failure('Cancelled.', 'cancelled', denied: true);
+  }
   final openFuture = sessions.open(
     host,
     prepared.credentials!,
     kind: targetKind,
     gateway: prepared.gateway,
     requireTrustedHostKey: requireTrustedHostKey,
+    desktopOpen: desktopRequest,
   );
 
   Future<Object> opening = openFuture;
   Worker? worker;
-  if (!requireTrustedHostKey) {
+  if (desktopRequest != null) {
+    // Keep this exact connection attached to the tool across local approval.
+    opening = Future.any<Object>([
+      openFuture,
+      desktopRequest.cancelled.then((_) => false),
+    ]);
+  } else if (!requireTrustedHostKey) {
     final pendingCompleter = Completer<Session>();
     void checkPending() {
       if (pendingCompleter.isCompleted) return;
@@ -509,7 +579,10 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
 
   final String openedId;
   try {
-    final result = await opening.timeout(timeout);
+    final result = await opening.timeout(deadline);
+    if (result == false) {
+      return failure('Cancelled.', 'cancelled', denied: true);
+    }
     if (result is Session) {
       if (changedKey(result)) {
         await sessions.close(result.id);
@@ -519,6 +592,10 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
     }
     openedId = result as String;
   } on TimeoutException {
+    if (desktopRequest != null) {
+      await desktopRequest.cancel();
+      return timedOut();
+    }
     final created = sessions.sessions.firstWhereOrNull(
       (s) => s.host.id == host.id && !existingIds.contains(s.id),
     );
@@ -540,7 +617,9 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
       (sshOnly && !isReadySshSession(session))) {
     final errorMessage = session?.error ?? 'Connection failed.';
     final hostKeyRejected =
-        session?.hostKeyFailure != null || errorMessage.contains('主机指纹');
+        desktopRequest?.certificateDenied == true ||
+        session?.hostKeyFailure != null ||
+        errorMessage.contains('主机指纹');
     if (session != null && session.phase != SessionPhase.hostKeyPending) {
       await sessions.close(session.id);
     }

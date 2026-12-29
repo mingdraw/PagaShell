@@ -87,6 +87,11 @@ LRESULT CALLBACK RdpKeyboardCapture::ViewProc(HWND hwnd, UINT message,
                                              WPARAM wparam, LPARAM lparam,
                                              UINT_PTR id, DWORD_PTR data) {
   auto* capture = reinterpret_cast<RdpKeyboardCapture*>(data);
+  // The OS also sees left Alt so that Alt+Tab works. Its scan code was
+  // already dispatched by the hook, do not send a duplicate through Flutter.
+  if (capture->hook_ && wparam == VK_MENU && !(lparam & (1L << 24)) &&
+      (message == WM_SYSKEYDOWN || message == WM_SYSKEYUP ||
+       message == WM_KEYDOWN || message == WM_KEYUP)) return 0;
   if (message == WM_KILLFOCUS && !IsChild(hwnd, reinterpret_cast<HWND>(wparam))) {
     capture->Deactivate();
   } else if (message == WM_SETFOCUS || message == WM_SIZE ||
@@ -108,6 +113,9 @@ LRESULT CALLBACK RdpKeyboardCapture::Hook(int code, WPARAM message, LPARAM detai
       PostMessageW(capture->window_, kKeyMessage, kLost, capture->owner_);
     } else {
       const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(details);
+      if (key.vkCode == VK_TAB && (key.flags & LLKHF_ALTDOWN)) {
+        return CallNextHookEx(nullptr, code, message, details);
+      }
       if (!(key.flags & LLKHF_INJECTED) && key.scanCode > 0 && key.scanCode <= 0xff &&
           (message == WM_KEYDOWN || message == WM_SYSKEYDOWN ||
            message == WM_KEYUP || message == WM_SYSKEYUP)) {
@@ -115,7 +123,8 @@ LRESULT CALLBACK RdpKeyboardCapture::Hook(int code, WPARAM message, LPARAM detai
             ((key.flags & LLKHF_EXTENDED) ? kExtended : 0) |
             ((key.flags & LLKHF_UP) ? 0 : kDown);
         // Do not send through Flutter, wait for I/O, or allocate in the hook.
-        if (PostMessageW(capture->window_, kKeyMessage, scan, capture->owner_)) return 1;
+        if (PostMessageW(capture->window_, kKeyMessage, scan, capture->owner_) &&
+            key.vkCode != VK_LMENU) return 1;
       }
     }
   }

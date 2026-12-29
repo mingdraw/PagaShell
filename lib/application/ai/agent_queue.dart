@@ -68,8 +68,10 @@ class _AgentQueuedRequest {
     this.mentions = const [],
     this.context,
     this.lastAnswer,
+    DesktopCaller? desktopCaller,
     _AgentSessionReferences? resume,
   }) : currentEntry = entry,
+       desktopCaller = desktopCaller ?? (mcp: false, identity: Object()),
        resuming = resume != null {
     if (resume != null) {
       activeTargets = List.of(resume.targets);
@@ -79,6 +81,9 @@ class _AgentQueuedRequest {
 
   final String id;
   final AgentEntry entry;
+  // The step budget may pause a mixed task. Only its explicit continuation
+  // inherits the identity, never a queued message or a new conversation.
+  final DesktopCaller desktopCaller;
   AgentEntry currentEntry;
   final List<AgentSessionMentionRange> mentions;
   List<Session> get targets => entry._references!.targets;
@@ -90,6 +95,7 @@ class _AgentQueuedRequest {
   final List<_AgentQueuedRequest> consumedSteered = [];
   Completer<void>? steerWaiter;
   AiModelConfig? model;
+  DesktopVisionWarning? lastVisionWarning;
   AiReasoningEffort? reasoningEffort;
   AgentAccessMode? accessMode;
   final bool resuming;
@@ -368,8 +374,10 @@ extension _AgentQueueOperations on AgentController {
     if (_live(generation)) _startNextRequest();
   }
 
-  void _discardContinuation() {
+  void _discardContinuation({bool resuming = false}) {
+    final previous = _queue.continuation;
     _queue.continuation = null;
+    if (!resuming && previous != null) _desktop?.revoke(previous.desktopCaller);
     canContinueTurn.value = false;
   }
 
@@ -398,10 +406,11 @@ extension _AgentQueueOperations on AgentController {
       reasoningEffort: previous.reasoningEffort,
       accessMode: previous.accessMode,
       resume: (targets: previous.activeTargets, labels: previous.activeLabels),
+      desktopCaller: previous.desktopCaller,
       context: previous.context,
       lastAnswer: previous.lastAnswer,
     );
-    _discardContinuation();
+    _discardContinuation(resuming: true);
     _queue.pending.update((queue) => queue!.addFirst(next));
     _startNextRequest();
     await next.done.future;

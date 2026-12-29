@@ -32,7 +32,7 @@ class _RequestContext {
 enum AgentCompactResult { local, remote, tooShort, busy, cancelled }
 
 extension AgentContextOperations on AgentController {
-  static final _toolCosts = <(AiApiFormat, bool), int>{};
+  static final _toolCosts = <(AiApiFormat, bool, bool), int>{};
 
   String _sampleScope(AiModelConfig model) => sha256
       .convert(utf8.encode('${_providerScope(model)}#${model.model}'))
@@ -55,12 +55,14 @@ extension AgentContextOperations on AgentController {
     List<Map<String, Object>>? projectTools,
   ) {
     final code = _codeAvailable;
+    final desktop = _desktopAvailable;
     int toolCost() {
       final body = AgentApiCodec.request(
         model,
         '',
         const [],
         remoteCode: code,
+        desktop: desktop,
         projectTools: projectTools,
       );
       return estimateAgentTokens(jsonEncode(body['tools']));
@@ -68,7 +70,7 @@ extension AgentContextOperations on AgentController {
 
     return projectTools != null
         ? toolCost()
-        : _toolCosts.putIfAbsent((model.format, code), toolCost);
+        : _toolCosts.putIfAbsent((model.format, code, desktop), toolCost);
   }
 
   String get _baseSystem => project == null
@@ -514,6 +516,10 @@ extension AgentContextOperations on AgentController {
             pathSegments: [...model.endpoint.pathSegments, 'compact'],
           );
     final trace = _startModelCall(model, key, kind: 'contextCompaction');
+    if (trace != null &&
+        (_desktopAvailable || older.any((turn) => turn.usesDesktop))) {
+      trace.omitContent();
+    }
     var outcome = CallOutcome.failed;
     try {
       final body = AgentApiCodec.request(
@@ -525,6 +531,7 @@ extension AgentContextOperations on AgentController {
         capabilities: details,
         anthropicScope: context.scope,
         remoteCode: _codeAvailable,
+        desktop: _desktopAvailable,
         projectTools: projectTools,
       );
       if (anthropic) {

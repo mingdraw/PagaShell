@@ -67,6 +67,7 @@ enum AppIcons {
   github(Mdi.github),
   hardDrive(Mdi.harddisk),
   history(Mdi.history),
+  home(Mdi.home_outline),
   hourglass(Mdi.timer_sand),
   info(Mdi.information_outline),
   keyboard(Mdi.keyboard_outline),

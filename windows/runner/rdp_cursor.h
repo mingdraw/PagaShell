@@ -12,10 +12,11 @@ class RdpCursorRegistry {
  public:
   RdpCursorRegistry(flutter::BinaryMessenger* messenger, HWND view);
   ~RdpCursorRegistry();
+  bool AttachView(HWND view);
 
  private:
   void Release(int32_t id);
-  bool Apply();
+  bool Apply(HWND target = nullptr);
   static LRESULT CALLBACK CursorProc(HWND hwnd, UINT message, WPARAM wparam,
                                      LPARAM lparam, UINT_PTR id,
                                      DWORD_PTR self);

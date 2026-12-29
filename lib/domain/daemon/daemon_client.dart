@@ -61,9 +61,12 @@ abstract interface class DaemonClient {
 
   Stream<DaemonCallback> get callbacks;
 
+  /// Recheck any sensitive result after serialization, immediately before
+  /// sending it. A revoked result is replaced with a cancellation error.
   Future<void> replyCallback(
     int id, {
     Map<String, dynamic>? result,
+    bool Function()? authorizeResult,
     String? errorCode,
     String? errorMessage,
   });

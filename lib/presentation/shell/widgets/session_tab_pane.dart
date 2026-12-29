@@ -61,7 +61,6 @@ class SessionTabPane extends StatefulWidget {
     required this.tabsById,
     required this.activeId,
     required this.child,
-    this.fullscreen = false,
     this.connectionsOnly = false,
     this.onSelectChat,
     this.hideTabBar = false,
@@ -74,7 +73,6 @@ class SessionTabPane extends StatefulWidget {
   final Map<String, SessionTab> tabsById;
   final String? activeId;
   final Widget child;
-  final bool fullscreen;
   final bool connectionsOnly;
 
   /// AI 主窗口以对话为固定入口，管理标签和右侧连接分别排序、批量关闭。
@@ -126,7 +124,6 @@ class _SessionTabPaneState extends State<SessionTabPane> {
     }
     if (widget.tabs.isEmpty) _overflow = null;
     if (oldWidget.activeId != widget.activeId ||
-        oldWidget.fullscreen != widget.fullscreen ||
         oldWidget.hideTabBar != widget.hideTabBar ||
         oldWidget.connectionsOnly != widget.connectionsOnly ||
         (tabsChanged &&
@@ -385,7 +382,7 @@ class _SessionTabPaneState extends State<SessionTabPane> {
             _layout = layout;
             _schedule(_TabUpdate.jump);
           }
-          if (widget.fullscreen || widget.hideTabBar) return widget.child;
+          if (widget.hideTabBar) return widget.child;
           return headerInsets == null
               ? _buildStandalonePane(context, sidebarVisible)
               : _buildPane(context, headerInsets);

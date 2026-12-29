@@ -13,6 +13,7 @@ import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/app_shortcuts.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
+import 'package:pagashell/domain/ai/agent_usage.dart';
 import 'package:pagashell/domain/ai/ai_model.dart';
 import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
@@ -1944,7 +1945,7 @@ void main() {
     );
     expect(home, findsNothing);
     expect(floating, findsNothing);
-    expect(byKey('ai-title-fade'), findsNothing);
+    expect(byKey('ai-title-fade'), findsOneWidget);
     expect(
       find.descendant(of: window, matching: find.text(longTitle)),
       findsOneWidget,
@@ -1957,6 +1958,7 @@ void main() {
     await menuAction(tester, 'ai-title-menu', '新对话');
     expect(agent.currentConversationId.value, isNull);
     expect(byKey('ai-welcome'), findsOneWidget);
+    expect(byKey('ai-title-fade'), findsNothing);
     expect(window, findsNothing);
     expect(home, findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -2001,11 +2003,38 @@ void main() {
     final agent = Get.find<AgentController>();
     await agent.send('检查一下主机的运行情况');
     await tester.pumpAndSettle();
+    final messages = byKey('agent-messages');
+    final info = byKey('agent-context-info');
+    final panel = byKey('agent-panel');
+    final header = byKey('ai-conversation-header');
+    final fade = byKey('ai-title-fade');
+    final headerRect = tester.getRect(header);
+    expect(tester.getRect(fade), headerRect);
+    expect(byKey('ai-floating-title'), findsNothing);
+    expect(byKey('ai-window-title'), findsOneWidget);
+    final originalBody = tester.getRect(messages);
+    agent.inputUsage.value = AgentInputUsage.fromJson({
+      'input': 1000,
+      'measured': 1000,
+      'cached': 952,
+    });
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(info).data, '缓存命中 95.2%');
+    expect(find.descendant(of: header, matching: info), findsOneWidget);
+    expect(tester.getRect(messages), originalBody);
+    final cacheOffset = tester.getCenter(info) - tester.getTopRight(panel);
+    expect(cacheOffset.dy, closeTo(AppTheme.aiTitleHeight / 2, 0.5));
+    expect(cacheOffset.dx, greaterThan(-150));
+    await captureWidget(tester, boundary, 'ai-cache-window');
     await tap(tester, 'app-settings-button');
     await tap(tester, 'ai-chat-tab');
     final list = byKey('agent-messages');
     final position = tester.widget<ListView>(list).controller!.position;
-    final fade = byKey('ai-title-fade');
+    expect(tester.getRect(fade), headerRect);
+    expect(
+      find.descendant(of: header, matching: byKey('ai-floating-title')),
+      findsOneWidget,
+    );
     final decoration =
         tester.widget<DecoratedBox>(fade).decoration as BoxDecoration;
     final gradient = decoration.gradient! as LinearGradient;
@@ -2014,9 +2043,13 @@ void main() {
     expect(gradient.colors.first.a, 1);
     expect(gradient.colors.last.a, 0);
     final title = tester.getRect(byKey('ai-floating-title'));
+    expect(tester.getCenter(info) - tester.getTopRight(panel), cacheOffset);
+    expect(title.right, lessThan(tester.getRect(info).left));
+    expect(title.center.dy, closeTo(tester.getCenter(info).dy, 1));
     expect(position.pixels, position.maxScrollExtent);
     position.jumpTo(0);
     await tester.pumpAndSettle();
+    await captureWidget(tester, boundary, 'ai-cache-tabs');
     expect(
       tester.getRect(find.text('检查一下主机的运行情况', findRichText: true).first).top,
       greaterThan(title.bottom),
@@ -2031,6 +2064,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(position.pixels, greaterThan(0));
     expect(tester.getRect(byKey('ai-floating-title')), title);
+    expect(tester.getCenter(info) - tester.getTopRight(panel), cacheOffset);
     expect(byKey('agent-scroll-bottom'), findsOneWidget);
     await captureWidget(tester, boundary, 'ai-title-scrolled');
     final section = find.text('服务状态', findRichText: true).first;
@@ -2040,9 +2074,23 @@ void main() {
       tester,
       'session-tab-close-${SessionController.settingsSessionId}',
     );
-    expect(position.pixels, readingPosition - AppTheme.aiTitleHeight);
+    expect(position.pixels, readingPosition);
+    expect(byKey('ai-window-title'), findsOneWidget);
+    expect(byKey('ai-floating-title'), findsNothing);
+    expect(tester.getRect(fade), headerRect);
+    expect(tester.getCenter(info) - tester.getTopRight(panel), cacheOffset);
     expect(tester.widget<ListView>(list).controller!.position, same(position));
     expect(tester.getTopLeft(section), sectionTop);
+    await captureWidget(tester, boundary, 'ai-cache-window-scrolled');
+    position.jumpTo(0);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getRect(find.text('检查一下主机的运行情况', findRichText: true).first).top,
+      greaterThan(tester.getRect(info).bottom),
+    );
+    await captureWidget(tester, boundary, 'ai-cache-no-tabs');
+    position.jumpTo(readingPosition);
+    await tester.pumpAndSettle();
     await tap(tester, 'app-settings-button');
     await tap(tester, 'ai-chat-tab');
     expect(tester.widget<ListView>(list).controller!.position, same(position));
@@ -2050,6 +2098,60 @@ void main() {
     expect(tester.getTopLeft(section), sectionTop);
     await tap(tester, 'agent-scroll-bottom');
     expect(position.pixels, position.maxScrollExtent);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('标准模式首次展开助手才恢复上次查看的对话，收起不覆盖新对话或草稿', (tester) async {
+    final history = InMemoryAgentConversationRepository();
+    final repository = await pump(
+      tester,
+      mode: WorkspaceMode.standard,
+      history: history,
+    );
+    await tap(tester, 'agent-toggle');
+    await configure(tester);
+    final agent = Get.find<AgentController>();
+    expect(agent.currentConversationId.value, isNull);
+    await agent.send('上次查看的对话');
+    await tester.pumpAndSettle();
+    final first = agent.currentConversationId.value!;
+    await tap(tester, 'agent-new-chat');
+    await agent.send('最后创建的对话');
+    await tester.pumpAndSettle();
+    final second = agent.currentConversationId.value!;
+    await agent.historySaved;
+    await tap(tester, 'agent-history');
+    await tap(tester, 'agent-history-open-$first');
+    expect(repository.workspacePreferences.lastConversationId, first);
+    expect(agent.conversations.first.id, second);
+
+    Future<AgentController> restart(WorkspacePreferences prefs) async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      Get.reset();
+      Get.locale = AppTranslations.defaultLocale;
+      final ai = FakeAiConnect((_) => throw StateError('Unexpected request'));
+      await pump(tester, ai: ai, history: history, preferences: prefs);
+      final restored = Get.find<AgentController>();
+      expect(restored.currentConversationId.value, isNull);
+      await tap(tester, 'agent-toggle');
+      expect(ai.requests, isEmpty);
+      return restored;
+    }
+
+    final restored = await restart(repository.workspacePreferences);
+    expect(restored.currentConversationId.value, first);
+    expect(restored.entries.first.text, '上次查看的对话');
+    await tap(tester, 'agent-new-chat');
+    await tester.enterText(byKey('agent-input'), '草稿');
+    await tap(tester, 'agent-toggle');
+    await tap(tester, 'agent-toggle');
+    expect(restored.currentConversationId.value, isNull);
+    expect(
+      tester.widget<AppTextFormField>(byKey('agent-input')).controller.text,
+      '草稿',
+    );
+    final fallback = await restart(const WorkspacePreferences());
+    expect(fallback.currentConversationId.value, second);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
