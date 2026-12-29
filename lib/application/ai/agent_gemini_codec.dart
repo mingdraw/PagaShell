@@ -18,6 +18,7 @@ abstract final class _GeminiCodec {
     String scope,
     bool remoteCode,
     List<Map<String, Object>>? projectTools,
+    AiReasoningEffort effort,
   ) {
     final contents = <Map<String, Object>>[];
     void addContent(String role, List<Map<String, dynamic>> parts) {
@@ -86,6 +87,10 @@ abstract final class _GeminiCodec {
         ],
       },
       'contents': contents,
+      if (effort != AiReasoningEffort.auto)
+        'generationConfig': {
+          'thinkingConfig': {'thinkingLevel': effort.name.toUpperCase()},
+        },
       'tools': projectTools != null
           ? [
               {

@@ -608,6 +608,16 @@ void main() {
       apiKey: 'test-key',
       cachedModels: ['alpha', 'vendor/beta'],
       cachedInputLimits: {'alpha': 64000, 'vendor/beta': 128000},
+      cachedReasoning: const {
+        'alpha': AiAvailableModel(
+          'alpha',
+          efforts: {AiReasoningEffort.low, AiReasoningEffort.medium},
+        ),
+        'vendor/beta': AiAvailableModel(
+          'vendor/beta',
+          efforts: {AiReasoningEffort.high},
+        ),
+      },
     );
     await tester.tap(find.byKey(const ValueKey('agent-toggle')));
     await tester.pumpAndSettle();
@@ -650,6 +660,8 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await pumpModelOptions(tester);
+    expect(find.text('中').hitTestable(), findsNothing);
+    expect(find.text('最高').hitTestable(), findsNothing);
     await tester.tap(find.text('高').hitTestable());
     await tester.pumpAndSettle();
     expect(agent.activeReasoningEffort, AiReasoningEffort.high);
@@ -657,6 +669,10 @@ void main() {
     await enter('/模型 alpha');
     expect(agent.currentModel!.model, 'alpha');
     expect(agent.contextUsage.limit, 64000);
+    expect(agent.activeReasoningEffort, AiReasoningEffort.auto);
+    await enter('/reasoning high');
+    expect(draft.text, '/reasoning high');
+    expect(agent.activeReasoningEffort, AiReasoningEffort.auto);
     await enter('/思考 中');
     expect(agent.activeReasoningEffort, AiReasoningEffort.medium);
     await enter('/effort low');
@@ -1297,6 +1313,38 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('同一服务的模型目录刷新失败后保存仍保留档位和上下文限制', (tester) async {
+    await pump(
+      tester,
+      connect: FakeAiConnect(
+        (_) => openAiReply('OK'),
+        getHandler: (_) => const Response<dynamic>(statusCode: 503),
+      ),
+    );
+    final settings = Get.find<AiSettingsController>();
+    await settings.saveApi(
+      format: AiApiFormat.openai,
+      baseUrl: 'https://api.test/v1',
+      defaultModel: 'agent',
+      apiKey: 'test-key',
+      cachedModels: ['agent'],
+      cachedInputLimits: {'agent': 32000},
+      cachedReasoning: const {
+        'agent': AiAvailableModel('agent', efforts: {AiReasoningEffort.low}),
+      },
+    );
+    await openModelEditor(tester);
+    await tester.tap(find.byKey(const ValueKey('ai-model-refresh')));
+    await tester.pumpAndSettle();
+    expect(find.text('模型列表获取失败，请检查 API 地址或手动填写模型 ID'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('ai-model-save')));
+    await tester.pumpAndSettle();
+    final saved = settings.state.value.apiConfig!;
+    expect(saved.cachedInputLimits, {'agent': 32000});
+    expect(saved.catalogModel('agent').efforts, {AiReasoningEffort.low});
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('切换 API 配置丢弃迟到模型列表，刷新失败仍可手动保存', (tester) async {
     final pending = Completer<Response<dynamic>>();
     var requests = 0;
@@ -1506,7 +1554,10 @@ ss -lntp
                     {'id': 'api-alpha'},
                   ]
                 : [
-                    {'id': 'api-gamma'},
+                    {
+                      'id': 'api-gamma',
+                      'supported_reasoning_efforts': ['low', 'high'],
+                    },
                     {'id': 'api-beta'},
                   ],
           },
@@ -1662,7 +1713,13 @@ ss -lntp
     expect(tester.getRect(input).contains(tester.getCenter(reasoning)), isTrue);
     await tester.tap(reasoning);
     await pumpModelOptions(tester);
-    expect(find.text('最高').hitTestable(), findsOneWidget);
+    expect(find.text('最高').hitTestable(), findsNothing);
+    expect(find.text('中').hitTestable(), findsNothing);
+    expect(find.text('低').hitTestable(), findsOneWidget);
+    expect(agent.currentModel!.cachedReasoning['api-gamma']!.efforts, {
+      AiReasoningEffort.low,
+      AiReasoningEffort.high,
+    });
     await captureWidget(tester, capture, 'agent-reasoning-options');
     await tester.tap(find.text('高').hitTestable());
     await tester.pumpAndSettle();
@@ -2435,7 +2492,7 @@ ss -lntp
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('ai-model-id')),
-        'manual-small',
+        'vendor/gpt-5.4',
       );
       await tester.ensureVisible(find.byKey(const ValueKey('ai-model-save')));
       await tester.pumpAndSettle();
@@ -2462,7 +2519,7 @@ ss -lntp
       await tester.pumpAndSettle();
       expect(
         Get.find<AiSettingsController>().state.value.selectedModel!.model,
-        'manual-small',
+        'vendor/gpt-5.4',
       );
       await closeSettingsTab(tester);
       expect(find.text('Operations and development'), findsOneWidget);

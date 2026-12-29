@@ -107,6 +107,56 @@ void main() {
     expect(AiModelConfig.fromJson(first.toJson())!.cachedInputLimits, isEmpty);
   });
 
+  test('同名模型只刷新思考能力也会保存，旧 Key 的迟到结果被丢弃', () async {
+    final controller = AiSettingsController(
+      repository: InMemoryAiSettingsRepository(),
+      secretStore: _Store(),
+    );
+    addTearDown(controller.onClose);
+    await save(controller);
+    final source = controller.state.value.apiConfig!;
+    await controller.updateCachedModels(
+      source.id,
+      ['my-model'],
+      inputLimits: {'my-model': 64000},
+    );
+    Future<void> cache(Set<AiReasoningEffort> levels) =>
+        controller.updateCachedModels(
+          source.id,
+          ['my-model'],
+          reasoning: AiAvailableModel.reasoningCache([
+            AiAvailableModel('my-model', efforts: levels),
+            const AiAvailableModel('removed', efforts: {}),
+          ]),
+          source: source,
+        );
+    await cache({AiReasoningEffort.low});
+    expect(controller.state.value.apiConfig!.cachedReasoning.keys, [
+      'my-model',
+    ]);
+    await cache({AiReasoningEffort.high});
+    final refreshed = controller.state.value.apiConfig!;
+    expect(refreshed.catalogModel('my-model').efforts, {
+      AiReasoningEffort.high,
+    });
+    expect(refreshed.catalogModel('my-model').maxInputTokens, 64000);
+    final restored = AiModelConfig.fromJson(
+      jsonDecode(jsonEncode(refreshed.toJson())),
+    )!.catalogModel('my-model');
+    expect(restored.maxInputTokens, 64000);
+    expect(restored.efforts, {AiReasoningEffort.high});
+    await cache({AiReasoningEffort.high});
+    expect(controller.state.value.apiConfig, same(refreshed));
+    await cache({});
+    await save(controller, id: source.id, key: '');
+    final sameProvider = controller.state.value.apiConfig!;
+    expect(sameProvider.catalogModel('my-model').efforts, isEmpty);
+    await save(controller, id: source.id, key: 'rotated-key');
+    await cache({AiReasoningEffort.low});
+    expect(controller.state.value.apiConfig!.cachedReasoning, isEmpty);
+    expect(controller.state.value.apiConfig!.cachedModels, isEmpty);
+  });
+
   test('元数据保存失败保留原模型和密文', () async {
     final repository = InMemoryAiSettingsRepository();
     final store = _Store();
@@ -309,6 +359,25 @@ void main() {
     );
     await save(controller);
     await controller.setPanel(visible: true, width: 430);
+    await controller.updateCachedModels(
+      controller.state.value.apiConfig!.id,
+      ['my-model', 'fixed', 'legacy', 'unknown'],
+      inputLimits: {'my-model': 128000},
+      reasoning: AiAvailableModel.reasoningCache(const [
+        AiAvailableModel(
+          'my-model',
+          efforts: {AiReasoningEffort.high, AiReasoningEffort.xhigh},
+        ),
+        AiAvailableModel('fixed', efforts: {}),
+        AiAvailableModel(
+          'legacy',
+          adaptiveThinking: false,
+          budgetThinking: true,
+          maxOutputTokens: 16000,
+        ),
+        AiAvailableModel('unknown'),
+      ]),
+    );
     await controller.setAgentModes(
       reasoningEffort: AiReasoningEffort.xhigh,
       accessMode: AgentAccessMode.fullAccess,
@@ -320,6 +389,17 @@ void main() {
     addTearDown(reopened.close);
     final saved = await DriftAiSettingsRepository(reopened).read();
     expect(saved.selectedModel!.model, 'my-model');
+    final model = saved.selectedModel!;
+    expect(model.catalogModel('my-model').maxInputTokens, 128000);
+    expect(model.catalogModel('my-model').reasoningOptions(model.format), [
+      AiReasoningEffort.auto,
+      AiReasoningEffort.high,
+      AiReasoningEffort.xhigh,
+    ]);
+    expect(model.catalogModel('fixed').efforts, isEmpty);
+    expect(model.catalogModel('unknown').efforts, isNull);
+    expect(model.catalogModel('legacy').usesThinkingBudget, isTrue);
+    expect(model.catalogModel('legacy').maxOutputTokens, 16000);
     expect(saved.panelVisible, isTrue);
     expect(saved.panelWidth, 430);
     expect(saved.reasoningEffort, AiReasoningEffort.xhigh);

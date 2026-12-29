@@ -86,7 +86,7 @@ class DaemonSyncService({
     if (_knownHosts case final KnownHostChangeSource source) {
       _subscriptions.add(source.changes.listen((_) => _scheduleSnapshotSync()));
     }
-    var lastMcp = _aiSettings.state.value;
+    var lastMcp = _aiSettings.state.value.mcp;
     var previousHosts = _hosts.storedHosts;
     _workers.addAll([
       ever(_hosts.hosts, (visible) {
@@ -120,11 +120,8 @@ class DaemonSyncService({
         if (!_applyingDaemonMinimizeToTray) _scheduleUiDelta(preferences: true);
       }),
       ever(_aiSettings.state, (value) {
-        if (lastMcp.mcp == value.mcp &&
-            lastMcp.useSshTerminal == value.useSshTerminal) {
-          return;
-        }
-        lastMcp = value;
+        if (lastMcp == value.mcp) return;
+        lastMcp = value.mcp;
         _scheduleSnapshotSync();
       }),
       _x11.watchServiceIds(_scheduleSnapshotSync),
@@ -359,7 +356,8 @@ class DaemonSyncService({
           'x11ServiceIds': x11Ids,
           'mcpConfig': {
             ...ai.mcp.toJson(),
-            'useSshTerminal': ai.useSshTerminal,
+            // Older daemons otherwise default to the interactive terminal.
+            'useSshTerminal': false,
           },
           'codeProjects': projectsJson,
         },

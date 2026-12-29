@@ -142,8 +142,7 @@ class _SettingsPageState extends State<SettingsPage> {
     _model.text = _lastModelText = config?.model ?? '';
     _catalog = AsyncSnapshot.withData(ConnectionState.done, [
       if (config != null)
-        for (final id in config.cachedModels)
-          AiAvailableModel(id, maxInputTokens: config.cachedInputLimits[id]),
+        for (final id in config.cachedModels) config.catalogModel(id),
     ]);
     _syncing = false;
   }
@@ -264,16 +263,21 @@ class _SettingsPageState extends State<SettingsPage> {
     });
     try {
       if (save) {
+        final catalog = _catalog.data;
+        final haveCatalog = catalog != null && catalog.isNotEmpty;
         await _settings.saveApi(
           format: _format,
           baseUrl: _url.text,
           defaultModel: _model.text,
           apiKey: _key.text,
           geminiApiKeyHeader: _geminiApiKeyHeader,
-          cachedModels: _models,
-          cachedInputLimits: AiAvailableModel.inputLimits(
-            _catalog.data ?? const [],
-          ),
+          cachedModels: haveCatalog ? _models : null,
+          cachedInputLimits: haveCatalog
+              ? AiAvailableModel.inputLimits(catalog)
+              : null,
+          cachedReasoning: haveCatalog
+              ? AiAvailableModel.reasoningCache(catalog)
+              : null,
         );
         if (!mounted) return;
         _config = _settings.state.value.apiConfig;
@@ -336,7 +340,8 @@ class _SettingsPageState extends State<SettingsPage> {
       final ids = models.map((model) => model.id).toList();
       if (!current()) return;
       final saved = _config;
-      if (saved != null &&
+      if (models.isNotEmpty &&
+          saved != null &&
           _key.text.trim().isEmpty &&
           saved.format == _format &&
           saved.geminiApiKeyHeader == _geminiApiKeyHeader &&
@@ -347,6 +352,8 @@ class _SettingsPageState extends State<SettingsPage> {
             saved.id,
             ids,
             inputLimits: AiAvailableModel.inputLimits(models),
+            reasoning: AiAvailableModel.reasoningCache(models),
+            source: saved,
           );
           if (current()) {
             _config = _settings.state.value.apiConfig;
@@ -421,8 +428,8 @@ class _SettingsPageState extends State<SettingsPage> {
           SettingsSectionCard(
             child: SettingsSwitch(
               id: 'ai-use-ssh-terminal',
-              label: '在当前 SSH 会话中执行命令'.tr,
-              description: 'Agent 和 MCP 在目标会话中执行命令并读取终端输出，未连接时自动打开会话。关闭后使用后台 SSH 通道，不打开终端标签。'
+              label: 'Agent 在当前 SSH 会话中执行命令'.tr,
+              description: '开启后，Agent 在目标会话中执行命令并读取终端输出，未连接时自动打开会话。关闭后，Agent 使用后台 SSH 通道。'
                   .tr,
               value: _settings.state.value.useSshTerminal,
               onChanged:

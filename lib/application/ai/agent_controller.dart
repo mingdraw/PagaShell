@@ -368,6 +368,8 @@ class AgentController extends GetxController {
                 latest.id,
                 ids,
                 inputLimits: AiAvailableModel.inputLimits(fetched),
+                reasoning: AiAvailableModel.reasoningCache(fetched),
+                source: api,
               );
             } on Object {
               // 缓存落库失败不阻断本次模型列表展示。
@@ -407,19 +409,19 @@ class AgentController extends GetxController {
   String _providerScope(AiModelConfig api) =>
       '${api.format.name}#${api.modelsUri}#${api.geminiApiKeyHeader.name}#${api.secretRef}#${api.id}';
 
+  AiAvailableModel _modelCapabilities(AiModelConfig model) =>
+      _api.models[_capabilityScope(model)] ?? model.catalogModel(model.model);
+
   List<AiReasoningEffort> get reasoningOptions {
     final model = currentModel;
-    if (model == null) return [AiReasoningEffort.auto];
-    final detail =
-        _api.models[_capabilityScope(model)]?.info ??
-        AiAvailableModel(model.model);
-    return detail.reasoningOptions(model.format);
+    if (model == null) return const [AiReasoningEffort.auto];
+    return _modelCapabilities(model).reasoningOptions(model.format);
   }
 
   AiReasoningEffort get activeReasoningEffort =>
-      currentModel?.format == AiApiFormat.gemini
-      ? AiReasoningEffort.auto
-      : reasoningEffort.value;
+      reasoningOptions.contains(reasoningEffort.value)
+      ? reasoningEffort.value
+      : AiReasoningEffort.auto;
 
   void selectReasoningEffort(AiReasoningEffort value) {
     if (modesLoaded && reasoningOptions.contains(value)) {
@@ -755,10 +757,7 @@ class AgentController extends GetxController {
       }
       final mode = request.accessMode ??= accessMode.value;
       _conversationModel = model.model;
-      final effort = request.reasoningEffort =
-          model.format == AiApiFormat.gemini
-          ? AiReasoningEffort.auto
-          : request.reasoningEffort ?? reasoningEffort.value;
+      final selectedEffort = request.reasoningEffort ?? reasoningEffort.value;
       final key = await _secretStore.read(model.secretRef);
       if (!_live(generation)) return;
       if (key == null || key.trim().isEmpty) {
@@ -770,7 +769,11 @@ class AgentController extends GetxController {
         ..._history,
         if (!request.resuming) AgentTurn('user', text),
       ];
-      final capabilities = _api.models[_capabilityScope(model)]?.info;
+      final capabilities = _modelCapabilities(model);
+      final effort = request.reasoningEffort = capabilities.resolveEffort(
+        model.format,
+        selectedEffort,
+      );
       _RequestContext buildContext() => _RequestContext(
         client == null
             ? _system(request.activeTargets, mode, request.activeLabels)
@@ -778,7 +781,7 @@ class AgentController extends GetxController {
         client == null
             ? _terminalSnapshot(
                 request.activeTargets,
-                capabilities?.maxInputTokens ??
+                capabilities.maxInputTokens ??
                     model.cachedInputLimits[model.model],
               )
             : null,
@@ -786,7 +789,7 @@ class AgentController extends GetxController {
         effort,
       );
 
-      request.context ??= buildContext();
+      if (request.context?.effort != effort) request.context = buildContext();
 
       void consumeSteered() {
         if (request.pendingSteered.isEmpty) return;

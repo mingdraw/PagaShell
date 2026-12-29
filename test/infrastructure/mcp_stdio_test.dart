@@ -346,7 +346,7 @@ void main() {
         'denied',
       );
       final snapshot = await daemon.request('mcp.status');
-      expect(snapshot['useSshTerminal'], isTrue);
+      expect(snapshot['useSshTerminal'], isFalse);
       final records = (snapshot['auditLogs'] as List).cast<ProjectJson>();
       expect(
         records.singleWhere(
@@ -453,7 +453,10 @@ void main() {
       expect(await ops.call('ping'), isEmpty);
 
       // Exercise a daemon-owned connection that closes with the last MCP client.
-      await Get.find<AiSettingsController>().setUseSshTerminal(false);
+      expect(
+        Get.find<AiSettingsController>().state.value.useSshTerminal,
+        isTrue,
+      );
       await projects.remove(statusOnly);
       final target = await startProjectSshServer(bin, projectEnv);
       await trust.trustIfAbsent(
@@ -487,6 +490,28 @@ void main() {
           (jsonDecode(item['text'] as String) as ProjectJson)['session_id']
               as String;
       expect(sessionId, startsWith('daemon-ssh-'));
+      expect(tabs.sessions.where((s) => s.host.id == target.host.id), isEmpty);
+      final command = await ops.call('tools/call', {
+        'name': 'exec_ssh_command',
+        'arguments': {'host_id': target.host.id, 'command': 'uptime'},
+      });
+      expect(command['isError'], isNot(true), reason: '$command');
+      final result = (command['content'] as List).single as ProjectJson;
+      final output = jsonDecode(result['text'] as String) as ProjectJson;
+      expect(output['session_id'], sessionId);
+      expect(output['stdout'], contains('fixture uptime'));
+      expect(output['exitCode'], 0);
+      expect(output['completionKnown'], isTrue);
+      await Get.find<AiSettingsController>().setUseSshTerminal(false);
+      await Get.find<AiSettingsController>().setUseSshTerminal(true);
+      await sync.syncSnapshotNow();
+      final readBack = await ops.call('tools/call', {
+        'name': 'read_terminal_output',
+        'arguments': {'session_id': sessionId},
+      });
+      expect(readBack['isError'], isNot(true), reason: '$readBack');
+      expect(jsonEncode(readBack), contains('fixture uptime'));
+      expect(tabs.sessions.where((s) => s.host.id == target.host.id), isEmpty);
       final sibling = await StdioProbe.start(McpCommand.operations(app));
       addTearDown(sibling.close);
       await sibling.initialize();

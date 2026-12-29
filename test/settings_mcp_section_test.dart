@@ -77,12 +77,18 @@ void main() {
     await tapSettingsNav(tester, SettingsTab.ai);
   }
 
-  testWidgets('Agent 与 MCP 共用的 SSH 开关默认开启，独立保存且保留模型草稿', (tester) async {
+  testWidgets('Agent 专用 SSH 开关默认开启，独立保存且保留模型草稿', (tester) async {
     await openAiSettingsTab(tester, size: const Size(960, 680));
     final ai = Get.find<AiSettingsController>();
     final toggle = find.byKey(const ValueKey('ai-use-ssh-terminal'));
     expect(tester.widget<shadcn.Switch>(toggle).value, isTrue);
-    expect(find.text('在当前 SSH 会话中执行命令'), findsOneWidget);
+    expect(find.text('Agent 在当前 SSH 会话中执行命令'), findsOneWidget);
+    expect(
+      find.text(
+        '开启后，Agent 在目标会话中执行命令并读取终端输出，未连接时自动打开会话。关闭后，Agent 使用后台 SSH 通道。',
+      ),
+      findsOneWidget,
+    );
     expect(
       tester.getBottomLeft(toggle).dy,
       lessThan(tester.getTopLeft(find.text('AI 模型配置')).dy),

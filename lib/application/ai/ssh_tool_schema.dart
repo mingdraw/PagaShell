@@ -72,7 +72,6 @@ enum SshTool {
         'command': _string,
         'purpose': _string,
         'impact': _string,
-        if (mcp) 'wait_ms': _wait,
         'timeout_secs': const {'type': 'integer', 'minimum': 1, 'maximum': 600},
       },
       edit => {
@@ -100,9 +99,9 @@ enum SshTool {
         'use_sudo': _flag,
         'validation_command': _string,
       },
-      terminal => const {
-        'lines': {'type': 'integer', 'minimum': 1, 'maximum': 200},
-        'wait_ms': _wait,
+      terminal => {
+        'lines': const {'type': 'integer', 'minimum': 1, 'maximum': 200},
+        if (!mcp) 'wait_ms': _wait,
       },
       rollback => const {
         'path': _string,
@@ -114,7 +113,13 @@ enum SshTool {
       propose || send => {
         'command': _string,
         'purpose': _string,
-        if (this == send) 'wait_ms': _wait,
+        if (this == send && !mcp) 'wait_ms': _wait,
+        if (this == send && mcp)
+          'timeout_secs': const {
+            'type': 'integer',
+            'minimum': 1,
+            'maximum': 600,
+          },
       },
     };
     return Map<String, Object>.unmodifiable({

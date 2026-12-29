@@ -401,6 +401,15 @@ impl server::Handler for LoopbackExec {
             return Ok(());
         }
         if self.fixture_secret.is_some() {
+            // Deterministic response for the packaged MCP background-exec test.
+            if command == b"uptime" {
+                session.channel_success(channel)?;
+                session.data(channel, b"fixture uptime\n".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
             session.channel_failure(channel)?;
             session.close(channel)?;
             return Ok(());

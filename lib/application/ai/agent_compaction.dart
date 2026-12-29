@@ -89,7 +89,7 @@ extension AgentContextOperations on AgentController {
     final empty = _history.isEmpty && sample == null;
     final reported = model == null
         ? null
-        : _api.models[_capabilityScope(model)]?.info.maxInputTokens ??
+        : _api.models[_capabilityScope(model)]?.maxInputTokens ??
               model.cachedInputLimits[model.model] ??
               sample?.limit;
     final limit =
@@ -251,9 +251,7 @@ extension AgentContextOperations on AgentController {
       return AgentCompactResult.tooShort;
     }
     final model = currentModel;
-    final details = model == null
-        ? null
-        : _api.models[_capabilityScope(model)]?.info;
+    final details = model == null ? null : _modelCapabilities(model);
     final window = AgentContextWindow(
       overhead: 0,
       maxInputTokens:
@@ -337,7 +335,7 @@ extension AgentContextOperations on AgentController {
             older,
             local,
             details,
-            _api.models[_capabilityScope(model)]?.lastLimit,
+            details?.maxOutputTokens,
             _projectTools(project),
           );
         }

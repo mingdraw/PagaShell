@@ -2,8 +2,7 @@ part of 'agent_controller.dart';
 
 class _AgentApiState {
   final loadingModels = false.obs;
-  final models =
-      <(String, String), ({AiAvailableModel info, int? lastLimit})>{}.obs;
+  final models = <(String, String), AiAvailableModel>{}.obs;
   String? scope;
   ({String scope, Future<List<String>> future})? modelsFetch;
   AgentStreamReader? activeStream;
@@ -300,13 +299,26 @@ extension _AgentApiOperations on AgentController {
   (String, String) _capabilityScope(AiModelConfig model) =>
       (_providerScope(model), model.model);
 
-  void _rememberModels(AiModelConfig api, Iterable<AiAvailableModel> models) {
+  void _rememberModels(
+    AiModelConfig api,
+    Map<String, AiAvailableModel> models,
+  ) {
     final namespace = _providerScope(api);
+    // An ID-only refresh must not erase known restrictions for this account.
+    // Explicit empty effort lists still override previous capabilities.
+    models.updateAll((id, info) {
+      final previous = _api.models[(namespace, id)] ?? api.cachedReasoning[id];
+      if (previous != null) return info.withFallback(previous);
+      if (info.maxInputTokens == null &&
+          api.cachedInputLimits.containsKey(id)) {
+        return info.withFallback(api.catalogModel(id));
+      }
+      return info;
+    });
     _api.models.value = {
       for (final entry in _api.models.entries)
         if (entry.key.$1 != namespace) entry.key: entry.value,
-      for (final model in models)
-        (namespace, model.id): (info: model, lastLimit: model.maxOutputTokens),
+      for (final model in models.values) (namespace, model.id): model,
     };
   }
 
@@ -405,22 +417,13 @@ extension _AgentApiOperations on AgentController {
             if (methods is List && !methods.contains('generateContent')) {
               continue;
             }
-            final id = AiModelConfig.normalizeModelId(
-              format,
-              item['name'] as String,
-            );
-            if (id.isEmpty) throw const FormatException();
-            final limit = item['outputTokenLimit'];
-            models[id] = AiAvailableModel(
-              id,
-              maxOutputTokens: limit is int && limit > 0 ? limit : null,
-              maxInputTokens: _inputLimit(item),
-            );
-          } else {
-            final id = item['id'] as String;
-            if (id.trim().isEmpty) throw const FormatException();
-            models[id] = _modelInfo(item);
           }
+          final id = AiModelConfig.normalizeModelId(
+            format,
+            item[gemini ? 'name' : 'id'] as String,
+          );
+          if (id.isEmpty) throw const FormatException();
+          models[id] = _modelInfo(id, item, format).withFallback(models[id]);
         }
         final cursor = data[gemini ? 'nextPageToken' : 'last_id'];
         final hasMore = gemini
@@ -428,7 +431,8 @@ extension _AgentApiOperations on AgentController {
             : data['has_more'] == true;
         if (!hasMore) {
           // 未保存表单的目录不污染运行配置；替换 Key 后缓存也相互隔离。
-          if (!isClosed &&
+          if (models.isNotEmpty &&
+              !isClosed &&
               saved != null &&
               (enteredKey == null || enteredKey.isEmpty) &&
               saved.format == format &&
@@ -437,7 +441,7 @@ extension _AgentApiOperations on AgentController {
               _settings.state.value.models.any(
                 (model) => identical(model, saved),
               )) {
-            _rememberModels(saved, models.values);
+            _rememberModels(saved, models);
           }
           return models.values.toList()..sort((a, b) => a.id.compareTo(b.id));
         }
@@ -470,39 +474,159 @@ extension _AgentApiOperations on AgentController {
     return null;
   }
 
-  AiAvailableModel _modelInfo(Map<String, dynamic> data) {
+  AiAvailableModel _modelInfo(
+    String id,
+    Map<String, dynamic> data,
+    AiApiFormat format,
+  ) {
     final capabilities = data['capabilities'];
-    final effort = capabilities is Map ? capabilities['effort'] : null;
-    final thinking = capabilities is Map ? capabilities['thinking'] : null;
+    final thinking =
+        (capabilities is Map ? capabilities['thinking'] : null) ??
+        data['thinking'];
     final types = thinking is Map ? thinking['types'] : null;
-    bool? supported(Object? item) => item is Map && item['supported'] is bool
-        ? item['supported'] as bool
-        : null;
-    final limit = data['max_tokens'];
+    final limit =
+        data['max_tokens'] ??
+        data['outputTokenLimit'] ??
+        data['max_output_tokens'];
     final compact = capabilities is Map ? capabilities['compaction'] : null;
+    final disabled = _supported(thinking) == false;
+    final parameters = data['supported_parameters'];
+    bool? messagesType(String type) {
+      if (format != AiApiFormat.anthropic) return null;
+      if (disabled) return false;
+      return types is Map ? _supported(types[type]) : null;
+    }
+
+    // Only Chat uses thinking as an on/off switch. Messages uses the
+    // similarly named thinking.types for a token budget.
+    final toggle =
+        format == AiApiFormat.openai &&
+        ((types is Map &&
+                _supported(types['enabled']) == true &&
+                _supported(types['disabled']) == true) ||
+            (parameters is List &&
+                parameters.contains('thinking') &&
+                !parameters.contains('reasoning') &&
+                !parameters.contains('reasoning_effort')));
     return AiAvailableModel(
-      data['id'] as String,
+      id,
       maxOutputTokens: limit is int && limit > 0 ? limit : null,
       maxInputTokens: _inputLimit(data),
-      supportsCompaction: compact is bool ? compact : supported(compact),
-      efforts: effort is Map
-          ? {
-              if (effort['supported'] != false)
-                for (final value in AiReasoningEffort.values.skip(1))
-                  if (supported(effort[value.name]) == true) value,
-            }
-          : null,
-      adaptiveThinking: supported(thinking) == false
-          ? false
-          : types is Map
-          ? supported(types['adaptive'])
-          : null,
-      budgetThinking: supported(thinking) == false
-          ? false
-          : types is Map
-          ? supported(types['enabled'])
-          : null,
+      supportsCompaction: _supported(compact),
+      efforts:
+          _readEfforts(data) ??
+          (disabled
+              ? const {}
+              : toggle
+              ? const {AiReasoningEffort.none, AiReasoningEffort.enabled}
+              : null),
+      adaptiveThinking: messagesType('adaptive'),
+      budgetThinking: messagesType('enabled'),
     );
+  }
+
+  bool? _supported(Object? value) => switch (value) {
+    final bool flag => flag,
+    {'supported': final bool flag} => flag,
+    _ => null,
+  };
+
+  // Gateways expose either an enum, a list of {effort: ...} objects, or
+  // Anthropic-style capability flags. A missing list differs from an empty one.
+  Set<AiReasoningEffort>? _readEfforts(Map<String, dynamic> data) {
+    Set<AiReasoningEffort>? parse(Object? raw) {
+      if (raw == null) return null;
+      if (_supported(raw) == false) return const {};
+      if (raw is Map) {
+        for (final key in const [
+          'levels',
+          'supported_levels',
+          'supported_efforts',
+          'efforts',
+          'values',
+          'enum',
+          'supported',
+          'effort',
+        ]) {
+          final nested = raw[key];
+          if (nested is List || nested is Map) {
+            final parsed = parse(nested);
+            if (parsed != null) return parsed;
+          }
+        }
+        final flags = {
+          for (final effort in AiReasoningEffort.values.skip(1))
+            effort: ?_supported(raw[effort.name]),
+        };
+        if (flags.isEmpty) return null;
+        return Set.unmodifiable(flags.keys.where((key) => flags[key]!));
+      }
+      if (raw is! List) return null;
+      final names = <String>{};
+      for (final item in raw) {
+        final value = item is Map
+            ? item['effort'] ?? item['level'] ?? item['value']
+            : item;
+        if (value is String && _supported(item) != false) {
+          names.add(switch (value.trim().toLowerCase()) {
+            'off' || 'disabled' => 'none',
+            'on' => 'enabled',
+            final name => name,
+          });
+        }
+      }
+      return Set.unmodifiable(
+        AiReasoningEffort.values
+            .skip(1)
+            .where((effort) => names.contains(effort.name)),
+      );
+    }
+
+    for (final source in [data['capabilities'], data]) {
+      if (source is! Map) continue;
+      for (final field in const [
+        'supported_reasoning_efforts',
+        'supportedReasoningEfforts',
+        'supported_reasoning_levels',
+        'supportedReasoningLevels',
+        'reasoning_levels',
+        'reasoningLevels',
+        'reasoning_efforts',
+        'reasoningEfforts',
+        'reasoning_effort',
+        'reasoningEffort',
+        'supported_thinking_levels',
+        'supportedThinkingLevels',
+        'thinkingLevels',
+        'thinking_levels',
+        'efforts',
+        'effort',
+        'reasoning',
+        'thinking',
+      ]) {
+        final result = parse(source[field]);
+        if (result != null) return result;
+      }
+      if (source['supports_reasoning'] == false ||
+          source['supportsReasoning'] == false ||
+          source['supports_thinking'] == false ||
+          source['supportsThinking'] == false) {
+        return const {};
+      }
+    }
+    final parameters = data['supported_parameters'];
+    if (parameters is List &&
+        !parameters.any(
+          const {
+            'reasoning',
+            'reasoning_effort',
+            'thinking',
+            'thinking_level',
+          }.contains,
+        )) {
+      return const {};
+    }
+    return null;
   }
 
   Future<int?> _anthropicMaxTokens(
@@ -513,7 +637,7 @@ extension _AgentApiOperations on AgentController {
     if (model.format != AiApiFormat.anthropic) return null;
     final endpoint = model.modelsUri;
     final scope = _capabilityScope(model);
-    final cached = cache ? _api.models[scope]?.lastLimit : null;
+    final cached = cache ? _modelCapabilities(model).maxOutputTokens : null;
     if (cached != null) return cached;
     try {
       final data = await _getModelData(
@@ -521,13 +645,10 @@ extension _AgentApiOperations on AgentController {
         model.format,
         key,
       );
-      final info = _modelInfo({...data, 'id': model.model});
+      final info = _modelInfo(model.model, data, model.format);
       if (cache) {
-        // 详情可能晚于并行的目录请求返回，缺失字段不能抹掉已知的输出上限。
-        _api.models[scope] = (
-          info: info,
-          lastLimit: info.maxOutputTokens ?? _api.models[scope]?.lastLimit,
-        );
+        // 迟到的详情可能只有输出上限，不应抹掉目录中声明的思考档位。
+        _api.models[scope] = info.withFallback(_modelCapabilities(model));
       }
       if (info.maxOutputTokens != null) return info.maxOutputTokens;
     } on AgentApiException catch (error) {
@@ -543,18 +664,18 @@ extension _AgentApiOperations on AgentController {
         baseUrl: model.baseUrl,
         apiKey: key,
       );
-      if (cache) _rememberModels(model, models);
-      return models
-          .where((item) => item.id == model.model)
-          .firstOrNull
-          ?.maxOutputTokens;
+      final info = models.where((item) => item.id == model.model).firstOrNull;
+      if (!cache) return info?.maxOutputTokens;
+      if (info != null) {
+        _api.models[scope] = info.withFallback(_modelCapabilities(model));
+      }
     } on AgentApiException catch (error) {
       if (error.message == 'AI API 认证失败，请检查 API Key' ||
           error.message == 'AI API 请求受限，请稍后重试') {
         rethrow;
       }
     }
-    return cache ? _api.models[scope]?.lastLimit : null;
+    return cache ? _modelCapabilities(model).maxOutputTokens : null;
   }
 
   Future<void> _testConnection(AiModelConfig model, {String? apiKey}) async {

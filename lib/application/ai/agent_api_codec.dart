@@ -315,6 +315,8 @@ abstract final class AgentApiCodec {
     bool includeChatReasoning = true,
     List<Map<String, Object>>? projectTools,
   }) {
+    final info = capabilities ?? model.catalogModel(model.model);
+    effort = info.resolveEffort(model.format, effort);
     final summary = turns.firstOrNull;
     if (summary != null &&
         summary.isSummary &&
@@ -342,6 +344,7 @@ abstract final class AgentApiCodec {
         geminiScope(model),
         remoteCode,
         projectTools,
+        effort,
       );
     }
     final declarations = projectTools != null
@@ -389,7 +392,18 @@ abstract final class AgentApiCodec {
       return {
         'model': model.model,
         'stream': stream,
-        if (effort != AiReasoningEffort.auto) 'reasoning_effort': effort.name,
+        if (effort == AiReasoningEffort.enabled ||
+            (effort == AiReasoningEffort.none &&
+                info
+                    .reasoningOptions(model.format)
+                    .contains(AiReasoningEffort.enabled)))
+          'thinking': {
+            'type': effort == AiReasoningEffort.enabled
+                ? 'enabled'
+                : 'disabled',
+          }
+        else if (effort != AiReasoningEffort.auto)
+          'reasoning_effort': effort.name,
         'messages': [
           {'role': 'system', 'content': system},
           for (final turn in turns)
@@ -468,7 +482,7 @@ abstract final class AgentApiCodec {
       'model': model.model,
       'system': system,
       'max_tokens': ?anthropicMaxTokens,
-      ..._anthropicReasoning(effort, capabilities, anthropicMaxTokens),
+      ..._anthropicReasoning(effort, info, anthropicMaxTokens),
       'stream': stream,
       'messages': messages,
       'tools': declarations.anthropic,
@@ -477,13 +491,14 @@ abstract final class AgentApiCodec {
 
   static Map<String, Object> _anthropicReasoning(
     AiReasoningEffort effort,
-    AiAvailableModel? capabilities,
+    AiAvailableModel info,
     int? maxTokens,
   ) {
     if (effort == AiReasoningEffort.auto) return {};
-    final info = capabilities ?? const AiAvailableModel('');
-    if (!info.reasoningOptions(AiApiFormat.anthropic).contains(effort)) {
-      throw const AgentApiException('当前模型不支持所选思考强度，请选择自动或其他强度');
+    if (effort == AiReasoningEffort.none) {
+      return const {
+        'thinking': {'type': 'disabled'},
+      };
     }
     if (info.usesThinkingBudget) {
       final limit = maxTokens ?? info.maxOutputTokens;
@@ -501,8 +516,6 @@ abstract final class AgentApiCodec {
           'type': 'enabled',
           'budget_tokens': budget.clamp(1024, limit - 1),
         },
-        if (info.efforts?.contains(effort) == true)
-          'output_config': {'effort': effort.name},
       };
     }
     return {

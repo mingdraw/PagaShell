@@ -293,7 +293,7 @@ extension _AgentQueueOperations on AgentController {
       ).._references = (targets: targets, labels: labels),
       mentions: _rebaseMentions(input, text, targets, labels, mentions),
       model: currentModel,
-      reasoningEffort: modesLoaded ? reasoningEffort.value : null,
+      reasoningEffort: modesLoaded ? activeReasoningEffort : null,
       accessMode: modesLoaded ? accessMode.value : null,
     );
     _queue.pending.update((queue) => queue!.addLast(request));

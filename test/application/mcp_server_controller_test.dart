@@ -294,10 +294,8 @@ void main() {
       serviceType: ServiceType.rdp,
     );
 
-    var useSshTerminal = true;
     setUp(() async {
       secretStore = InMemorySecretStore();
-      useSshTerminal = true;
 
       knownHosts = _InMemoryKnownHosts();
       knownHosts.trust(
@@ -428,7 +426,6 @@ void main() {
       executor = McpToolExecutor(
         remoteCode: code,
         accessMode: () => mode,
-        useSshTerminal: () => useSshTerminal,
         onAudit: (entry) => auditLogs.insert(0, entry),
         sessions: sessions,
         hosts: hosts,
@@ -439,6 +436,7 @@ void main() {
     });
 
     tearDown(() async {
+      executor.resetBackgroundSsh();
       await sessions.closeAll();
       code.onClose();
       sessions.onClose();
@@ -455,7 +453,19 @@ void main() {
           onAudit: audit ?? (_) {},
         );
 
-    test('默认按 host_id 打开 SSH 终端，只向当前匹配窗格发送一次并回读屏幕', () async {
+    Future<Session> openVisibleSession() async {
+      final outcome = await openSavedHostSession(
+        sessions: sessions,
+        hosts: hosts,
+        gateways: gateways,
+        identities: identities,
+        hostId: trustedHost.id,
+        reuseExisting: false,
+      );
+      return outcome.session!;
+    }
+
+    test('按 host_id 新建独立后台 SSH，拒绝冲突目标且不会新建标签', () async {
       final denied = await executor.callTool('exec_ssh_command', {
         'host_id': trustedHost.id,
         'command': 'systemctl restart mysql',
@@ -468,31 +478,32 @@ void main() {
         'wait_ms': 0,
       });
       expect(first.isError, isFalse, reason: first.text);
-      expect(_asMap(jsonDecode(first.text))['inputSent'], isTrue);
-      expect(sessions.sessions.single.terminal, isNotNull);
+      expect(first.text, contains('ran:uname -a'));
+      expect(sessions.sessions, isEmpty);
       final original = liveSessions[trustedHost.id]!;
-      expect(original.written, ['uname -a\r']);
-      expect(original.execs, isEmpty);
+      expect(original.written, isEmpty);
+      expect(original.execs.single.command, 'uname -a');
       final second = await executor.callTool('connect_host', {
         'host_id': trustedHost.id,
         'reuse_existing': false,
       });
       final secondId = _asMap(jsonDecode(second.text))['session_id'];
-      final selected = sessions.activeSession!;
-      expect(selected.id, secondId);
-      selected.terminal!.writeText('second-output\r\n');
+      expect(secondId, isNot(_asMap(jsonDecode(first.text))['session_id']));
+      expect(sessions.activeSession, isNull);
       final read = await executor.callTool('read_terminal_output', {
-        'host_id': trustedHost.id,
+        'session_id': secondId,
       });
-      expect(read.text, contains('second-output'));
+      expect(_asMap(jsonDecode(read.text))['available'], isFalse);
       final next = await executor.callTool('exec_ssh_command', {
-        'host_id': trustedHost.id,
+        'session_id': secondId,
         'command': 'uptime',
         'wait_ms': 0,
       });
       expect(_asMap(jsonDecode(next.text))['session_id'], secondId);
-      expect(original.written, hasLength(1));
-      expect(liveSessions[trustedHost.id]!.written, ['uptime\r']);
+      expect(original.execs, hasLength(1));
+      expect(liveSessions[trustedHost.id]!.execs.single.command, 'uptime');
+      expect(liveSessions[trustedHost.id]!.written, isEmpty);
+      expect(sessions.sessions, isEmpty);
       expect(sshEngine.connectCalls, 2);
       expect(
         (await executor.callTool('exec_ssh_command', {
@@ -505,35 +516,49 @@ void main() {
       expect(sshEngine.connectCalls, 2);
     });
 
-    test('终端未返回提示符、有输入或正在询问口令时不会追加命令', () async {
-      Future<bool> send() async => !(await executor.callTool(
-        'exec_ssh_command',
-        {'host_id': trustedHost.id, 'command': 'uptime', 'wait_ms': 0},
-      )).isError;
-      expect(await send(), isTrue);
+    test('终端忙碌时后台命令不干扰输入或标签焦点', () async {
+      final visible = await openVisibleSession();
       final shell = liveSessions[trustedHost.id]!;
-      final terminal = sessions.sessions.single.terminal!;
-      expect(await send(), isFalse);
-      terminal.writeText('uptime\r\nstill working\r\n');
-      expect(await send(), isFalse);
-      terminal.writeText('[sudo] password for ops: ');
-      expect(await send(), isFalse);
-      terminal.writeText('\r\nops@host:~\$ partial');
-      expect(await send(), isFalse);
-      expect(shell.written, ['uptime\r']);
-      terminal.writeText('\r\nops@host:~\$ ');
-      expect(await send(), isTrue);
-      expect(shell.written, ['uptime\r', 'uptime\r']);
-      expect(shell.execs, isEmpty);
+      visible.terminal!.writeText('[sudo] password for ops: ');
+      final activeId = sessions.activeSession?.id;
+      final result = await executor.callTool('exec_ssh_command', {
+        'host_id': trustedHost.id,
+        'command': 'uptime',
+      });
+      expect(result.text, contains('ran:uptime'));
+      expect(shell.written, isEmpty);
+      expect(shell.execs.single.command, 'uptime');
+      expect(sessions.sessions.single.id, visible.id);
+      expect(sessions.activeSession?.id, activeId);
+    });
+
+    test('按 host_id 不复用同一服务曾经使用的其他登录账号', () async {
+      final visible = await openVisibleSession();
+      final previous = liveSessions[trustedHost.id]!;
+      sessions.sessions[0] = visible.copyWith(loginUsername: 'old-user');
+      final result = await executor.callTool('exec_ssh_command', {
+        'host_id': trustedHost.id,
+        'command': 'uptime',
+      });
+      expect(result.text, contains('ran:uptime'));
+      expect(previous.execs, isEmpty);
+      expect(previous.written, isEmpty);
+      expect(sshEngine.connectCalls, 2);
+      expect(sessions.sessions.single.id, visible.id);
     });
 
     test('后台模式按服务连接且无终端标签，send 和 exec 都仅走后台并回读最近一次结果', () async {
-      useSshTerminal = false;
       final opened = await executor.callTool('open_service', {
         'name': trustedHost.name,
       });
       final id = _asMap(jsonDecode(opened.text))['session_id'];
       expect(sessions.sessions, isEmpty);
+      final inventory = await executor.callTool('list_hosts', {
+        'query': trustedHost.name,
+      });
+      final listed = _asList(_asMap(jsonDecode(inventory.text))['hosts'])
+          .single;
+      expect(_asMap(listed)['connectedSessionIds'], [id]);
       expect(sessions.activeSession, isNull);
       final silent = liveSessions[trustedHost.id]!;
       expect(
@@ -587,15 +612,16 @@ void main() {
     });
 
     test('后台执行复用已连接的 SSH，不读屏幕，重连后不复用输出', () async {
+      final visible = await openVisibleSession();
       final opened = await executor.callTool('connect_host', {
         'host_id': trustedHost.id,
       });
       final id = _asMap(jsonDecode(opened.text))['session_id'];
+      expect(id, visible.id);
       final shell = liveSessions[trustedHost.id]!;
       sessions.sessions.single.terminal!.writeText(
         'private interactive screen',
       );
-      useSshTerminal = false;
       final before = await executor.callTool('read_terminal_output', {
         'session_id': id,
       });
@@ -623,7 +649,7 @@ void main() {
       await shell.close();
     });
 
-    test('只读模式优先拒绝写操作，观察输出脱敏且不跟随同 ID 替换的终端', () async {
+    test('只读模式优先拒绝写操作，旧版 wait_ms 参数也不能读取终端', () async {
       final audit = <McpAuditEntry>[];
       final executor = readOnlyExecutor(audit: audit.add);
       for (final method in [
@@ -659,23 +685,9 @@ void main() {
       final observed = read(3000);
       terminal.writeText('first\r\npassword=hidden-value\r\nready');
       final output = await observed;
-      expect(output['output'], contains('ready'));
-      expect(output['output'], isNot(contains('hidden-value')));
-      expect(output['observation'], 'output_observed');
-      expect(output['outputChanged'], isTrue);
-      expect(output['completionKnown'], isFalse);
-      expect(terminal.listeners, isEmpty);
-      final timeout = await read(10);
-      expect(timeout['observation'], 'observation_timeout');
-      expect(timeout['outputChanged'], isFalse);
-      final pending = read(3000);
-      sessions.sessions[0] = sessions.sessions.single.copyWith(
-        terminal: Terminal()..writeText('new session'),
-      );
-      final stale = await pending;
-      expect(stale['observation'], 'session_unavailable');
-      expect(stale['available'], isFalse);
-      expect(stale.containsKey('output'), isFalse);
+      expect(output['available'], isFalse);
+      expect(output.toString(), isNot(contains('hidden-value')));
+      expect((await read(0)).toString(), isNot(contains('ready')));
       expect(terminal.listeners, isEmpty);
       expect(shell.written, isEmpty);
     });
@@ -762,8 +774,7 @@ void main() {
     });
 
     test('按需连接超时只关闭本次创建的会话，保留原有标签和两种超时文案', () async {
-      await executor.callTool('connect_host', {'host_id': 'h-prod'});
-      final existing = sessions.sessions.single.id;
+      final existing = (await openVisibleSession()).id;
       sshEngine.waitForCancel = true;
       for (final trusted in [false, true]) {
         final outcome = await openSavedHostSession(
@@ -788,7 +799,7 @@ void main() {
       }
     });
 
-    test('只有交互式打开校验 kind，后台连接保持 SSH 字段和单条审计', () async {
+    test('open_service 校验 kind，connect_host 保持后台 SSH 字段和单条审计', () async {
       for (final kind in [42, 'unknown']) {
         final result = await executor.callTool('open_service', {
           'host_id': 'h-prod',
@@ -807,6 +818,7 @@ void main() {
       expect(_asMap(jsonDecode(result.text)).keys, [
         'session_id',
         'host_id',
+        'sshExecution',
         'name',
         'hostname',
         'port',
@@ -862,7 +874,8 @@ void main() {
       final connected = _asMap(jsonDecode(connectedRes.text));
       expect(connected['reused'], isFalse);
       final sessionId = connected['session_id'] as String;
-      expect(sessions.sessions.single.phase, SessionPhase.ready);
+      expect(sessions.sessions, isEmpty);
+      expect(connected['sshExecution'], 'background');
 
       final beforeCalls = sshEngine.connectCalls;
       final reusedRes = await executor.callTool('connect_host', {
@@ -1015,7 +1028,6 @@ void main() {
 
     test('完全放行与只读模式隔离、配置编辑、备份、校验、回滚和脱敏', () async {
       setAccessMode(McpAccessMode.fullAccess);
-      useSshTerminal = false;
 
       final conn = await executor.callTool('connect_host', {
         'host_id': 'h-prod',
@@ -1256,7 +1268,7 @@ void main() {
       expect(sshEngine.connectCalls, callsBefore);
     });
 
-    test('list_hosts include_all 返回全部协议，open_service 复用会话并挂起未信任指纹', () async {
+    test('list_hosts 返回全部协议，SSH 与 SFTP 复用后台通道并拒绝未信任指纹', () async {
       await hosts.save(
         const Host(
           id: 'h-telnet',
@@ -1307,35 +1319,20 @@ void main() {
         'host_id': 'h-prod',
         'kind': 'fileTransfer',
       });
-      expect(_asMap(jsonDecode(openSftp.text))['kind'], 'fileTransfer');
+      final sftp = _asMap(jsonDecode(openSftp.text));
+      expect(sftp['kind'], 'fileTransfer');
+      expect(sftp['sshExecution'], 'background');
+      expect(sftp['session_id'], opened['session_id']);
+      expect(sessions.sessions, isEmpty);
 
       final pending = await executor.callTool('open_service', {
         'host_id': 'h-new',
       });
-      expect(pending.isError, isFalse);
+      expect(pending.isError, isTrue);
       final pendingJson = _asMap(jsonDecode(pending.text));
-      expect(pendingJson['opened'], isTrue);
-      expect(pendingJson['ready'], isFalse);
-      expect(pendingJson['phase'], 'hostKeyPending');
-      expect(pendingJson.keys, [
-        'opened',
-        'ready',
-        'session_id',
-        'host_id',
-        'name',
-        'hostname',
-        'port',
-        'protocol',
-        'kind',
-        'phase',
-        'reused',
-        'note',
-      ]);
-      final reusedPending = await executor.callTool('open_service', {
-        'host_id': 'h-new',
-      });
-      final reuse = _asMap(jsonDecode(reusedPending.text));
-      expect(reuse, {...pendingJson, 'reused': true});
+      expect(pendingJson['opened'], isFalse);
+      expect(pendingJson['code'], 'host_key_verification_failed');
+      expect(sessions.sessions, isEmpty);
 
       final changed = await executor.callTool('open_service', {
         'host_id': 'h-changed',

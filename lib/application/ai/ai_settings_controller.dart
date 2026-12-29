@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show listEquals, mapEquals;
+import 'package:flutter/foundation.dart' show listEquals, mapEquals, setEquals;
 import 'package:get/get.dart';
 
 import '../../domain/ai/ai_model.dart';
@@ -90,6 +90,7 @@ class AiSettingsController({
     GeminiApiKeyHeader? geminiApiKeyHeader,
     List<String>? cachedModels,
     Map<String, int>? cachedInputLimits,
+    Map<String, AiAvailableModel>? cachedReasoning,
   }) => _queue(
     () => _saveModel(
       id: id,
@@ -101,6 +102,7 @@ class AiSettingsController({
       geminiApiKeyHeader: geminiApiKeyHeader,
       cachedModels: cachedModels,
       cachedInputLimits: cachedInputLimits,
+      cachedReasoning: cachedReasoning,
     ),
   );
 
@@ -112,6 +114,7 @@ class AiSettingsController({
     GeminiApiKeyHeader? geminiApiKeyHeader,
     List<String>? cachedModels,
     Map<String, int>? cachedInputLimits,
+    Map<String, AiAvailableModel>? cachedReasoning,
   }) => _queue(
     () => _saveModel(
       id: state.value.apiConfig?.id,
@@ -123,6 +126,7 @@ class AiSettingsController({
       geminiApiKeyHeader: geminiApiKeyHeader,
       cachedModels: cachedModels,
       cachedInputLimits: cachedInputLimits,
+      cachedReasoning: cachedReasoning,
     ),
   );
 
@@ -136,6 +140,7 @@ class AiSettingsController({
     GeminiApiKeyHeader? geminiApiKeyHeader,
     List<String>? cachedModels,
     Map<String, int>? cachedInputLimits,
+    Map<String, AiAvailableModel>? cachedReasoning,
   }) async {
     final old = state.value.models.where((m) => m.id == id).firstOrNull;
     final endpointError = AiModelConfig.validateEndpoint(baseUrl);
@@ -176,6 +181,9 @@ class AiSettingsController({
           inputLimits:
               cachedInputLimits ??
               (sameProvider ? old.cachedInputLimits : const {}),
+          reasoning:
+              cachedReasoning ??
+              (sameProvider ? old.cachedReasoning : const {}),
         );
     if (replacingKey) {
       // 先记录新引用再写密文，异常退出后也可以恢复清理。
@@ -253,19 +261,37 @@ class AiSettingsController({
     String configId,
     Iterable<String> cachedModels, {
     Map<String, int>? inputLimits,
+    Map<String, AiAvailableModel>? reasoning,
+    AiModelConfig? source,
   }) => _queue(() async {
     final current = state.value.models;
     final index = current.indexWhere((m) => m.id == configId);
     if (index < 0) return;
-    final updated = current[index].withCachedModels(
+    final previous = current[index];
+    if (source != null &&
+        (source.secretRef != previous.secretRef ||
+            source.format != previous.format ||
+            source.modelsUri != previous.modelsUri ||
+            source.geminiApiKeyHeader != previous.geminiApiKeyHeader)) {
+      return;
+    }
+    final updated = previous.withCachedModels(
       cachedModels,
       inputLimits: inputLimits,
+      reasoning: reasoning,
     );
-    if (listEquals(current[index].cachedModels, updated.cachedModels) &&
-        mapEquals(
-          current[index].cachedInputLimits,
-          updated.cachedInputLimits,
-        )) {
+    if (listEquals(previous.cachedModels, updated.cachedModels) &&
+        mapEquals(previous.cachedInputLimits, updated.cachedInputLimits) &&
+        previous.cachedReasoning.length == updated.cachedReasoning.length &&
+        updated.cachedReasoning.values.every((info) {
+          final old = previous.cachedReasoning[info.id];
+          return old != null &&
+              old.budgetThinking == info.budgetThinking &&
+              old.adaptiveThinking == info.adaptiveThinking &&
+              (!info.usesThinkingBudget ||
+                  old.maxOutputTokens == info.maxOutputTokens) &&
+              setEquals(old.efforts, info.efforts);
+        })) {
       return;
     }
     final models = [...current]..[index] = updated;

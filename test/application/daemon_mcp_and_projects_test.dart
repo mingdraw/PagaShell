@@ -24,6 +24,7 @@ import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
+import 'package:pagashell/domain/ssh/agent_ops.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/vault/secret_store.dart';
 import 'package:pagashell/infrastructure/db/in_memory_folder_repository.dart';
@@ -234,17 +235,27 @@ void main() {
       await daemon.dispose();
     });
 
-    test('ui.mcp_ops_call open_service 成功后在回复前立即同步会话列表', () async {
+    test('旧版回调始终走后台 SSH，切换 Agent 设置不丢失 MCP 输出', () async {
       await setUpDeps();
       final events = <String>[];
       const host = Host(id: 'h-sync', name: 'sync-node', hostname: '10.0.0.88');
       await hosts.save(host);
+      final shell = AgentSshFixture()
+        ..onExec = (exec) {
+          exec.emit(
+            const SshExecEvent(
+              SshExecEventKind.stdout,
+              data: 'background-result',
+            ),
+          );
+          exec.finish(code: 0);
+        };
       sessions.sessions.add(
         Session(
           id: 's-ready',
           host: host,
           phase: SessionPhase.ready,
-          engineSession: AgentSshFixture(),
+          engineSession: shell,
         ),
       );
       final daemon = InMemoryDaemonClient();
@@ -275,17 +286,27 @@ void main() {
       final reply = daemon.callbackReplies.singleWhere((r) => r.id == 42);
       expect(reply.result?['isError'], isFalse);
       expect(reply.result?['text'], contains('s-ready'));
+      expect(reply.result?['text'], contains('"sshExecution":"background"'));
 
-      await aiSettings.setUseSshTerminal(false);
       await daemon.sendCallback(43, 'ui.mcp_ops_call', {
-        'tool': 'open_service',
-        'arguments': {'host_id': 'h-sync'},
+        'tool': 'exec_ssh_command',
+        'arguments': {'session_id': 's-ready', 'command': 'uptime'},
         'useSshTerminal': true,
       });
       await Future<void>.delayed(Duration.zero);
-      final stale = daemon.callbackReplies.singleWhere((r) => r.id == 43);
-      expect(stale.result?['isError'], isTrue);
-      expect(stale.result?['text'], contains('SSH mode changed'));
+      final exec = daemon.callbackReplies.singleWhere((r) => r.id == 43);
+      expect(exec.result?['isError'], isFalse);
+      expect(shell.execs.single.command, 'uptime');
+      await aiSettings.setUseSshTerminal(false);
+      await daemon.sendCallback(44, 'ui.mcp_ops_call', {
+        'tool': 'read_terminal_output',
+        'arguments': {'session_id': 's-ready'},
+        'useSshTerminal': true,
+      });
+      await Future<void>.delayed(Duration.zero);
+      final read = daemon.callbackReplies.singleWhere((r) => r.id == 44);
+      expect(read.result?['text'], contains('background-result'));
+      expect(sessions.sessions.single.id, 's-ready');
       expect(events, ['synced']);
     });
 

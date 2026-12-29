@@ -1,5 +1,7 @@
 import '../mcp/mcp_models.dart';
 
+part 'ai_reasoning.dart';
+
 enum AiApiFormat {
   openai,
   openaiResponses,
@@ -25,6 +27,7 @@ enum GeminiApiKeyHeader {
 enum AiReasoningEffort {
   auto,
   none,
+  enabled,
   minimal,
   low,
   medium,
@@ -35,6 +38,7 @@ enum AiReasoningEffort {
   String get label => switch (this) {
     auto => '自动',
     none => '关闭思考',
+    enabled => '开启思考',
     minimal => '极低',
     low => '低',
     medium => '中',
@@ -53,7 +57,7 @@ enum AgentAccessMode {
   final String label;
 }
 
-/// 服务商返回的模型能力。仅将名称和输入上限随模型目录缓存。
+/// 服务商返回的模型能力。仅缓存目录中的非敏感字段。
 class AiAvailableModel {
   const AiAvailableModel(
     this.id, {
@@ -80,30 +84,73 @@ class AiAvailableModel {
   };
 
   bool get usesThinkingBudget =>
-      adaptiveThinking == false && budgetThinking == true;
+      adaptiveThinking != true && budgetThinking == true;
 
-  List<AiReasoningEffort> reasoningOptions(AiApiFormat format) {
-    if (format == AiApiFormat.gemini) return const [AiReasoningEffort.auto];
-    final options = format == AiApiFormat.anthropic
-        ? [
-            AiReasoningEffort.low,
-            AiReasoningEffort.medium,
-            AiReasoningEffort.high,
-            if (!usesThinkingBudget) ...[
-              AiReasoningEffort.xhigh,
-              AiReasoningEffort.max,
-            ],
-          ]
-        : AiReasoningEffort.values.skip(1);
-    return [
-      AiReasoningEffort.auto,
-      if (usesThinkingBudget) ...[
-        if (maxOutputTokens != null && maxOutputTokens! > 1024) ...options,
-      ] else
-        for (final option in options)
-          if (efforts == null || efforts!.contains(option)) option,
-    ];
-  }
+  /// 详情和分页目录可能只给出部分字段，明确的 false 和空集合仍然有效。
+  AiAvailableModel withFallback(AiAvailableModel? previous) =>
+      previous == null || previous.id != id
+      ? this
+      : AiAvailableModel(
+          id,
+          maxOutputTokens: maxOutputTokens ?? previous.maxOutputTokens,
+          maxInputTokens: maxInputTokens ?? previous.maxInputTokens,
+          supportsCompaction: supportsCompaction ?? previous.supportsCompaction,
+          efforts: efforts ?? previous.efforts,
+          adaptiveThinking: adaptiveThinking ?? previous.adaptiveThinking,
+          budgetThinking: budgetThinking ?? previous.budgetThinking,
+        );
+
+  static Map<String, AiAvailableModel> reasoningCache(
+    Iterable<AiAvailableModel> models,
+  ) => {
+    for (final model in models)
+      if (model.efforts != null ||
+          model.adaptiveThinking != null ||
+          model.budgetThinking != null)
+        model.id: model,
+  };
+
+  Map<String, Object> _reasoningJson() => {
+    if (efforts != null) 'efforts': [for (final value in efforts!) value.name],
+    'adaptive': ?adaptiveThinking,
+    'budget': ?budgetThinking,
+    if (usesThinkingBudget) 'maxOutputTokens': ?maxOutputTokens,
+  };
+
+  AiAvailableModel _catalogEntry(int? inputLimit) => AiAvailableModel(
+    id,
+    maxInputTokens: inputLimit,
+    maxOutputTokens: usesThinkingBudget ? maxOutputTokens : null,
+    efforts: efforts == null ? null : Set.unmodifiable(efforts!),
+    adaptiveThinking: adaptiveThinking,
+    budgetThinking: budgetThinking,
+  );
+
+  static AiAvailableModel _fromCache(
+    String id,
+    Map<String, dynamic> data,
+    int? inputLimit,
+  ) => AiAvailableModel(
+    id,
+    maxInputTokens: inputLimit,
+    maxOutputTokens: switch (data['maxOutputTokens']) {
+      final int n when n > 0 => n,
+      _ => null,
+    },
+    efforts: data['efforts'] is List
+        ? Set.unmodifiable(
+            AiReasoningEffort.values
+                .skip(1)
+                .where(
+                  (value) => (data['efforts'] as List).contains(value.name),
+                ),
+          )
+        : null,
+    adaptiveThinking: data['adaptive'] is bool
+        ? data['adaptive'] as bool
+        : null,
+    budgetThinking: data['budget'] is bool ? data['budget'] as bool : null,
+  );
 }
 
 /// 仅保存非敏感配置；API Key 经 secretRef 存入 SecretStore。
@@ -118,6 +165,7 @@ class AiModelConfig {
     this.geminiApiKeyHeader = GeminiApiKeyHeader.xGoogApiKey,
     this.cachedModels = const [],
     this.cachedInputLimits = const {},
+    this.cachedReasoning = const {},
   });
 
   final String id;
@@ -131,6 +179,11 @@ class AiModelConfig {
   /// 最近一次从服务商拉取并缓存的可用模型 ID 列表（仅非敏感名称）。
   final List<String> cachedModels;
   final Map<String, int> cachedInputLimits;
+  final Map<String, AiAvailableModel> cachedReasoning;
+
+  AiAvailableModel catalogModel(String id) =>
+      cachedReasoning[id] ??
+      AiAvailableModel(id, maxInputTokens: cachedInputLimits[id]);
 
   static List<String> normalizeModelIds(Iterable<String> values) {
     final ids = <String>{for (final value in values) value.trim()}..remove('');
@@ -143,9 +196,21 @@ class AiModelConfig {
   AiModelConfig withCachedModels(
     Iterable<String> models, {
     Map<String, int>? inputLimits,
+    Map<String, AiAvailableModel>? reasoning,
   }) {
     final ids = normalizeModelIds(models);
-    return _copy(model, ids, _limits(ids, inputLimits ?? cachedInputLimits));
+    final hints = reasoning ?? cachedReasoning;
+    final limits = _limits(ids, inputLimits ?? cachedInputLimits);
+    return _copy(
+      model,
+      ids,
+      limits,
+      Map.unmodifiable({
+        for (final id in ids)
+          if (hints[id] case final info? when info.id == id)
+            id: info._catalogEntry(limits[id]),
+      }),
+    );
   }
 
   static Map<String, int> _limits(List<String> ids, Object? raw) => raw is Map
@@ -159,6 +224,7 @@ class AiModelConfig {
     String model,
     List<String> models, [
     Map<String, int>? limits,
+    Map<String, AiAvailableModel>? reasoning,
   ]) => AiModelConfig(
     id: id,
     name: name,
@@ -169,6 +235,7 @@ class AiModelConfig {
     geminiApiKeyHeader: geminiApiKeyHeader,
     cachedModels: models,
     cachedInputLimits: limits ?? cachedInputLimits,
+    cachedReasoning: reasoning ?? cachedReasoning,
   );
 
   /// 接受服务根地址、带版本的地址或完整接口地址。
@@ -267,6 +334,11 @@ class AiModelConfig {
       'geminiApiKeyHeader': geminiApiKeyHeader.name,
     if (cachedModels.isNotEmpty) 'cachedModels': cachedModels,
     if (cachedInputLimits.isNotEmpty) 'cachedInputLimits': cachedInputLimits,
+    if (cachedReasoning.isNotEmpty)
+      'cachedReasoning': {
+        for (final entry in cachedReasoning.entries)
+          entry.key: entry.value._reasoningJson(),
+      },
   };
 
   static AiModelConfig? fromJson(Object? value) {
@@ -289,6 +361,8 @@ class AiModelConfig {
     final cached = rawCached is List
         ? normalizeModelIds(rawCached.whereType<String>())
         : const <String>[];
+    final limits = _limits(cached, value['cachedInputLimits']);
+    final reasoning = value['cachedReasoning'];
     return AiModelConfig(
       id: value['id'] as String,
       name: value['name'] as String,
@@ -302,7 +376,14 @@ class AiModelConfig {
               .firstOrNull ??
           GeminiApiKeyHeader.xGoogApiKey,
       cachedModels: cached,
-      cachedInputLimits: _limits(cached, value['cachedInputLimits']),
+      cachedInputLimits: limits,
+      cachedReasoning: reasoning is Map
+          ? Map.unmodifiable({
+              for (final id in cached)
+                if (reasoning[id] case final Map<String, dynamic> data)
+                  id: AiAvailableModel._fromCache(id, data, limits[id]),
+            })
+          : const {},
     );
   }
 }

@@ -90,7 +90,6 @@ struct DaemonSshSession {
 struct OpsRuntime {
     access_mode: String, // "fullAccess" | "readOnly"
     remote_code_enabled: bool,
-    use_ssh_terminal: bool,
 }
 
 impl Default for OpsRuntime {
@@ -99,7 +98,6 @@ impl Default for OpsRuntime {
             // Do not expose writes until the settings snapshot has arrived.
             access_mode: "readOnly".into(),
             remote_code_enabled: false,
-            use_ssh_terminal: true,
         }
     }
 }
@@ -289,15 +287,10 @@ impl OpsMcpManager {
         }))
     }
 
-    pub(crate) async fn apply_snapshot_settings(
-        &self,
-        rc_enabled: bool,
-        mode: String,
-        use_ssh_terminal: bool,
-    ) {
+    pub(crate) async fn apply_snapshot_settings(&self, rc_enabled: bool, mode: String) {
         let _op = self.op_lock.lock().await;
         let normalized = normalize_access_mode(&mode);
-        let (mode_changed, rc_changed, route_changed) = {
+        let (mode_changed, rc_changed) = {
             let mut rt = self.runtime.write().await;
             let mode_changed = if rt.access_mode == normalized {
                 false
@@ -311,16 +304,11 @@ impl OpsMcpManager {
                 rt.remote_code_enabled = rc_enabled;
                 true
             };
-            let route_changed = rt.use_ssh_terminal != use_ssh_terminal;
-            rt.use_ssh_terminal = use_ssh_terminal;
-            (mode_changed, rc_changed, route_changed)
+            (mode_changed, rc_changed)
         };
-        if mode_changed || rc_changed || route_changed {
+        if mode_changed || rc_changed {
             self.invalidate_pending_code_requests();
-            if route_changed && use_ssh_terminal {
-                self.close_daemon_sessions(false).await;
-            }
-            if rc_changed || route_changed {
+            if rc_changed {
                 self.code_cache.clear().await;
             }
             self.scope.notify_changed();
@@ -408,7 +396,7 @@ impl OpsMcpManager {
         json!({
             "transport": "stdio",
             "accessMode": rt.access_mode,
-            "useSshTerminal": rt.use_ssh_terminal,
+            "useSshTerminal": false,
             "remoteCodeEnabled": rt.remote_code_enabled,
             "auditLogs": audits,
         })
@@ -859,13 +847,9 @@ impl OpsMcpManager {
         args: &Map<String, Value>,
         client_session: Option<Arc<McpSessionHandle>>,
     ) -> (Option<String>, ToolOutcome) {
-        let (read_only, rc_enabled, use_terminal) = {
+        let (read_only, rc_enabled) = {
             let rt = self.runtime.read().await;
-            (
-                rt.access_mode == "readOnly",
-                rt.remote_code_enabled,
-                rt.use_ssh_terminal,
-            )
+            (rt.access_mode == "readOnly", rt.remote_code_enabled)
         };
         let remote = is_remote_code_tool(name);
         let generation = if remote {
@@ -906,7 +890,7 @@ impl OpsMcpManager {
                     let (host_id, target_name) = host_args(args);
                     let (ui_attached, target_label) = if let Some(hub) = self.hub() {
                         let state = hub.state.read().await;
-                        if !use_terminal && is_background_ssh_service(&state, args) {
+                        if is_background_ssh_service(&state, args) {
                             drop(state);
                             return self.connect_host(args, client_session, true).await;
                         }
@@ -932,10 +916,13 @@ impl OpsMcpManager {
                         (false, None)
                     };
                     if !ui_attached {
-                        return (target_label, tool_failure(
-                            "PagaShell desktop UI is not open. Open PagaShell for interactive sessions or select background SSH in AI settings.",
-                            "ui unavailable",
-                        ));
+                        return (
+                            target_label,
+                            tool_failure(
+                                "PagaShell desktop UI is not open. Open PagaShell to use interactive desktop services.",
+                                "ui unavailable",
+                            ),
+                        );
                     }
                     let (result, denied) = self
                         .forward_to_ui(name, Value::Object(args.clone()), None, client_session)
@@ -1010,18 +997,6 @@ impl OpsMcpManager {
                 if let Err(denied) = checked_ssh_command(args, read_only) {
                     return (Some(host_id.to_owned()), denied);
                 }
-            }
-            if use_terminal {
-                let (res, denied) = self
-                    .forward_to_ui(name, Value::Object(args.clone()), None, client_session)
-                    .await;
-                if name != "read_terminal_output" {
-                    self.code_cache.invalidate().await;
-                }
-                return (
-                    Some(host_id.to_owned()),
-                    (res, None, denied.then_some("denied")),
-                );
             }
             let (label, outcome) = self.connect_host(args, client_session.clone(), false).await;
             if outcome.0.is_error {
@@ -1193,13 +1168,16 @@ impl OpsMcpManager {
                     .collect();
                 if matches.len() > 1 {
                     let ids: Vec<_> = matches.iter().map(|h| h.id.as_str()).collect();
-                    return (Some(name.to_owned()), tool_failure(
+                    return (
+                        Some(name.to_owned()),
+                        tool_failure(
                             format!(
                                 "Multiple saved SSH hosts share the name \"{name}\" (host_ids: {}). Specify host_id explicitly.",
                                 ids.join(", ")
                             ),
-                        "ambiguous host name",
-                    ));
+                            "ambiguous host name",
+                        ),
+                    );
                 }
                 matches.into_iter().next().cloned()
             }
@@ -1222,7 +1200,10 @@ impl OpsMcpManager {
         );
         if !host.supports_ssh_channels() {
             let (message, note) = if host.mosh_enabled {
-                ("MCP SSH tools require a regular SSH connection. Mosh is enabled for this service.", "Mosh enabled")
+                (
+                    "MCP SSH tools require a regular SSH connection. Mosh is enabled for this service.",
+                    "Mosh enabled",
+                )
             } else {
                 (
                     "RDP and VNC desktop services are not supported by MCP SSH tools.",
@@ -1232,22 +1213,24 @@ impl OpsMcpManager {
             return (Some(target), tool_denied(message, note));
         }
 
-        let use_terminal = self.runtime.read().await.use_ssh_terminal;
         let ready =
             |sid: &str, name: &str, hostname: &str, port: u16, username: &str, reused: bool| {
                 let mut data = json!({
                     "session_id": sid, "host_id": host.id, "name": name,
                     "hostname": hostname, "port": port, "username": username,
                     "reused": reused, "phase": "ready",
+                    "sshExecution": "background",
                 });
-                if !use_terminal {
-                    data["sshExecution"] = json!("background");
-                }
                 if open_service {
                     data["opened"] = json!(true);
                     data["ready"] = json!(true);
                     data["protocol"] = json!("ssh");
-                    data["kind"] = json!("terminal");
+                    data["kind"] =
+                        if args.get("kind").and_then(Value::as_str) == Some("fileTransfer") {
+                            json!("fileTransfer")
+                        } else {
+                            json!("terminal")
+                        };
                     data["supportsOps"] = json!(true);
                 }
                 let action = if reused { "reused" } else { "connected" };
@@ -1256,58 +1239,38 @@ impl OpsMcpManager {
                 outcome
             };
         if reuse_existing {
-            let ui = {
+            let (ui, expected_user) = {
                 let state = hub.state.read().await;
-                state
+                // A service may have switched accounts since a tab was opened.
+                let user = match &host.identity_id {
+                    Some(id) => state.identities.get(id).map(|identity| &identity.username),
+                    None => Some(&host.username),
+                };
+                let ui = state
                     .ui_sessions
                     .iter()
                     .filter(|s| {
                         s.host_id.as_deref() == Some(host.id.as_str())
                             && is_ready_ui_ssh(s)
+                            && Some(&s.username) == user
                             && (s.hostname.is_empty() || s.hostname == host.hostname)
                             && (s.port == host.port || (s.port == 0 && host.port == 22))
                     })
                     .min_by_key(|s| !s.active)
-                    .map(|s| (s.id.clone(), s.username.clone()))
+                    .map(|s| (s.id.clone(), s.username.clone()));
+                (ui, user.cloned())
             };
             if let Some((sid, username)) = ui {
-                let user = if username.is_empty() {
-                    &host.username
-                } else {
-                    &username
-                };
                 return (
                     Some(target),
-                    ready(&sid, &host.name, &host.hostname, host.port, user, true),
+                    ready(&sid, &host.name, &host.hostname, host.port, &username, true),
                 );
             }
-        }
-        if use_terminal {
-            // Let the desktop open the PTY and synchronize its ID before the next
-            // tool call. Never silently fall back to an invisible exec channel.
-            let (result, denied) = self
-                .forward_to_ui(
-                    "connect_host",
-                    json!({"host_id": host.id, "reuse_existing": reuse_existing}),
-                    None,
-                    client_session,
-                )
-                .await;
-            let note = if denied {
-                "denied"
-            } else if result.is_error {
-                "failed"
-            } else {
-                "connected"
-            };
-            return (
-                Some(target),
-                (result, Some(note.into()), denied.then_some("denied")),
-            );
-        }
-        if reuse_existing {
             if let Some(d) = self.live_daemon_sessions().await.into_iter().find(|s| {
-                s.host_id == host.id && s.hostname == host.hostname && s.port == host.port
+                s.host_id == host.id
+                    && s.hostname == host.hostname
+                    && s.port == host.port
+                    && Some(&s.username) == expected_user.as_ref()
             }) {
                 return (
                     Some(target),
@@ -1424,7 +1387,7 @@ impl OpsMcpManager {
             last_output: Mutex::new(None),
         };
         let mut sessions = self.daemon_sessions.lock().await;
-        if cancel.is_cancelled() || self.runtime.read().await.use_ssh_terminal {
+        if cancel.is_cancelled() {
             drop(sessions);
             let _ = ssh_disconnect(connected.session_id).await;
             return (
@@ -1479,7 +1442,8 @@ impl OpsMcpManager {
             json!({
                 "tool": tool,
                 "arguments": arguments,
-                "useSshTerminal": self.runtime.read().await.use_ssh_terminal,
+                // Older desktop clients must also use an independent exec channel.
+                "useSshTerminal": false,
             }),
             false,
             Duration::from_secs(timeout_secs),
@@ -1707,12 +1671,6 @@ impl OpsMcpManager {
             Err(denied) => return denied,
         };
 
-        if self.runtime.read().await.use_ssh_terminal {
-            return tool_failure(
-                "SSH mode changed. Connect to the terminal first.",
-                "SSH mode changed",
-            );
-        }
         let timeout_secs = bounded_usize(args.get("timeout_secs"), 60, 1, 600) as u32;
         *last_output.lock().await = None;
         let started = Instant::now();
@@ -2434,24 +2392,31 @@ fn checked_ssh_command(
     };
     let command = args.get("command").and_then(Value::as_str);
     let Some(command) = command.filter(|c| is_valid_agent_command(c) && purpose_ok) else {
-        return Err(tool_denied("Invalid command or purpose (empty, too long, control characters, or embedded credentials/secrets are rejected). Nothing executed.", "invalid command"));
+        return Err(tool_denied(
+            "Invalid command or purpose (empty, too long, control characters, or embedded credentials/secrets are rejected). Nothing executed.",
+            "invalid command",
+        ));
     };
     let risk = classify_shell_command(command);
     if read_only && risk != AgentCommandRisk::ReadOnly {
-        return Err(tool_denied("MCP server is in read-only mode; only allowlisted read-only commands are permitted. Nothing executed.",
-            format!("blocked ({}): {}", risk.as_str(), truncate_tool_output(command, 80)),
+        return Err(tool_denied(
+            "MCP server is in read-only mode; only allowlisted read-only commands are permitted. Nothing executed.",
+            format!(
+                "blocked ({}): {}",
+                risk.as_str(),
+                truncate_tool_output(command, 80)
+            ),
         ));
     }
     Ok((command, risk))
 }
 
-// Explicit desktop, SFTP and Mosh operations stay with the workspace. For a
-// name, require a unique match across all protocols just like open_service.
+// SSH and SFTP share the background transport. For a name, require a
+// unique match across all protocols just like open_service.
 fn is_background_ssh_service(state: &DaemonState, args: &Map<String, Value>) -> bool {
-    if args
-        .get("kind")
-        .is_some_and(|kind| !kind.is_null() && kind != "terminal" && kind != "")
-    {
+    if args.get("kind").is_some_and(|kind| {
+        !kind.is_null() && kind != "terminal" && kind != "fileTransfer" && kind != ""
+    }) {
         return false;
     }
     let (id, name) = host_args(args);
@@ -2823,7 +2788,7 @@ mod tests {
             json!({
                 "session_id": "s1", "host_id": "h1", "name": "prod-api",
                 "hostname": "10.0.0.5", "port": 22, "username": "deploy",
-                "reused": true, "phase": "ready"
+                "reused": true, "phase": "ready", "sshExecution": "background"
             })
         );
         let status = mgr.status_snapshot().await;
@@ -2865,15 +2830,12 @@ mod tests {
         assert!(res.is_error);
         assert_eq!(status, Some("denied"));
 
-        for terminal in [true, false] {
-            mgr.runtime.write().await.use_ssh_terminal = terminal;
-            let args = json!({"command":"systemctl restart mysql", "host_id":"not-connected"});
-            let (_, (res, _, status)) = mgr
-                .execute_tool("exec_ssh_command", args.as_object().unwrap(), None)
-                .await;
-            assert_eq!(status, Some("denied"));
-            assert!(res.text.contains("read-only"));
-        }
+        let args = json!({"command":"systemctl restart mysql", "host_id":"not-connected"});
+        let (_, (res, _, status)) = mgr
+            .execute_tool("exec_ssh_command", args.as_object().unwrap(), None)
+            .await;
+        assert_eq!(status, Some("denied"));
+        assert!(res.text.contains("read-only"));
 
         let args = json!({"path": "/repo/.env"});
         let data = execute_remote_code_tool(
@@ -2924,7 +2886,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ssh_route_defaults_to_terminal_and_background_keeps_the_active_target() {
+    async fn ssh_always_uses_background_even_with_legacy_terminal_setting() {
         use crate::daemon::protocol::IpcMessage;
         let (tx, _shutdown) = oneshot::channel();
         let hub = DaemonHub::new(tx);
@@ -2943,13 +2905,65 @@ mod tests {
             .await
             .unwrap();
         ui.request("ui.attach", json!({})).await.unwrap();
-        assert_eq!(mgr.status_snapshot().await["useSshTerminal"], true);
+        assert_eq!(mgr.status_snapshot().await["useSshTerminal"], false);
 
+        ui.request(
+            "sync.snapshot",
+            snapshot(json!({"accessMode": "readOnly", "useSshTerminal": true})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mgr.status_snapshot().await["useSshTerminal"], false);
+        for (id, active, user) in [
+            ("previous-login", true, "old-user"),
+            ("other", false, "ops"),
+            ("selected", true, "ops"),
+        ] {
+            hub.state.write().await.ui_sessions.push(SyncedUiSession {
+                id: id.into(),
+                username: user.into(),
+                kind: "terminal".into(),
+                phase: "ready".into(),
+                active,
+                supports_ops: true,
+                host_id: Some("ssh-1".into()),
+                hostname: "server.test".into(),
+                port: 22,
+                ..Default::default()
+            });
+        }
+        for (tool, arguments) in [
+            ("connect_host", json!({"name": "node"})),
+            ("open_service", json!({"name": "node"})),
+            (
+                "open_service",
+                json!({"host_id": "ssh-1", "kind": "fileTransfer"}),
+            ),
+        ] {
+            let file_transfer = arguments["kind"] == "fileTransfer";
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                mgr.call_tool_inner(tool.into(), arguments, None),
+            )
+            .await
+            .unwrap();
+            let data: Value = serde_json::from_str(&res.text).unwrap();
+            assert_eq!(data["session_id"], "selected");
+            if file_transfer {
+                assert_eq!(data["kind"], "fileTransfer");
+            }
+            assert_eq!(data["sshExecution"], "background");
+            assert_eq!(data["reused"], true);
+        }
         let call = tokio::spawn({
             let mgr = mgr.clone();
             async move {
-                mgr.call_tool_inner("connect_host".into(), json!({"name": "node"}), None)
-                    .await
+                mgr.call_tool_inner(
+                    "exec_ssh_command".into(),
+                    json!({"host_id": "ssh-1", "command": "uptime"}),
+                    None,
+                )
+                .await
             }
         });
         let (id, params) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -2961,46 +2975,13 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(params["tool"], "connect_host");
-        assert_eq!(params["arguments"]["host_id"], "ssh-1");
-        ui.reply_callback(id, Some(json!({"text": "ready", "isError": false})), None)
+        assert_eq!(params["tool"], "exec_ssh_command");
+        assert_eq!(params["arguments"]["session_id"], "selected");
+        assert_eq!(params["useSshTerminal"], false);
+        ui.reply_callback(id, Some(json!({"text": "done", "isError": false})), None)
             .await
             .unwrap();
-        assert_eq!(call.await.unwrap().text, "ready");
-        assert!(mgr.daemon_sessions.lock().await.is_empty());
-
-        ui.request(
-            "sync.snapshot",
-            snapshot(json!({"accessMode": "readOnly", "useSshTerminal": false})),
-        )
-        .await
-        .unwrap();
-        assert_eq!(mgr.status_snapshot().await["useSshTerminal"], false);
-        for active in [false, true] {
-            hub.state.write().await.ui_sessions.push(SyncedUiSession {
-                id: if active { "selected" } else { "other" }.into(),
-                kind: "terminal".into(),
-                phase: "ready".into(),
-                active,
-                supports_ops: true,
-                host_id: Some("ssh-1".into()),
-                hostname: "server.test".into(),
-                port: 22,
-                ..Default::default()
-            });
-        }
-        for tool in ["connect_host", "open_service"] {
-            let res = tokio::time::timeout(
-                Duration::from_secs(2),
-                mgr.call_tool_inner(tool.into(), json!({"name": "node"}), None),
-            )
-            .await
-            .unwrap();
-            let data: Value = serde_json::from_str(&res.text).unwrap();
-            assert_eq!(data["session_id"], "selected");
-            assert_eq!(data["sshExecution"], "background");
-            assert_eq!(data["reused"], true);
-        }
+        assert_eq!(call.await.unwrap().text, "done");
         let conflicting = mgr
             .call_tool_inner(
                 "exec_ssh_command".into(),

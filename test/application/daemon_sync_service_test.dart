@@ -281,10 +281,12 @@ void main() {
       expect(settingsJson['minimizeToTrayOnClose'], isFalse);
       expect(settingsJson['mcpConfig'], {
         'accessMode': 'fullAccess',
-        'useSshTerminal': true,
+        'useSshTerminal': false,
       });
+      final beforeAgentToggle = lastSnapshot;
       await Get.find<AiSettingsController>().setUseSshTerminal(false);
       await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(lastSnapshot, same(beforeAgentToggle));
       expect((lastSnapshot!['settings'] as Map)['mcpConfig'], {
         'accessMode': 'fullAccess',
         'useSshTerminal': false,

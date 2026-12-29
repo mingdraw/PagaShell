@@ -1121,6 +1121,7 @@ class AgentPanelState extends State<AgentPanel> {
         }
         final value = switch (argument.toLowerCase()) {
           'off' || '关闭' || '關閉' => 'none',
+          'on' || '开启' || '開啟' => 'enabled',
           '自动' || '自動' => 'auto',
           final name => name,
         };

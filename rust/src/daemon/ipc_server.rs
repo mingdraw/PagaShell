@@ -676,13 +676,8 @@ impl DaemonHub {
                 let mcp_cfg = snapshot.settings.mcp_config.take();
                 self.sync_state(session).await?.apply_snapshot(snapshot);
                 let mcp_mode = resolve_mcp_access_mode(mcp_cfg.as_ref());
-                let use_ssh_terminal = mcp_cfg
-                    .as_ref()
-                    .and_then(|cfg| cfg.get("useSshTerminal"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
                 self.ops_mcp
-                    .apply_snapshot_settings(rc_enabled, mcp_mode, use_ssh_terminal)
+                    .apply_snapshot_settings(rc_enabled, mcp_mode)
                     .await;
                 if let Some(Value::Array(items)) = code_projects_val {
                     let parsed: Vec<SyncedCodeProject> = items

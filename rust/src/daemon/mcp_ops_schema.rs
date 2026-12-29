@@ -62,7 +62,7 @@ fn ssh_command_schema(mut properties: Value, required: &[&str]) -> Value {
 pub(crate) fn ops_instructions(remote_code_enabled: bool) -> String {
     let base = "PagaShell local MCP server for SSH server inspection and operations. \
 Start by calling list_sessions to find already-connected SSH sessions, or list_hosts (pass include_all: true to include Mosh/RDP/VNC/Telnet) and open_service/connect_host to open a saved service. \
-Use connect_host for a trusted SSH host. SSH commands and output follow the PagaShell AI setting: the target terminal by default, or a background channel. \
+Use connect_host for a trusted SSH host. SSH commands always use background channels without opening tabs or accessing the terminal screen. \
 For maintenance and tuning, inspect_server_profile first, then check get_server_status, get_processes, get_network_ports, and relevant config files via read_remote_file. \
 Use edit_remote_file for exact configuration edits (automatic timestamped backups + SHA-256 verification + optional validation_command) and rollback_remote_file to revert. \
 Never pass passwords or private keys in commands or file edits; use sudo -n for noninteractive elevation.";
@@ -101,12 +101,12 @@ pub(crate) fn ops_list_tools(read_only: bool, remote_code_enabled: bool) -> Vec<
         },
         McpToolDefinition {
             name: "open_service".into(),
-            description: "Connect to a saved service by host_id or exact name. Regular SSH follows the configured terminal or background mode. Background SSH requires trusted host keys. Mosh, RDP, VNC, Telnet and SFTP open workspace tabs.".into(),
+            description: "Connect to a saved service by host_id or exact name. SSH and SFTP use background SSH with trusted host keys. Mosh, RDP, VNC and Telnet open workspace tabs.".into(),
             input_schema: object_schema(json!({
                 "host_id": { "type": "string", "description": "Exact host_id from list_hosts." },
                 "name": { "type": "string", "description": "Exact saved service name when host_id is omitted." },
                 "kind": { "type": "string", "enum": ["terminal", "fileTransfer", "remoteDesktop"], "description": "Optional workspace session kind." },
-                "reuse_existing": { "type": "boolean", "description": "Reuse and focus an existing matching session if available (default true)." }
+                "reuse_existing": { "type": "boolean", "description": "Reuse a matching session if available (default true). SSH tabs keep their current focus." }
             }), &[]),
             annotations: CONNECT_ANNOTATION,
         },
@@ -116,7 +116,7 @@ pub(crate) fn ops_list_tools(read_only: bool, remote_code_enabled: bool) -> Vec<
             input_schema: object_schema(json!({
                 "host_id": { "type": "string", "description": "Exact host_id from list_hosts." },
                 "name": { "type": "string", "description": "Exact saved host name when host_id is omitted." },
-                "reuse_existing": { "type": "boolean", "description": "Reuse an existing ready SSH terminal session for this host if available (default true)." }
+                "reuse_existing": { "type": "boolean", "description": "Reuse an existing ready SSH session for this host if available (default true)." }
             }), &[]),
             annotations: CONNECT_ANNOTATION,
         },
@@ -177,10 +177,9 @@ pub(crate) fn ops_list_tools(read_only: bool, remote_code_enabled: bool) -> Vec<
         },
         McpToolDefinition {
             name: "read_terminal_output".into(),
-            description: "Read recent SSH terminal output, or only the latest background command result in background mode. Detected secrets are scrubbed.".into(),
+            description: "Read the latest MCP background command result for this SSH session. Detected secrets are scrubbed.".into(),
             input_schema: ssh_command_schema(json!({
                 "lines": { "type": "integer", "minimum": 1, "maximum": 200 },
-                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
             }), &[]),
             annotations: READ_ONLY_LOCAL,
         },
@@ -195,16 +194,15 @@ pub(crate) fn ops_list_tools(read_only: bool, remote_code_enabled: bool) -> Vec<
         McpToolDefinition {
             name: "exec_ssh_command".into(),
             description: if read_only {
-                "Run an allowlisted read-only command using the configured SSH mode. Mutating and unknown commands are rejected. Observed terminal output does not prove completion."
+                "Run an allowlisted read-only command on a background SSH exec channel. Mutating and unknown commands are rejected."
             } else {
-                "Run a command in the selected SSH terminal or on a background exec channel. Only background execution returns an exit code. Do not repeat a command because output is missing. Use sudo -n when needed."
+                "Run a command on a background SSH exec channel and return the output and exit status. Check the result before retrying. Use sudo -n when needed."
             }
             .into(),
             input_schema: ssh_command_schema(json!({
                 "command": { "type": "string" },
                 "purpose": { "type": "string" },
                 "impact": { "type": "string" },
-                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Terminal observation only; does not wait for a confirmed exit." },
                 "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 },
             }), &["command"]),
             annotations: if read_only {
@@ -249,11 +247,11 @@ pub(crate) fn ops_list_tools(read_only: bool, remote_code_enabled: bool) -> Vec<
         });
         tools.push(McpToolDefinition {
             name: "send_terminal_command".into(),
-            description: "Run a command using the configured SSH mode. Observe the terminal briefly in interactive mode or return the separate exec result in background mode.".into(),
+            description: "Alias of exec_ssh_command. Run on a background SSH channel without sending input to the terminal.".into(),
             input_schema: ssh_command_schema(json!({
                 "command": { "type": "string" },
                 "purpose": { "type": "string" },
-                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 },
             }), &["command"]),
             annotations: DESTRUCTIVE_REMOTE,
         });

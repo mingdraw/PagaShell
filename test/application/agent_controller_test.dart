@@ -648,6 +648,298 @@ void main() {
     });
   }
 
+  test('模型目录优先于型号推断，切换时只保留目标支持的思考强度', () async {
+    final connect = FakeAiConnect(
+      (_) => openAiReply('OK'),
+      getHandler: (_) => const Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'data': [
+            {
+              'id': 'gpt-5.4',
+              'supported_reasoning_efforts': ['HIGH', 'low', 'high', 'unknown'],
+            },
+            {
+              'id': 'vendor/beta',
+              'capabilities': {
+                'reasoning_effort': {
+                  'values': ['low', 'medium'],
+                },
+              },
+            },
+            {
+              'id': 'limited',
+              'supported_reasoning_levels': [
+                {'effort': 'medium'},
+                {'effort': 'high', 'supported': false},
+              ],
+            },
+            {
+              'id': 'no-reasoning',
+              'supported_parameters': ['tools', 'temperature'],
+            },
+            {'id': 'gpt-5.2', 'reasoning_efforts': <String>[]},
+            {
+              'id': 'plain',
+              'capabilities': {'reasoning': false},
+            },
+          ],
+        },
+      ),
+    );
+    final app = await setup(connect, model: 'gpt-5.4');
+    final agent = app.agent;
+    await agent.ensureCachedModels();
+    expect(agent.reasoningOptions, [
+      AiReasoningEffort.auto,
+      AiReasoningEffort.low,
+      AiReasoningEffort.high,
+    ]);
+    agent.selectReasoningEffort(AiReasoningEffort.high);
+    await agent.modesSaved;
+    await agent.send('high');
+    expect(connect.requests.last.body['reasoning_effort'], 'high');
+    await agent.selectActiveModel('vendor/beta');
+    await agent.modesSaved;
+    expect(app.settings.state.value.reasoningEffort, AiReasoningEffort.auto);
+    expect(agent.reasoningOptions, [
+      AiReasoningEffort.auto,
+      AiReasoningEffort.low,
+      AiReasoningEffort.medium,
+    ]);
+    agent.selectReasoningEffort(AiReasoningEffort.high);
+    expect(agent.activeReasoningEffort, AiReasoningEffort.auto);
+    agent.selectReasoningEffort(AiReasoningEffort.medium);
+    await agent.modesSaved;
+    await agent.selectActiveModel('limited');
+    expect(agent.reasoningOptions, [
+      AiReasoningEffort.auto,
+      AiReasoningEffort.medium,
+    ]);
+    expect(agent.activeReasoningEffort, AiReasoningEffort.medium);
+    for (final id in ['no-reasoning', 'gpt-5.2', 'plain']) {
+      await agent.selectActiveModel(id);
+      expect(agent.reasoningOptions, [AiReasoningEffort.auto], reason: id);
+    }
+    await agent.send('automatic');
+    expect(connect.requests.last.body, isNot(contains('reasoning_effort')));
+    expect(connect.requests.where((r) => r.method == 'GET'), hasLength(1));
+  });
+
+  test('Chat 目录仅声明思考开关时不提供或发送强度参数', () async {
+    final connect = FakeAiConnect(
+      (_) => openAiReply('OK'),
+      getHandler: (_) => const Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'data': [
+            {
+              'id': 'switch',
+              'reasoning_efforts': ['on', 'off'],
+            },
+            {
+              'id': 'toggle',
+              'supported_parameters': ['tools', 'thinking'],
+            },
+            {
+              'id': 'types',
+              'capabilities': {
+                'thinking': {
+                  'types': {
+                    'enabled': {'supported': true},
+                    'disabled': true,
+                  },
+                },
+              },
+            },
+            {
+              'id': 'output-only',
+              'supported_parameters': ['include_reasoning'],
+            },
+          ],
+        },
+      ),
+    );
+    final app = await setup(connect, model: 'switch');
+    final agent = app.agent;
+    await agent.ensureCachedModels();
+    for (final id in ['switch', 'toggle', 'types']) {
+      await agent.selectActiveModel(id);
+      expect(agent.reasoningOptions, [
+        AiReasoningEffort.auto,
+        AiReasoningEffort.none,
+        AiReasoningEffort.enabled,
+      ], reason: id);
+      final on = id != 'toggle';
+      agent.selectReasoningEffort(
+        on ? AiReasoningEffort.enabled : AiReasoningEffort.none,
+      );
+      await agent.modesSaved;
+      await agent.send(id);
+      expect(connect.requests.last.body['thinking'], {
+        'type': on ? 'enabled' : 'disabled',
+      });
+      expect(connect.requests.last.body, isNot(contains('reasoning_effort')));
+    }
+    await agent.selectActiveModel('output-only');
+    expect(agent.reasoningOptions, [AiReasoningEffort.auto]);
+  });
+
+  test('刷新仅返回 ID 时保留档位，之后的显式禁用会在排队消息发出前生效', () async {
+    final first = Completer<Response<dynamic>>();
+    final started = Completer<void>();
+    List<String>? efforts = ['high'];
+    final connect = FakeAiConnect(
+      (_) {
+        if (!started.isCompleted) {
+          started.complete();
+          return first.future;
+        }
+        return openAiReply('OK');
+      },
+      getHandler: (_) => Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'data': [
+            {'id': 'custom-model', 'reasoning_efforts': ?efforts},
+          ],
+        },
+      ),
+    );
+    final app = await setup(connect);
+    await app.agent.ensureCachedModels();
+    efforts = null;
+    final refreshed = await loadModels(app.agent);
+    expect(refreshed.single.efforts, {AiReasoningEffort.high});
+    app.agent.selectReasoningEffort(AiReasoningEffort.high);
+    await app.agent.modesSaved;
+    final running = app.agent.send('first');
+    await started.future;
+    final next = app.agent.send('second');
+    efforts = [];
+    await loadModels(app.agent);
+    expect(app.agent.reasoningOptions, [AiReasoningEffort.auto]);
+    first.complete(openAiReply('OK'));
+    await Future.wait([running, next]);
+    final sent = connect.requests.where((r) => r.method == 'POST');
+    expect(sent.first.body['reasoning_effort'], 'high');
+    expect(sent.last.body, isNot(contains('reasoning_effort')));
+    expect(sent, hasLength(2));
+  });
+
+  test('Responses 目录刷新后旧档位失效，使用当前模型的参数', () async {
+    var levels = ['high', 'xhigh'];
+    final connect = FakeAiConnect(
+      (_) => responsesReply([responsesText('OK')]),
+      getHandler: (_) => Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'data': [
+            {
+              'id': 'custom-model',
+              'capabilities': {
+                'reasoning': {'levels': levels},
+              },
+            },
+          ],
+        },
+      ),
+    );
+    final app = await setup(connect, format: AiApiFormat.openaiResponses);
+    await loadModels(app.agent);
+    app.agent.selectReasoningEffort(AiReasoningEffort.xhigh);
+    await app.agent.modesSaved;
+    await app.agent.send('xhigh');
+    expect(connect.requests.last.body['reasoning'], {'effort': 'xhigh'});
+    levels = ['low'];
+    await loadModels(app.agent);
+    expect(app.agent.activeReasoningEffort, AiReasoningEffort.auto);
+    await app.agent.send('automatic');
+    expect(connect.requests.last.body, isNot(contains('reasoning')));
+  });
+
+  test('Gemini 兼容网关只发送声明的 thinkingLevel，并保留网关地址', () async {
+    final connect = FakeAiConnect(
+      (_) => geminiReply('OK'),
+      getHandler: (_) => const Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'models': [
+            {
+              'name': 'models/custom-model',
+              'supportedThinkingLevels': ['LOW', 'HIGH'],
+              'supportedGenerationMethods': ['generateContent'],
+            },
+            {
+              'name': 'models/proxy',
+              'supported_thinking_levels': ['minimal'],
+            },
+          ],
+        },
+      ),
+    );
+    final app = await setup(connect, format: AiApiFormat.gemini);
+    await app.agent.ensureCachedModels();
+    expect(app.agent.reasoningOptions, [
+      AiReasoningEffort.auto,
+      AiReasoningEffort.low,
+      AiReasoningEffort.high,
+    ]);
+    app.agent.selectReasoningEffort(AiReasoningEffort.medium);
+    expect(app.agent.activeReasoningEffort, AiReasoningEffort.auto);
+    app.agent.selectReasoningEffort(AiReasoningEffort.low);
+    await app.agent.send('low');
+    expect(connect.requests.last.body['generationConfig'], {
+      'thinkingConfig': {'thinkingLevel': 'LOW'},
+    });
+    expect(Uri.parse(connect.requests.last.url!).host, 'api.test');
+    await app.agent.selectActiveModel('proxy');
+    expect(app.agent.reasoningOptions, [
+      AiReasoningEffort.auto,
+      AiReasoningEffort.minimal,
+    ]);
+  });
+
+  test('Anthropic 详情收窄目录档位，首个请求发送前重新校验', () async {
+    final connect = FakeAiConnect(
+      (_) => anthropicReply([
+        {'type': 'text', 'text': 'OK'},
+      ]),
+      getHandler: (request) => Response<dynamic>(
+        statusCode: 200,
+        body: request.url!.contains('/models/')
+            ? {
+                'id': 'custom-model',
+                'max_tokens': 8192,
+                'capabilities': {
+                  'effort': {'low': true},
+                },
+              }
+            : {
+                'data': [
+                  {
+                    'id': 'custom-model',
+                    'reasoning_efforts': ['high', 'low'],
+                  },
+                ],
+              },
+      ),
+    );
+    final app = await setup(connect, format: AiApiFormat.anthropic);
+    await app.agent.ensureCachedModels();
+    app.agent.selectReasoningEffort(AiReasoningEffort.high);
+    await app.agent.modesSaved;
+    await app.agent.send('first');
+    expect(app.agent.reasoningOptions, [
+      AiReasoningEffort.auto,
+      AiReasoningEffort.low,
+    ]);
+    expect(app.agent.activeReasoningEffort, AiReasoningEffort.auto);
+    expect(connect.requests.last.body, isNot(contains('thinking')));
+    expect(connect.requests.last.body, isNot(contains('output_config')));
+    expect(app.agent.error.value, isNull);
+  });
+
   test('Anthropic 能力限定强度，原始思考和签名随工具结果完整回传', () async {
     const thinking = {
       'type': 'thinking',
@@ -733,6 +1025,45 @@ void main() {
       isNot(contains('signed-thinking')),
     );
     expect(app.agent.error.value, isNull);
+  });
+
+  test('Anthropic 只声明 enabled 时按支持的档位设置预算', () async {
+    final connect = FakeAiConnect(
+      (_) => anthropicReply([
+        {'type': 'text', 'text': 'OK'},
+      ]),
+      getHandler: (_) => const Response<dynamic>(
+        statusCode: 200,
+        body: {
+          'data': [
+            {
+              'id': 'custom-model',
+              'max_tokens': 8192,
+              'reasoning_efforts': ['low', 'high'],
+              'capabilities': {
+                'thinking': {
+                  'types': {
+                    'enabled': {'supported': true},
+                  },
+                },
+              },
+            },
+          ],
+        },
+      ),
+    );
+    final app = await setup(connect, format: AiApiFormat.anthropic);
+    await app.agent.ensureCachedModels();
+    expect(app.agent.reasoningOptions, [
+      AiReasoningEffort.auto,
+      AiReasoningEffort.low,
+      AiReasoningEffort.high,
+    ]);
+    app.agent.selectReasoningEffort(AiReasoningEffort.high);
+    await app.agent.send('budget');
+    final body = connect.requests.last.body;
+    expect(body['thinking'], {'type': 'enabled', 'budget_tokens': 8191});
+    expect(body, isNot(contains('output_config')));
   });
 
   test('Anthropic 旧式思考使用能力预算且小于输出上限，临时测试不污染缓存', () async {
@@ -2729,7 +3060,7 @@ void main() {
       );
     });
 
-    test('GLM 仅在支持的服务端启用保留思考，兼容网关不添加厂商参数', () async {
+    test('GLM 仅在支持的服务端默认保留思考，显式开关使用 thinking.type', () async {
       for (final host in ['api.z.ai', 'open.bigmodel.cn', 'api.test']) {
         final connect = FakeAiConnect((_) => openAiReply('OK'));
         final app = await setup(
@@ -2744,10 +3075,21 @@ void main() {
               ? null
               : {'type': 'enabled', 'clear_thinking': false},
         );
+        expect(app.agent.reasoningOptions, [
+          AiReasoningEffort.auto,
+          AiReasoningEffort.none,
+          AiReasoningEffort.enabled,
+        ]);
         app.agent.selectReasoningEffort(AiReasoningEffort.none);
         await app.agent.send('no thinking');
-        expect(connect.requests.last.body['reasoning_effort'], 'none');
-        expect(connect.requests.last.body, isNot(contains('thinking')));
+        expect(connect.requests.last.body, isNot(contains('reasoning_effort')));
+        expect(connect.requests.last.body['thinking'], {'type': 'disabled'});
+        app.agent.selectReasoningEffort(AiReasoningEffort.enabled);
+        await app.agent.send('thinking');
+        expect(
+          (connect.requests.last.body['thinking'] as Map)['type'],
+          'enabled',
+        );
       }
     });
 

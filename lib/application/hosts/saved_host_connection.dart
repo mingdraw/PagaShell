@@ -132,6 +132,7 @@ Future<({SshCredentials? value, String? error})> _resolveSavedCredentials(
 Future<List<Map<String, Object?>>> listSavedHostSummaries({
   required HostController hosts,
   required SessionController sessions,
+  Object? backgroundSshOwner,
   KnownHostRepository? knownHosts,
   String? query,
   bool includeAll = false,
@@ -155,7 +156,12 @@ Future<List<Map<String, Object?>>> listSavedHostSummaries({
             (key.protocol, key.hostname, key.port),
         };
   final connected = <String, List<String>>{};
-  for (final session in sessions.sessions) {
+  final candidates = backgroundSshOwner == null
+      ? sessions.sessions
+      : sessions.sessions.followedBy(
+          sessions.backgroundSshSessions(backgroundSshOwner),
+        );
+  for (final session in candidates) {
     final ready = includeAll
         ? session.phase == SessionPhase.ready &&
               (session.kind == SessionKind.terminal ||
@@ -334,9 +340,15 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
       backgroundSshOwner != null &&
       targetKind == SessionKind.terminal &&
       host.supportsSshChannels;
+  // A saved host can be edited while its old login is still connected.
+  final user = background && reuseExisting && host.identityId != null
+      ? (await identities.findSaved(host.identityId))?.username
+      : host.username;
   bool matchesExisting(Session session) =>
       session.host.id == host.id &&
       session.kind == targetKind &&
+      (!background ||
+          (session.loginUsername ?? session.host.username) == user) &&
       (session.kind != SessionKind.terminal ||
           (session.host.moshEnabled == host.moshEnabled &&
               session.host.hostname == host.hostname &&

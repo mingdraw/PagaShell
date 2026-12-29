@@ -73,7 +73,6 @@ class McpToolExecutor implements McpServerDelegate {
     required this.gateways,
     required this.identities,
     required this.accessMode,
-    this.useSshTerminal = _terminalByDefault,
     required this.onAudit,
     this.knownHosts,
     this.remoteCode,
@@ -95,8 +94,6 @@ class McpToolExecutor implements McpServerDelegate {
   }
 
   final McpAccessMode Function() accessMode;
-  static bool _terminalByDefault() => true;
-  final bool Function() useSshTerminal;
   SshExecOutput _backgroundOutput = SshExecOutput();
 
   void resetBackgroundSsh() {
@@ -116,7 +113,7 @@ class McpToolExecutor implements McpServerDelegate {
   String get instructions =>
       'PagaShell local MCP server for SSH server inspection and operations. '
       'Start by calling list_sessions to find already-connected SSH sessions, or list_hosts (pass include_all: true to include Mosh/RDP/VNC/Telnet) and open_service/connect_host to open a saved service. '
-      'Use connect_host for a trusted SSH host. SSH commands and output follow the PagaShell AI setting: the target terminal by default, or a background channel. '
+      'Use connect_host for a trusted SSH host. SSH commands always use background channels without opening tabs or accessing the terminal screen. '
       'For maintenance and tuning, inspect_server_profile first, then check get_server_status, get_processes, get_network_ports, and relevant config files via read_remote_file. '
       'Use edit_remote_file for exact configuration edits (automatic timestamped backups + SHA-256 verification + optional validation_command) and rollback_remote_file to revert. '
       'Never pass passwords or private keys in commands or file edits; use sudo -n for noninteractive elevation.'
@@ -214,7 +211,7 @@ class McpToolExecutor implements McpServerDelegate {
         ),
         const McpToolDefinition(
           name: 'open_service',
-          description: 'Connect to a saved service by host_id or exact name. Regular SSH follows the configured terminal or background mode. Background SSH requires trusted host keys. Mosh, RDP, VNC, Telnet and SFTP open workspace tabs.',
+          description: 'Connect to a saved service by host_id or exact name. SSH and SFTP use background SSH with trusted host keys. Mosh, RDP, VNC and Telnet open workspace tabs.',
           inputSchema: {
             'type': 'object',
             'properties': {
@@ -234,7 +231,7 @@ class McpToolExecutor implements McpServerDelegate {
               },
               'reuse_existing': {
                 'type': 'boolean',
-                'description': 'Reuse and focus an existing matching session if available (default true).',
+                'description': 'Reuse a matching session if available (default true). SSH tabs keep their current focus.',
               },
             },
             'additionalProperties': false,
@@ -257,7 +254,7 @@ class McpToolExecutor implements McpServerDelegate {
               },
               'reuse_existing': {
                 'type': 'boolean',
-                'description': 'Reuse an existing ready SSH terminal session for this host if available (default true).',
+                'description': 'Reuse an existing ready SSH session for this host if available (default true).',
               },
             },
             'additionalProperties': false,
@@ -291,7 +288,7 @@ class McpToolExecutor implements McpServerDelegate {
         ),
         _tool(
           SshTool.terminal,
-          'Read recent SSH terminal output, or only the latest background command result in background mode. Detected secrets are scrubbed.',
+          'Read the latest MCP background command result for this SSH session. Detected secrets are scrubbed.',
           _readOnlyAnnotation,
         ),
         _tool(
@@ -302,8 +299,8 @@ class McpToolExecutor implements McpServerDelegate {
         _tool(
           SshTool.exec,
           readOnly
-              ? 'Run an allowlisted read-only command using the configured SSH mode. Mutating and unknown commands are rejected. Observed terminal output does not prove completion.'
-              : 'Run a command in the selected SSH terminal or on a background exec channel. Only background execution returns an exit code. Do not repeat a command because output is missing. Use sudo -n when needed.',
+              ? 'Run an allowlisted read-only command on a background SSH exec channel. Mutating and unknown commands are rejected.'
+              : 'Run a command on a background SSH exec channel and return the output and exit status. Check the result before retrying. Use sudo -n when needed.',
           readOnly ? _readOnlyRemoteAnnotation : _destructiveRemoteAnnotation,
         ),
         if (!readOnly) ...[
@@ -319,7 +316,7 @@ class McpToolExecutor implements McpServerDelegate {
           ),
           _tool(
             SshTool.send,
-            'Run a command using the configured SSH mode. Observe the terminal briefly in interactive mode or return the separate exec result in background mode.',
+            'Alias of exec_ssh_command. Run on a background SSH channel without sending input to the terminal.',
             _destructiveRemoteAnnotation,
           ),
         ],
@@ -618,8 +615,6 @@ class McpToolExecutor implements McpServerDelegate {
           );
         }
       }
-      // Attach the observer synchronously for live sessions so even the first
-      // screen update after the call is captured.
       final resolved = byHost
           ? await _connectOperationTarget(arguments)
           : _resolveReadySshSession(arguments['session_id']);
@@ -655,24 +650,13 @@ class McpToolExecutor implements McpServerDelegate {
 
         case 'read_terminal_output':
           final lines = boundedInt(arguments['lines'], 120, 1, 200);
-          if (!useSshTerminal()) {
-            final output = _backgroundOutput.read(
-              _liveSession(target),
-              lines: lines,
-            );
-            return finish(
-              McpToolResult(text: jsonEncode(output)),
-              note: 'background SSH',
-            );
-          }
-          final waitMs = boundedInt(arguments['wait_ms'], 0, 0, 5000);
-          final observation = _observe(target, waitMs, lines: lines);
-          final output = observation == null
-              ? readTerminalSnapshot(target, lines: lines)
-              : await observation.result;
+          final output = _backgroundOutput.read(
+            _liveSession(target),
+            lines: lines,
+          );
           return finish(
             McpToolResult(text: jsonEncode(output)),
-            note: '$lines lines',
+            note: 'background SSH',
           );
 
         case 'exec_ssh_command':
@@ -741,7 +725,7 @@ class McpToolExecutor implements McpServerDelegate {
 
   Iterable<Session> get _operationSessions sync* {
     yield* sessions.sessions;
-    if (!useSshTerminal()) yield* sessions.backgroundSshSessions(this);
+    yield* sessions.backgroundSshSessions(this);
   }
 
   Future<OpenSavedHostOutcome> _connectOperationTarget(
@@ -756,23 +740,15 @@ class McpToolExecutor implements McpServerDelegate {
         error: 'Specify either one exact host_id or a session_id.',
       );
     }
-    final terminal = useSshTerminal();
-    final outcome = await openSavedHostSession(
+    return openSavedHostSession(
       sessions: sessions,
       hosts: hosts,
       gateways: gateways,
       identities: identities,
       hostId: hostId,
       sshOnly: true,
-      backgroundSshOwner: terminal ? null : this,
-      cancelled: () => terminal != useSshTerminal(),
+      backgroundSshOwner: this,
     );
-    if (terminal != useSshTerminal()) {
-      return const OpenSavedHostOutcome(
-        error: 'SSH mode changed. Nothing executed.',
-      );
-    }
-    return outcome;
   }
 
   OpenSavedHostOutcome _resolveReadySshSession(Object? rawId) {
@@ -785,7 +761,7 @@ class McpToolExecutor implements McpServerDelegate {
       if (!isReadySshSession(match)) {
         return OpenSavedHostOutcome(
           error:
-              'No ready SSH terminal session with session_id "$id". Call list_sessions or connect_host first.',
+              'No ready SSH session with session_id "$id". Call list_sessions or connect_host first.',
         );
       }
       return OpenSavedHostOutcome(session: match);
@@ -843,6 +819,7 @@ class McpToolExecutor implements McpServerDelegate {
   }) => listSavedHostSummaries(
     hosts: hosts,
     sessions: sessions,
+    backgroundSshOwner: this,
     knownHosts: knownHosts,
     query: query,
     includeAll: includeAll,
@@ -865,7 +842,8 @@ class McpToolExecutor implements McpServerDelegate {
     final rawName = arguments['name'];
     final hostId = rawHostId is String ? rawHostId.trim() : '';
     final name = rawName is String ? rawName.trim() : '';
-    final terminal = useSshTerminal();
+    // SFTP tools use the same background SSH transport as exec.
+    final fileTransfer = rawKind is String && rawKind.trim() == 'fileTransfer';
     final OpenSavedHostOutcome outcome;
     try {
       outcome = await openSavedHostSession(
@@ -875,12 +853,11 @@ class McpToolExecutor implements McpServerDelegate {
         identities: identities,
         hostId: hostId,
         name: name,
-        kindName: rawKind as String?,
+        kindName: fileTransfer ? null : rawKind as String?,
         reuseExisting: arguments['reuse_existing'] != false,
-        sshOnly: sshOnly,
-        requireTrustedHostKey: sshOnly,
-        backgroundSshOwner: terminal ? null : this,
-        cancelled: () => terminal != useSshTerminal(),
+        sshOnly: sshOnly || fileTransfer,
+        requireTrustedHostKey: sshOnly || fileTransfer,
+        backgroundSshOwner: this,
       );
     } on ArgumentError {
       if (sshOnly) rethrow;
@@ -919,10 +896,7 @@ class McpToolExecutor implements McpServerDelegate {
       if (!sshOnly) ...{'opened': true, 'ready': !pending},
       'session_id': session.id,
       'host_id': host!.id,
-      if (!terminal &&
-          host.supportsSshChannels &&
-          session.kind == SessionKind.terminal)
-        'sshExecution': 'background',
+      if (host.supportsSshChannels) 'sshExecution': 'background',
       'name': host.name,
       'hostname': host.hostname,
       'port': host.port,
@@ -933,7 +907,9 @@ class McpToolExecutor implements McpServerDelegate {
       } else ...{
         'protocol': host.serviceType.name,
         if (!pending && host.moshEnabled) 'moshEnabled': true,
-        'kind': session.kind.name,
+        'kind': fileTransfer
+            ? SessionKind.fileTransfer.name
+            : session.kind.name,
         'phase': session.phase.name,
         'reused': outcome.reused,
         if (pending)
@@ -1017,9 +993,6 @@ class McpToolExecutor implements McpServerDelegate {
     if (denial != null) return denial;
     final command = arguments['command'] as String;
     final risk = classifyShellCommand(command);
-    if (useSshTerminal()) {
-      return _sendTerminalCommand(arguments, target, command, risk);
-    }
     final source = _liveSession(target)?.engineSession;
     if (source is! SshExecSource) {
       return _toolError(
@@ -1210,60 +1183,4 @@ class McpToolExecutor implements McpServerDelegate {
       return _fileFailure(error, path);
     }
   }
-
-  Future<_ToolOutcome> _sendTerminalCommand(
-    Map<String, dynamic> arguments,
-    Session target,
-    String command,
-    AgentCommandRisk risk,
-  ) async {
-    if (_liveSession(target) == null ||
-        !sessions.canSendCommandToSession(target.id) ||
-        !acceptsSshToolInput(target)) {
-      return _toolError(
-        'The selected SSH terminal is not ready to accept input.',
-        'terminal unavailable',
-      );
-    }
-    final waitMs = boundedInt(arguments['wait_ms'], 1500, 0, 5000);
-    final observation = _observe(target, waitMs, sendingCommand: true);
-    final sent = queueSshToolCommand(
-      target,
-      () => sessions.sendCommandToSession(target.id, command),
-    );
-    if (!sent) {
-      observation?.cancel();
-      return _toolError(
-        'Failed to queue command to SSH terminal.',
-        'send failed',
-      );
-    }
-    final terminalJson = observation == null
-        ? readTerminalSnapshot(target)
-        : await observation.result;
-    return _toolJson({
-      'inputSent': true,
-      'completionKnown': false,
-      'risk': risk.name,
-      'session_id': target.id,
-      'command': scrubAgentOutput(command),
-      'terminal': terminalJson,
-      'note': 'Input was queued to the interactive terminal. Observed screen output is evidence, not proof of command completion or exit code.',
-    }, truncateToolOutput(command, maxChars: 80));
-  }
-
-  TerminalObservation? _observe(
-    Session target,
-    int waitMs, {
-    int lines = 120,
-    bool sendingCommand = false,
-  }) => waitMs > 0 && target.terminal != null
-      ? observeTerminalOutput(
-          target,
-          live: () => useSshTerminal() ? _liveSession(target) : null,
-          timeout: Duration(milliseconds: waitMs),
-          lines: lines,
-          sendingCommand: sendingCommand,
-        )
-      : null;
 }
