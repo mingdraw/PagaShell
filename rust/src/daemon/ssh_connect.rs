@@ -1039,6 +1039,7 @@ mod tests {
         let endpoint = sample_endpoint("h1", 22);
         let handshake = SshHandshake {
             session_id: 99,
+            paga_link_profile: None,
             key_type: "ssh-ed25519".into(),
             fingerprint: "SHA256:new-key".into(),
         };
@@ -1071,6 +1072,7 @@ mod tests {
         let endpoint = sample_endpoint("h1", 22);
         let handshake = SshHandshake {
             session_id: 1,
+            paga_link_profile: None,
             key_type: "ssh-ed25519".into(),
             fingerprint: "SHA256:first".into(),
         };

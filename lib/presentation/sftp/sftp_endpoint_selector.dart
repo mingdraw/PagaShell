@@ -9,6 +9,7 @@ import '../../application/session/session.dart';
 import '../../application/session/session_controller.dart';
 import '../../application/settings/settings_controller.dart';
 import '../../domain/entities/host.dart';
+import '../../domain/ssh/pagalink.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../components/app_icon.dart';
 import '../components/app_list_row.dart';
@@ -328,6 +329,14 @@ class _SftpEndpointSelectorState extends State<SftpEndpointSelector> {
 
 enum _RouteChoice { auto, relay, refresh }
 
+extension PagaLinkRouteHint on PagaLinkPath {
+  String? get hint => switch (this) {
+    PagaLinkPath.fast => '两端均通过 PagaLink 连接，文件经本机内存中转，无需端口映射'.tr,
+    PagaLinkPath.partial => '仅一端通过 PagaLink 连接，文件由 PagaShell 中转'.tr,
+    PagaLinkPath.ordinary => null,
+  };
+}
+
 /// 显示当前两栏的路径。实际传输路径仍由每条任务单独报告。
 class const SftpRouteMenu({
   super.key,
@@ -335,6 +344,7 @@ class const SftpRouteMenu({
   required final String leftName,
   required final String rightName,
   required final bool connected,
+  final PagaLinkPath pagaLink = PagaLinkPath.ordinary,
   required final ValueChanged<bool> onRelayChanged,
   required final VoidCallback onRefresh,
 }) extends StatelessWidget {
@@ -372,9 +382,13 @@ class const SftpRouteMenu({
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
     final direct = route?.direct == true;
+    final viaPagaLink = pagaLink != PagaLinkPath.ordinary;
+    final fast = pagaLink == PagaLinkPath.fast;
     final push = route == SftpCopyRoute.directPush;
     final label = !connected
         ? '已断开'.tr
+        : fast
+        ? 'PagaLink 快速'.tr
         : route == null
         ? '检测中…'.tr
         : (direct ? '直连' : '中转').tr;
@@ -387,20 +401,21 @@ class const SftpRouteMenu({
               'from': push ? leftName : rightName,
               'to': push ? rightName : leftName,
             }),
-            SftpCopyRoute.relayManual => '已手动选择 PagaShell 中转'.tr,
+            SftpCopyRoute.relayManual =>
+              pagaLink.hint ?? '已手动选择 PagaShell 中转'.tr,
             SftpCopyRoute.relayInterrupted => '直连已断开，后续传输将通过 PagaShell 中转'.tr,
             SftpCopyRoute.relayUnsupported => '当前环境不支持直连，将通过 PagaShell 中转'.tr,
             SftpCopyRoute.relayUnreachable =>
               '服务间 SSH 连接或认证失败，将通过 PagaShell 中转'.tr,
           };
-    final color = connected && direct
+    final color = connected && (direct || fast)
         ? AppTheme.workbenchAccent(context)
         : colors.mutedForeground;
     return shadcn.Tooltip(
       tooltip: (context) => AppTheme.tooltip(context, child: Text(hint)),
       child: AppSurfaceAction(
         key: const ValueKey('sftp-route-selector'),
-        onTap: connected ? () => _open(context) : null,
+        onTap: connected && !viaPagaLink ? () => _open(context) : null,
         hoverColor: AppTheme.fileToolbarHover(context),
         borderRadius: BorderRadius.circular(AppTheme.menuItemRadius),
         child: SizedBox(
@@ -435,7 +450,7 @@ class const SftpRouteMenu({
                       color: color,
                     ),
                   ),
-                  if (connected)
+                  if (connected && !viaPagaLink)
                     AppIcon(AppIcons.chevronDown, size: 11, color: color),
                 ],
               ),

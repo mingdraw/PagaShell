@@ -11,7 +11,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-fn ephemeral_key() -> PrivateKey {
+pub(super) fn ephemeral_key() -> PrivateKey {
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).unwrap();
     PrivateKey::new(

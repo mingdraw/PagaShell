@@ -58,6 +58,7 @@ class _SessionRuntime({
   Future<void>? opening;
   LocalTerminalProcess? localTerminal;
   Future<SshEngineSession>? fileTransferReconnect;
+  late final fileRoute = FileSshRoute();
   late final filePeers = <String, FileTransferPeer>{};
   _DockerLogsConnection? dockerLogs;
   Future<void>? proxyCleanup;

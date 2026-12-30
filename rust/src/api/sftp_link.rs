@@ -41,6 +41,10 @@ impl Link {
         else {
             anyhow::bail!(SSH_CONNECTION_CLOSED);
         };
+        anyhow::ensure!(
+            a.peer.paga_link_profile.is_none() && b.peer.paga_link_profile.is_none(),
+            "PagaLink 文件会话不支持服务器间直连"
+        );
         if let Some(current) = a.copy_links.get(&second) {
             let failed = matches!(
                 *current.route.borrow(),

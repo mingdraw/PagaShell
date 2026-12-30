@@ -13,7 +13,7 @@ import 'server_status.dart';
 import 'terminal.dart';
 
 // These functions are ignored because they are not marked as `pub`: `acquire`, `authenticate_inner`, `authenticate_with_agent`, `authenticate`, `bind_local_forward_ports`, `bounded_exec`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `connect`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `disconnect`, `docker_api_channel`, `download_inner`, `file_progress`, `finish_block`, `finish_transfer`, `forward_listener`, `handshake_inner`, `handshake`, `hardware_aes_available`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge_for_sample`, `merge`, `negotiate_rsa_sha2`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_download`, `open_sftp`, `open_upload`, `permit`, `plan`, `process_exec`, `process_target_command`, `progress_reporter`, `prune_expired_transfer_sftp`, `read_only_exec`, `read_small_text_bytes`, `read_small_text`, `read`, `reconnect_for_open`, `recorder`, `register_remote_forwards`, `register_transfer`, `relay`, `release`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `report`, `resume_mismatch`, `run`, `save_small_text`, `server_status_command`, `session_data`, `session_handle`, `sftp_channel_failed`, `sftp_client_config`, `sftp_transfer_error`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `spawn_transfer_sftp_reaper`, `ssh_gateway_handle`, `ssh_handshake_addresses`, `ssh_read_server_status`, `ssh_session_is_alive`, `ssh_start_daemon_x11`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_program`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_io`, `transfer_single`, `unregister_transfer`, `upload_inner`, `validate_forward_specs`, `with_metadata_sftp`, `with_status_output`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Connection`, `Credentials`, `ForwardRoute`, `Forwards`, `FrameAckRegistration`, `IncomingRemoteForward`, `KeyOpsExecOutput`, `PendingSession`, `PinningHandler`, `PooledTransferSftp`, `ReadOnlyExecPolicy`, `SessionEntry`, `ShellCmd`, `ShellProgram`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferCancellation`, `TransferMode`, `TransferSftp`, `TransferTimeout`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Connection`, `Credentials`, `DirectPath`, `ForwardRoute`, `Forwards`, `FrameAckRegistration`, `IncomingRemoteForward`, `KeyOpsExecOutput`, `PendingSession`, `PinningHandler`, `PooledTransferSftp`, `ReadOnlyExecPolicy`, `SessionEntry`, `ShellCmd`, `ShellProgram`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferCancellation`, `TransferMode`, `TransferSftp`, `TransferTimeout`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `check_server_key`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `hash`, `server_channel_open_forwarded_streamlocal`, `server_channel_open_forwarded_tcpip`, `server_channel_open_x11`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
@@ -43,6 +43,17 @@ Future<void> sftpSaveText({
 /// 只进行 SSH 握手并返回服务器指纹。此阶段不接收或发送密码。
 Future<SshHandshake> sshHandshake({required String host, required int port}) =>
     RustLib.instance.api.crateApiSshSshHandshake(host: host, port: port);
+
+/// 文件会话先询问本机 PagaLink，只有未归属的目标可使用普通 SSH。
+Future<SshHandshake> sshHandshakeForFiles({
+  required String host,
+  required int port,
+  String? requiredProfile,
+}) => RustLib.instance.api.crateApiSshSshHandshakeForFiles(
+  host: host,
+  port: port,
+  requiredProfile: requiredProfile,
+);
 
 /// Keep host trust tied to the original hostname and UDP tied to this exact
 /// IPv4 or IPv6 TCP peer, including its IPv6 scope.
@@ -365,8 +376,10 @@ Stream<TransferProgress> sftpUpload({
   resume: resume,
 );
 
-SftpCopyCheckpoint sftpCopyCheckpoint() =>
-    RustLib.instance.api.crateApiSshSftpCopyCheckpoint();
+SftpCopyCheckpoint sftpCopyCheckpoint({bool? publishReplace}) => RustLib
+    .instance
+    .api
+    .crateApiSshSftpCopyCheckpoint(publishReplace: publishReplace);
 
 /// 两栏就绪后建立一条可双向使用的原生 SFTP 连接。只有手动重新检测才刷新已失败的路径。
 Stream<SftpCopyRoute?> sftpPrepareCopy({
@@ -600,16 +613,21 @@ class SshHandshake {
   final int sessionId;
   final String keyType;
   final String fingerprint;
+  final String? pagaLinkProfile;
 
   const SshHandshake({
     required this.sessionId,
     required this.keyType,
     required this.fingerprint,
+    this.pagaLinkProfile,
   });
 
   @override
   int get hashCode =>
-      sessionId.hashCode ^ keyType.hashCode ^ fingerprint.hashCode;
+      sessionId.hashCode ^
+      keyType.hashCode ^
+      fingerprint.hashCode ^
+      pagaLinkProfile.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -618,7 +636,8 @@ class SshHandshake {
           runtimeType == other.runtimeType &&
           sessionId == other.sessionId &&
           keyType == other.keyType &&
-          fingerprint == other.fingerprint;
+          fingerprint == other.fingerprint &&
+          pagaLinkProfile == other.pagaLinkProfile;
 }
 
 /// Only explicitly started X11 sessions use this stream. Ordinary terminals

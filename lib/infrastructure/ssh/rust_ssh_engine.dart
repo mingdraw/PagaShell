@@ -30,6 +30,7 @@ import '../../domain/ssh/docker_manager.dart';
 import '../../domain/ssh/firewall.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/network_ports.dart';
+import '../../domain/ssh/pagalink.dart';
 import '../../domain/ssh/process_manager.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/ssh/ssh_agent.dart';
@@ -125,6 +126,7 @@ class _Opening {
 class const RustSshEngine({final Future<String?> Function()? readAgentEndpoint})
     implements
         SshEngine,
+        FileSshEngine,
         MoshEngine,
         X11DisplayProbe,
         PrivateKeyValidator,
@@ -351,6 +353,21 @@ class const RustSshEngine({final Future<String?> Function()? readAgentEndpoint})
     gateway: gateway,
   );
 
+  @override
+  Future<SshEngineSession> connectFile(
+    Host host,
+    SshCredentials credentials, {
+    required HostKeyVerifier verifyHostKey,
+    required Future<void> cancelled,
+    String? requiredProfile,
+  }) => _connect(
+    host,
+    credentials,
+    verifyHostKey: verifyHostKey,
+    cancelled: cancelled,
+    file: (requiredProfile: requiredProfile),
+  );
+
   Future<_RustEngineSession> _connect(
     Host host,
     SshCredentials credentials, {
@@ -358,18 +375,24 @@ class const RustSshEngine({final Future<String?> Function()? readAgentEndpoint})
     Future<void>? cancelled,
     SshGateway? gateway,
     List<String> directAddresses = const [],
-  }) async => _RustEngineSession(
-    await _connectNative(
+    ({String? requiredProfile})? file,
+  }) async {
+    final native = await _connectNative(
       host,
       credentials,
       verifyHostKey: verifyHostKey,
       cancelled: cancelled,
       gateway: gateway,
       directAddresses: directAddresses,
-    ),
-    credentials.username ?? host.username,
-    credentials.password,
-  );
+      file: file,
+    );
+    return _RustEngineSession(
+      native.id,
+      credentials.username ?? host.username,
+      credentials.password,
+      native.profile,
+    );
+  }
 
   @override
   Future<LocalTerminalProcess> connectMosh(
@@ -380,24 +403,26 @@ class const RustSshEngine({final Future<String?> Function()? readAgentEndpoint})
     required int cols,
     required int rows,
   }) async => RustLocalTerminalEngine.attachMosh(
-    await _connectNative(
+    (await _connectNative(
       host,
       credentials,
       verifyHostKey: verifyHostKey,
       cancelled: cancelled,
       moshSize: (cols: cols, rows: rows),
-    ),
+    )).id,
   );
 
-  Future<int> _connectNative(
+  Future<({int id, String? profile})> _connectNative(
     Host host,
     SshCredentials credentials, {
     HostKeyVerifier? verifyHostKey,
     Future<void>? cancelled,
     SshGateway? gateway,
     List<String> directAddresses = const [],
+    ({String? requiredProfile})? file,
     ({int cols, int rows})? moshSize,
   }) async {
+    String? profile;
     if (moshSize != null) {
       if (!host.moshEnabled || !host.hasValidServiceAuth || gateway != null) {
         throw const SshEngineException('Mosh 仅支持直连，请检查服务配置');
@@ -432,6 +457,13 @@ class const RustSshEngine({final Future<String?> Function()? readAgentEndpoint})
         throw const SshEngineException('未配置主机密钥校验，已拒绝连接');
       }
       Future<rust.SshHandshake> handshakeDirect(Host endpoint) async {
+        if (file != null) {
+          return rust.sshHandshakeForFiles(
+            host: endpoint.hostname,
+            port: endpoint.port,
+            requiredProfile: file.requiredProfile,
+          );
+        }
         final addresses = directAddresses.isNotEmpty
             ? directAddresses
             : [endpoint.hostname];
@@ -471,9 +503,13 @@ class const RustSshEngine({final Future<String?> Function()? readAgentEndpoint})
               );
         ownedIds.add(handshake.sessionId);
         opening.check();
+        profile = handshake.pagaLinkProfile;
+        if (file?.requiredProfile != null && file?.requiredProfile != profile) {
+          throw const SshEngineException('PagaLink 路由已变化，请恢复原 VPN 后重试');
+        }
         final accepted = await verifyHostKey(
           SshHostKey(
-            hostname: endpoint.hostname,
+            hostname: fileTrustHostname(endpoint.hostname, profile),
             port: endpoint.port,
             keyType: handshake.keyType,
             fingerprint: handshake.fingerprint,
@@ -537,16 +573,17 @@ class const RustSshEngine({final Future<String?> Function()? readAgentEndpoint})
       );
       if (moshSize != null) {
         // The bootstrap must be disconnected in finally, including on success.
-        return await rust.moshOpen(
+        final id = await rust.moshOpen(
           sessionId: sessionId,
           udpPorts: host.moshUdpPorts,
           cols: moshSize.cols,
           rows: moshSize.rows,
         );
+        return (id: id, profile: null);
       }
       // Rust 目标会话接管网关链路的生命周期，关闭目标时沿上级递归关闭全部跳板。
       opening.handOver();
-      return sessionId;
+      return (id: sessionId, profile: profile);
     } on SshEngineException {
       rethrow;
     } on AnyhowException catch (e) {
@@ -1576,6 +1613,7 @@ class _RustEngineSession
     with RustTerminalRecorder
     implements
         SshEngineSession,
+        PagaLinkSession,
         ResumableSftpSession,
         RemoteCopySession,
         TransferTargetSource,
@@ -1603,7 +1641,15 @@ class _RustEngineSession
         TerminalHistorySource,
         X11TerminalSource,
         TerminalScreenSource {
-  _RustEngineSession(this._sessionId, this._username, String? password) {
+  @override
+  final String? pagaLinkProfile;
+
+  _RustEngineSession(
+    this._sessionId,
+    this._username,
+    String? password,
+    this.pagaLinkProfile,
+  ) {
     // The one-line askpass protocol cannot represent all SSH passwords.
     // Check once, never encode or inspect a password while building a pane.
     if (password != null &&
@@ -2417,7 +2463,9 @@ class _RustEngineSession
         destinationId: destination._sessionId,
         checkpoint: checkpoint == null
             ? null
-            : _copyCheckpoints[checkpoint] ??= rust.sftpCopyCheckpoint(),
+            : _copyCheckpoints[checkpoint] ??= rust.sftpCopyCheckpoint(
+                publishReplace: checkpoint.publishReplace,
+              ),
         authorization: authorization,
         relayOnly: relayOnly,
         transferId: transferId,

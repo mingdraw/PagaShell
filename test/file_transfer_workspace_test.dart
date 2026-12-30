@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -16,6 +17,7 @@ import 'package:pagashell/domain/entities/app_theme_mode.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/ssh/docker_manager.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
+import 'package:pagashell/domain/ssh/pagalink.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/presentation/sftp/file_browser_pane.dart';
 import 'package:pagashell/presentation/sftp/sftp_panel.dart';
@@ -33,7 +35,7 @@ import 'support/in_memory_local_file_repository.dart';
 import 'support/shadcn_test_app.dart';
 import 'support/widget_capture.dart';
 
-class _Engine implements SshEngine {
+class _Engine implements SshEngine, FileSshEngine {
   _Engine(this.localFiles);
 
   final InMemoryLocalFileRepository localFiles;
@@ -41,6 +43,47 @@ class _Engine implements SshEngine {
   final logins = <String>[];
   Future<void> Function(Host)? beforeConnect;
   Stream<SftpCopyRoute> Function()? prepare;
+  final routes = <String, String>{};
+  final discoveries = <(String, String?)>[];
+  bool ambiguous = false;
+  bool presentKey = false;
+
+  @override
+  Future<SshEngineSession> connectFile(
+    Host host,
+    SshCredentials credentials, {
+    required HostKeyVerifier verifyHostKey,
+    required Future<void> cancelled,
+    String? requiredProfile,
+  }) async {
+    discoveries.add((host.hostname, requiredProfile));
+    if (ambiguous && requiredProfile == null) {
+      throw const SshEngineException('多个 VPN 同时匹配此服务，PagaLink 无法确定唯一链路');
+    }
+    final profile = routes[host.id];
+    if (requiredProfile != null && requiredProfile != profile) {
+      throw const SshEngineException('PagaLink 路由已变化，请恢复原 VPN 后重试');
+    }
+    if (presentKey &&
+        !await verifyHostKey(
+          SshHostKey(
+            hostname: fileTrustHostname(host.hostname, profile),
+            port: host.port,
+            keyType: 'ssh-ed25519',
+            fingerprint: 'test-$profile',
+          ),
+        )) {
+      throw const SshEngineException('主机密钥未获信任，已取消连接');
+    }
+    final session = await connect(
+      host,
+      credentials,
+      verifyHostKey: verifyHostKey,
+      cancelled: cancelled,
+    );
+    (session as _TransferSession).pagaLinkProfile = profile;
+    return session;
+  }
 
   @override
   Future<SshEngineSession> connect(
@@ -62,8 +105,11 @@ class _Engine implements SshEngine {
   }
 }
 
-class _TransferSession extends FakeRemoteCopySession {
+class _TransferSession extends FakeRemoteCopySession
+    implements PagaLinkSession {
   _TransferSession({required super.localFiles});
+  @override
+  String? pagaLinkProfile;
 
   StreamController<SftpTransferProgress>? pendingDownload;
   final resumedDownloads = <(String, String)>[];
@@ -267,6 +313,299 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
   }
+
+  Future<void> addOverlappingService(WidgetTester tester) async {
+    final hosts = Get.find<HostController>();
+    await hosts.save(
+      Host(
+        id: 'h2',
+        name: 'db-02',
+        hostname: 'example.test',
+        identityId: hosts.sorted.single.identityId,
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('PagaLink 同址复用各自已验证的服务归属，无需手动选择', (tester) async {
+    final (engine, _) = await pumpApp(tester);
+    await addOverlappingService(tester);
+    engine.routes.addAll({'h1': 'vpn-a', 'h2': 'vpn-b'});
+    // Earlier logins resolved unambiguously before both networks overlapped.
+    await menuAction(tester, '文件传输');
+    await dragService(tester, 'h2');
+    expect(engine.logins, ['h1', 'h2']);
+    engine.ambiguous = true;
+    await tapControl(tester, 'open-file-transfer');
+    await dragService(tester, 'h2', right: true);
+    await dragService(tester, 'h1');
+    expect(engine.logins, ['h1', 'h2', 'h2', 'h1']);
+    expect(engine.discoveries, [
+      ('example.test', null),
+      ('example.test', null),
+      ('example.test', 'vpn-b'),
+      ('example.test', 'vpn-a'),
+    ]);
+    expect(find.text('PagaLink 快速'), findsOneWidget);
+    expect(engine.sessions.expand((s) => s.preparations), isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('PagaLink 同址但服务不同，不能套用另一端的 VPN 或弹窗询问', (tester) async {
+    final (engine, _) = await pumpApp(tester);
+    await addOverlappingService(tester);
+    engine.routes['h1'] = 'vpn-a';
+    await tapControl(tester, 'open-file-transfer');
+    await dragService(tester, 'h1', right: true);
+    engine.ambiguous = true;
+    await dragService(tester, 'h2');
+    expect(engine.discoveries, [
+      ('example.test', null),
+      ('example.test', null),
+    ]);
+    expect(find.text('多个 VPN 同时匹配此服务，PagaLink 无法确定唯一链路'), findsOneWidget);
+    expect(Get.isDialogOpen, isNot(true));
+    expect(engine.logins, ['h1']);
+    expect(find.text('PagaLink 快速'), findsNothing);
+    expect(Get.find<TransferController>().tasks, isEmpty);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('PagaLink 关闭原标签后不再复用旧归属', (tester) async {
+    final (engine, _) = await pumpApp(tester);
+    engine.routes['h1'] = 'vpn-a';
+    await tapControl(tester, 'open-file-transfer');
+    await dragService(tester, 'h1', right: true);
+    final controller = Get.find<SessionController>();
+    await controller.close(controller.sessions.single.id);
+    await tester.pumpAndSettle();
+    engine.ambiguous = true;
+    await tapControl(tester, 'open-file-transfer');
+    await dragService(tester, 'h1', right: true);
+    expect(engine.discoveries.last, ('example.test', null));
+    expect(Get.isDialogOpen, isNot(true));
+    expect(engine.logins, ['h1']);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  test('PagaLink 分别校验同址不同 VPN 的指纹，失效或变更时停止登录', () async {
+    final engine = _Engine(InMemoryLocalFileRepository())..presentKey = true;
+    final trusted = <String, String>{};
+    Future<void> dial(FileSshRoute route, String id) async {
+      engine.routes['h'] = id;
+      final session = await route.connect(
+        engine,
+        const Host(id: 'h', name: 'ssh', hostname: 'example.test'),
+        const SshCredentials.agent(),
+        cancelled: Completer<void>().future,
+        verifyHostKey: (key) async =>
+            trusted.putIfAbsent(key.hostname, () => key.fingerprint) ==
+            key.fingerprint,
+      );
+      await session.close();
+    }
+
+    final first = FileSshRoute();
+    await dial(first, 'vpn-a');
+    await dial(FileSshRoute(), 'vpn-b');
+    await dial(first, 'vpn-a');
+    expect(trusted.length, 2);
+    expect(fileTrustHostname('example.test', null), 'example.test');
+    expect(trusted.containsKey('example.test'), isFalse);
+    trusted[fileTrustHostname('example.test', 'vpn-b')] = 'changed';
+    await expectLater(
+      dial(FileSshRoute(), 'vpn-b'),
+      throwsA(isA<SshEngineException>()),
+    );
+    await expectLater(dial(first, 'vpn-b'), throwsA(isA<SshEngineException>()));
+    expect(engine.logins.length, 3);
+  });
+
+  testWidgets('PagaLink 自动识别双端，不读剪贴板，不探测直连，进度保留入队时链路', (tester) async {
+    final (engine, key) = await pumpApp(tester);
+    await addTransferHosts(tester);
+    engine.routes.addAll({'h1': 'vpn-a', 'h2': 'vpn-b'});
+    var reads = 0;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.getData') reads++;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tapControl(tester, 'open-file-transfer');
+    expect(find.textContaining('PagaLink'), findsNothing);
+    expect(control('sftp-pagalink'), findsNothing);
+    expect(engine.discoveries, isEmpty);
+    await captureWidget(tester, key, 'pagalink-auto-empty');
+    await dragService(tester, 'h1', right: true);
+    expect(find.text('PagaLink 快速'), findsNothing);
+    await dragService(tester, 'h2');
+    expect(engine.discoveries, [('example.test', null), ('db-02.test', null)]);
+    expect(reads, 0);
+    expect(find.text('PagaLink 快速'), findsOneWidget);
+    expect(engine.sessions.expand((s) => s.preparations), isEmpty);
+    final file = control('sftp-local-/home/test/readme.txt');
+    final folder = control('sftp-remote-/home/test/logs');
+    final source = engine.sessions.last;
+    await tester.drag(file, tester.getCenter(folder) - tester.getCenter(file));
+    await tester.pumpAndSettle();
+    expect(source.grants, [null]);
+    expect(source.relayRequests, [true]);
+    expect(source.checkpoints.single!.publishReplace, isFalse);
+    final task = Get.find<TransferController>().tasks.single;
+    expect(task.status.value, TransferStatus.done);
+    expect(task.copy!.pagaLink, PagaLinkPath.fast);
+    await tapControl(tester, 'sftp-transfer-header-toggle');
+    expect(find.text('PagaLink 快速'), findsNWidgets(2));
+    expect(find.text('PagaShell 中转'), findsNothing);
+    await captureWidget(tester, key, 'pagalink-auto-fast');
+    await dragService(tester, 'h3');
+    expect(find.text('中转'), findsOneWidget);
+    expect(find.text('PagaLink 快速'), findsOneWidget);
+    expect(engine.sessions.expand((s) => s.preparations), isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('PagaLink 从服务菜单打开也能识别，原 VPN 失效时拒绝其他归属', (tester) async {
+    final (engine, _) = await pumpApp(tester);
+    await addTransferHosts(tester);
+    engine.routes.addAll({'h1': 'vpn-a', 'h2': 'vpn-b'});
+    await menuAction(tester, '文件传输');
+    await dragService(tester, 'h2');
+    expect(find.text('PagaLink 快速'), findsOneWidget);
+    final controller = Get.find<SessionController>();
+    final owner = controller.sessions
+        .firstWhere((s) => s.kind == SessionKind.fileTransfer)
+        .id;
+    engine.routes['h1'] = 'vpn-b';
+    await expectLater(
+      controller.reconnectFileTransfer(owner),
+      throwsA(isA<SshEngineException>()),
+    );
+    await tester.pumpAndSettle();
+    expect(engine.discoveries.last, ('example.test', 'vpn-a'));
+    expect(engine.logins, ['h1', 'h2']);
+    expect(engine.sessions.last.closes, 0);
+    expect(find.text('PagaLink 快速'), findsNothing);
+  });
+
+  testWidgets('PagaLink 单端命中仅中转，普通双端仍可直连', (tester) async {
+    final (engine, _) = await pumpApp(tester);
+    await addTransferHosts(tester);
+    engine.routes['h2'] = 'vpn-b';
+    await tapControl(tester, 'open-file-transfer');
+    await dragService(tester, 'h1', right: true);
+    await dragService(tester, 'h2');
+    expect(find.text('PagaLink 快速'), findsNothing);
+    expect(find.text('中转'), findsOneWidget);
+    expect(engine.sessions.expand((s) => s.preparations), isEmpty);
+    await dragService(tester, 'h3');
+    expect(find.text('直连'), findsOneWidget);
+    expect(engine.sessions.last.preparations, hasLength(1));
+  });
+
+  Future<_Engine> openLink(WidgetTester tester) async {
+    final (engine, _) = await pumpApp(tester);
+    await addTransferHosts(tester);
+    engine.routes.addAll({'h1': 'vpn-a', 'h2': 'vpn-b'});
+    await tapControl(tester, 'open-file-transfer');
+    await dragService(tester, 'h1');
+    await dragService(tester, 'h2', right: true);
+    expect(engine.logins, ['h1', 'h2']);
+    expect(engine.sessions.expand((s) => s.preparations), isEmpty);
+    expect(find.text('PagaLink 快速'), findsOneWidget);
+    return engine;
+  }
+
+  testWidgets('PagaLink 快速链路无探测、凭据转交和自动重放，手工重试保留断点', (tester) async {
+    final engine = await openLink(tester);
+    final file = control('sftp-local-/home/test/readme.txt');
+    final folder = control('sftp-remote-/home/test/logs');
+    final source = engine.sessions.first;
+    source.openCopy = () async* {
+      yield const SftpTransferProgress(
+        transferred: 12,
+        total: 42,
+        route: SftpCopyRoute.relayManual,
+      );
+      throw SshEngineException(SftpCopyInterruption.source.message);
+    };
+    await tester.drag(file, tester.getCenter(folder) - tester.getCenter(file));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    final task = Get.find<TransferController>().tasks.single;
+    expect(task.status.value, TransferStatus.failed);
+    expect(task.recovery.value, isNull);
+    expect(source.relayRequests, [true]);
+    expect(source.checkpoints.single!.publishReplace, isFalse);
+    expect(source.grants, [null]);
+    expect(engine.logins, ['h1', 'h2']);
+
+    // Manual retry reopens only the failed leg and keeps its file checkpoint.
+    final target = engine.sessions.last;
+    source.probeError = const SshEngineException(
+      SshEngineException.connectionClosedMessage,
+    );
+    await tapControl(tester, 'sftp-transfer-header-toggle');
+    await tester.tap(findAppIconButton('重试传输'));
+    await tester.pumpAndSettle();
+    expect(task.status.value, TransferStatus.done, reason: task.error.value);
+    expect(engine.logins, ['h1', 'h2', 'h1']);
+    final resumed = engine.sessions.last;
+    expect(resumed.checkpoints.single, same(source.checkpoints.single));
+    expect(resumed.copies.single.$4, isTrue);
+    expect(resumed.copies.single.$1, same(target));
+    expect(resumed.relayRequests, [true]);
+    expect(resumed.grants, [null]);
+    expect(target.closes, 0);
+    expect(engine.sessions.expand((s) => s.preparations), isEmpty);
+  });
+
+  testWidgets('PagaLink 右栏传到左栏也自动识别，使用独立的文件断点', (tester) async {
+    final engine = await openLink(tester);
+    final file = control('sftp-remote-/home/test/readme.txt');
+    final folder = control('sftp-local-/home/test/logs');
+    await tester.drag(file, tester.getCenter(folder) - tester.getCenter(file));
+    await tester.pumpAndSettle();
+    final source = engine.sessions.last;
+    expect(source.relayRequests, [true]);
+    expect(source.checkpoints.single!.publishReplace, isFalse);
+    expect(source.grants, [null]);
+    expect(source.copies.single, (
+      engine.sessions.first,
+      '/home/test/readme.txt',
+      '/home/test/logs/readme.txt',
+      false,
+    ));
+    expect(
+      Get.find<TransferController>().tasks.single.status.value,
+      TransferStatus.done,
+    );
+    expect(engine.sessions.expand((s) => s.preparations), isEmpty);
+  });
+
+  testWidgets('PagaLink 登录失败不尝试另一台服务或直连', (tester) async {
+    final (engine, _) = await pumpApp(tester);
+    await addTransferHosts(tester);
+    engine.routes.addAll({'h1': 'vpn-a', 'h2': 'vpn-b'});
+    engine.beforeConnect = (_) async =>
+        throw const SshEngineException('连接超时: SSH');
+    await tapControl(tester, 'open-file-transfer');
+    await dragService(tester, 'h1');
+    expect(engine.logins, ['h1']);
+    expect(engine.discoveries, [('example.test', null)]);
+    expect(engine.sessions, isEmpty);
+    expect(Get.find<TransferController>().tasks, isEmpty);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+  });
 
   for (final (scenario, failure, label) in [
     ('双端错峰恢复', SftpCopyInterruption.both, '两端连接断开'),

@@ -9,10 +9,14 @@ pub(super) use direct::Link;
 #[path = "sftp_relay.rs"]
 pub(super) mod relay;
 
+#[path = "sftp_publish.rs"]
+mod publish;
+
 #[derive(Clone)]
 pub(super) struct Peer {
     host: String,
     port: u16,
+    paga_link_profile: Option<String>,
     username: String,
     key: PublicKey,
     signer: Option<Arc<sftp_auth::Identity>>,
@@ -30,6 +34,7 @@ pub(super) enum Plan {
 struct Endpoint {
     host: String,
     port: u16,
+    paga_link_profile: Option<String>,
     username: String,
     key: PublicKey,
     path: String,
@@ -40,6 +45,7 @@ impl Endpoint {
         Self {
             host: peer.host.clone(),
             port: peer.port,
+            paga_link_profile: peer.paga_link_profile.clone(),
             username: peer.username.clone(),
             key: peer.key.clone(),
             path: path.to_owned(),
@@ -51,6 +57,7 @@ impl Endpoint {
 #[derive(Default)]
 pub(super) struct Recovery {
     endpoints: Option<(Endpoint, Endpoint)>,
+    publish: Option<publish::Publication>,
     partial: Option<PartialRelay>,
     unopened: bool,
     retries: u8,
@@ -154,10 +161,12 @@ impl Peer {
         username: String,
         key: PublicKey,
         signer: Option<sftp_auth::Identity>,
+        paga_link_profile: Option<String>,
     ) -> Self {
         Self {
             host,
             port,
+            paga_link_profile,
             username,
             key,
             signer: signer.map(Arc::new),
@@ -180,14 +189,29 @@ pub(super) async fn copy_between(
     anyhow::ensure!(src_id != dst_id, "请选择另一台 SSH 服务");
     let local = SftpCopyCheckpoint {
         state: Mutex::default(),
+        publish_replace: None,
     };
+    let checkpoint = checkpoint.unwrap_or(&local);
     let mut recovery = checkpoint
-        .unwrap_or(&local)
         .state
         .try_lock()
         .map_err(|_| anyhow!("传输未完成，请检查连接后重试"))?;
+    if let Some(publish) = &recovery.publish {
+        // A staged checkpoint is single-use even if the consumer loses the
+        // final progress event after a successful RENAME.
+        anyhow::ensure!(resume && !publish.attempted, "请核对目标文件后重新发起传输");
+    }
     if !resume {
         *recovery = Recovery::default();
+    }
+    if let Some(replace) = checkpoint.publish_replace {
+        anyhow::ensure!(
+            relay_only && password.is_none(),
+            "PagaLink 文件会话不支持服务器间直连"
+        );
+        if recovery.publish.is_none() {
+            recovery.publish = Some(publish::Publication::new(dst_path, replace)?);
+        }
     }
     let plan = {
         let sessions = SESSIONS.lock().await;
@@ -198,7 +222,16 @@ pub(super) async fn copy_between(
         };
         let src = &source.peer;
         destination.check_write_target(dst_path)?;
+        if let Some(publish) = &recovery.publish {
+            destination.check_write_target(&publish.temp)?;
+        }
         let dst = &destination.peer;
+        if src.paga_link_profile.is_some() || dst.paga_link_profile.is_some() {
+            anyhow::ensure!(
+                relay_only && password.is_none(),
+                "PagaLink 文件会话不支持服务器间直连"
+            );
+        }
         if src.key.key_data() == dst.key.key_data() && src_path == dst_path {
             anyhow::bail!("源文件与目标文件相同");
         }
@@ -251,7 +284,9 @@ pub(super) async fn copy_between(
     )
     .await;
     if result.is_ok() {
-        *recovery = Recovery::default();
+        if recovery.publish.is_none() {
+            *recovery = Recovery::default();
+        }
         tokio::join!(src.release(), dst.release());
     } else {
         let _ = src.session.close_session();
@@ -321,6 +356,11 @@ pub(super) async fn transfer(
     let queue_deadline = relay::QUEUE_DEADLINE;
     src.session.set_timeout(queue_deadline);
     dst.session.set_timeout(queue_deadline);
+    let final_path = dst_path;
+    let dst_path = recovery
+        .publish
+        .as_ref()
+        .map_or(dst_path, |p| p.temp.as_str());
     let (src_initial, before) = tokio::try_join!(
         async {
             let attrs = lstat_retry_reused(src, src_path, queue_deadline, cancel)
@@ -345,6 +385,15 @@ pub(super) async fn transfer(
         }
     )?;
     let (initial, total) = src_initial;
+    if let Some(publish) = &recovery.publish {
+        // A pre-existing random name without our in-memory checkpoint is
+        // never ours to overwrite, including after an ambiguous OPEN.
+        anyhow::ensure!(
+            before.is_none() || recovery.partial.is_some(),
+            resume_mismatch()
+        );
+        publish.check(dst, final_path, cancel).await?;
+    }
     if let Some(partial) = &recovery.partial {
         partial.validate(&initial, before.as_ref())?;
     }
@@ -357,16 +406,17 @@ pub(super) async fn transfer(
     if resume && before.is_some() {
         flags |= OpenFlags::READ;
     }
+    let mut create_attrs = FileAttributes::empty();
+    if recovery.publish.is_some() && before.is_none() {
+        create_attrs.permissions = Some(0o600);
+    }
     let (src_open, dst_open) = tokio::join!(
         transfer_io(
             cancel,
             src.session
                 .open(src_path, OpenFlags::READ, FileAttributes::empty()),
         ),
-        transfer_io(
-            cancel,
-            dst.session.open(dst_path, flags, FileAttributes::empty())
-        ),
+        transfer_io(cancel, dst.session.open(dst_path, flags, create_attrs)),
     );
     let (src_handle, dst_handle) = match (src_open, dst_open) {
         (Ok(source), Ok(target)) => (source.handle, target.handle),
@@ -414,7 +464,15 @@ pub(super) async fn transfer(
         cancel,
         progress,
     };
-    let route = match copy.run(plan, resume, &mut recovery.partial).await {
+    let result = copy
+        .run(
+            plan,
+            resume,
+            &mut recovery.partial,
+            recovery.publish.as_ref(),
+        )
+        .await;
+    let (route, written) = match result {
         Err(error) => {
             let (closed, _) = tokio::join!(
                 tokio::time::timeout(TRANSFER_CLEANUP_TIMEOUT, dst.session.close(&target.handle),),
@@ -447,7 +505,7 @@ pub(super) async fn transfer(
             }
             return Err(error);
         }
-        Ok(route) => {
+        Ok(verified) => {
             let (dst_close, src_close) = tokio::join!(
                 transfer_io(cancel, dst.session.close(&target.handle)),
                 transfer_io(cancel, src.session.close(&source.handle)),
@@ -460,9 +518,13 @@ pub(super) async fn transfer(
                 return Err(error).context("关闭远程文件失败");
             }
             src_close.context("关闭远程文件失败")?;
-            route
+            verified
         }
     };
+    if let Some(publish) = &mut recovery.publish {
+        let written = written.ok_or_else(resume_mismatch)?;
+        publish.finish(dst, final_path, &written, cancel).await?;
+    }
     progress(TransferProgress {
         route,
         transferred: total,
@@ -594,8 +656,13 @@ impl<'a> CopyJob<'a> {
         plan: Plan,
         resume: bool,
         partial: &mut Option<PartialRelay>,
-    ) -> Result<Option<SftpCopyRoute>> {
+        publish: Option<&publish::Publication>,
+    ) -> Result<(Option<SftpCopyRoute>, Option<FileAttributes>)> {
         let size = self.target.initial.size.context("无法确认目标文件大小")?;
+        if let Some(staged) = publish {
+            anyhow::ensure!(size <= self.total, resume_mismatch());
+            staged.opened(self.target, self.cancel).await?;
+        }
         let (plan, mut offset) = if let Some(previous) = partial.as_ref() {
             let verified = self
                 .verify_relay(previous.confirmed, size.min(previous.submitted))
@@ -629,6 +696,15 @@ impl<'a> CopyJob<'a> {
                 self.relay(offset, state).await?;
             }
         }
+        if let Some(staged) = publish {
+            // Verify the actual handle in parallel with the source instead
+            // of adding a second sequential path lookup over the VPN.
+            let (_, written) = tokio::try_join!(
+                self.source.unchanged(self.cancel),
+                staged.verified(self.target, self.total, self.cancel),
+            )?;
+            return Ok((route, Some(written)));
+        }
         if size > self.total {
             self.source.unchanged(self.cancel).await?;
             transfer_io(
@@ -657,6 +733,6 @@ impl<'a> CopyJob<'a> {
                 "目标文件大小不一致，传输未完成"
             );
         }
-        Ok(route)
+        Ok((route, None))
     }
 }

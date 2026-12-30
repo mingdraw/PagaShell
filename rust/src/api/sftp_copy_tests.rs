@@ -4,6 +4,10 @@ use super::*;
 #[path = "sftp_direct_tests.rs"]
 mod direct_tests;
 
+#[cfg(unix)]
+#[path = "sftp_pagalink_tests.rs"]
+mod pagalink_tests;
+
 fn sftp_only(data: Vec<u8>) -> (HashServer, Arc<FileState>) {
     let state = Arc::new(FileState {
         exists: AtomicBool::new(!data.is_empty()),
@@ -183,7 +187,7 @@ async fn ssh_channel_limit_before_open_keeps_the_overwrite_on_the_same_task_only
         Some(russh::ChannelOpenFailure::ResourceShortage);
     let (a, first) = tests::process_test_connection(source).await;
     let (b, second) = tests::process_test_connection(target).await;
-    let checkpoint = sftp_copy_checkpoint();
+    let checkpoint = sftp_copy_checkpoint(None);
     let cancel = CancellationToken::new();
     let copy = |path, resume| {
         sftp_copy::copy_between(
@@ -333,6 +337,11 @@ async fn flutter_sftp_copy_fixture() {
     let mib = 1024 * 1024;
     let login = std::env::var("PAGASHELL_COPY_FIXTURE_LOGIN");
     let overwrite = login.as_deref() == Ok("reconnect-overwrite");
+    let mapped = match login.as_deref() {
+        Ok("pagalink-new") => Some(false),
+        Ok("pagalink-replace") => Some(true),
+        _ => None,
+    };
     let (size, disconnect_at) = match login.as_deref() {
         Ok("reconnect" | "reconnect-overwrite") => (4 * mib + 77, mib),
         Ok("reconnect-large") => (186 * mib + 77, 176 * mib / 10),
@@ -344,17 +353,18 @@ async fn flutter_sftp_copy_fixture() {
     match std::env::var("PAGASHELL_COPY_FIXTURE_ROUTE").as_deref() {
         Ok("directPush") => return direct_tests::flutter_fixture(secret, bytes, false).await,
         Ok("directPull") => return direct_tests::flutter_fixture(secret, bytes, true).await,
-        Ok("relayUnreachable" | "relayManual") => {
+        Ok("relayUnreachable" | "relayManual") if mapped.is_none() => {
             return direct_tests::flutter_fixture(secret, bytes, false).await
         }
         _ => {}
     }
     let (source, original) = sftp_only(bytes);
-    let (target, state) = sftp_only(if overwrite {
+    let (mut target, state) = sftp_only(if overwrite {
         vec![0xff; size + mib]
     } else {
         Vec::new()
     });
+    target.files.as_mut().unwrap().options.publish_replace = mapped;
     let mut servers = Vec::new();
     let (connections, mut sockets) = mpsc::channel(2);
     for (label, mut handler) in [("source", source), ("target", target)] {
@@ -440,6 +450,9 @@ async fn flutter_sftp_copy_fixture() {
     .await
     .unwrap();
     assert!(*state.bytes.lock().unwrap() == *original.bytes.lock().unwrap());
+    if mapped.is_some() {
+        assert_eq!(state.publications.load(Ordering::Relaxed), 1);
+    }
     if reconnect {
         let writes = state.write_offsets.lock().unwrap();
         assert!(writes.windows(2).all(|pair| pair[0] < pair[1]));

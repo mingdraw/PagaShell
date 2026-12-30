@@ -24,6 +24,7 @@ import '../../domain/entities/local_file_entry.dart';
 import '../../domain/entities/small_text_file.dart';
 import '../../domain/repositories/local_file_repository.dart';
 import '../../domain/ssh/host_key.dart';
+import '../../domain/ssh/pagalink.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import '../components/app_dialog.dart';
 import '../components/app_icon.dart';
@@ -59,6 +60,7 @@ class _TransferBatch(
   final _PeerView? peer,
   final SftpPasswordGrant? passwordGrant,
   final bool relayOnly = false,
+  final PagaLinkPath pagaLink = PagaLinkPath.ordinary,
 }) {
   late final controller = Get.find<TransferController>();
   DirectoryConflictAction? conflictAction;
@@ -197,7 +199,10 @@ class _SftpPanelState extends State<SftpPanel> {
     return a.compareTo(b) < 0 ? (a, b) : (b, a);
   }
 
-  bool get _relayOnly => _relayPairs.contains(_pair);
+  PagaLinkPath get _pagaLink =>
+      PagaLinkPath.between(_peer?.browser.engine, _rightBrowser?.engine);
+  bool get _viaPagaLink => _pagaLink != PagaLinkPath.ordinary;
+  bool get _relayOnly => _viaPagaLink || _relayPairs.contains(_pair);
   final _remoteRows =
       <SftpController, (List<SftpDirEntry>, String, List<FileBrowserEntry>)>{};
 
@@ -544,8 +549,10 @@ class _SftpPanelState extends State<SftpPanel> {
       leftName: peer.host.name,
       rightName: _rightHost!.name,
       connected: _pairReady(peer),
+      pagaLink: _pagaLink,
       onRelayChanged: (manual) {
         if (!mounted ||
+            _viaPagaLink ||
             peer != _peer ||
             pair != _pair ||
             _relayOnly == manual) {
@@ -796,6 +803,7 @@ class _SftpPanelState extends State<SftpPanel> {
       peer: peer,
       passwordGrant: grant,
       relayOnly: _relayOnly,
+      pagaLink: _pagaLink,
     );
     for (final file in files) {
       if (!_current(browser, local)) return;
@@ -1140,6 +1148,10 @@ class _SftpPanelState extends State<SftpPanel> {
                 peerPath: localPath,
                 fromPeer: upload,
                 relayOnly: batch.relayOnly,
+                pagaLink: batch.pagaLink,
+                publishReplace: batch.pagaLink != PagaLinkPath.ordinary
+                    ? isDir == false
+                    : null,
               ),
               remotePath: remotePath,
               isDirectory: data.isDir,
@@ -1369,7 +1381,7 @@ class _SftpPanelState extends State<SftpPanel> {
             (_taskRight(task) == end ||
                 _peers[task.copy?.peerId]?.browser == end) &&
             (end.needsReconnect.value ||
-                task.connectionInterrupted ||
+                (task.connectionInterrupted && task.copy?.staged != true) ||
                 task.status.value.active),
       );
     }
@@ -2197,7 +2209,8 @@ class const _TransferRow({
     SftpCopyRoute.relayUnsupported => '当前环境或文件不支持直连，已通过 PagaShell 中转'.tr,
     SftpCopyRoute.relayUnreachable => '服务间 SSH 连接或认证失败，已通过 PagaShell 中转'.tr,
     SftpCopyRoute.relayInterrupted => '直连中断，已通过 PagaShell 续传'.tr,
-    SftpCopyRoute.relayManual => '已手动选择 PagaShell 中转'.tr,
+    SftpCopyRoute.relayManual =>
+      task.copy?.pagaLink.hint ?? '已手动选择 PagaShell 中转'.tr,
   };
 
   @override
@@ -2328,6 +2341,7 @@ class const _TransferRow({
         final direct =
             route == SftpCopyRoute.directPush ||
             route == SftpCopyRoute.directPull;
+        final fast = copy?.pagaLink == PagaLinkPath.fast && !direct;
         final remote = task.rightService?.name;
         final showServices = copy != null || remote != null;
         final source = copy?.sourceName ?? (task.toRight ? '本机'.tr : remote);
@@ -2451,14 +2465,19 @@ class const _TransferRow({
                                 child: Text(_routeHint(route)),
                               ),
                               child: Text(
-                                (direct ? '直连' : 'PagaShell 中转').tr,
+                                (fast
+                                        ? 'PagaLink 快速'
+                                        : direct
+                                        ? '直连'
+                                        : 'PagaShell 中转')
+                                    .tr,
                                 key: ValueKey('sftp-transfer-route-${task.id}'),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontSize: 10,
                                   fontWeight: FontWeight.w600,
-                                  color: direct
+                                  color: direct || fast
                                       ? StatusColors.ready
                                       : colors.mutedForeground,
                                 ),

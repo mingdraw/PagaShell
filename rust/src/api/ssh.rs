@@ -396,11 +396,13 @@ pub struct SshHandshake {
     pub session_id: u32,
     pub key_type: String,
     pub fingerprint: String,
+    pub paga_link_profile: Option<String>,
 }
 
 struct PendingSession {
     host: String,
     port: u16,
+    paga_link_profile: Option<String>,
     key: PublicKey,
     copy_sockets: sftp_auth::Gate,
     mosh_peer: Option<SocketAddr>,
@@ -519,6 +521,26 @@ pub async fn ssh_handshake(host: String, port: u16) -> Result<SshHandshake> {
     handshake(host, port, None, None, false).await
 }
 
+#[path = "pagalink.rs"]
+mod pagalink;
+
+/// 文件会话先询问本机 PagaLink，只有未归属的目标可使用普通 SSH。
+pub async fn ssh_handshake_for_files(
+    host: String,
+    port: u16,
+    required_profile: Option<String>,
+) -> Result<SshHandshake> {
+    handshake_inner(
+        host,
+        port,
+        None,
+        None,
+        false,
+        DirectPath::Files(required_profile),
+    )
+    .await
+}
+
 /// Keep host trust tied to the original hostname and UDP tied to this exact
 /// IPv4 or IPv6 TCP peer, including its IPv6 scope.
 pub async fn mosh_handshake(host: String, port: u16) -> Result<SshHandshake> {
@@ -634,7 +656,15 @@ pub(crate) async fn ssh_handshake_addresses(
     addresses: &[SocketAddr],
     port: u16,
 ) -> Result<SshHandshake> {
-    handshake_inner(host, port, None, None, false, Some(addresses)).await
+    handshake_inner(
+        host,
+        port,
+        None,
+        None,
+        false,
+        DirectPath::Resolved(addresses),
+    )
+    .await
 }
 
 async fn handshake(
@@ -644,7 +674,21 @@ async fn handshake(
     page_gateway: Option<crate::api::page::PageGateway>,
     for_mosh: bool,
 ) -> Result<SshHandshake> {
-    handshake_inner(host, port, gateway_id, page_gateway, for_mosh, None).await
+    handshake_inner(
+        host,
+        port,
+        gateway_id,
+        page_gateway,
+        for_mosh,
+        DirectPath::Native,
+    )
+    .await
+}
+
+enum DirectPath<'a> {
+    Native,
+    Resolved(&'a [SocketAddr]),
+    Files(Option<String>),
 }
 
 async fn handshake_inner(
@@ -653,9 +697,11 @@ async fn handshake_inner(
     gateway_id: Option<u32>,
     page_gateway: Option<crate::api::page::PageGateway>,
     for_mosh: bool,
-    direct_addresses: Option<&[SocketAddr]>,
+    direct: DirectPath<'_>,
 ) -> Result<SshHandshake> {
     let using_page = page_gateway.is_some();
+    let mut paga_link_profile = None;
+    let mut negotiating_link = false;
     let mut mosh_peer = None;
     let mut config = client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(30));
@@ -708,8 +754,19 @@ async fn handshake_inner(
                 .await
                 .context("无法建立 Mosh 的 SSH 连接")
         } else {
-            let addresses = match direct_addresses {
-                Some(addrs) if !addrs.is_empty() => addrs.to_vec(),
+            if let DirectPath::Files(ref pin) = direct {
+                negotiating_link = true;
+                let opened = pagalink::open(&host, port, pin.as_deref()).await?;
+                negotiating_link = false;
+                if let Some((stream, profile)) = opened {
+                    paga_link_profile = Some(profile);
+                    return client::connect_stream(config, stream, handler)
+                        .await
+                        .context("PagaLink 快速链路 SSH 握手失败");
+                }
+            }
+            let addresses = match direct {
+                DirectPath::Resolved(addrs) if !addrs.is_empty() => addrs.to_vec(),
                 _ => tokio::net::lookup_host((host.as_str(), port))
                     .await
                     .map_err(anyhow::Error::from)?
@@ -727,7 +784,7 @@ async fn handshake_inner(
     .await
     .map_err(|_| anyhow!("连接超时: {host}:{port}"))?
     .map_err(|error| {
-        if using_page || for_mosh {
+        if using_page || for_mosh || negotiating_link || paga_link_profile.is_some() {
             error
         } else {
             error.context(format!("无法连接 {host}:{port}"))
@@ -743,6 +800,7 @@ async fn handshake_inner(
         session_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         key_type: key.algorithm().to_string(),
         fingerprint: fingerprint.clone(),
+        paga_link_profile: paga_link_profile.clone(),
     };
     let id = result.session_id;
     let pending = CancellationToken::new();
@@ -751,6 +809,7 @@ async fn handshake_inner(
         Connection::Pending(Box::new(PendingSession {
             host,
             port,
+            paga_link_profile,
             key: key.clone(),
             copy_sockets,
             mosh_peer,
@@ -1091,7 +1150,14 @@ async fn authenticate(
     sessions.insert(
         session_id,
         Connection::Ready(Box::new(SessionEntry {
-            peer: sftp_copy::Peer::new(entry.host, entry.port, username, entry.key, signer),
+            peer: sftp_copy::Peer::new(
+                entry.host,
+                entry.port,
+                username,
+                entry.key,
+                signer,
+                entry.paga_link_profile,
+            ),
             copy_links: HashMap::new(),
             unconfirmed_copy_targets: HashSet::new(),
             copy_sockets: entry.copy_sockets,
@@ -3055,6 +3121,7 @@ struct TransferSftp {
     read_len: u32,
     packet_len: u64,
     write_len: u64,
+    posix_rename: bool,
     ssh_session: Option<u32>,
     reused: bool,
 }
@@ -3150,6 +3217,10 @@ impl TransferSftp {
             read_len,
             packet_len,
             write_len,
+            posix_rename: version
+                .extensions
+                .get(russh_sftp::extensions::POSIX_RENAME)
+                .is_some_and(|v| v == "1"),
             ssh_session: None,
             reused: false,
         })
@@ -3644,12 +3715,16 @@ mod sftp_copy;
 /// 一个文件任务独占的中转断点。重连可换 SSH 会话，不能换文件或服务。
 pub struct SftpCopyCheckpoint {
     state: Mutex<sftp_copy::Recovery>,
+    // None preserves the ordinary transfer path. A staged job can replace
+    // the final name only after the user's explicit overwrite decision.
+    publish_replace: Option<bool>,
 }
 
 #[flutter_rust_bridge::frb(sync)]
-pub fn sftp_copy_checkpoint() -> RustOpaque<SftpCopyCheckpoint> {
+pub fn sftp_copy_checkpoint(publish_replace: Option<bool>) -> RustOpaque<SftpCopyCheckpoint> {
     RustOpaque::new(SftpCopyCheckpoint {
         state: Mutex::default(),
+        publish_replace,
     })
 }
 

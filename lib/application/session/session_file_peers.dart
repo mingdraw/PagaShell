@@ -39,6 +39,41 @@ extension FileTransferPeers on SessionController {
             _runtimes[s.id]?.filePeers.containsKey(hostId) == true),
   );
 
+  /// A live login proves the route of this saved service only. Never infer
+  /// ownership from a matching address, account name or the opposite pane.
+  String? _activeFileProfile(Host host) {
+    if (host.gatewayId != null || host.gatewayType != GatewayType.ssh) {
+      return null;
+    }
+    String? profile;
+    for (final session in sessions) {
+      if (session.kind != SessionKind.fileTransfer ||
+          session.phase != SessionPhase.ready ||
+          _pendingCloses.containsKey(session.id) ||
+          isTemporarySession(session.id)) {
+        continue;
+      }
+      final peer = _runtimes[session.id]?.filePeers[host.id];
+      final String? owner;
+      if (!session.isFileWorkspace && _sameFileService(session.host, host)) {
+        owner = fileProfile(session.engineSession);
+      } else if (peer != null &&
+          !peer._closed &&
+          session.connectedFilePeers.contains(host.id) &&
+          _sameFileService(peer.host, host)) {
+        owner = fileProfile(peer._session);
+      } else {
+        continue;
+      }
+      if (owner == null) continue;
+      if (profile != null && owner != profile) {
+        throw const SshEngineException('多个 VPN 同时匹配此服务，PagaLink 无法确定唯一链路');
+      }
+      profile = owner;
+    }
+    return profile;
+  }
+
   /// 每次点击都创建一个新标签，两端独立连接，不提前访问任何服务。
   String openFileTransferWorkspace() {
     final id = 'ssn-${_nextId++}';
@@ -151,6 +186,7 @@ class FileTransferPeer {
   final SessionController _controller;
   final String _ownerId;
   final FilePeerLogin _login;
+  final _route = FileSshRoute();
   Host get host => _login.host;
   SshEngineSession? _session;
   SshEngineSession get session => _session!;
@@ -226,9 +262,11 @@ class FileTransferPeer {
         await _releaseSession();
       }
       if (cancelled()) throw const SshEngineException('文件传输标签已关闭');
-      final connected = await _controller._engine.connect(
+      final connected = await _route.connect(
+        _controller._engine,
         host,
         _login.credentials,
+        activeProfile: _controller._activeFileProfile(host),
         gateway: _login.gateway,
         verifyHostKey: verify,
         cancelled: cancel.future,

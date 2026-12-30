@@ -9,6 +9,8 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagashell/application/transfer/transfer_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
+import 'package:pagashell/domain/ssh/host_key.dart';
+import 'package:pagashell/domain/ssh/pagalink.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 import 'package:pagashell/infrastructure/ssh/rust_ssh_engine.dart';
 import 'package:pagashell/src/rust/api/ssh.dart' as rust;
@@ -29,6 +31,8 @@ void main() {
 
   for (final (route, method) in [
     (SftpCopyRoute.relayUnsupported, 'native'),
+    (SftpCopyRoute.relayManual, 'pagalink-new'),
+    (SftpCopyRoute.relayManual, 'pagalink-replace'),
     (SftpCopyRoute.relayUnsupported, 'reconnect'),
     (SftpCopyRoute.relayUnsupported, 'reconnect-overwrite'),
     if (Platform.environment['PAGASHELL_TEST_LARGE_RELAY'] == '1')
@@ -149,14 +153,24 @@ void main() {
             ('source', 'agent') => const SshCredentials.agent(),
             _ => SshCredentials.password(secret),
           };
-          final session =
-              await RustSshEngine(readAgentEndpoint: () async => agentEndpoint)
-                  .connect(
-                    host,
-                    credentials,
-                    verifyHostKey: (key) async =>
-                        key.fingerprint == fingerprint && key.port == port,
-                  );
+          final engine = RustSshEngine(
+            readAgentEndpoint: () async => agentEndpoint,
+          );
+          Future<bool> verify(SshHostKey key) async =>
+              key.fingerprint == fingerprint &&
+              key.hostname == host.hostname &&
+              key.port == port;
+          final session = method.startsWith('pagalink-')
+              ? await FileSshRoute().connect(
+                  engine,
+                  host,
+                  credentials,
+                  verifyHostKey: verify,
+                  cancelled: Completer<void>().future,
+                )
+              : await engine.connect(host, credentials, verifyHostKey: verify);
+          // A loopback port alone must never produce the verified fast badge.
+          expect(fileProfile(session), isNull);
           addTearDown(session.close);
           expect(
             (session as RemoteCopySession).passwordUsername,
@@ -227,7 +241,10 @@ void main() {
           return;
         }
         final link = source as RemoteCopySession;
-        final prepared = await link.prepareCopyTo(target).first;
+        final mapped = method.startsWith('pagalink-');
+        final prepared = mapped
+            ? SftpCopyRoute.relayManual
+            : await link.prepareCopyTo(target).first;
         expect(prepared, switch (method) {
           'manual' => SftpCopyRoute.directPush,
           'password' => SftpCopyRoute.relayUnreachable,
@@ -248,7 +265,12 @@ void main() {
               paths['source']!,
               paths['target']!,
               resume: false,
-              relayOnly: method == 'manual',
+              relayOnly: mapped || method == 'manual',
+              checkpoint: mapped
+                  ? SftpCopyCheckpoint(
+                      publishReplace: method == 'pagalink-replace',
+                    )
+                  : null,
               passwordGrant: method == 'password'
                   ? SftpPasswordGrant(
                       owner: push ? target : source,

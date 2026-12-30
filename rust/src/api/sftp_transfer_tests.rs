@@ -12,6 +12,17 @@ use std::sync::Mutex as StdMutex;
 #[path = "sftp_copy_tests.rs"]
 mod sftp_copy_tests;
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PublishCase {
+    #[default]
+    Regular,
+    SharedMode,
+    LooseTemp,
+    ChangedTemp,
+    ChangedFinal,
+    LostReply,
+}
+
 #[derive(Clone, Default)]
 struct Options {
     reject_channel_once: Option<russh::ChannelOpenFailure>,
@@ -31,6 +42,11 @@ struct Options {
     lost_write_at: Option<usize>,
     read_gate: Option<Arc<Notify>>,
     change_on_stat: Option<usize>,
+    // Separate the staged bytes from the final name for publication tests.
+    publish_replace: Option<bool>,
+    publish_case: PublishCase,
+    no_posix_rename: bool,
+    fail_publish: bool,
     write_gate: Option<Arc<Notify>>,
     write_started: Option<Arc<Notify>>,
 }
@@ -44,6 +60,8 @@ struct FileState {
     max_read: AtomicUsize,
     max_write: AtomicUsize,
     closes: AtomicUsize,
+    publications: AtomicUsize,
+    mode: AtomicUsize,
     removes: AtomicUsize,
     exists: AtomicBool,
     write_offsets: StdMutex<Vec<u64>>,
@@ -83,6 +101,11 @@ impl russh_sftp::server::Handler for FileServer {
                 .extensions
                 .insert("limits@openssh.com".into(), "1".into());
         }
+        if self.options.publish_replace.is_some() && !self.options.no_posix_rename {
+            version
+                .extensions
+                .insert("posix-rename@openssh.com".into(), "1".into());
+        }
         Ok(version)
     }
 
@@ -90,8 +113,18 @@ impl russh_sftp::server::Handler for FileServer {
         &mut self,
         id: u32,
         request: String,
-        _: Vec<u8>,
+        data: Vec<u8>,
     ) -> Result<Packet, Self::Error> {
+        if request == "posix-rename@openssh.com" {
+            assert_eq!(self.options.publish_replace, Some(true));
+            assert!(data.ends_with(b"/target"));
+            assert!(self.state.closes.load(Ordering::Relaxed) > 0);
+            if self.options.publish_case == PublishCase::SharedMode {
+                assert_eq!(self.state.mode.load(Ordering::Relaxed), 0o640);
+            }
+            self.state.publications.fetch_add(1, Ordering::Relaxed);
+            return Ok(ok_status(id).into());
+        }
         if request != "limits@openssh.com" {
             return Err(StatusCode::OpUnsupported);
         }
@@ -110,10 +143,25 @@ impl russh_sftp::server::Handler for FileServer {
     async fn open(
         &mut self,
         id: u32,
-        _: String,
+        path: String,
         flags: OpenFlags,
-        _: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        if self.options.publish_replace.is_some() {
+            assert!(path.starts_with("/.pagashell-") && path.ends_with(".part"));
+            if flags.contains(OpenFlags::CREATE) {
+                assert!(flags.contains(OpenFlags::EXCLUDE));
+                assert_eq!(attrs.permissions, Some(0o600));
+                self.state.mode.store(
+                    if self.options.publish_case == PublishCase::LooseTemp {
+                        0o644
+                    } else {
+                        0o600
+                    },
+                    Ordering::Relaxed,
+                );
+            }
+        }
         if self.options.fail_open {
             return Err(StatusCode::PermissionDenied);
         }
@@ -221,7 +269,9 @@ impl russh_sftp::server::Handler for FileServer {
         if self.options.limited && data.len() > 4096 {
             return Err(StatusCode::BadMessage);
         }
-        tokio::time::sleep(self.options.delay).await;
+        if !self.options.delay.is_zero() {
+            tokio::time::sleep(self.options.delay).await;
+        }
         let mut bytes = self.state.bytes.lock().unwrap();
         let offset = offset as usize;
         let size = bytes.len().max(offset + data.len());
@@ -240,7 +290,11 @@ impl russh_sftp::server::Handler for FileServer {
             attrs: FileAttributes {
                 size: (!self.options.omit_size)
                     .then(|| self.state.bytes.lock().unwrap().len() as u64),
-                permissions: Some(0o100600),
+                permissions: Some(if self.options.publish_replace.is_some() {
+                    0o100000 | self.state.mode.load(Ordering::Relaxed) as u32
+                } else {
+                    0o100600
+                }),
                 mtime: Some(u32::from(
                     self.state
                         .change_on_stat
@@ -252,7 +306,57 @@ impl russh_sftp::server::Handler for FileServer {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        self.stat(id, path).await
+        if path == "/target"
+            && self.options.publish_replace.is_some()
+            && self.state.publications.load(Ordering::Relaxed) == 0
+        {
+            if self.options.publish_replace == Some(false) {
+                return Err(StatusCode::NoSuchFile);
+            }
+            return Ok(Attrs {
+                id,
+                attrs: FileAttributes {
+                    size: Some(79),
+                    permissions: Some(if self.options.publish_case == PublishCase::SharedMode {
+                        0o100640
+                    } else {
+                        0o100600
+                    }),
+                    mtime: Some(
+                        if self.options.publish_case == PublishCase::ChangedFinal
+                            && self.state.closes.load(Ordering::Relaxed) > 0
+                        {
+                            11
+                        } else {
+                            10
+                        },
+                    ),
+                    ..FileAttributes::default()
+                },
+            });
+        }
+        let mut meta = self.stat(id, path).await?;
+        if self.options.publish_case == PublishCase::ChangedTemp
+            && self.state.closes.load(Ordering::Relaxed) > 0
+        {
+            meta.attrs.permissions = Some(0o120600);
+        }
+        Ok(meta)
+    }
+
+    async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, Self::Error> {
+        assert_eq!(self.options.publish_replace, Some(false));
+        assert_eq!(new, "/target");
+        assert!(old.starts_with("/.pagashell-") && old.ends_with(".part"));
+        assert!(self.state.closes.load(Ordering::Relaxed) > 0);
+        if self.options.fail_publish {
+            return Err(StatusCode::Failure);
+        }
+        self.state.publications.fetch_add(1, Ordering::Relaxed);
+        if self.options.publish_case == PublishCase::LostReply {
+            return Err(StatusCode::ConnectionLost);
+        }
+        Ok(ok_status(id))
     }
 
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
@@ -286,6 +390,9 @@ impl russh_sftp::server::Handler for FileServer {
         assert_eq!(handle.as_bytes(), FILE_HANDLE);
         if let Some(size) = attrs.size {
             self.state.bytes.lock().unwrap().resize(size as usize, 0);
+        }
+        if let Some(mode) = attrs.permissions {
+            self.state.mode.store(mode as usize, Ordering::Relaxed);
         }
         Ok(ok_status(id))
     }

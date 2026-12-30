@@ -7,6 +7,7 @@ import 'package:get/get.dart';
 import 'package:path/path.dart' as p;
 
 import '../../domain/repositories/local_file_repository.dart';
+import '../../domain/ssh/pagalink.dart';
 import '../../domain/ssh/ssh_engine.dart';
 import 'directory_transfer.dart';
 import 'transfer_limiter.dart';
@@ -31,7 +32,10 @@ class const RemoteCopy({
   required final String peerPath,
   required final bool fromPeer,
   final bool relayOnly = false,
+  final PagaLinkPath pagaLink = PagaLinkPath.ordinary,
+  final bool? publishReplace,
 }) {
+  bool get staged => publishReplace != null;
   String get peerScope => TransferController.serviceScope(peerId);
   String get sourceName => fromPeer ? peerName : ownerName;
   String get destinationName => fromPeer ? ownerName : peerName;
@@ -176,7 +180,9 @@ class _TransferRequest {
   SshEngineSession engine;
   SshEngineSession? peer;
   final CopyRecovery? recover;
-  late final checkpoint = task.copy == null ? null : SftpCopyCheckpoint();
+  late final checkpoint = task.copy == null
+      ? null
+      : SftpCopyCheckpoint(publishReplace: task.copy!.publishReplace);
   int recoveryAttempts = 0;
   SshEngineSession? get source => task.toRight ? peer : engine;
   SshEngineSession? get destination => task.toRight ? engine : peer;
@@ -658,7 +664,7 @@ class TransferController extends GetxController {
     peerSession: peerSession,
     kind: TransferKind.remoteCopy,
     copy: copy,
-    recover: recover,
+    recover: copy.staged ? null : recover,
     passwordGrant: copy.relayOnly ? null : passwordGrant,
     remotePath: remotePath,
     isDirectory: isDirectory,
@@ -827,6 +833,7 @@ class TransferController extends GetxController {
           destination: request.destination,
           passwordGrant: grant,
           relayOnly: task.copy?.relayOnly ?? false,
+          staged: task.copy?.staged ?? false,
           localFiles: directory.files,
           sourcePath: task.sourcePath,
           destinationPath: task.destinationPath,
@@ -1164,7 +1171,11 @@ class TransferController extends GetxController {
       } else {
         continue;
       }
-      if (interrupted && task.connectionInterrupted) unawaited(retry(task.id));
+      if (interrupted &&
+          task.connectionInterrupted &&
+          task.copy?.staged != true) {
+        unawaited(retry(task.id));
+      }
     }
   }
 
@@ -1178,7 +1189,9 @@ class TransferController extends GetxController {
     _limiters[sessionId]?.resume();
     if (!interrupted) return;
     for (final task in sessionTasks.reversed) {
-      if (task.connectionInterrupted) unawaited(retry(task.id));
+      if (task.connectionInterrupted && task.copy?.staged != true) {
+        unawaited(retry(task.id));
+      }
     }
   }
 

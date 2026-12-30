@@ -210,7 +210,12 @@ final class SftpPasswordGrant {
 }
 
 /// 同一文件任务重连时保留此标识。断点由引擎维护，不使用界面进度或文件长度。
-final class SftpCopyCheckpoint {}
+final class SftpCopyCheckpoint {
+  SftpCopyCheckpoint({this.publishReplace});
+
+  /// null 保留普通复制。临时文件发布时仅明确选择覆盖才能替换旧文件。
+  final bool? publishReplace;
+}
 
 abstract interface class RemoteCopySession {
   /// 仅可显式授权的密码登录返回实际用户名。私钥口令不参与密码传递。

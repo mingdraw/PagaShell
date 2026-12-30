@@ -17,6 +17,7 @@ import '../../domain/ssh/docker_manager.dart';
 import '../../domain/ssh/firewall.dart';
 import '../../domain/ssh/host_key.dart';
 import '../../domain/ssh/network_ports.dart';
+import '../../domain/ssh/pagalink.dart';
 import '../../domain/ssh/process_manager.dart';
 import '../../domain/ssh/server_status.dart';
 import '../../domain/ssh/ssh_engine.dart';
@@ -2275,13 +2276,26 @@ class SessionController extends GetxController {
         return null;
       }
 
-      final engineSession = await _engine.connect(
-        host,
-        credentials,
-        verifyHostKey: verify,
-        cancelled: cancellation.future,
-        gateway: _runtimes[id]?.gateway,
-      );
+      final engineSession =
+          current?.kind == SessionKind.fileTransfer && runtime != null
+          ? await runtime.fileRoute.connect(
+              _engine,
+              host,
+              credentials,
+              activeProfile: runtime.temporary
+                  ? null
+                  : _activeFileProfile(host),
+              verifyHostKey: verify,
+              cancelled: cancellation.future,
+              gateway: runtime.gateway,
+            )
+          : await _engine.connect(
+              host,
+              credentials,
+              verifyHostKey: verify,
+              cancelled: cancellation.future,
+              gateway: runtime?.gateway,
+            );
       // 会话可能在 connect 期间被用户关闭。
       final session = _find(id);
       if (_disposed || session == null || cancellation.isCompleted) {

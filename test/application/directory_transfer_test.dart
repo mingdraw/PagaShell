@@ -6,6 +6,7 @@ import 'package:pagashell/application/transfer/transfer_controller.dart';
 import 'package:pagashell/domain/entities/local_file_entry.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
 
+import '../support/fake_remote_copy_session.dart';
 import '../support/fake_sftp_session.dart';
 import '../support/in_memory_local_file_repository.dart';
 
@@ -76,6 +77,60 @@ void main() {
     addTearDown(value.onClose);
     return value;
   }
+
+  test('PagaLink 目录手动重试不重写已发布文件，覆盖确认只对对应文件生效', () async {
+    final source = FakeRemoteCopySession();
+    final target = FakeRemoteCopySession();
+    const parent = '/home/test/logs';
+    source.fs[parent]!.add(
+      const SftpDirEntry(name: 'new.log', isDir: false, size: 75),
+    );
+    final state = DirectoryTransferState();
+    final confirmed = <String>[];
+    source.openCopy = () {
+      if (source.copies.last.$2.endsWith('new.log')) {
+        return Stream.error(const SshEngineException('传输失败'));
+      }
+      return Stream.value(
+        const SftpTransferProgress(
+          transferred: 2048,
+          total: 2048,
+          route: SftpCopyRoute.relayManual,
+        ),
+      );
+    };
+    Stream<SftpTransferProgress> run({bool resume = false}) => copyDirectory(
+      source: source,
+      destination: target,
+      localFiles: null,
+      sourcePath: parent,
+      destinationPath: parent,
+      relayOnly: true,
+      staged: true,
+      state: state,
+      resume: resume,
+      maxPendingFiles: 1,
+      onConflict: (name) async {
+        confirmed.add(name);
+        return DirectoryConflictAction.overwrite;
+      },
+    );
+    await expectLater(run().drain<void>(), throwsA(isA<SshEngineException>()));
+    expect(source.checkpoints.map((c) => c!.publishReplace), [true, false]);
+    source.openCopy = null;
+    final done = await run(resume: true).last;
+    expect((done.transferred, done.total), (2123, 2123));
+    expect(confirmed, ['app.log']);
+    expect(source.copies.map((c) => c.$2), [
+      '$parent/app.log',
+      '$parent/new.log',
+      '$parent/new.log',
+    ]);
+    expect(source.copies.map((c) => c.$4), [false, false, true]);
+    expect(source.checkpoints.last, same(source.checkpoints[1]));
+    expect(source.relayRequests, [true, true, true]);
+    expect(source.grants, [null, null, null]);
+  });
 
   test('目录上传汇总为一个任务，递归复制隐藏文件及空目录，符号链接不递归展开', () async {
     final files = InMemoryLocalFileRepository();

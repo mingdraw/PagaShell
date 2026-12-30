@@ -193,6 +193,7 @@ Stream<SftpTransferProgress> copyDirectory({
   required SshEngineSession? destination,
   SftpPasswordGrant? passwordGrant,
   bool relayOnly = false,
+  bool staged = false,
   required LocalFileRepository? localFiles,
   required String sourcePath,
   required String destinationPath,
@@ -205,6 +206,14 @@ Stream<SftpTransferProgress> copyDirectory({
 }) {
   assert(source != null || destination != null);
   assert(localFiles != null || (source != null && destination != null));
+  if (staged &&
+      (source == null ||
+          destination == null ||
+          state == null ||
+          passwordGrant != null ||
+          !relayOnly)) {
+    return Stream.error(const SshEngineException('PagaLink 文件会话不支持服务器间直连'));
+  }
   final recovering = resume && source != null && destination != null;
   final scanLimit = recovering ? 1 : _remoteScanConcurrency;
   final mkdirLimit = recovering ? 1 : _remoteMkdirConcurrency;
@@ -457,7 +466,9 @@ Stream<SftpTransferProgress> copyDirectory({
             checkpoint: source != null && destination != null
                 ? state?._checkpoints.putIfAbsent(
                     target,
-                    SftpCopyCheckpoint.new,
+                    () => SftpCopyCheckpoint(
+                      publishReplace: staged ? entries.containsKey(name) : null,
+                    ),
                   )
                 : null,
             passwordGrant: passwordGrant,
@@ -534,6 +545,16 @@ Stream<SftpTransferProgress> copyDirectory({
         cancellation.check();
         final resumeFile =
             resume && (state?._started.contains(target) ?? false);
+        // A completed publication no longer has a checkpoint. Never issue a
+        // second write to its final name when resuming another file.
+        if (staged && resumeFile && !state!._checkpoints.containsKey(target)) {
+          if (entries[nameKey] != false) {
+            throw const SshEngineException('请核对目标文件后重新发起传输');
+          }
+          transferred += file.size;
+          emit(file.sourcePath);
+          continue;
+        }
         emit(file.sourcePath);
         if (entries.containsKey(nameKey)) {
           if (entries[nameKey]!) {
