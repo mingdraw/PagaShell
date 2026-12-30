@@ -12,8 +12,8 @@ import 'processes.dart';
 import 'server_status.dart';
 import 'terminal.dart';
 
-// These functions are ignored because they are not marked as `pub`: `authenticate_inner`, `authenticate_with_agent`, `authenticate`, `bind_local_forward_ports`, `bounded_exec`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `clear_forwards_starting`, `connect`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `docker_api_channel`, `download_inner`, `finish_transfer`, `forward_listener`, `handshake`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge`, `negotiate_rsa_sha2`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_sftp`, `plan`, `process_exec`, `process_target_command`, `read_only_exec`, `read_range`, `read_small_text_bytes`, `read_small_text`, `read`, `recorder`, `register_remote_forwards`, `register_transfer`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `resume_mismatch`, `save_small_text`, `server_status_command`, `sftp_channel_failed`, `sftp_client_config`, `sftp_transfer_error`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `ssh_gateway_handle`, `ssh_read_server_status`, `ssh_session_is_alive`, `ssh_start_daemon_x11`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_output`, `start_shell_program`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_download`, `transfer_io`, `transfer_upload`, `unregister_transfer`, `upload_inner`, `validate_forward_specs`, `wait_for_write`, `with_metadata_sftp`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Credentials`, `FrameAckRegistration`, `IncomingRemoteForward`, `KeyOpsExecOutput`, `PendingSession`, `PinningHandler`, `ReadOnlyExecPolicy`, `RemoteForwardRoute`, `SessionEntry`, `ShellCmd`, `ShellProgram`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferCancellation`, `TransferSftp`, `TransferTimeout`
+// These functions are ignored because they are not marked as `pub`: `acquire`, `authenticate_inner`, `authenticate_with_agent`, `authenticate`, `bind_local_forward_ports`, `bounded_exec`, `cancel_remote_forwards`, `check_text_bytes`, `checked_text_metadata`, `connect`, `defer_sudo_probe`, `desktop_tunnel`, `disconnect_handle`, `disconnect`, `docker_api_channel`, `download_inner`, `file_progress`, `finish_block`, `finish_transfer`, `forward_listener`, `handshake_inner`, `handshake`, `hardware_aes_available`, `is_closed`, `is_missing_remote_file`, `key_ops_exec`, `load_private_key`, `local_changed`, `merge_for_sample`, `merge`, `negotiate_rsa_sha2`, `new_sftp_session`, `new`, `new`, `open_agent_channel`, `open_direct_tcpip`, `open_download`, `open_sftp`, `open_upload`, `permit`, `plan`, `process_exec`, `process_target_command`, `progress_reporter`, `prune_expired_transfer_sftp`, `read_only_exec`, `read_small_text_bytes`, `read_small_text`, `read`, `reconnect_for_open`, `recorder`, `register_remote_forwards`, `register_transfer`, `relay`, `release`, `remote_bind_error`, `remote_changed`, `remote_forward_dispatcher`, `remove_dir_recursive`, `report`, `resume_mismatch`, `run`, `save_small_text`, `server_status_command`, `session_data`, `session_handle`, `sftp_channel_failed`, `sftp_client_config`, `sftp_transfer_error`, `shell_tx`, `should_probe_sudo`, `spawn_port_forwards`, `spawn_transfer_sftp_reaper`, `ssh_gateway_handle`, `ssh_handshake_addresses`, `ssh_read_server_status`, `ssh_session_is_alive`, `ssh_start_daemon_x11`, `start_docker_terminal_output`, `start_port_forwards`, `start_shell_program`, `status_sample_command`, `status_sections`, `terminate_process_command`, `transfer_cleanup`, `transfer_io`, `transfer_single`, `unregister_transfer`, `upload_inner`, `validate_forward_specs`, `with_metadata_sftp`, `with_status_output`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Connection`, `Credentials`, `ForwardRoute`, `Forwards`, `FrameAckRegistration`, `IncomingRemoteForward`, `KeyOpsExecOutput`, `PendingSession`, `PinningHandler`, `PooledTransferSftp`, `ReadOnlyExecPolicy`, `SessionEntry`, `ShellCmd`, `ShellProgram`, `SshGatewayHandle`, `StatusSampleCache`, `SudoProbe`, `TransferCancellation`, `TransferMode`, `TransferSftp`, `TransferTimeout`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `check_server_key`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `hash`, `server_channel_open_forwarded_streamlocal`, `server_channel_open_forwarded_tcpip`, `server_channel_open_x11`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
@@ -365,6 +365,9 @@ Stream<TransferProgress> sftpUpload({
   resume: resume,
 );
 
+SftpCopyCheckpoint sftpCopyCheckpoint() =>
+    RustLib.instance.api.crateApiSshSftpCopyCheckpoint();
+
 /// 两栏就绪后建立一条可双向使用的原生 SFTP 连接。只有手动重新检测才刷新已失败的路径。
 Stream<SftpCopyRoute?> sftpPrepareCopy({
   required int sourceId,
@@ -388,6 +391,7 @@ Stream<TransferProgress> sftpCopyBetween({
   required bool resume,
   required bool relayOnly,
   SftpCopyPassword? authorization,
+  SftpCopyCheckpoint? checkpoint,
 }) => RustLib.instance.api.crateApiSshSftpCopyBetween(
   sourceId: sourceId,
   destinationId: destinationId,
@@ -397,7 +401,11 @@ Stream<TransferProgress> sftpCopyBetween({
   resume: resume,
   relayOnly: relayOnly,
   authorization: authorization,
+  checkpoint: checkpoint,
 );
+
+// Rust type: RustOpaqueMoi<SftpCopyCheckpoint>
+abstract class SftpCopyCheckpoint implements RustOpaqueInterface {}
 
 /// 端口转发方向：Local（`-L`，本机监听 → 远端目标）或 Remote（`-R`，远端监听 → 本地目标）。
 enum ForwardPortDirection { local, remote }

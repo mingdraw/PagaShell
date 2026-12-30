@@ -11,6 +11,7 @@ class FakeRemoteCopySession extends FakeSftpSession
   @override
   String? passwordUsername;
   final grants = <SftpPasswordGrant?>[];
+  final checkpoints = <SftpCopyCheckpoint?>[];
   final preparations = <(SshEngineSession, bool)>[];
   final relayRequests = <bool>[];
   Stream<SftpCopyRoute> Function()? prepare;
@@ -35,7 +36,9 @@ class FakeRemoteCopySession extends FakeSftpSession
     required bool resume,
     bool relayOnly = false,
     SftpPasswordGrant? passwordGrant,
+    SftpCopyCheckpoint? checkpoint,
   }) {
+    checkpoints.add(checkpoint);
     grants.add(passwordGrant);
     relayRequests.add(relayOnly);
     copies.add((destination, sourcePath, destinationPath, resume));

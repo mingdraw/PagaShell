@@ -51,6 +51,7 @@ async fn measure_relay_over_ssh() {
             (&mut to, "/target"),
             sftp_copy::Plan::Relay(SftpCopyRoute::RelayManual),
             false,
+            &mut Default::default(),
             &CancellationToken::new(),
             &|_| {},
         )
@@ -83,6 +84,7 @@ async fn ssh_servers_with_exec_disabled_fall_back_to_two_sftp_streams() {
         (b, "/target"),
         false,
         false,
+        None,
         None,
         &CancellationToken::new(),
         &|event| events.lock().unwrap().push(event),
@@ -121,6 +123,7 @@ async fn cancelled_writer_without_close_ack_cannot_overlap_a_new_job() {
             (b, "/target"),
             false,
             true,
+            None,
             None,
             cancel,
             &|_| {},
@@ -172,6 +175,54 @@ async fn copy_error_preserves_file_errors_even_after_both_ssh_sessions_disappear
 }
 
 #[tokio::test]
+async fn ssh_channel_limit_before_open_keeps_the_overwrite_on_the_same_task_only() {
+    let bytes = payload(64 * 1024 + 55);
+    let (source, _) = sftp_only(bytes.clone());
+    let (mut target, dst) = sftp_only(vec![0x42; bytes.len() + 100]);
+    target.files.as_mut().unwrap().options.reject_channel_once =
+        Some(russh::ChannelOpenFailure::ResourceShortage);
+    let (a, first) = tests::process_test_connection(source).await;
+    let (b, second) = tests::process_test_connection(target).await;
+    let checkpoint = sftp_copy_checkpoint();
+    let cancel = CancellationToken::new();
+    let copy = |path, resume| {
+        sftp_copy::copy_between(
+            (a, "/source"),
+            (b, path),
+            resume,
+            true,
+            None,
+            Some(&checkpoint),
+            &cancel,
+            &|_| {},
+        )
+    };
+    let error = copy("/target", false).await.unwrap_err();
+    let reason = sftp_copy::copy_error(a, b, error).await;
+    assert_eq!(
+        reason.to_string(),
+        "SFTP 传输通道已中断，请重试",
+        "{reason:#}"
+    );
+    let denied =
+        russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::AdministrativelyProhibited);
+    let message = denied.to_string();
+    assert_eq!(
+        sftp_copy::copy_error(a, b, denied.into()).await.to_string(),
+        message
+    );
+    let different = copy("/other", true).await.unwrap_err();
+    assert_eq!(different.to_string(), resume_mismatch().to_string());
+    assert_eq!(dst.writes.load(Ordering::Relaxed), 0);
+    copy("/target", true).await.unwrap();
+    assert!(*dst.bytes.lock().unwrap() == bytes);
+    let _ = ssh_disconnect(a).await;
+    let _ = ssh_disconnect(b).await;
+    first.abort();
+    second.abort();
+}
+
+#[tokio::test]
 async fn real_ssh_disconnects_mid_relay_identify_failed_legs_and_resume_from_the_target() {
     let bytes = payload(3 * 1024 * 1024 + 53);
     for (lose_source, lose_target, reason) in [
@@ -201,6 +252,7 @@ async fn real_ssh_disconnects_mid_relay_identify_failed_legs_and_resume_from_the
             (b, "/target"),
             false,
             true,
+            None,
             None,
             &cancel,
             &on_progress,
@@ -250,6 +302,7 @@ async fn real_ssh_disconnects_mid_relay_identify_failed_legs_and_resume_from_the
             true,
             true,
             None,
+            None,
             &cancel,
             &|_| {},
         )
@@ -278,8 +331,10 @@ async fn flutter_sftp_copy_fixture() {
     let secret = std::env::var("PAGASHELL_COPY_FIXTURE_SECRET").unwrap();
     assert!(secret.len() >= 32);
     let mib = 1024 * 1024;
-    let (size, disconnect_at) = match std::env::var("PAGASHELL_COPY_FIXTURE_LOGIN").as_deref() {
-        Ok("reconnect") => (4 * mib + 77, mib),
+    let login = std::env::var("PAGASHELL_COPY_FIXTURE_LOGIN");
+    let overwrite = login.as_deref() == Ok("reconnect-overwrite");
+    let (size, disconnect_at) = match login.as_deref() {
+        Ok("reconnect" | "reconnect-overwrite") => (4 * mib + 77, mib),
         Ok("reconnect-large") => (186 * mib + 77, 176 * mib / 10),
         _ => (mib + 77, 0),
     };
@@ -295,19 +350,33 @@ async fn flutter_sftp_copy_fixture() {
         _ => {}
     }
     let (source, original) = sftp_only(bytes);
-    let (target, state) = sftp_only(Vec::new());
+    let (target, state) = sftp_only(if overwrite {
+        vec![0xff; size + mib]
+    } else {
+        Vec::new()
+    });
     let mut servers = Vec::new();
     let (connections, mut sockets) = mpsc::channel(2);
     for (label, mut handler) in [("source", source), ("target", target)] {
         handler.fixture_secret = Some(secret.clone());
-        let next = reconnect.then(|| {
+        let drops = if overwrite {
+            if label == "target" {
+                2
+            } else {
+                0
+            }
+        } else {
+            usize::from(reconnect)
+        };
+        let mut handlers = vec![handler];
+        for attempt in 0..drops {
             let (mut next, _) = sftp_only(Vec::new());
             next.fixture_secret = Some(secret.clone());
-            let file = handler.files.as_mut().unwrap();
+            let file = handlers[attempt].files.as_mut().unwrap();
             file.options.delay = Duration::from_millis(4);
             next.files.as_mut().unwrap().state = file.state.clone();
-            next
-        });
+            handlers.push(next);
+        }
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut seed = [0; 32];
@@ -322,9 +391,9 @@ async fn flutter_sftp_copy_fixture() {
         let config = Arc::new(test_server_config(key));
         let sockets = connections.clone();
         servers.push(tokio::spawn(async move {
-            for (attempt, handler) in std::iter::once(handler).chain(next).enumerate() {
+            for (attempt, handler) in handlers.into_iter().enumerate() {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                if reconnect && attempt == 0 {
+                if attempt < drops {
                     let stream = socket.into_std().unwrap();
                     sockets.send(stream.try_clone().unwrap()).await.unwrap();
                     socket = tokio::net::TcpStream::from_std(stream).unwrap();
@@ -338,14 +407,31 @@ async fn flutter_sftp_copy_fixture() {
     }
     std::io::stdout().flush().unwrap();
     tokio::time::timeout(Duration::from_secs(100), async {
-        if reconnect {
+        let drops = if overwrite { 2 } else { usize::from(reconnect) };
+        for attempt in 1..=drops {
             let first = sockets.recv().await.unwrap();
-            let second = sockets.recv().await.unwrap();
-            while state.bytes.lock().unwrap().len() < disconnect_at {
+            // The old target is already longer than the source. Wait for real
+            // writes, not its length, before severing only the target VPN leg.
+            while state
+                .write_offsets
+                .lock()
+                .unwrap()
+                .last()
+                .copied()
+                .unwrap_or(0)
+                < (disconnect_at * attempt) as u64
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             first.shutdown(std::net::Shutdown::Both).unwrap();
-            second.shutdown(std::net::Shutdown::Both).unwrap();
+            if !overwrite {
+                sockets
+                    .recv()
+                    .await
+                    .unwrap()
+                    .shutdown(std::net::Shutdown::Both)
+                    .unwrap();
+            }
         }
         for server in servers {
             server.await.unwrap();
@@ -372,6 +458,21 @@ async fn run_relay(
     Arc<FileState>,
     Vec<TransferProgress>,
 ) {
+    run_relay_attempt(from, to, resume, &mut Default::default(), cancel).await
+}
+
+async fn run_relay_attempt(
+    from: (Options, Vec<u8>),
+    to: (Options, Vec<u8>),
+    resume: bool,
+    recovery: &mut sftp_copy::Recovery,
+    cancel: &CancellationToken,
+) -> (
+    Result<()>,
+    Arc<FileState>,
+    Arc<FileState>,
+    Vec<TransferProgress>,
+) {
     let (a, source) = transfer_fixture(from.0, from.1).await;
     let (b, target) = transfer_fixture(to.0, to.1).await;
     let mut a = TransferSftp::new(a).await.unwrap();
@@ -382,11 +483,119 @@ async fn run_relay(
         (&mut b, "/target"),
         sftp_copy::Plan::Relay(SftpCopyRoute::RelayUnsupported),
         resume,
+        recovery,
         cancel,
         &|e| events.lock().unwrap().push(e),
     )
     .await;
     (result, source, target, events.into_inner().unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_recovers_an_in_flight_hole_without_trusting_old_eof_or_skipping_confirmed_bytes() {
+    let chunk = SFTP_DEFAULT_READ_LEN as usize;
+    let data = vec![0x61; 12 * chunk + 13];
+    let cancel = CancellationToken::new();
+    for (old_size, gap) in [
+        (0, 2 * chunk),
+        (data.len(), 0),
+        (data.len() + 77, 3 * chunk),
+    ] {
+        let mut recovery = sftp_copy::Recovery::default();
+        let (result, _, target, _) = run_relay_attempt(
+            (Options::default(), data.clone()),
+            (
+                Options {
+                    lost_write_at: Some(gap),
+                    delay: Duration::from_millis(5),
+                    ..Default::default()
+                },
+                vec![0x42; old_size],
+            ),
+            false,
+            &mut recovery,
+            &cancel,
+        )
+        .await;
+        assert!(sftp_channel_failed(&result.unwrap_err()));
+        let mut partial = target.bytes.lock().unwrap().clone();
+        assert_eq!(partial[..gap], data[..gap]);
+        assert_ne!(partial[gap], data[gap]);
+        assert_eq!(partial[gap + chunk], data[gap + chunk]);
+
+        // With no ownership of this transfer a mismatch is still fatal.
+        let (result, _, target, _) = run_relay(
+            (Options::default(), data.clone()),
+            (Options::default(), partial.clone()),
+            true,
+            &cancel,
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            resume_mismatch().to_string()
+        );
+        assert_eq!(target.writes.load(Ordering::Relaxed), 0);
+
+        for change in [
+            "source",
+            "mtime",
+            "target-mtime",
+            "extended",
+            "missing",
+            "confirmed",
+        ] {
+            let mut source = data.clone();
+            let mut destination = partial.clone();
+            match change {
+                "source" => source.push(0),
+                "extended" => destination.resize(data.len() + 78, 1),
+                "confirmed" if gap == 0 => continue,
+                "confirmed" => destination[gap - 1] ^= 1,
+                _ => {}
+            }
+            let (result, _, target, _) = run_relay_attempt(
+                (
+                    Options {
+                        change_on_stat: (change == "mtime").then_some(0),
+                        ..Default::default()
+                    },
+                    source,
+                ),
+                (
+                    Options {
+                        file_missing: change == "missing",
+                        change_on_stat: (change == "target-mtime").then_some(0),
+                        ..Default::default()
+                    },
+                    destination.clone(),
+                ),
+                true,
+                &mut recovery,
+                &cancel,
+            )
+            .await;
+            assert!(result.is_err(), "{change}");
+            assert_eq!(target.writes.load(Ordering::Relaxed), 0, "{change}");
+            assert_eq!(target.exists.load(Ordering::Relaxed), change != "missing");
+            assert!(*target.bytes.lock().unwrap() == destination);
+        }
+
+        // Matching bytes without a reply are reusable up to the first gap.
+        partial[gap..gap + 17].copy_from_slice(&data[gap..gap + 17]);
+        let (result, _, target, events) = run_relay_attempt(
+            (Options::default(), data.clone()),
+            (Options::default(), partial),
+            true,
+            &mut recovery,
+            &cancel,
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(target.write_offsets.lock().unwrap()[0], (gap + 17) as u64);
+        assert!(*target.bytes.lock().unwrap() == data);
+        assert!(events.last().unwrap().completed);
+    }
 }
 
 #[tokio::test]
@@ -442,6 +651,7 @@ async fn measure_relay_round_trip_latency() {
             (&mut target, "/target"),
             sftp_copy::Plan::Relay(SftpCopyRoute::RelayManual),
             false,
+            &mut Default::default(),
             &CancellationToken::new(),
             &|_| {},
         )
@@ -660,6 +870,7 @@ async fn relay_verifies_remote_prefixes_before_resuming_without_relaying_them_tw
             (b, "/target"),
             true,
             true,
+            None,
             None,
             &CancellationToken::new(),
             &|_| {},
@@ -965,6 +1176,7 @@ async fn pooled_transfer_channels_are_reused_across_copies_and_recovered_when_st
             false,
             true,
             None,
+            None,
             &cancel,
             &|_| {},
         )
@@ -990,6 +1202,7 @@ async fn pooled_transfer_channels_are_reused_across_copies_and_recovered_when_st
         false,
         true,
         None,
+        None,
         &cancel,
         &|_| {},
     )
@@ -1007,6 +1220,7 @@ async fn pooled_transfer_channels_are_reused_across_copies_and_recovered_when_st
         false,
         true,
         None,
+        None,
         &cancel,
         &|_| {}
     )
@@ -1018,6 +1232,7 @@ async fn pooled_transfer_channels_are_reused_across_copies_and_recovered_when_st
         (b, "/target"),
         false,
         true,
+        None,
         None,
         &cancel,
         &|_| {},
@@ -1061,6 +1276,7 @@ async fn measure_relay_many_small_files() {
             (&mut dst, "/target"),
             sftp_copy::Plan::Relay(SftpCopyRoute::RelayManual),
             false,
+            &mut Default::default(),
             &cancel,
             &|_| {},
         )
@@ -1080,6 +1296,7 @@ async fn measure_relay_many_small_files() {
             (&mut dst, "/target"),
             sftp_copy::Plan::Relay(SftpCopyRoute::RelayManual),
             false,
+            &mut Default::default(),
             &cancel,
             &|_| {},
         )

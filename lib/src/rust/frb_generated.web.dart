@@ -56,6 +56,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       wire.rust_arc_decrement_strong_count_RustOpaque_RowIndexes;
 
   CrossPlatformFinalizerArg
+  get rust_arc_decrement_strong_count_SftpCopyCheckpointPtr =>
+      wire.rust_arc_decrement_strong_count_RustOpaque_SftpCopyCheckpoint;
+
+  CrossPlatformFinalizerArg
   get rust_arc_decrement_strong_count_StatusBaselinePtr =>
       wire.rust_arc_decrement_strong_count_RustOpaque_StatusBaseline;
 
@@ -92,6 +96,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RowIndexes dco_decode_RustOpaque_RowIndexes(dynamic raw);
+
+  @protected
+  SftpCopyCheckpoint dco_decode_RustOpaque_SftpCopyCheckpoint(dynamic raw);
 
   @protected
   StatusBaseline dco_decode_RustOpaque_StatusBaseline(dynamic raw);
@@ -162,6 +169,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RowIndexes dco_decode_box_autoadd_RustOpaque_RowIndexes(dynamic raw);
+
+  @protected
+  SftpCopyCheckpoint dco_decode_box_autoadd_RustOpaque_SftpCopyCheckpoint(
+    dynamic raw,
+  );
 
   @protected
   StatusBaseline dco_decode_box_autoadd_RustOpaque_StatusBaseline(dynamic raw);
@@ -404,6 +416,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RowIndexes? dco_decode_opt_box_autoadd_RustOpaque_RowIndexes(dynamic raw);
+
+  @protected
+  SftpCopyCheckpoint? dco_decode_opt_box_autoadd_RustOpaque_SftpCopyCheckpoint(
+    dynamic raw,
+  );
 
   @protected
   StatusBaseline? dco_decode_opt_box_autoadd_RustOpaque_StatusBaseline(
@@ -651,6 +668,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RowIndexes sse_decode_RustOpaque_RowIndexes(SseDeserializer deserializer);
 
   @protected
+  SftpCopyCheckpoint sse_decode_RustOpaque_SftpCopyCheckpoint(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   StatusBaseline sse_decode_RustOpaque_StatusBaseline(
     SseDeserializer deserializer,
   );
@@ -731,6 +753,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RowIndexes sse_decode_box_autoadd_RustOpaque_RowIndexes(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SftpCopyCheckpoint sse_decode_box_autoadd_RustOpaque_SftpCopyCheckpoint(
     SseDeserializer deserializer,
   );
 
@@ -1063,6 +1090,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SftpCopyCheckpoint? sse_decode_opt_box_autoadd_RustOpaque_SftpCopyCheckpoint(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   StatusBaseline? sse_decode_opt_box_autoadd_RustOpaque_StatusBaseline(
     SseDeserializer deserializer,
   );
@@ -1361,6 +1393,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_RustOpaque_SftpCopyCheckpoint(
+    SftpCopyCheckpoint self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_RustOpaque_StatusBaseline(
     StatusBaseline self,
     SseSerializer serializer,
@@ -1454,6 +1492,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_RustOpaque_RowIndexes(
     RowIndexes self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_RustOpaque_SftpCopyCheckpoint(
+    SftpCopyCheckpoint self,
     SseSerializer serializer,
   );
 
@@ -1878,6 +1922,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_RustOpaque_SftpCopyCheckpoint(
+    SftpCopyCheckpoint? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_RustOpaque_StatusBaseline(
     StatusBaseline? self,
     SseSerializer serializer,
@@ -2204,6 +2254,16 @@ class RustLibWire implements BaseWire {
   void rust_arc_decrement_strong_count_RustOpaque_RowIndexes(int ptr) =>
       wasmModule.rust_arc_decrement_strong_count_RustOpaque_RowIndexes(ptr);
 
+  void rust_arc_increment_strong_count_RustOpaque_SftpCopyCheckpoint(int ptr) =>
+      wasmModule.rust_arc_increment_strong_count_RustOpaque_SftpCopyCheckpoint(
+        ptr,
+      );
+
+  void rust_arc_decrement_strong_count_RustOpaque_SftpCopyCheckpoint(int ptr) =>
+      wasmModule.rust_arc_decrement_strong_count_RustOpaque_SftpCopyCheckpoint(
+        ptr,
+      );
+
   void rust_arc_increment_strong_count_RustOpaque_StatusBaseline(int ptr) =>
       wasmModule.rust_arc_increment_strong_count_RustOpaque_StatusBaseline(ptr);
 
@@ -2248,6 +2308,14 @@ extension type RustLibWasmModule._(JSObject _) implements JSObject {
   external void rust_arc_increment_strong_count_RustOpaque_RowIndexes(int ptr);
 
   external void rust_arc_decrement_strong_count_RustOpaque_RowIndexes(int ptr);
+
+  external void rust_arc_increment_strong_count_RustOpaque_SftpCopyCheckpoint(
+    int ptr,
+  );
+
+  external void rust_arc_decrement_strong_count_RustOpaque_SftpCopyCheckpoint(
+    int ptr,
+  );
 
   external void rust_arc_increment_strong_count_RustOpaque_StatusBaseline(
     int ptr,

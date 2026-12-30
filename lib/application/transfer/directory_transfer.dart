@@ -24,6 +24,7 @@ typedef DirectoryFileScheduler = Stream<SftpTransferProgress> Function(
 /// 记录目录任务已启动的目标以及实际写入情况，供重试和完成处理使用。
 class DirectoryTransferState {
   final Set<String> _started = {};
+  final _checkpoints = <String, SftpCopyCheckpoint>{};
   bool _hasCopiedEntries = false;
 
   bool get hasCopiedEntries => _hasCopiedEntries;
@@ -33,6 +34,7 @@ Stream<SftpTransferProgress> openSftpFile({
   required SshEngineSession? source,
   required SshEngineSession? destination,
   SftpPasswordGrant? passwordGrant,
+  SftpCopyCheckpoint? checkpoint,
   bool relayOnly = false,
   required String sourcePath,
   required String destinationPath,
@@ -45,6 +47,7 @@ Stream<SftpTransferProgress> openSftpFile({
         sourcePath,
         destinationPath,
         resume: resume,
+        checkpoint: checkpoint,
         passwordGrant: passwordGrant,
         relayOnly: relayOnly,
       );
@@ -202,6 +205,10 @@ Stream<SftpTransferProgress> copyDirectory({
 }) {
   assert(source != null || destination != null);
   assert(localFiles != null || (source != null && destination != null));
+  final recovering = resume && source != null && destination != null;
+  final scanLimit = recovering ? 1 : _remoteScanConcurrency;
+  final mkdirLimit = recovering ? 1 : _remoteMkdirConcurrency;
+  final fileLimit = recovering ? 1 : maxPendingFiles;
   final cancellation = _DirectoryCancellation();
   final output = StreamController<SftpTransferProgress>();
   Future<void> run() async {
@@ -293,10 +300,7 @@ Stream<SftpTransferProgress> copyDirectory({
         final directory = directories[cursor++];
         collectEntries(directory, await listLocal(directory.sourcePath));
       } else {
-        final end = math.min(
-          cursor + _remoteScanConcurrency,
-          directories.length,
-        );
+        final end = math.min(cursor + scanLimit, directories.length);
         final batch = directories.sublist(cursor, end);
         cursor = end;
         final results = await cancellation.wait(
@@ -374,7 +378,7 @@ Stream<SftpTransferProgress> copyDirectory({
             .map((item) => p.posix.dirname(item.destinationPath))
             .where((parent) => !targetDirectories.containsKey(parent))
             .toSet();
-        for (final batch in missing.slices(_remoteScanConcurrency)) {
+        for (final batch in missing.slices(scanLimit)) {
           cancellation.check();
           await cancellation.wait(
             Future.wait(
@@ -405,7 +409,7 @@ Stream<SftpTransferProgress> copyDirectory({
           if (isDir == false) throw const SshEngineException('目标文件与目录类型不一致');
           if (isDir == null) missing.putIfAbsent(target, () => directory);
         }
-        for (final batch in missing.values.slices(_remoteMkdirConcurrency)) {
+        for (final batch in missing.values.slices(mkdirLimit)) {
           cancellation.check();
           await report(progress(batch.first.sourcePath));
           await Future.wait([
@@ -450,6 +454,12 @@ Stream<SftpTransferProgress> copyDirectory({
           return openSftpFile(
             source: source,
             destination: destination,
+            checkpoint: source != null && destination != null
+                ? state?._checkpoints.putIfAbsent(
+                    target,
+                    SftpCopyCheckpoint.new,
+                  )
+                : null,
             passwordGrant: passwordGrant,
             relayOnly: relayOnly,
             sourcePath: file.sourcePath,
@@ -492,6 +502,7 @@ Stream<SftpTransferProgress> copyDirectory({
           throw const SshEngineException('传输未完成，请检查连接后重试');
         }
         state?._hasCopiedEntries = true;
+        state?._checkpoints.remove(target);
         entries[name] = false;
         emit(file.sourcePath);
       } on Object catch (error, stack) {
@@ -560,7 +571,7 @@ Stream<SftpTransferProgress> copyDirectory({
           }),
         );
         // 只等待下一次空位，避免每个小文件都给尚未结束的大文件注册回调。
-        if (workers.length >= maxPendingFiles) {
+        if (workers.length >= fileLimit) {
           await (vacancy = Completer<void>()).future;
         }
       }

@@ -12,8 +12,9 @@ use std::sync::Mutex as StdMutex;
 #[path = "sftp_copy_tests.rs"]
 mod sftp_copy_tests;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Options {
+    reject_channel_once: Option<russh::ChannelOpenFailure>,
     delay: Duration,
     openssh_limits: bool,
     hash_path: Option<String>,
@@ -27,6 +28,7 @@ struct Options {
     fail_read_after: Option<usize>,
     short_read: Option<usize>,
     fail_write_after: Option<usize>,
+    lost_write_at: Option<usize>,
     read_gate: Option<Arc<Notify>>,
     change_on_stat: Option<usize>,
     write_gate: Option<Arc<Notify>>,
@@ -49,6 +51,7 @@ struct FileState {
     change_on_stat: Option<usize>,
 }
 
+#[derive(Clone)]
 struct FileServer {
     state: Arc<FileState>,
     options: Options,
@@ -197,6 +200,11 @@ impl russh_sftp::server::Handler for FileServer {
         self.state
             .max_write
             .fetch_max(data.len(), Ordering::Relaxed);
+        // Drop this WRITE but let already pipelined later offsets reach disk.
+        if self.options.lost_write_at == Some(offset as usize) {
+            tokio::time::sleep(self.options.delay).await;
+            return Err(StatusCode::ConnectionLost);
+        }
         if self.options.fail_write
             || self
                 .options
@@ -450,6 +458,14 @@ impl russh::server::Handler for HashServer {
         reply: russh::server::ChannelOpenHandle,
         _: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if let Some(reason) = self
+            .files
+            .as_mut()
+            .and_then(|f| f.options.reject_channel_once.take())
+        {
+            reply.reject(reason).await;
+            return Ok(());
+        }
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
@@ -464,10 +480,9 @@ impl russh::server::Handler for HashServer {
         assert_eq!(name, "sftp");
         let channel = self.channels.remove(&id).unwrap();
         session.channel_success(id)?;
-        tokio::spawn(russh_sftp::server::run(
-            channel.into_stream(),
-            self.files.take().unwrap(),
-        ));
+        // A healthy SSH leg may open a fresh SFTP channel after its peer drops.
+        let file = self.files.as_ref().unwrap().clone();
+        tokio::spawn(russh_sftp::server::run(channel.into_stream(), file));
         Ok(())
     }
 

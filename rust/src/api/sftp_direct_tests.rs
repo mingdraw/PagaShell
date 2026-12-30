@@ -892,6 +892,7 @@ async fn changed_file_rejected_before_put_does_not_close_the_authenticated_link(
         false,
         false,
         None,
+        None,
         &CancellationToken::new(),
         &|_| {},
     )
@@ -1026,6 +1027,7 @@ async fn manual_relay_skips_login_and_password_even_with_a_ready_link() {
             false,
             true,
             Some((b.session, String::from("must never be used").into())),
+            None,
             &CancellationToken::new(),
             &|p| events.lock().unwrap().push(p),
         )
@@ -1120,6 +1122,7 @@ async fn authorized_copy(
             resume,
             false,
             authorization,
+            None,
             &CancellationToken::new(),
             &|e| events.lock().unwrap().push(e),
         ),
@@ -1288,8 +1291,26 @@ async fn cancellations_revoke_only_their_own_signing_socket() {
     std::fs::write(&c.path, []).unwrap();
     let first = CancellationToken::new();
     let second = CancellationToken::new();
-    let one = sftp_copy::copy_between(a.file(), b.file(), false, false, None, &first, &|_| {});
-    let two = sftp_copy::copy_between(a.file(), c.file(), false, false, None, &second, &|_| {});
+    let one = sftp_copy::copy_between(
+        a.file(),
+        b.file(),
+        false,
+        false,
+        None,
+        None,
+        &first,
+        &|_| {},
+    );
+    let two = sftp_copy::copy_between(
+        a.file(),
+        c.file(),
+        false,
+        false,
+        None,
+        None,
+        &second,
+        &|_| {},
+    );
     let stop = async {
         tokio::join!(b.stats.blocked.notified(), c.stats.blocked.notified());
         assert_eq!(a.stats.forwards.load(Ordering::Acquire), 2);
@@ -1480,8 +1501,16 @@ async fn cancellation_stops_the_native_client_during_login_or_copy() {
         };
         let events = StdMutex::new(Vec::new());
         let progress = |p| events.lock().unwrap().push(p);
-        let run =
-            sftp_copy::copy_between(a.file(), b.file(), false, false, None, &cancel, &progress);
+        let run = sftp_copy::copy_between(
+            a.file(),
+            b.file(),
+            false,
+            false,
+            None,
+            None,
+            &cancel,
+            &progress,
+        );
         let (result, _) =
             tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(run, stop) })
                 .await
@@ -1539,7 +1568,16 @@ async fn idle_client_must_exit_before_relay_can_restart() {
         events.lock().unwrap().push(p);
     };
     let cancel = CancellationToken::new();
-    let run = sftp_copy::copy_between(a.file(), b.file(), false, false, None, &cancel, &progress);
+    let run = sftp_copy::copy_between(
+        a.file(),
+        b.file(),
+        false,
+        false,
+        None,
+        None,
+        &cancel,
+        &progress,
+    );
     let (result, _) = tokio::time::timeout(Duration::from_secs(45), async {
         tokio::join!(run, advance)
     })

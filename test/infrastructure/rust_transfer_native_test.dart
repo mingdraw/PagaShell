@@ -30,6 +30,7 @@ void main() {
   for (final (route, method) in [
     (SftpCopyRoute.relayUnsupported, 'native'),
     (SftpCopyRoute.relayUnsupported, 'reconnect'),
+    (SftpCopyRoute.relayUnsupported, 'reconnect-overwrite'),
     if (Platform.environment['PAGASHELL_TEST_LARGE_RELAY'] == '1')
       (SftpCopyRoute.relayUnsupported, 'reconnect-large'),
     if (Platform.isMacOS || Platform.isLinux) ...[
@@ -166,8 +167,9 @@ void main() {
 
         final source = await connect('source');
         final target = await connect('target');
-        if (method == 'reconnect' || method == 'reconnect-large') {
+        if (method.startsWith('reconnect')) {
           final large = method == 'reconnect-large';
+          final overwrite = method == 'reconnect-overwrite';
           final queue = TransferController()..registerService('test', 'target');
           addTearDown(() async {
             await queue.cancelSession('test');
@@ -189,6 +191,12 @@ void main() {
             ),
             recover: (task, cause, peer, right) async {
               recoveries.add((cause, task.transferred.value));
+              if (overwrite) {
+                await queue.interruptSession('test');
+                await right.close();
+                queue.bindSession('test', await connect('target'));
+                return;
+              }
               await Future.wait([
                 queue.interruptSession('test'),
                 queue.interruptPeer('test', 'source'),
@@ -209,7 +217,12 @@ void main() {
           );
           expect(task.route.value, SftpCopyRoute.relayManual);
           expect(task.transferred.value, (large ? 186 : 4) * 1024 * 1024 + 77);
-          expect(recoveries.single.$2, inExclusiveRange(0, task.total.value));
+          expect(recoveries, hasLength(overwrite ? 2 : 1));
+          expect(recoveries.first.$2, inExclusiveRange(0, task.total.value));
+          if (overwrite) {
+            expect(recoveries.last.$2, greaterThan(recoveries.first.$2));
+            expect(recoveries.every((r) => r.$1.reconnectTarget), isTrue);
+          }
           expect(queue.tasks.single, same(task));
           return;
         }

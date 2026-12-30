@@ -49,6 +49,18 @@ impl WindowControl {
         }
     }
 
+    // A fast first reply after reconnect doesn't mean the VPN can accept
+    // another burst. Keep the cap for this attempt, including prefix reads.
+    fn back_off(&mut self, retries: u8) {
+        self.cap = match retries {
+            0 => return,
+            1 => self.cap.min(4),
+            _ => 1,
+        };
+        self.limit = self.limit.min(self.cap);
+        self.slow_start = false;
+    }
+
     fn on_reply(&mut self, sent: Instant, remaining_pending: usize) {
         let age = sent.elapsed();
         if self.slow_start {
@@ -154,14 +166,22 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub(super) fn copy(file: &'a File<'a>, offset: u64, end: u64, block_size: u32) -> Self {
-        Self::new(
+    pub(super) fn copy(
+        file: &'a File<'a>,
+        offset: u64,
+        end: u64,
+        block_size: u32,
+        retries: u8,
+    ) -> Self {
+        let mut reader = Self::new(
             file.transport,
             &file.handle,
             offset,
             end,
             ReadMode::Copy(block_size),
-        )
+        );
+        reader.ctrl.back_off(retries);
+        reader
     }
 
     async fn refill(&mut self, cancel: &CancellationToken) -> Result<()> {
@@ -229,6 +249,8 @@ pub(in crate::api::ssh) struct WriteWindow<'a> {
     target: &'a TransferSftp,
     handle: &'a SftpHandle,
     chunk: usize,
+    submitted: u64,
+    confirmed: u64,
     pending: VecDeque<PendingWriteEntry>,
     ctrl: WindowControl,
 }
@@ -250,6 +272,8 @@ impl<'a> WriteWindow<'a> {
             target,
             handle,
             chunk,
+            submitted: 0,
+            confirmed: 0,
             pending: VecDeque::with_capacity(ctrl.cap),
             ctrl,
         })
@@ -263,14 +287,15 @@ impl<'a> WriteWindow<'a> {
         self.pending.len() >= self.ctrl.limit
     }
 
-    fn acknowledge(&mut self, result: Result<Status, SftpError>) -> Result<u64> {
+    fn acknowledge(&mut self, result: Result<Status, SftpError>) -> Result<()> {
         let request = self.pending.pop_front().unwrap();
         result.context("写入远程文件失败")?;
         self.ctrl.on_reply(request.sent, self.pending.len());
-        Ok(request.end)
+        self.confirmed = request.end;
+        Ok(())
     }
 
-    async fn next(&mut self, cancel: &CancellationToken) -> Result<u64> {
+    async fn next(&mut self, cancel: &CancellationToken) -> Result<()> {
         let head = self.pending.front_mut().expect("nonempty write window");
         let result = wait_for_head(cancel, &mut head.deadline, &mut head.ack)
             .await
@@ -287,8 +312,10 @@ impl<'a> WriteWindow<'a> {
         route: Option<SftpCopyRoute>,
         progress: &(dyn Fn(TransferProgress) + Sync),
     ) -> Result<u64> {
-        let mut sent = start;
-        let mut confirmed = start;
+        // Keep both boundaries even when try_join! drops this future because
+        // the reader disconnected. UI progress is throttled and cannot be used.
+        self.submitted = start;
+        self.confirmed = start;
         let mut report = progress_reporter(start, total, route, progress);
         let mut eof = false;
         let mut block = Vec::new();
@@ -299,7 +326,7 @@ impl<'a> WriteWindow<'a> {
                 let std::task::Poll::Ready(result) = futures_util::poll!(&mut head.ack) else {
                     break;
                 };
-                confirmed = self.acknowledge(result)?;
+                self.acknowledge(result)?;
             }
             while !self.full() {
                 if pos == block.len() {
@@ -318,15 +345,18 @@ impl<'a> WriteWindow<'a> {
                 }
                 anyhow::ensure!(!cancel.is_cancelled(), "传输已取消");
                 let take = (block.len() - pos).min(self.chunk);
-                let end = sent + take as u64;
                 let ack = self
                     .target
                     .session
-                    .write_nowait(self.handle.as_bytes(), sent, &block[pos..pos + take])
+                    .write_nowait(
+                        self.handle.as_bytes(),
+                        self.submitted,
+                        &block[pos..pos + take],
+                    )
                     .context("写入远程文件失败")?;
-                sent = end;
+                self.submitted += take as u64;
                 self.pending.push_back(PendingWriteEntry {
-                    end: sent,
+                    end: self.submitted,
                     sent: Instant::now(),
                     deadline: None,
                     ack,
@@ -334,11 +364,11 @@ impl<'a> WriteWindow<'a> {
                 pos += take;
                 // Upload progress counts submitted bytes. Relays report only acknowledged data.
                 if route.is_none() {
-                    report(sent);
+                    report(self.submitted);
                 }
             }
             if route.is_some() {
-                report(confirmed);
+                report(self.confirmed);
             }
             if pos == block.len() && !eof && !self.full() {
                 let data = if self.pending.is_empty() {
@@ -346,7 +376,7 @@ impl<'a> WriteWindow<'a> {
                 } else {
                     tokio::select! {
                         ack = self.next(cancel) => {
-                            confirmed = ack?;
+                            ack?;
                             continue;
                         }
                         data = rx.recv() => data,
@@ -359,10 +389,10 @@ impl<'a> WriteWindow<'a> {
                     eof = true;
                 }
             } else if !self.pending.is_empty() {
-                confirmed = self.next(cancel).await?;
+                self.next(cancel).await?;
             }
         }
-        Ok(confirmed)
+        Ok(self.confirmed)
     }
 
     pub(in crate::api::ssh) async fn drain_cleanup_then(self, then: impl Future<Output = ()>) {
@@ -377,15 +407,18 @@ impl<'a> WriteWindow<'a> {
 }
 
 impl CopyJob<'_> {
-    pub(super) async fn relay(&self, start: u64, route: SftpCopyRoute) -> Result<()> {
+    pub(super) async fn relay(&self, start: u64, partial: &mut PartialRelay) -> Result<()> {
         let mut writes = WriteWindow::new(self.target.transport, &self.target.handle)?;
-        let (tx, mut rx) = mpsc::channel(pipe_blocks(self.source.transport.read_len as usize));
+        writes.ctrl.back_off(self.retries);
+        let capacity = pipe_blocks(self.source.transport.read_len as usize).min(writes.ctrl.cap);
+        let (tx, mut rx) = mpsc::channel(capacity);
         let read = async move {
             let mut reader = Reader::copy(
                 self.source,
                 start,
                 self.total,
                 self.source.transport.read_len,
+                self.retries,
             );
             while let Some(data) = reader.next(self.cancel).await.context("读取源文件失败")?
             {
@@ -400,7 +433,7 @@ impl CopyJob<'_> {
                     self.cancel,
                     start,
                     self.total,
-                    Some(route),
+                    Some(partial.route),
                     self.progress,
                 )
                 .await?;
@@ -408,6 +441,8 @@ impl CopyJob<'_> {
             Ok::<_, anyhow::Error>(())
         };
         let result = tokio::try_join!(read, write);
+        partial.confirmed = start.max(writes.confirmed);
+        partial.submitted = partial.submitted.max(writes.submitted);
         if result.is_err() {
             writes.drain_cleanup_then(async {}).await;
         }

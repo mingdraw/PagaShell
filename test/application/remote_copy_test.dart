@@ -323,6 +323,8 @@ void main() {
     expect(queue.tasks.single, same(task));
     expect(left.grants, [grant]);
     expect(nextLeft.grants, [null]);
+    expect(left.checkpoints.single, isNotNull);
+    expect(nextLeft.checkpoints.single, same(left.checkpoints.single));
     expect(nextLeft.copies.single, (
       nextRight,
       task.sourcePath,
@@ -360,6 +362,103 @@ void main() {
     await queue.retry(task.id);
     await tester.pump();
     expect(task.status.value, TransferStatus.done);
+    expect(left.checkpoints, everyElement(same(left.checkpoints.first)));
+  });
+
+  recoveryTest('弱网右端切到左栏仍需等待，其他服务可直接使用空出的标签名额', (tester) async {
+    left.openCopy = () async* {
+      throw const SshEngineException('目标端 SSH 连接已断开，请重试');
+    };
+    final first = start(
+      rightId: 'right',
+      recover: (_, _, _, _) async => fail('取消后不能再重连'),
+    );
+    await tester.pump();
+    expect(first.recovery.value?.cause, SftpCopyInterruption.destination);
+    left.openCopy = null;
+    final swapped = start(
+      peer: right,
+      peerId: 'right',
+      destination: left,
+      rightId: 'left',
+      rightPath: '/home/test/logs/reverse.txt',
+    );
+    final healthy = start(
+      destination: FakeRemoteCopySession(),
+      rightId: 'backup',
+    );
+    await tester.pump();
+    expect(swapped.status.value, TransferStatus.queued);
+    expect(right.copies, isEmpty);
+    expect(healthy.status.value, TransferStatus.done);
+    await queue.cancel(first.id);
+    await tester.pump();
+    expect(swapped.status.value, TransferStatus.done);
+    expect(right.copies.single.$4, isFalse);
+  });
+
+  test('弱网中转同时断线，等恢复完成后单文件排空本批，下一批恢复并发', () async {
+    queue.onClose();
+    queue = TransferController()..registerService('tab', 'right');
+    final recovering = <Completer<void>>[];
+    final ready = Completer<void>();
+    final transfers = <Completer<SftpTransferProgress>>[];
+    const done = SftpTransferProgress(
+      transferred: 1024,
+      total: 1024,
+      route: SftpCopyRoute.relayManual,
+    );
+    left.openCopy = () {
+      if (left.copies.length <= 3) {
+        return Stream.error(const SshEngineException('源端 SSH 连接已断开，请重试'));
+      }
+      final transfer = Completer<SftpTransferProgress>();
+      transfers.add(transfer);
+      return Stream.fromFuture(transfer.future);
+    };
+    final tasks = [
+      for (var i = 0; i < 5; i++)
+        start(
+          relayOnly: true,
+          rightPath: '/home/test/logs/$i',
+          recover: (_, _, _, _) {
+            final gate = Completer<void>();
+            recovering.add(gate);
+            if (recovering.length == 3) ready.complete();
+            return gate.future;
+          },
+        ),
+    ];
+    await _until(() => tasks.take(3).every((t) => t.recovery.value != null));
+    expect(left.copies, hasLength(3));
+    await ready.future.timeout(const Duration(seconds: 5));
+    expect(recovering, hasLength(3));
+    recovering.first.complete();
+    recovering.last.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(transfers, isEmpty);
+    recovering[1].complete();
+    for (var i = 0; i < tasks.length; i++) {
+      await _until(() => transfers.length > i);
+      expect(transfers, hasLength(i + 1));
+      transfers[i].complete(done);
+    }
+    await _until(
+      () => tasks.every((task) => task.status.value == TransferStatus.done),
+    );
+    expect(left.checkpoints.toSet(), hasLength(5));
+    for (var i = 5; i < 8; i++) {
+      start(rightPath: '/home/test/logs/$i', relayOnly: true);
+    }
+    await _until(() => transfers.length == 8);
+    expect(transfers, hasLength(8));
+    for (final transfer in transfers.skip(5)) {
+      transfer.complete(done);
+    }
+    await _until(
+      () =>
+          queue.tasks.every((task) => task.status.value == TransferStatus.done),
+    );
   });
 
   recoveryTest('中转恢复等待、登录中取消或关闭标签后不再启动写入', (tester) async {
@@ -410,6 +509,7 @@ void main() {
     await tester.pump(const Duration(seconds: 12));
     expect(queue.tasks.single, same(second));
     expect(left.copies.map((c) => c.$4), [false, false]);
+    expect(left.checkpoints.last, isNot(same(left.checkpoints.first)));
   });
 
   test('中转目录中断后只续传已开始的子文件，后续文件从头开始', () async {
@@ -447,6 +547,9 @@ void main() {
       ('/home/test/logs/z.txt', false),
     ]);
     expect(left.relayRequests, [true, true, true]);
+    expect(left.checkpoints[0], isNotNull);
+    expect(left.checkpoints[1], same(left.checkpoints[0]));
+    expect(left.checkpoints[2], isNot(same(left.checkpoints[0])));
     expect(task.total.value, 2048 + 42);
   });
 

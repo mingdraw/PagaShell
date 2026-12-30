@@ -8,8 +8,27 @@ class TransferLimiter {
   final int limit;
   final _waiting = LinkedList<_Ticket>();
   int _active = 0;
+  int _outstanding = 0;
+  int _recovering = 0;
+  bool _serial = false;
   bool _paused = false;
   bool _draining = false;
+
+  int get _capacity => _paused || _recovering > 0 ? 0 : (_serial ? 1 : limit);
+
+  /// 同一连接可能同时中断多个文件。等所有恢复操作结束后，串行排空这一批，
+  /// 不能由一次重连提前放行其他任务，也不能解除用户或会话的暂停。
+  void Function() beginRecovery() {
+    _recovering++;
+    var released = false;
+    return () {
+      if (released) return;
+      released = true;
+      _recovering--;
+      _serial = _outstanding > 0;
+      _drain();
+    };
+  }
 
   void pause() => _paused = true;
 
@@ -21,6 +40,7 @@ class TransferLimiter {
   /// 目录传输按流消费，单文件直接注册回调，未轮到的文件不分配中转流。
   Stream<T> schedule<T>(
     Stream<T> Function() open, {
+    List<TransferLimiter> services = const [],
     void Function()? onQueued,
     void Function()? onStarted,
   }) {
@@ -28,6 +48,7 @@ class TransferLimiter {
     output.onListen = () {
       listen(
         open,
+        services: services,
         registerCancel: (cancel) => output.onCancel = cancel,
         onData: output.add,
         onError: output.addError,
@@ -42,6 +63,7 @@ class TransferLimiter {
   /// 先登记取消函数，再触发排队或启动回调，允许状态监听器同步取消。
   void listen<T>(
     Stream<T> Function() open, {
+    List<TransferLimiter> services = const [],
     required void Function(Future<void>? Function()) registerCancel,
     required void Function(T) onData,
     required void Function(Object, StackTrace) onError,
@@ -49,6 +71,8 @@ class TransferLimiter {
     void Function()? onQueued,
     void Function()? onStarted,
   }) {
+    final limits = [this, ...services];
+    assert(limits.toSet().length == limits.length);
     StreamSubscription<T>? source;
     late final _Ticket ticket;
     var cancelled = false;
@@ -57,12 +81,16 @@ class TransferLimiter {
     void release() {
       if (ticket.released) return;
       ticket.released = true;
-      // 已出队的票占有一个并发名额。排队中的票可直接摘除，不用扫描队列。
-      if (ticket.list == null) {
-        _active--;
-        _drain();
-      } else {
-        ticket.unlink();
+      final started = ticket.list == null;
+      if (!started) ticket.unlink();
+      for (final limiter in limits) {
+        if (started) limiter._active--;
+        if (--limiter._outstanding == 0) limiter._serial = false;
+      }
+      if (started) {
+        for (final limiter in limits) {
+          limiter._drain();
+        }
       }
     }
 
@@ -76,6 +104,17 @@ class TransferLimiter {
     }
 
     void start() {
+      // 一张票只在一个队列等待。标签和两端都有空位才同时占用，
+      // 防止 A → B 与 B → A 各占一个名额互相等待。
+      for (final limiter in limits) {
+        if (limiter._active >= limiter._capacity) {
+          limiter._waiting.add(ticket);
+          return;
+        }
+      }
+      for (final limiter in limits) {
+        limiter._active++;
+      }
       try {
         onStarted?.call();
         if (cancelled) return;
@@ -114,13 +153,18 @@ class TransferLimiter {
     }
 
     ticket = _Ticket(start);
+    for (final limiter in limits) {
+      limiter._outstanding++;
+    }
     _waiting.add(ticket);
     registerCancel(() {
       cancelled = true;
       // 订阅建立过程中取消，等 listen 返回后才能关闭源流。
       return opening ? Future<void>.microtask(stop) : stop();
     });
-    if (_paused || _active >= limit) onQueued?.call();
+    if (limits.any((limiter) => limiter._active >= limiter._capacity)) {
+      onQueued?.call();
+    }
     _drain();
   }
 
@@ -128,9 +172,8 @@ class TransferLimiter {
     if (_draining) return;
     _draining = true;
     try {
-      while (!_paused && _active < limit && _waiting.isNotEmpty) {
+      while (_active < _capacity && _waiting.isNotEmpty) {
         final ticket = _waiting.first..unlink();
-        _active++;
         ticket.start();
       }
     } finally {

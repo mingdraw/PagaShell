@@ -3641,6 +3641,18 @@ mod sftp_auth;
 #[path = "sftp_copy.rs"]
 mod sftp_copy;
 
+/// 一个文件任务独占的中转断点。重连可换 SSH 会话，不能换文件或服务。
+pub struct SftpCopyCheckpoint {
+    state: Mutex<sftp_copy::Recovery>,
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn sftp_copy_checkpoint() -> RustOpaque<SftpCopyCheckpoint> {
+    RustOpaque::new(SftpCopyCheckpoint {
+        state: Mutex::default(),
+    })
+}
+
 /// 仅供用户明确授权的这次复制。owner_id 标识密码所属的已验证会话。
 pub struct SftpCopyPassword {
     pub owner_id: u32,
@@ -3682,6 +3694,7 @@ pub async fn sftp_copy_between(
     resume: bool,
     relay_only: bool,
     authorization: Option<SftpCopyPassword>,
+    checkpoint: Option<RustOpaque<SftpCopyCheckpoint>>,
     progress: StreamSink<TransferProgress>,
 ) {
     let password = authorization.map(|p| (p.owner_id, zeroize::Zeroizing::new(p.password)));
@@ -3706,6 +3719,7 @@ pub async fn sftp_copy_between(
         resume,
         relay_only,
         password,
+        checkpoint.as_deref(),
         &cancel,
         &report,
     )

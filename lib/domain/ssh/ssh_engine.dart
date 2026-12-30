@@ -209,6 +209,9 @@ final class SftpPasswordGrant {
       identical(_recipient.target, recipient);
 }
 
+/// 同一文件任务重连时保留此标识。断点由引擎维护，不使用界面进度或文件长度。
+final class SftpCopyCheckpoint {}
+
 abstract interface class RemoteCopySession {
   /// 仅可显式授权的密码登录返回实际用户名。私钥口令不参与密码传递。
   String? get passwordUsername;
@@ -228,6 +231,7 @@ abstract interface class RemoteCopySession {
     required bool resume,
     bool relayOnly = false,
     SftpPasswordGrant? passwordGrant,
+    SftpCopyCheckpoint? checkpoint,
   });
 }
 

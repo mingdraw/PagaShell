@@ -2279,6 +2279,8 @@ class _RustEngineSession
 
   /// 每个传输的进程内唯一 id，供取消指令定位 Rust 侧的取消标志。
   static int _nextTransferId = 1;
+  // 断点跟随任务跨会话存活。弱键释放后由 FRB 回收，取消仍使用每次独立的 ID。
+  static final _copyCheckpoints = Expando<rust.SftpCopyCheckpoint>();
 
   @override
   Future<bool?> targetIsDir(String path) =>
@@ -2383,6 +2385,7 @@ class _RustEngineSession
     required bool resume,
     bool relayOnly = false,
     SftpPasswordGrant? passwordGrant,
+    SftpCopyCheckpoint? checkpoint,
   }) {
     if (destination is! _RustEngineSession) {
       throw const SshEngineException('当前连接不支持服务间传输');
@@ -2412,6 +2415,9 @@ class _RustEngineSession
       rust.sftpCopyBetween(
         sourceId: _sessionId,
         destinationId: destination._sessionId,
+        checkpoint: checkpoint == null
+            ? null
+            : _copyCheckpoints[checkpoint] ??= rust.sftpCopyCheckpoint(),
         authorization: authorization,
         relayOnly: relayOnly,
         transferId: transferId,

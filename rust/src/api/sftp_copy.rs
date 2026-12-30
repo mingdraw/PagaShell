@@ -25,6 +25,74 @@ pub(super) enum Plan {
     Relay(SftpCopyRoute),
 }
 
+// Keep only public endpoint identity, never a session, password or signer.
+#[derive(PartialEq)]
+struct Endpoint {
+    host: String,
+    port: u16,
+    username: String,
+    key: PublicKey,
+    path: String,
+}
+
+impl Endpoint {
+    fn new(peer: &Peer, path: &str) -> Self {
+        Self {
+            host: peer.host.clone(),
+            port: peer.port,
+            username: peer.username.clone(),
+            key: peer.key.clone(),
+            path: path.to_owned(),
+        }
+    }
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Default)]
+pub(super) struct Recovery {
+    endpoints: Option<(Endpoint, Endpoint)>,
+    partial: Option<PartialRelay>,
+    unopened: bool,
+    retries: u8,
+}
+
+// A pre-existing file is not truncated until the copy succeeds. Its length can
+// include an old suffix, or a later WRITE can have reached disk before a hole.
+struct PartialRelay {
+    source: FileAttributes,
+    target: FileAttributes,
+    closed_target: Option<FileAttributes>,
+    route: SftpCopyRoute,
+    confirmed: u64,
+    submitted: u64,
+}
+
+impl PartialRelay {
+    fn validate(&self, source: &FileAttributes, target: Option<&FileAttributes>) -> Result<()> {
+        anyhow::ensure!(
+            !remote_changed(&self.source, source),
+            "传输期间文件已变化，请重新发起传输"
+        );
+        let target = target.ok_or_else(resume_mismatch)?;
+        if let Some(closed) = &self.closed_target {
+            anyhow::ensure!(!remote_changed(closed, target), resume_mismatch());
+        }
+        let size = target.size.ok_or_else(resume_mismatch)?;
+        let original = self.target.size.ok_or_else(resume_mismatch)?;
+        // A disconnect can also lose the acknowledgement for the final truncate.
+        let truncated = Some(self.confirmed) == source.size && size == self.confirmed;
+        anyhow::ensure!(
+            truncated
+                || (original.max(self.confirmed)..=original.max(self.submitted)).contains(&size),
+            resume_mismatch()
+        );
+        if self.submitted == 0 && original != 0 {
+            anyhow::ensure!(!remote_changed(&self.target, target), resume_mismatch());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct UnconfirmedTarget;
 
@@ -49,6 +117,12 @@ impl SessionEntry {
 fn interrupted(error: &anyhow::Error) -> bool {
     error.is::<TransferTimeout>()
         || sftp_channel_failed(error)
+        || matches!(
+            error.downcast_ref::<russh::Error>(),
+            Some(russh::Error::ChannelOpenFailure(
+                russh::ChannelOpenFailure::ResourceShortage
+            ))
+        )
         || error.to_string() == SSH_CONNECTION_CLOSED
 }
 
@@ -92,16 +166,29 @@ impl Peer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn copy_between(
     (src_id, src_path): (u32, &str),
     (dst_id, dst_path): (u32, &str),
     resume: bool,
     relay_only: bool,
     password: Option<(u32, zeroize::Zeroizing<String>)>,
+    checkpoint: Option<&SftpCopyCheckpoint>,
     cancel: &CancellationToken,
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
     anyhow::ensure!(src_id != dst_id, "请选择另一台 SSH 服务");
+    let local = SftpCopyCheckpoint {
+        state: Mutex::default(),
+    };
+    let mut recovery = checkpoint
+        .unwrap_or(&local)
+        .state
+        .try_lock()
+        .map_err(|_| anyhow!("传输未完成，请检查连接后重试"))?;
+    if !resume {
+        *recovery = Recovery::default();
+    }
     let plan = {
         let sessions = SESSIONS.lock().await;
         let (Some(Connection::Ready(source)), Some(Connection::Ready(destination))) =
@@ -114,6 +201,16 @@ pub(super) async fn copy_between(
         let dst = &destination.peer;
         if src.key.key_data() == dst.key.key_data() && src_path == dst_path {
             anyhow::bail!("源文件与目标文件相同");
+        }
+        let endpoints = (Endpoint::new(src, src_path), Endpoint::new(dst, dst_path));
+        if let Some(previous) = &recovery.endpoints {
+            anyhow::ensure!(previous == &endpoints, resume_mismatch());
+            recovery.retries = recovery.retries.saturating_add(1);
+        } else {
+            recovery.endpoints = Some(endpoints);
+            // A server at its SSH channel limit may reject the request before
+            // any file is opened. Keep the original, explicit overwrite intent.
+            recovery.unopened = !resume;
         }
         if relay_only {
             Plan::Relay(SftpCopyRoute::RelayManual)
@@ -147,12 +244,14 @@ pub(super) async fn copy_between(
         (&mut src, src_path),
         (&mut dst, dst_path),
         plan,
-        resume,
+        resume && !recovery.unopened,
+        &mut recovery,
         cancel,
         progress,
     )
     .await;
     if result.is_ok() {
+        *recovery = Recovery::default();
         tokio::join!(src.release(), dst.release());
     } else {
         let _ = src.session.close_session();
@@ -212,6 +311,7 @@ pub(super) async fn transfer(
     (dst, dst_path): (&mut TransferSftp, &str),
     plan: Plan,
     resume: bool,
+    recovery: &mut Recovery,
     cancel: &CancellationToken,
     progress: &(impl Fn(TransferProgress) + Sync),
 ) -> Result<()> {
@@ -245,6 +345,9 @@ pub(super) async fn transfer(
         }
     )?;
     let (initial, total) = src_initial;
+    if let Some(partial) = &recovery.partial {
+        partial.validate(&initial, before.as_ref())?;
+    }
     // Never truncate before reading the source. Different SSH services can
     // point at a shared filesystem or even at the same inode.
     let mut flags = OpenFlags::WRITE;
@@ -302,14 +405,16 @@ pub(super) async fn transfer(
         path: dst_path,
         initial: dst_initial,
     };
+    recovery.unopened = false;
     let copy = CopyJob {
         source: &source,
         target: &target,
         total,
+        retries: recovery.retries,
         cancel,
         progress,
     };
-    let route = match copy.run(plan, resume).await {
+    let route = match copy.run(plan, resume, &mut recovery.partial).await {
         Err(error) => {
             let (closed, _) = tokio::join!(
                 tokio::time::timeout(TRANSFER_CLEANUP_TIMEOUT, dst.session.close(&target.handle),),
@@ -323,6 +428,21 @@ pub(super) async fn transfer(
                 mark_unconfirmed(dst.ssh_session, dst_path).await;
                 if interrupted(&error) {
                     return Err(error.context(UnconfirmedTarget));
+                }
+            } else if interrupted(&error) && !cancel.is_cancelled() {
+                // If only the source went away, pin the target as it was after
+                // CLOSE. Never replace this snapshot on a failed verification.
+                if let Some(partial) = recovery
+                    .partial
+                    .as_mut()
+                    .filter(|p| p.closed_target.is_none())
+                {
+                    if let Ok(Ok(meta)) =
+                        tokio::time::timeout(TRANSFER_CLEANUP_TIMEOUT, dst.session.lstat(dst_path))
+                            .await
+                    {
+                        partial.closed_target = Some(meta.attrs);
+                    }
                 }
             }
             return Err(error);
@@ -366,6 +486,7 @@ struct CopyJob<'a> {
     source: &'a File<'a>,
     target: &'a File<'a>,
     total: u64,
+    retries: u8,
     cancel: &'a CancellationToken,
     progress: &'a (dyn Fn(TransferProgress) + Sync),
 }
@@ -382,9 +503,16 @@ impl<'a> CopyJob<'a> {
     }
 
     async fn verify(&self, offset: u64) -> Result<()> {
+        self.verify_relay(offset, offset).await.map(|_| ())
+    }
+
+    // Only the bytes beyond the contiguous ACK boundary may be repaired.
+    // Reuse matching in-flight bytes, but never look past the last issued WRITE.
+    async fn verify_relay(&self, confirmed: u64, offset: u64) -> Result<u64> {
+        anyhow::ensure!(confirmed <= offset, resume_mismatch());
         anyhow::ensure!(offset <= self.total, resume_mismatch());
         if offset == 0 {
-            return Ok(());
+            return Ok(0);
         }
         let report = |transferred| {
             (self.progress)(TransferProgress {
@@ -406,20 +534,30 @@ impl<'a> CopyJob<'a> {
                 self.progress,
             )
         };
-        if !check(self.source)
-            .verify_pair(check(self.target), offset)
-            .await?
-        {
-            self.compare_prefix(offset, report).await?;
-        }
+        let hashed = check(self.source)
+            .verify_pair(check(self.target), confirmed)
+            .await?;
+        let start = if hashed { confirmed } else { 0 };
+        let matched = self
+            .compare_prefix(start, confirmed, offset, report)
+            .await?;
         tokio::try_join!(
             self.source.unchanged(self.cancel),
             self.target.unchanged(self.cancel)
         )?;
-        Ok(())
+        Ok(matched)
     }
 
-    async fn compare_prefix(&self, offset: u64, report: impl Fn(u64)) -> Result<()> {
+    async fn compare_prefix(
+        &self,
+        start: u64,
+        confirmed: u64,
+        offset: u64,
+        report: impl Fn(u64),
+    ) -> Result<u64> {
+        if start == offset {
+            return Ok(offset);
+        }
         // Only comparison requires equal blocks. A destination's small read
         // limit must not reduce the source's regular transfer window.
         let common = self
@@ -427,27 +565,48 @@ impl<'a> CopyJob<'a> {
             .transport
             .read_len
             .min(self.target.transport.read_len);
-        let mut source = relay::Reader::copy(self.source, 0, offset, common);
-        let mut target = relay::Reader::copy(self.target, 0, offset, common);
-        let mut checked = 0;
+        let mut source = relay::Reader::copy(self.source, start, offset, common, self.retries);
+        let mut target = relay::Reader::copy(self.target, start, offset, common, self.retries);
+        let mut checked = start;
         let mut last = tokio::time::Instant::now();
         while checked < offset {
             let (a, b) = tokio::try_join!(source.next(self.cancel), target.next(self.cancel))?;
             let bytes = a.ok_or_else(resume_mismatch)?;
-            anyhow::ensure!(b.as_ref() == Some(&bytes), resume_mismatch());
+            let other = b.ok_or_else(resume_mismatch)?;
+            anyhow::ensure!(bytes.len() == other.len(), resume_mismatch());
+            if bytes != other {
+                let matched =
+                    checked + bytes.iter().zip(&other).take_while(|(a, b)| a == b).count() as u64;
+                anyhow::ensure!(matched >= confirmed, resume_mismatch());
+                return Ok(matched);
+            }
             checked += bytes.len() as u64;
             if last.elapsed() >= PROGRESS_EMIT_INTERVAL {
                 report(checked);
                 last = tokio::time::Instant::now();
             }
         }
-        Ok(())
+        Ok(checked)
     }
 
-    async fn run(&self, plan: Plan, resume: bool) -> Result<Option<SftpCopyRoute>> {
+    async fn run(
+        &self,
+        plan: Plan,
+        resume: bool,
+        partial: &mut Option<PartialRelay>,
+    ) -> Result<Option<SftpCopyRoute>> {
         let size = self.target.initial.size.context("无法确认目标文件大小")?;
-        let mut offset = if resume { size } else { 0 };
-        self.verify(offset).await?;
+        let (plan, mut offset) = if let Some(previous) = partial.as_ref() {
+            let verified = self
+                .verify_relay(previous.confirmed, size.min(previous.submitted))
+                .await?;
+            // The native SFTP client's reput would resume at the old EOF.
+            (Plan::Relay(previous.route), verified)
+        } else {
+            let offset = if resume { size } else { 0 };
+            self.verify(offset).await?;
+            (plan, offset)
+        };
         let mut route = None;
         if offset < self.total {
             let (selected, written) = match plan {
@@ -458,7 +617,16 @@ impl<'a> CopyJob<'a> {
             offset = written;
             if offset < self.total {
                 self.report(selected, offset);
-                self.relay(offset, selected).await?;
+                let state = partial.get_or_insert_with(|| PartialRelay {
+                    source: self.source.initial.clone(),
+                    target: self.target.initial.clone(),
+                    closed_target: None,
+                    route: selected,
+                    confirmed: offset,
+                    submitted: offset,
+                });
+                state.closed_target = None;
+                self.relay(offset, state).await?;
             }
         }
         if size > self.total {

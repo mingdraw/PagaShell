@@ -176,6 +176,7 @@ class _TransferRequest {
   SshEngineSession engine;
   SshEngineSession? peer;
   final CopyRecovery? recover;
+  late final checkpoint = task.copy == null ? null : SftpCopyCheckpoint();
   int recoveryAttempts = 0;
   SshEngineSession? get source => task.toRight ? peer : engine;
   SshEngineSession? get destination => task.toRight ? engine : peer;
@@ -481,7 +482,7 @@ class TransferController extends GetxController {
   final _disconnectedPeers = <(String, String)>{};
   final Map<String, TransferLimiter> _limiters = {};
   final _serviceScopes = <String, String>{};
-  final _peerLimiters = <String, TransferLimiter>{};
+  final _serviceLimiters = <String, TransferLimiter>{};
   bool _hasCopies = false;
   final Map<String, Completer<void>> _pendingInitialAccess = {};
   final Map<String, _TransferAcquisition> _acquiring = {};
@@ -491,6 +492,11 @@ class TransferController extends GetxController {
 
   TransferLimiter _limiter(String sessionId) => _limiters.putIfAbsent(
     sessionId,
+    () => TransferLimiter(maxConcurrentFiles),
+  );
+
+  TransferLimiter _serviceLimiter(String scope) => _serviceLimiters.putIfAbsent(
+    scope,
     () => TransferLimiter(maxConcurrentFiles),
   );
 
@@ -806,17 +812,12 @@ class TransferController extends GetxController {
     SftpPasswordGrant? grant,
   }) {
     final task = request.task;
-    Stream<SftpTransferProgress> withPeer(
-      Stream<SftpTransferProgress> Function() openFile,
-    ) {
-      final copy = task.copy;
-      if (copy == null) return openFile();
-      final limiter = _peerLimiters.putIfAbsent(
-        copy.peerId,
-        () => TransferLimiter(maxConcurrentFiles),
-      );
-      return limiter.schedule(openFile);
-    }
+    final limiter = _limiter(task.sessionId);
+    final services = [
+      if (task.remoteScope != task.sessionId) _serviceLimiter(task.remoteScope),
+      if (task.copy case final copy? when copy.peerScope != task.remoteScope)
+        _serviceLimiter(copy.peerScope),
+    ];
 
     Stream<SftpTransferProgress> open() {
       if (request.directory case final directory?) {
@@ -833,8 +834,7 @@ class TransferController extends GetxController {
           authorizeLocalDirectory: directory.authorize,
           state: directory.state,
           resume: resume,
-          scheduleFile: (open) =>
-              _limiter(task.sessionId).schedule(() => withPeer(open)),
+          scheduleFile: (open) => limiter.schedule(open, services: services),
           maxPendingFiles: maxConcurrentFiles,
         );
       }
@@ -842,18 +842,17 @@ class TransferController extends GetxController {
         _finishRate(task);
         task.verifyingResume.value = true;
       }
-      return withPeer(() {
-        task._waitingForFirstOpen = false;
-        return openSftpFile(
-          source: request.source,
-          destination: request.destination,
-          passwordGrant: grant,
-          relayOnly: task.copy?.relayOnly ?? false,
-          sourcePath: task.sourcePath,
-          destinationPath: task.destinationPath,
-          resume: resume,
-        );
-      });
+      task._waitingForFirstOpen = false;
+      return openSftpFile(
+        source: request.source,
+        destination: request.destination,
+        checkpoint: request.checkpoint,
+        passwordGrant: grant,
+        relayOnly: task.copy?.relayOnly ?? false,
+        sourcePath: task.sourcePath,
+        destinationPath: task.destinationPath,
+        resume: resume,
+      );
     }
 
     Stream<SftpTransferProgress> openWithAccess() {
@@ -963,8 +962,9 @@ class TransferController extends GetxController {
           .cancel;
       return;
     }
-    _limiter(task.sessionId).listen(
+    limiter.listen(
       openWithAccess,
+      services: services,
       registerCancel: (cancel) => request.stop = cancel,
       onData: onData,
       onError: onError,
@@ -1021,6 +1021,24 @@ class TransferController extends GetxController {
     final task = request.task;
     final peer = request.peer!;
     final right = request.engine;
+    // 先拦住受影响的队列，再释放传输槽位。否则下一份文件会立即使用坏连接。
+    final sourceOnly = cause == SftpCopyInterruption.source;
+    final targetOnly = cause.reconnectTarget && !cause.sourceClosed;
+    final affected = {
+      if (!targetOnly) task.sourceScope!,
+      if (!sourceOnly) task.destinationScope!,
+    };
+    final releases = [
+      for (final scope in affected)
+        (scope == task.sessionId ? _limiter(scope) : _serviceLimiter(scope))
+            .beginRecovery(),
+    ];
+    void releaseQueues() {
+      for (final release in releases) {
+        release();
+      }
+    }
+
     _finishRate(task);
     final cleanup = _stopTransfer(request) ?? Future<void>.value();
     _trackClose(task, cleanup);
@@ -1032,11 +1050,15 @@ class TransferController extends GetxController {
         identical(_requests[task.id], request) &&
         !_closingSessions.contains(task.sessionId) &&
         task.status.value.active;
-    if (!current()) return;
+    if (!current()) {
+      releaseQueues();
+      return;
+    }
     request.stop = () {
       stopped = true;
       timer?.cancel();
       task.recovery.value = null;
+      releaseQueues();
       return cleanup;
     };
 
@@ -1057,6 +1079,7 @@ class TransferController extends GetxController {
         unawaited(_cleanup.remove(task.id));
         request.stop = null;
         _launch(request, resume: !task._waitingForFirstOpen);
+        releaseQueues();
       } on Object catch (error) {
         if (!current()) return;
         final temporary = SftpCopyInterruption.temporaryLoginFailure(error);
@@ -1068,6 +1091,7 @@ class TransferController extends GetxController {
         task.recovery.value = null;
         task.error.value = temporary ? cause.message : _errorMessage(error);
         task.status.value = TransferStatus.failed;
+        releaseQueues();
       }
     }
 
@@ -1453,7 +1477,10 @@ class TransferController extends GetxController {
       limiter.pause();
     }
     _limiters.clear();
-    _peerLimiters.clear();
+    for (final limiter in _serviceLimiters.values) {
+      limiter.pause();
+    }
+    _serviceLimiters.clear();
     _disconnectedPeers.clear();
     _serviceScopes.clear();
     for (final acquisition in _acquiring.values) {
