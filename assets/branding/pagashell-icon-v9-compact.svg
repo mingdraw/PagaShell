@@ -1,0 +1,172 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title id="title">PagaShell</title>
+  <defs>
+    <linearGradient id="graphite" x1=".28" y1="0" x2=".69" y2="1">
+      <stop stop-color="#151D29"/>
+      <stop offset=".4" stop-color="#0E1520"/>
+      <stop offset=".82" stop-color="#0B111B"/>
+      <stop offset="1" stop-color="#0C121A"/>
+    </linearGradient>
+    <radialGradient id="sheen" cx="0" cy="0" r="1" gradientTransform="matrix(1 0 -.74 1.04 0 0)">
+      <stop stop-color="#EDF6FF"/>
+      <stop offset=".1" stop-color="#ACBBCE"/>
+      <stop offset=".17" stop-color="#78879C"/>
+      <stop offset=".235" stop-color="#4B5869"/>
+      <stop offset=".294" stop-color="#384455"/>
+      <stop offset=".365" stop-color="#2F3A49"/>
+      <stop offset=".45" stop-color="#232E3D"/>
+      <stop offset=".58" stop-color="#18212E"/>
+      <stop offset=".78" stop-color="#131B26" stop-opacity=".33"/>
+      <stop offset="1" stop-color="#101721" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shoulder" x1=".03" y1="0" x2=".56" y2=".68">
+      <stop stop-color="#EFF8FF"/>
+      <stop offset=".21" stop-color="#C7D6EC" stop-opacity=".8"/>
+      <stop offset=".56" stop-color="#8294B2" stop-opacity=".56"/>
+      <stop offset=".87" stop-color="#596B85" stop-opacity=".2"/>
+      <stop offset="1" stop-color="#454E60" stop-opacity=".12"/>
+    </linearGradient>
+    <linearGradient id="lip" x1=".06" y1=".02" x2=".6" y2=".74">
+      <stop stop-color="#BEC3CA" stop-opacity=".95"/>
+      <stop offset=".2" stop-color="#ACB6C7" stop-opacity=".68"/>
+      <stop offset=".53" stop-color="#8396AF" stop-opacity=".43"/>
+      <stop offset=".84" stop-color="#425066" stop-opacity=".15"/>
+      <stop offset="1" stop-color="#172233" stop-opacity=".22"/>
+    </linearGradient>
+    <linearGradient id="mint" x1="0" y1="0" x2=".09" y2="1">
+      <stop stop-color="#77F9C7"/>
+      <stop offset=".54" stop-color="#61F6B6"/>
+      <stop offset="1" stop-color="#51F0A8"/>
+    </linearGradient>
+    <linearGradient id="upperSlate" x2="0" y2="1">
+      <stop stop-color="#617285"/>
+      <stop offset="0.014" stop-color="#5E6D81"/>
+      <stop offset="0.024" stop-color="#576475"/>
+      <stop offset="0.042" stop-color="#4E5C6B"/>
+      <stop offset="0.076" stop-color="#465462"/>
+      <stop offset="0.112" stop-color="#414F5D"/>
+      <stop offset="0.18" stop-color="#3D4A57"/>
+      <stop offset="0.28" stop-color="#394552"/>
+      <stop offset="0.42" stop-color="#36414E"/>
+      <stop offset="0.6" stop-color="#343F4C"/>
+      <stop offset="0.78" stop-color="#313C48"/>
+      <stop offset="0.87" stop-color="#303B46"/>
+      <stop offset="0.91" stop-color="#2D3843"/>
+      <stop offset="0.95" stop-color="#29333E"/>
+      <stop offset="0.972" stop-color="#27323D"/>
+      <stop offset="1" stop-color="#303B45"/>
+    </linearGradient>
+    <linearGradient id="lowerSlate" x2="0" y2="1">
+      <stop stop-color="#6B7F92"/>
+      <stop offset="0.014" stop-color="#607286"/>
+      <stop offset="0.024" stop-color="#576779"/>
+      <stop offset="0.042" stop-color="#4D5D6D"/>
+      <stop offset="0.076" stop-color="#455261"/>
+      <stop offset="0.112" stop-color="#3F4D5A"/>
+      <stop offset="0.18" stop-color="#3A4654"/>
+      <stop offset="0.28" stop-color="#35414E"/>
+      <stop offset="0.42" stop-color="#313D49"/>
+      <stop offset="0.6" stop-color="#2F3B47"/>
+      <stop offset="0.78" stop-color="#2D3843"/>
+      <stop offset="0.87" stop-color="#2B3641"/>
+      <stop offset="0.91" stop-color="#29343F"/>
+      <stop offset="0.95" stop-color="#26313C"/>
+      <stop offset="0.972" stop-color="#252F3A"/>
+      <stop offset="1" stop-color="#2C3742"/>
+    </linearGradient>
+    <linearGradient id="sideRoll" x2="1" y2="0">
+      <stop stop-color="#9EB9D5" stop-opacity="0.29"/>
+      <stop offset="0.009" stop-color="#94AEC6" stop-opacity="0.176"/>
+      <stop offset="0.021" stop-color="#99B3D3" stop-opacity="0.081"/>
+      <stop offset="0.047" stop-color="#89A3BC" stop-opacity="0.048"/>
+      <stop offset="0.09" stop-color="#ABBBC9" stop-opacity="0.012"/>
+      <stop offset="0.18" stop-color="#91A5C2" stop-opacity="0"/>
+      <stop offset="0.36" stop-color="#1B2230" stop-opacity="0"/>
+      <stop offset="0.83" stop-color="#0F1823" stop-opacity="0.05"/>
+      <stop offset="0.91" stop-color="#3A4856" stop-opacity="0.025"/>
+      <stop offset="0.97" stop-color="#728AA7" stop-opacity="0.036"/>
+      <stop offset="0.991" stop-color="#869DB5" stop-opacity="0.063"/>
+      <stop offset="1" stop-color="#839BB2" stop-opacity="0.095"/>
+    </linearGradient>
+    <linearGradient id="satinEdge" x2="0" y2="1">
+      <stop stop-color="#B8CBE1" stop-opacity="0.317"/>
+      <stop offset="0.082" stop-color="#A8BED6" stop-opacity="0.29"/>
+      <stop offset="0.245" stop-color="#8EACC9" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#819EBB" stop-opacity="0.176"/>
+      <stop offset="0.81" stop-color="#738899" stop-opacity="0.13"/>
+      <stop offset="1" stop-color="#879EAF" stop-opacity="0.063"/>
+    </linearGradient>
+    <radialGradient id="leftCorner" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(-117 -70) rotate(-44) scale(36 20)">
+      <stop stop-color="#CBDFF6" stop-opacity="0.207"/>
+      <stop offset=".3" stop-color="#B5CCE7" stop-opacity="0.167"/>
+      <stop offset=".6" stop-color="#B8D7F4" stop-opacity="0.07"/>
+      <stop offset="1" stop-color="#9CB4CB" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="rightCorner" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(117 -70) rotate(44) scale(36 20)">
+      <stop stop-color="#CBDFF6" stop-opacity="0.207"/>
+      <stop offset=".3" stop-color="#B5CCE7" stop-opacity="0.167"/>
+      <stop offset=".6" stop-color="#B8D7F4" stop-opacity="0.07"/>
+      <stop offset="1" stop-color="#9CB4CB" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="boundary"><path d="M321 78H703C870 78 956 154 956 324V700C956 870 870 946 703 946H321C154 946 68 870 68 700V324C68 154 154 78 321 78Z"/></clipPath>
+    <filter id="softRim" x="-10%" y="-10%" width="120%" height="120%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <filter id="fineRim" x="-10%" y="-10%" width="120%" height="120%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="3.4"/>
+    </filter>
+    <filter id="shadow" x="-60%" y="-60%" width="220%" height="240%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <filter id="contact" x="-60%" y="-60%" width="220%" height="240%">
+      <feGaussianBlur stdDeviation="3.5"/>
+    </filter>
+    <filter id="aura" x="-90%" y="-90%" width="280%" height="280%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="17"/>
+    </filter>
+    <path id="tile" d="M321 78H703C870 78 956 154 956 324V700C956 870 870 946 703 946H321C154 946 68 870 68 700V324C68 154 154 78 321 78Z"/>
+    <path id="prompt" d="M190 356 356 512 190 668" fill="none" stroke-width="76" stroke-linejoin="round" stroke-linecap="round"/>
+    <path id="connection" d="M350 491H521Q532 491 532 480V442Q532 395 579 395H648V437H595Q574 437 574 458V566Q574 587 595 587H648V629H579Q532 629 532 582V544Q532 533 521 533H350Z"/>
+    <rect id="key" x="-128" y="-78" width="256" height="156" rx="40"/>
+    <g id="desktop">
+      <rect x="-62" y="-56" width="124" height="64" rx="12"/>
+      <rect x="-33" y="32" width="66" height="20" rx="10"/>
+    </g>
+    <path id="assistant" transform="scale(1.55)" d="M-2.9-34Q0-41 2.9-34C8.6-16.8 16.8-8.6 34-2.9Q41 0 34 2.9C16.8 8.6 8.6 16.8 2.9 34Q0 41-2.9 34C-8.6 16.8-16.8 8.6-34 2.9Q-41 0-34-2.9C-16.8-8.6-8.6-16.8-2.9-34Z"/>
+  </defs>
+  <use xlink:href="#tile" fill="url(#graphite)"/>
+  <use xlink:href="#tile" fill="url(#sheen)" opacity="0.75"/>
+  <g clip-path="url(#boundary)" fill="none" stroke="url(#shoulder)">
+    <use xlink:href="#tile" stroke-width="14" opacity="0.277" filter="url(#softRim)"/>
+    <use xlink:href="#tile" stroke-width="6" opacity="0.307" filter="url(#fineRim)"/>
+  </g>
+  <use xlink:href="#tile" fill="none" stroke="url(#lip)" stroke-width="2.5"/>
+  <use xlink:href="#connection" fill="#05FF9B" opacity=".30" filter="url(#aura)"/>
+  <use xlink:href="#connection" fill="url(#mint)"/>
+  <use xlink:href="#prompt" stroke="#000000" opacity=".62" transform="translate(0 11)" filter="url(#shadow)"/>
+  <use xlink:href="#prompt" stroke="#000000" opacity=".45" transform="translate(0 4)" filter="url(#contact)"/>
+  <use xlink:href="#prompt" stroke="#ECEDF1" transform="translate(0 1)"/>
+  <use xlink:href="#prompt" stroke="#FDFDFD"/>
+  <g transform="translate(744 416)">
+    <use xlink:href="#key" transform="translate(0 11)" filter="url(#shadow)" opacity=".64"/>
+    <use xlink:href="#key" transform="translate(0 3)" filter="url(#contact)" opacity=".48"/>
+    <use xlink:href="#key" fill="url(#upperSlate)"/>
+    <use xlink:href="#key" fill="url(#sideRoll)"/>
+    <use xlink:href="#key" fill="url(#leftCorner)"/>
+    <use xlink:href="#key" fill="url(#rightCorner)" opacity=".84"/>
+    <use xlink:href="#key" fill="none" stroke="url(#satinEdge)" stroke-width="1.12"/>
+    <use xlink:href="#desktop" fill="#00FB9D" opacity="0.19" filter="url(#aura)"/>
+    <use xlink:href="#desktop" fill="url(#mint)"/>
+  </g>
+  <g transform="translate(744 608)">
+    <use xlink:href="#key" transform="translate(0 11)" filter="url(#shadow)" opacity=".64"/>
+    <use xlink:href="#key" transform="translate(0 3)" filter="url(#contact)" opacity=".48"/>
+    <use xlink:href="#key" fill="url(#lowerSlate)"/>
+    <use xlink:href="#key" fill="url(#sideRoll)"/>
+    <use xlink:href="#key" fill="url(#leftCorner)"/>
+    <use xlink:href="#key" fill="url(#rightCorner)" opacity=".84"/>
+    <use xlink:href="#key" fill="none" stroke="url(#satinEdge)" stroke-width="1.12"/>
+    <use xlink:href="#assistant" fill="#00F88E" opacity="0.245" filter="url(#aura)"/>
+    <use xlink:href="#assistant" fill="url(#mint)"/>
+  </g>
+</svg>

@@ -1,8 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 24" width="28" height="24">
-  <g>
-    <path d="M 3.20 4.80 L 9.45 12.00 L 3.20 19.20" fill="none" stroke="#000000" stroke-width="3.18" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M 9.45 12.00 H 14.00 M 14.00 12.00 V 9.20 A 1.80 1.80 0 0 1 15.80 7.40 H 17.00 M 14.00 12.00 V 14.80 A 1.80 1.80 0 0 0 15.80 16.60 H 17.00" fill="none" stroke="#000000" stroke-width="2.04" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M 18.35 4.30 H 24.40 A 1.85 1.85 0 0 1 26.25 6.15 V 8.65 A 1.85 1.85 0 0 1 24.40 10.50 H 18.35 A 1.85 1.85 0 0 1 16.50 8.65 V 6.15 A 1.85 1.85 0 0 1 18.35 4.30 Z M 24.67 7.40 A 1.32 1.32 0 1 0 22.03 7.40 A 1.32 1.32 0 1 0 24.67 7.40 Z" fill="#000000" fill-rule="evenodd"/>
-    <path d="M 18.35 13.50 H 24.40 A 1.85 1.85 0 0 1 26.25 15.35 V 17.85 A 1.85 1.85 0 0 1 24.40 19.70 H 18.35 A 1.85 1.85 0 0 1 16.50 17.85 V 15.35 A 1.85 1.85 0 0 1 18.35 13.50 Z M 24.67 16.60 A 1.32 1.32 0 1 0 22.03 16.60 A 1.32 1.32 0 1 0 24.67 16.60 Z" fill="#000000" fill-rule="evenodd"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="28" height="24" viewBox="0 0 28 24">
+  <title>PagaShell</title>
+  <g fill="#000000">
+    <path d="M2.95 5.25 9.4 12 2.95 18.75" fill="none" stroke="#000000" stroke-width="3.15" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M9.3 12H13.2M17.2 6.8H15.4Q13.2 6.8 13.2 9V15Q13.2 17.2 15.4 17.2H18.1"
+          fill="none" stroke="#000000" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="16" y="3.8" width="9" height="4.9" rx="1.1"/>
+    <rect x="17.95" y="9.9" width="5.1" height="1.55" rx=".775"/>
+    <path d="M20.25 12.95Q20.5 12.2 20.75 12.95C21.4 15.25 22.45 16.3 24.75 16.95Q25.5 17.2 24.75 17.45C22.45 18.1 21.4 19.15 20.75 21.45Q20.5 22.2 20.25 21.45C19.6 19.15 18.55 18.1 16.25 17.45Q15.5 17.2 16.25 16.95C18.55 16.3 19.6 15.25 20.25 12.95Z"/>
   </g>
 </svg>
