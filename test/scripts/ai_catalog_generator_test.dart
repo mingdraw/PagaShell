@@ -59,6 +59,12 @@ void main() {
     invalid('tools/ssh.yaml', 'required: [id]', 'required: [missing]');
     invalid('tools/desktop.yaml', 'access: write', 'access: remoteRead');
     invalid('tools/desktop.yaml', 'frame_id, x, y, action', 'x, y, action');
+    invalid('tools/desktop.yaml', 'frame_id, keys, finding', 'keys, finding');
+    invalid(
+      'tools/desktop.yaml',
+      'keys, finding, observe',
+      'keys, finding, repeat',
+    );
     invalid('tools/project.yaml', 'requires: [code]', 'requires: []');
     invalid('skills/rdp/SKILL.md', 'id: rdp', 'id: ssh');
     invalid('skills/rdp/SKILL.md', 'order: 6', 'order: 1');

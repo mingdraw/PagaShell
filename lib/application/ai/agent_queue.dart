@@ -69,9 +69,11 @@ class _AgentQueuedRequest {
     this.context,
     this.lastAnswer,
     DesktopCaller? desktopCaller,
+    _DesktopTask? desktop,
     _AgentSessionReferences? resume,
   }) : currentEntry = entry,
        desktopCaller = desktopCaller ?? (mcp: false, identity: Object()),
+       desktop = desktop ?? _DesktopTask(),
        resuming = resume != null {
     if (resume != null) {
       activeTargets = List.of(resume.targets);
@@ -84,7 +86,21 @@ class _AgentQueuedRequest {
   // The step budget may pause a mixed task. Only its explicit continuation
   // inherits the identity, never a queued message or a new conversation.
   final DesktopCaller desktopCaller;
+  final _DesktopTask desktop;
   AgentEntry currentEntry;
+  // Only scope discovery when the user explicitly names a desktop protocol.
+  // Referenced or newly connected sessions always take precedence.
+  static final _visualTarget = RegExp(
+    r'\b(?:rdp|vnc)\b|远程桌面|遠端桌面|remote desktop',
+    caseSensitive: false,
+  );
+  static final _otherTarget = RegExp(
+    r'\b(?:ssh|sftp|mosh|telnet|terminal)\b|终端|終端',
+    caseSensitive: false,
+  );
+  bool get desktopDiscovery =>
+      _visualTarget.hasMatch(currentEntry.text) &&
+      !_otherTarget.hasMatch(currentEntry.text);
   final List<AgentSessionMentionRange> mentions;
   List<Session> get targets => entry._references!.targets;
   Map<String, String> get labels => entry._references!.labels;
@@ -407,6 +423,7 @@ extension _AgentQueueOperations on AgentController {
       accessMode: previous.accessMode,
       resume: (targets: previous.activeTargets, labels: previous.activeLabels),
       desktopCaller: previous.desktopCaller,
+      desktop: previous.desktop,
       context: previous.context,
       lastAnswer: previous.lastAnswer,
     );

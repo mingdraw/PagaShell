@@ -127,6 +127,26 @@ Future<({SshCredentials? value, String? error})> _resolveSavedCredentials(
   }
 }
 
+// A displayed "name (RDP)" can also be a literal saved name. Only fall back
+// to the annotated form when the original lookup produced no matches.
+({String name, String protocol})? _annotatedDesktop(String text) {
+  final open = text.endsWith(')')
+      ? '('
+      : text.endsWith('）')
+      ? '（'
+      : null;
+  if (open == null) return null;
+  final split = text.lastIndexOf(open);
+  if (split <= 0) return null;
+  final protocol = text
+      .substring(split + 1, text.length - 1)
+      .trim()
+      .toLowerCase();
+  final name = text.substring(0, split).trim();
+  if (name.isEmpty || (protocol != 'rdp' && protocol != 'vnc')) return null;
+  return (name: name, protocol: protocol);
+}
+
 /// Return public inventory metadata for saved services. Never exposes secrets,
 /// fingerprints, or host notes.
 Future<List<Map<String, Object?>>> listSavedHostSummaries({
@@ -145,9 +165,20 @@ Future<List<Map<String, Object?>>> listSavedHostSummaries({
     if (normalizedQuery.isEmpty) return true;
     final haystack = '${host.searchText} ${host.protocolSearchTerms}';
     return haystack.contains(normalizedQuery);
-  }).toList()..sort((a, b) => a.name.compareTo(b.name));
-
+  }).toList();
+  if (includeAll && filtered.isEmpty) {
+    if (_annotatedDesktop(normalizedQuery) case final target?) {
+      filtered.addAll(
+        loaded.where(
+          (host) =>
+              host.serviceType.name == target.protocol &&
+              host.name.trim().toLowerCase() == target.name,
+        ),
+      );
+    }
+  }
   if (filtered.isEmpty) return const [];
+  filtered.sort((a, b) => a.name.compareTo(b.name));
 
   final keys = knownHosts;
   final trusted = keys == null || filtered.length == 1
@@ -245,6 +276,17 @@ Future<OpenSavedHostOutcome> openSavedHostSession({
     final matches = (await hosts.loadAll(name: hostName))
         .where((item) => !sshOnly || item.supportsSshChannels)
         .toList();
+    if (matches.isEmpty && !sshOnly && kindName?.trim() == 'remoteDesktop') {
+      if (_annotatedDesktop(hostName) case final target?) {
+        final exact = await hosts.loadAll(name: target.name);
+        matches.addAll(
+          exact.where(
+            (h) =>
+                h.name == target.name && h.serviceType.name == target.protocol,
+          ),
+        );
+      }
+    }
     if (matches.length > 1) {
       final ids = matches.map((item) => item.id).join(', ');
       return OpenSavedHostOutcome(

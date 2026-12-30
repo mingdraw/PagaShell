@@ -169,6 +169,12 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       final view = _desktopView = DesktopView(
         visible: () => widget.active && _windowVisible && _desktopReady,
         backgroundReady: () => _desktopReady,
+        offstage: () =>
+            _alive &&
+            _lifecycle != AppLifecycleState.detached &&
+            !_failed &&
+            !widget.fullscreenBusy &&
+            (!widget.active || !_windowVisible),
         preparing: () =>
             _alive &&
             widget.active &&
@@ -180,7 +186,11 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
             ? (width: _surface.width, height: _surface.height)
             : null,
         revision: () => _revision,
-        capture: capture.capture,
+        capture: (area, edge) => capture.capture(
+          area,
+          edge,
+          forInput: _desktopView?.blocksLocalInput == true,
+        ),
         sample: capture.sample,
         send: _sendDesktopInput,
         onAccessChanged: _shareChanged,
@@ -230,6 +240,7 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       _inputs.discardLocalInput();
       _release();
       if (!_resizeBusy) _resizeTimer?.cancel();
+      if (active.pendingMcpShare) _syncFrames();
     } else if (!_failed) {
       _syncFrames();
       _syncClipboard();
@@ -336,7 +347,9 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       }
       if (layoutChanged || resizeConfirmed) {
         if (_activeShare case final share?) {
-          share.resetObservation();
+          // Reopening a suspended MCP target needs a new base frame before
+          // approval. There is no previously granted frame to invalidate yet.
+          if (!share.pendingMcpShare) share.resetObservation();
           _toolPoint.value = null;
         }
         _restoreDefaultIfNeeded();
@@ -368,8 +381,16 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
 
   // A barrier in the viewer queue preserves input ordering. Revalidate at
   // the queue head so stopping control cancels a not-yet-sent gesture.
-  Future<bool> _sendDesktopInput(DesktopInput input, DesktopCheck valid) {
+  Future<bool> _sendDesktopInput(
+    DesktopInput input,
+    DesktopCheck valid,
+    Future<void> Function()? verify,
+  ) {
     return _inputs.submit(() async {
+      // MCP cancellation can arrive while an earlier input is draining.
+      // Check the transport first, then validate the local lease and pixels
+      // synchronously just before issuing the write.
+      if (verify != null) await verify();
       if (!valid() ||
           !_alive ||
           _failed ||
@@ -382,7 +403,8 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
       if (input.text case final text?) {
         await widget.session.text(text);
       } else {
-        if (input.events.lastOrNull case final RdpPointerInput point) {
+        if (input.events.whereType<RdpPointerInput>().lastOrNull
+            case final point?) {
           _toolPoint.value = Offset(point.x.toDouble(), point.y.toDouble());
         }
         await _writeInputs(input.events);
@@ -435,24 +457,29 @@ class _RdpDesktopPanelState extends State<RdpDesktopPanel>
         workspaceVisible &&
         !_failed &&
         shared?.blocksLocalInput != true;
-    final background =
-        shared != null &&
-        shared.authorized &&
+    final offstage =
         _lifecycle != AppLifecycleState.detached &&
         (!widget.active ||
             !_windowVisible ||
             (widget.fullscreen && !widget.windowFocused));
-    if (shared != null) _desktopTools?.setBackground(shared, background);
-    final mode = background
+    // A pending MCP request can be located from the main window. It must not
+    // resume the remote frame stream until the user reveals the desktop.
+    if (shared != null) _desktopTools?.setBackground(shared, offstage);
+    final mode = offstage && shared?.authorized == true
         ? _Presentation.visible
         : !_windowVisible
         ? _Presentation.suspended
         : widget.active
         ? _Presentation.visible
         : _Presentation.paused;
+    if (mode != _Presentation.visible &&
+        shared != null &&
+        !(shared.pendingMcpShare && _desktopTools!.canLocateOffstage(shared))) {
+      shared.stop();
+      return;
+    }
     if (mode == _presentation) return;
     _presentation = mode;
-    if (_framesPaused) _activeShare?.stop();
     unawaited(
       _visibilityWork.run(() async {
         try {

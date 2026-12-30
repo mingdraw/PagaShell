@@ -102,6 +102,45 @@ fn ready_desktop(s: &SyncedUiSession) -> bool {
         && matches!(s.protocol.as_str(), "rdp" | "vnc")
 }
 
+// UI ownership has already been checked. A receipt-only action must never
+// forward pixels, and a missing image is not evidence of an unchanged screen.
+fn take_desktop_image(
+    spec: &ToolSpec,
+    args: &Value,
+    reply: &mut Value,
+) -> Result<Option<Box<str>>, &'static str> {
+    let observe = args["observe"].as_str();
+    if !spec.image || (spec.writes && !matches!(observe, Some("screen" | "same" | "changes"))) {
+        return Ok(None);
+    }
+    let metadata = &reply["structuredContent"];
+    if spec.writes && metadata["input_sent"] != true {
+        return Err("Input outcome unknown. Check the desktop before retrying.");
+    }
+    if metadata["unchanged"] == true {
+        if observe == Some("changes")
+            && (spec.writes || spec.group == ToolGroup::Desktop(DesktopTool::Wait))
+            && metadata["frame_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+            && reply.get("imagePng").is_none()
+        {
+            return Ok(None);
+        }
+        return Err("Invalid desktop observation. Do not repeat input.");
+    }
+    match reply.get_mut("imagePng").map(Value::take) {
+        Some(Value::String(data))
+            if data.starts_with("iVBORw0KGgo")
+                && data.len() <= (2_usize * 1024 * 1024).div_ceil(3) * 4 =>
+        {
+            Ok(Some(data.into_boxed_str()))
+        }
+        _ if spec.writes => Err("Input sent, but observation failed. Do not repeat input."),
+        _ => Err("Missing or invalid desktop screenshot."),
+    }
+}
+
 impl Default for OpsRuntime {
     fn default() -> Self {
         Self {
@@ -634,6 +673,15 @@ impl OpsMcpManager {
     }
 
     async fn host_summaries(&self, query: Option<&str>, include_all: bool) -> (usize, String) {
+        fn annotated_desktop(query: &str) -> Option<(&str, &str)> {
+            let (name, protocol) = query
+                .strip_suffix(')')
+                .and_then(|s| s.rsplit_once('('))
+                .or_else(|| query.strip_suffix('）')?.rsplit_once('（'))?;
+            let (name, protocol) = (name.trim(), protocol.trim());
+            (!name.is_empty() && matches!(protocol, "rdp" | "vnc")).then_some((name, protocol))
+        }
+
         // Serialize only the public fields. Do not materialize an intermediate
         // Value per host or expose notes, credentials or the host key itself.
         #[derive(Serialize)]
@@ -734,6 +782,15 @@ impl OpsMcpManager {
                 }
             })
             .collect();
+        // Match the UI's saved-host lookup. Never reinterpret a literal hit
+        // or expand the SSH-only catalog to include a desktop.
+        if include_all && hosts.is_empty() {
+            if let Some((name, protocol)) = q.as_deref().and_then(annotated_desktop) {
+                hosts.extend(state.hosts.values().filter(|h| {
+                    h.service_type.as_ref() == protocol && h.name.trim().eq_ignore_ascii_case(name)
+                }));
+            }
+        }
         hosts.sort_by(|a, b| a.name.cmp(&b.name));
 
         let mut connected: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -1600,15 +1657,10 @@ impl OpsMcpManager {
         // Older UIs omit auditStatus. Never infer it from untrusted tool output.
         let is_error = val.get("isError") == Some(&Value::Bool(true));
         let denied = is_error && val.get("auditStatus").and_then(Value::as_str) == Some("denied");
-        let image_png = if !is_error && desktop_client.is_some() && spec.image {
-            match val.get_mut("imagePng").map(Value::take) {
-                Some(Value::String(data))
-                    if data.starts_with("iVBORw0KGgo")
-                        && data.len() <= (2_usize * 1024 * 1024).div_ceil(3) * 4 =>
-                {
-                    Some(data.into_boxed_str())
-                }
-                _ => return failed("Missing or invalid desktop screenshot."),
+        let image_png = if !is_error && desktop_client.is_some() {
+            match take_desktop_image(spec, &arguments, &mut val) {
+                Ok(image) => image,
+                Err(message) => return failed(message),
             }
         } else {
             None
@@ -2699,6 +2751,50 @@ mod tests {
     use std::collections::HashSet;
     use tokio::sync::oneshot;
 
+    #[test]
+    fn only_requested_desktop_observations_forward_images() {
+        let unchanged = json!({"structuredContent": {"unchanged":true,"frame_id":"next"}});
+        let changes = json!({"observe":"changes"});
+        let wait = lookup("desktop_wait").unwrap();
+        assert!(take_desktop_image(wait, &changes, &mut unchanged.clone())
+            .unwrap()
+            .is_none());
+        assert!(take_desktop_image(wait, &json!({}), &mut unchanged.clone()).is_err());
+        assert!(take_desktop_image(wait, &changes, &mut json!({})).is_err());
+        let screenshot = lookup("desktop_screenshot").unwrap();
+        assert!(take_desktop_image(screenshot, &changes, &mut unchanged.clone()).is_err());
+        for name in ["desktop_mouse", "desktop_keyboard", "desktop_type"] {
+            let spec = lookup(name).unwrap();
+            let mut reply = json!({"structuredContent":{"frame_id":"next","input_sent":true},
+                "imagePng":"iVBORw0KGgoAAAANSUhEUg=="});
+            assert!(take_desktop_image(spec, &json!({}), &mut reply)
+                .unwrap()
+                .is_none());
+            for mode in ["none", "misspelled"] {
+                assert!(
+                    take_desktop_image(spec, &json!({"observe":mode}), &mut reply)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let mut contradictory = reply.clone();
+            contradictory["structuredContent"]["unchanged"] = json!(true);
+            assert!(take_desktop_image(spec, &changes, &mut contradictory).is_err());
+            assert!(
+                take_desktop_image(spec, &json!({"observe":"same"}), &mut reply)
+                    .unwrap()
+                    .is_some()
+            );
+            reply.as_object_mut().unwrap().remove("imagePng");
+            assert!(take_desktop_image(spec, &changes, &mut reply).is_err());
+            reply["structuredContent"]["unchanged"] = json!(true);
+            assert!(take_desktop_image(spec, &changes, &mut reply)
+                .unwrap()
+                .is_none());
+            assert!(take_desktop_image(spec, &changes, &mut unchanged.clone()).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn cached_host_catalog_tracks_snapshots_trust_sessions_and_credential_presence() {
         use crate::daemon::state::{DaemonSnapshot, SyncedKnownHost};
@@ -3331,6 +3427,13 @@ mod tests {
         assert_eq!(rdp["supportsOps"], false);
         assert_eq!(rdp["hostKeyTrusted"], true);
         assert_eq!(rdp["connectedSessionIds"], json!(["s-rdp"]));
+        for query in ["WIN-RDP（RDP）", "win-rdp ( rdp )"] {
+            let (count, data) = mgr.host_summaries(Some(query), true).await;
+            assert_eq!(count, 1);
+            assert!(data.contains("rdp-1"));
+            assert_eq!(mgr.host_summaries(Some(query), false).await.0, 0);
+        }
+        assert_eq!(mgr.host_summaries(Some("win-rdp (VNC)"), true).await.0, 0);
         let telnet = hosts.iter().find(|h| h["host_id"] == "telnet-1").unwrap();
         assert_eq!(telnet["protocol"], "telnet");
         assert_eq!(telnet["hasSavedCredentials"], true);

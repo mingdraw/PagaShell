@@ -466,6 +466,36 @@ void main() {
 
   for (final vnc in [false, true]) {
     final name = vnc ? 'vnc-desktop' : 'win-desktop';
+    final annotated = vnc ? '$name (VNC)' : '$name（RDP）';
+    test('桌面名称 $annotated 仅当原名无匹配时按协议和完整名称查找', () async {
+      final app = await setup(
+        FakeAiConnect((_) => openAiReply('done')),
+        enableDesktop: true,
+      );
+      Future<List<Map<String, Object?>>> lookup(
+        String query, {
+        bool all = true,
+      }) => listSavedHostSummaries(
+        hosts: app.hosts,
+        sessions: app.sessions,
+        query: query,
+        includeAll: all,
+      );
+      final found = await lookup(annotated.toUpperCase());
+      expect(found.single['protocol'], vnc ? 'vnc' : 'rdp');
+      expect(await lookup(annotated, all: false), isEmpty);
+      expect(await lookup(vnc ? '$name（RDP）' : '$name (vnc)'), isEmpty);
+      expect(await lookup('desktop (RDP)'), isEmpty);
+      await app.hosts.save(
+        Host(
+          id: 'literal',
+          name: annotated,
+          hostname: 'literal.invalid',
+          username: 'test',
+        ),
+      );
+      expect((await lookup(annotated)).single['host_id'], 'literal');
+    });
     test('无需 @ 即可发现、打开 $name，并在同一轮授权看图和操作', () async {
       var step = 0;
       late DesktopTools tools;
@@ -481,10 +511,15 @@ void main() {
           case 1:
             expect(input, contains('remoteDesktop'));
             expect(input, isNot(contains('cannot read')));
+            expect(input, contains('after connection'));
+            expect(
+              jsonEncode(body['tools']),
+              isNot(contains('desktop_screenshot')),
+            );
             return openAiReply(
               '',
               calls: [
-                desktopCall('list_hosts', {'query': name}),
+                desktopCall('list_hosts', {'query': annotated}),
               ],
             );
           case 2:
@@ -495,7 +530,7 @@ void main() {
               '',
               calls: [
                 desktopCall('open_service', {
-                  'name': name,
+                  'name': annotated,
                   'kind': 'remoteDesktop',
                 }),
               ],
@@ -506,6 +541,7 @@ void main() {
             expect(opened['ready'], isTrue);
             expect(opened['supportsDesktop'], isTrue);
             expect(opened['supportsOps'], isFalse);
+            expect(opened['next'], contains('desktop_screenshot'));
             expect(jsonEncode(body['tools']), contains('desktop_screenshot'));
             id = opened['session_id'] as String;
             attached.complete(

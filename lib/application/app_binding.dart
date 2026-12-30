@@ -39,6 +39,7 @@ import '../infrastructure/files/system_clipboard.dart';
 import '../infrastructure/proxy/desktop_proxy_tun.dart';
 import '../infrastructure/proxy/desktop_system_proxy.dart';
 import '../infrastructure/proxy/desktop_system_proxy_lookup.dart';
+import '../infrastructure/rdp/local_desktop_text.dart';
 import '../infrastructure/ssh/rdp_bitmap_cache.dart';
 import '../infrastructure/ssh/rust_ssh_engine.dart';
 import '../infrastructure/storage/application_directories.dart';
@@ -338,7 +339,11 @@ class AppBinding({
       fenix: true,
     );
     final desktop = Get.put(
-      DesktopTools(settings.experimentalDesktopControl, sessions),
+      DesktopTools(
+        settings.experimentalDesktopControl,
+        sessions,
+        textRecognizer: const LocalDesktopText(),
+      ),
       permanent: true,
     );
     final remoteCode = Get.put(

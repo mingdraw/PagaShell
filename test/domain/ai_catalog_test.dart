@@ -119,10 +119,49 @@ void main() {
     );
   });
 
-  test('Computer Use 两端使用同一组参数，截图和输入对帧及视觉能力的要求一致', () {
+  test('Computer Use 共用执行参数，仅 Agent 申请跨页记录，MCP 不接受记录字段', () {
+    Map<String, Object> execution(Map<String, Object> schema) => {
+      ...schema,
+      'required': (schema['required']! as List<String>)
+          .where((k) => k != 'finding' && k != 'observe')
+          .toList(),
+      'properties': {
+        for (final entry
+            in (schema['properties']! as Map<String, Object>).entries)
+          if (entry.key != 'finding')
+            entry.key: Map.of(entry.value as Map<String, Object>)
+              ..remove('description'),
+      },
+    };
     for (final tool in DesktopTool.values) {
-      expect(tool.mcp.inputSchema, tool.declaration['parameters']);
-      expect(tool.mcp.description, tool.declaration['description']);
+      final agent = tool.declaration['parameters']! as Map<String, Object>;
+      expect(tool.mcp.inputSchema, tool.schema());
+      expect(execution(tool.schema()), execution(agent));
+      expect(tool.schema()['required'], isNot(contains('observe')));
+      expect(
+        (agent['required']! as List<String>).contains('observe'),
+        tool.input,
+      );
+      for (final mcp in [true, false]) {
+        expect(tool.spec.acceptsField('observe', 'none', mcp: mcp), tool.input);
+      }
+      expect(tool.spec.acceptsField('finding', 'data', mcp: true), isFalse);
+      final annotate = const {
+        DesktopTool.mouse,
+        DesktopTool.keyboard,
+        DesktopTool.release,
+      }.contains(tool);
+      expect(
+        tool.acceptsFinding,
+        annotate || tool == DesktopTool.wait || tool == DesktopTool.zoom,
+      );
+      expect(
+        (agent['required']! as List<String>).contains('finding'),
+        annotate,
+      );
+      if (tool != DesktopTool.release) {
+        expect(tool.mcp.description, tool.declaration['description']);
+      }
       expect(
         tool.needsVision,
         tool != DesktopTool.status && tool != DesktopTool.release,
@@ -142,6 +181,9 @@ void main() {
       expect(desktopInstructions, contains(tool.id));
     }
     final mouse = DesktopTool.mouse.spec;
+    expect(mouse.acceptsField('finding', 'a' * 161), false);
+    expect(DesktopTool.release.spec.acceptsField('finding', 'a' * 1200), true);
+    expect(DesktopTool.release.spec.acceptsField('finding', 'a' * 1201), false);
     expect(mouse.acceptsField('ticks', -8), isTrue);
     expect(mouse.acceptsField('ticks', -9), isFalse);
     expect(mouse.acceptsField('x', 1600), isFalse);

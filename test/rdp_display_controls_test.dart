@@ -40,6 +40,7 @@ import 'support/fake_vnc_engine.dart';
 import 'support/in_memory_binding.dart';
 import 'support/in_memory_settings_repository.dart';
 import 'support/shadcn_test_app.dart';
+import 'support/widget_capture.dart';
 
 const _imageKey = ValueKey('rdp-desktop-image');
 const _menuKey = ValueKey('rdp-resolution-menu');
@@ -157,24 +158,27 @@ Future<SessionController> _shell(
   FakeRdpEngine? rdpEngine,
   FakeVncEngine? vncEngine,
   bool startFullscreen = false,
+  Key? preview,
 }) async {
   tester.view.physicalSize = const Size(1280, 800);
   FakeRdpWindows.install(tester);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  await tester.pumpWidget(
-    PagaShellApp(
-      binding: InMemoryBinding(
-        appWindow: appWindow,
-        rdpEngine: rdpEngine,
-        vncEngine: vncEngine,
-        settingsRepository: InMemorySettingsRepository(
-          rdpStartFullscreen: startFullscreen,
-        ),
+  final app = PagaShellApp(
+    binding: InMemoryBinding(
+      appWindow: appWindow,
+      rdpEngine: rdpEngine,
+      vncEngine: vncEngine,
+      settingsRepository: InMemorySettingsRepository(
+        rdpStartFullscreen: startFullscreen,
       ),
-      platform: platform,
     ),
+    platform: platform,
+  );
+  if (preview != null) await tester.runAsync(() => loadCaptureFonts());
+  await tester.pumpWidget(
+    preview == null ? app : RepaintBoundary(key: preview, child: app),
   );
   await tester.pumpAndSettle();
   return Get.find<SessionController>();
@@ -1210,6 +1214,273 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  for (final type in [ServiceType.rdp, ServiceType.vnc]) {
+    testWidgets('MCP 只读截图可定位后台 ${type.label}，获准前不切换标签或读取画面', (tester) async {
+      final preview = GlobalKey();
+      final sessions = await _shell(
+        tester,
+        TargetPlatform.macOS,
+        preview: preview,
+      );
+      final engine = await _desktop(tester, sessions, serviceType: type);
+      final tools = Get.find<DesktopTools>();
+      final view = tools.attachedView(engine)!;
+      final settings = sessions.openSettings();
+      await tester.pumpAndSettle();
+      var verified = 0;
+      Future<DesktopResult> request({
+        DesktopTool tool = DesktopTool.screenshot,
+      }) => tools.call(
+        tool,
+        {
+          'session_id': 'desktop',
+          if (tool == DesktopTool.screenshot) 'purpose': '检查桌面状态',
+        },
+        target: sessions.sessionById('desktop'),
+        caller: DesktopFixture.mcp,
+        canControl: false,
+        valid: () => true,
+        verifyRequest: () async {
+          verified++;
+          return true;
+        },
+      );
+      final show = find.byKey(
+        const ValueKey('desktop-background-show-desktop'),
+      );
+      final reject = find.byKey(
+        const ValueKey('desktop-background-stop-desktop'),
+      );
+      final observe = find.byKey(const ValueKey('desktop-control-observe'));
+      final status = await request(tool: DesktopTool.status);
+      expect(status.data['can_request_screenshot'], true);
+      expect(status.data['can_request_input'], false);
+      expect(view.active, false);
+      final decline = request();
+      await tester.pumpAndSettle();
+      expect(sessions.activeSessionId.value, settings);
+      expect(show.hitTestable(), findsOneWidget);
+      expect(find.textContaining('查看共享请求'), findsOneWidget);
+      expect(observe, findsNothing);
+      expect(view.authorized, false);
+      expect(view.available, false);
+      expect(verified, 0);
+      await captureWidget(tester, preview, '${type.name}-mcp-locate');
+      await tester.tap(reject);
+      await tester.pumpAndSettle();
+      expect((await decline).denied, true);
+      expect(view.active, false);
+      expect(verified, 0);
+
+      // A stale/offstage click must never start the share, even if delivered
+      // directly to the outstanding prompt by another Flutter view.
+      final hidden = request();
+      await tester.pumpAndSettle();
+      view.decide(view.prompt.value!, DesktopGrant.observe);
+      await tester.pumpAndSettle();
+      expect((await hidden).denied, true);
+      expect(view.active, false);
+      expect(verified, 0);
+
+      final cancelled = request();
+      await tester.pumpAndSettle();
+      final stale = view.prompt.value!;
+      tools.revoke(DesktopFixture.mcp);
+      await tester.pumpAndSettle();
+      expect((await cancelled).denied, true);
+      expect(show, findsNothing);
+      expect(verified, 0);
+
+      DesktopResult? result;
+      unawaited(
+        request().then((value) {
+          result = value;
+        }),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(show);
+      await tester.pumpAndSettle();
+      expect(sessions.activeSessionId.value, 'desktop');
+      expect(view.visible(), true);
+      expect(view.authorized, false);
+      expect(show, findsNothing);
+      expect(observe.hitTestable(), findsOneWidget);
+      expect(find.byKey(const ValueKey('desktop-control-ask')), findsNothing);
+      expect(find.byKey(const ValueKey('desktop-control-allow')), findsNothing);
+      view.decide(stale, DesktopGrant.observe);
+      await tester.pump();
+      expect(verified, 0);
+      await captureWidget(tester, preview, '${type.name}-mcp-readonly');
+      await tester.tap(observe);
+      final elapsed = Stopwatch()..start();
+      while (result == null && elapsed.elapsed < const Duration(seconds: 5)) {
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 15)),
+        );
+      }
+      expect(verified, 1);
+      expect(
+        result?.image,
+        startsWith('iVBORw0KGgo'),
+        reason: result?.data.toString(),
+      );
+      expect(result?.data['access'], 'observe');
+      expect(view.blocksLocalInput, false);
+      tools.revoke(DesktopFixture.mcp);
+      await sessions.closeAll();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('AI 收起工作区后能定位 MCP 截图，只在目标桌面批准', (tester) async {
+    final sessions = await _shell(tester, TargetPlatform.macOS);
+    await Get.find<SettingsController>().setWorkspacePreferences(
+      mode: WorkspaceMode.ai,
+    );
+    await tester.pumpAndSettle();
+    final engine = await _desktop(tester, sessions);
+    final tools = Get.find<DesktopTools>();
+    final view = tools.attachedView(engine)!;
+    await tester.tap(find.byKey(const ValueKey('ai-workspace-toggle')));
+    await tester.pumpAndSettle();
+    expect(view.visible(), isFalse);
+    expect(view.size(), isNotNull);
+    final pending = tools.call(
+      DesktopTool.screenshot,
+      {'session_id': 'desktop', 'purpose': 'Inspect the active application'},
+      target: sessions.sessionById('desktop'),
+      caller: DesktopFixture.mcp,
+      canControl: false,
+      valid: () => true,
+    );
+    await tester.pumpAndSettle();
+    expect(view.authorized, false);
+    await tester.tap(
+      find.byKey(const ValueKey('desktop-background-show-desktop')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(RdpDesktopPanel), findsOneWidget);
+    final observe = find.byKey(const ValueKey('desktop-control-observe'));
+    expect(observe.hitTestable(), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('desktop-control-deny')));
+    await tester.pumpAndSettle();
+    expect((await pending).denied, true);
+    expect(view.active, false);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('MCP 首次共享遇到最小化后等待远程桌面恢复新帧才能授权', (tester) async {
+    final sessions = await _shell(tester, TargetPlatform.macOS);
+    final engine = await _desktop(tester, sessions);
+    final tools = Get.find<DesktopTools>();
+    final view = tools.attachedView(engine)!;
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    addTearDown(() {
+      if (tester.binding.lifecycleState == AppLifecycleState.hidden) {
+        lifecycle(AppLifecycleState.inactive);
+      }
+      lifecycle(AppLifecycleState.resumed);
+    });
+    lifecycle(AppLifecycleState.inactive);
+    await tester.pump();
+    lifecycle(AppLifecycleState.hidden);
+    for (var i = 0; i < 50 && view.size() != null; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+    expect(view.size(), isNull);
+    final pending = tools.call(
+      DesktopTool.screenshot,
+      {'session_id': 'desktop', 'purpose': 'Inspect the active application'},
+      target: sessions.sessionById('desktop'),
+      caller: DesktopFixture.mcp,
+      canControl: false,
+      valid: () => true,
+    );
+    await tester.pump();
+    expect(view.authorized, false);
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    await tester.pump(const Duration(milliseconds: 80));
+    final observe = find.byKey(const ValueKey('desktop-control-observe'));
+    expect(observe, findsNothing);
+    await _frame(tester, engine, 1440, 900);
+    await tester.pumpAndSettle();
+    expect(observe.hitTestable(), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('desktop-control-deny')));
+    await tester.pumpAndSettle();
+    expect((await pending).denied, true);
+    expect(view.active, false);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('只读自动沿用逐次批准输入和连续控制，停止控制后恢复本机操作', (tester) async {
+    final preview = GlobalKey();
+    final sessions = await _shell(
+      tester,
+      TargetPlatform.macOS,
+      preview: preview,
+    );
+    final engine = await _desktop(tester, sessions);
+    final tools = Get.find<DesktopTools>();
+    final view = tools.attachedView(engine)!;
+    final transport = Completer<bool>();
+    final pending = tools.call(
+      DesktopTool.screenshot,
+      {'session_id': 'desktop', 'purpose': '查看任务管理器中的内存占用'},
+      target: sessions.sessionById('desktop'),
+      caller: DesktopFixture.agent,
+      canControl: true,
+      autoMouse: true,
+      valid: () => true,
+      verifyRequest: () => transport.future,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('鼠标自动'), findsNothing);
+    expect(find.textContaining('普通鼠标操作无需再确认'), findsOneWidget);
+    expect(find.textContaining('按住 Ctrl 等键的鼠标操作仍需逐次批准'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('desktop-control-observe')).hitTestable(),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('desktop-control-allow')).hitTestable(),
+      findsOneWidget,
+    );
+    final review = find.byKey(const ValueKey('desktop-control-ask'));
+    expect(review.hitTestable(), findsOneWidget);
+    await captureWidget(tester, preview, 'agent-mouse-consent');
+    await tester.tap(review);
+    await tester.pumpAndSettle();
+    expect(view.grant.value, DesktopGrant.ask);
+    expect(find.textContaining('鼠标控制，键盘需批准'), findsOneWidget);
+    await captureWidget(tester, preview, 'agent-mouse-control');
+    await tester.tap(find.byKey(_imageKey));
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    expect(engine.keys, isEmpty);
+    expect(engine.pointers, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('desktop-control-stop')));
+    await tester.pumpAndSettle();
+    expect(view.active, false);
+    transport.complete(true);
+    await tester.pump();
+    expect((await pending).denied, true);
+    await tester.tap(find.byKey(_imageKey));
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.pumpAndSettle();
+    expect(engine.keys, isNotEmpty);
+    expect(engine.pointers, isNotEmpty);
+    await sessions.closeAll();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('原标签可拒绝全屏共享请求和随时停止共享，只有目标桌面能授权', (tester) async {
     final main = FakeAppWindow();

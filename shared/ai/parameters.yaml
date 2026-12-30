@@ -49,15 +49,31 @@ codeEdits:
       expected_count: {type: integer, minimum: 1, maximum: 10000}
     required: [oldText, newText]
 
-desktopSession: {type: string, description: Exact ready RDP/VNC session ID.}
+desktopSession: {type: string, mcpDescription: Exact ready RDP/VNC session ID.}
 
 desktopPurpose:
   type: string
   maxLength: 256
-  description: Short explanation to display to the user. No secrets.
+  mcpDescription: Short explanation to display to the user. No secrets.
+
+desktopFinding:
+  type: string
+  only: agent
+  maxLength: 160
+  description: New facts on THIS image. Empty if none.
 
 pixel: {type: integer, minimum: 0, maximum: 1599}
 
 extent: {type: integer, minimum: 1, maximum: 1600}
 
 maxEdge: {type: integer, minimum: 320, maximum: 1600}
+
+desktopObservation:
+  type: string
+  enum: [screen, same, changes]
+  mcpDescription: Return full screen, same crop, or same crop only if changed.
+
+desktopInputObservation:
+  type: string
+  enum: [same, screen, changes, none]
+  mcpDescription: Return same crop, full screen, only changes, or a receipt without an image (none, default).

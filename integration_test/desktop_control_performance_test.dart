@@ -11,6 +11,7 @@ import 'package:pagashell/application/rdp/desktop_tools.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/infrastructure/rdp/local_desktop_text.dart';
 import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
 import 'package:pagashell/presentation/rdp/rdp_surface.dart';
 
@@ -81,6 +82,11 @@ void main() {
     final painted = <String, List<int>>{};
     final shots = <int>[];
     final sizes = <int>[];
+    final observationBytes = <String, int>{};
+    const withRecognition = bool.fromEnvironment(
+      'PAGASHELL_MEASURE_DESKTOP_OCR',
+      defaultValue: true,
+    );
     for (final vnc in [false, true]) {
       for (final registered in [false, true, true, false]) {
         final engine = vnc ? FakeVncSession() : FakeRdpSession();
@@ -89,7 +95,15 @@ void main() {
         sessions.sessions.add(target);
         sessions.activeSessionId.value = target.id;
         final desktop = registered
-            ? Get.put(DesktopTools(true.obs, sessions))
+            ? Get.put(
+                DesktopTools(
+                  true.obs,
+                  sessions,
+                  textRecognizer: withRecognition
+                      ? const LocalDesktopText()
+                      : null,
+                ),
+              )
             : null;
         final label =
             '${target.host.serviceType.name}_${registered ? "enabled" : "unregistered"}';
@@ -210,6 +224,44 @@ void main() {
                 sizes.add(capture.image!.length);
               }
             }
+            if (observationBytes.isEmpty) {
+              Future<DesktopResult> observe(
+                DesktopTool tool,
+                Map<String, Object> args,
+              ) => desktop.call(
+                tool,
+                {'session_id': target.id, 'purpose': 'Size check', ...args},
+                target: target,
+                caller: DesktopFixture.agent,
+                canControl: false,
+                valid: () => true,
+              );
+              final small = await observe(DesktopTool.screenshot, {
+                'max_edge': 1024,
+              });
+              expect((small.data['width'], small.data['height']), (1024, 640));
+              final zoom = await observe(DesktopTool.zoom, {
+                'frame_id': small.data['frame_id']!,
+                'x': 100,
+                'y': 100,
+                'width': 256,
+                'height': 160,
+              });
+              expect((zoom.data['width'], zoom.data['height']), (320, 200));
+              final quiet = await observe(DesktopTool.wait, {
+                'frame_id': zoom.data['frame_id']!,
+                'observe': 'changes',
+                'timeout_ms': 100,
+              });
+              expect(quiet.data['unchanged'], true);
+              expect(quiet.image, isNull);
+              observationBytes.addAll({
+                '1280x800': sizes.first,
+                '1024x640': small.image!.length,
+                '320x200': zoom.image!.length,
+                'unchanged': quiet.image?.length ?? 0,
+              });
+            }
             desktop.revoke(DesktopFixture.agent);
           }
           expect(surface.generation, generation);
@@ -248,10 +300,13 @@ void main() {
       }
     }
     debugPrint(
-      'DESKTOP_CONTROL_PERF ${jsonEncode({'events_per_burst': 288, for (final entry in timings.entries) entry.key: _summary(entry.value), 'screenshot': _summary(shots), 'base64_bytes': sizes.first})}',
+      'DESKTOP_CONTROL_PERF ${jsonEncode({'ocr': withRecognition, 'events_per_burst': 288, for (final entry in timings.entries) entry.key: _summary(entry.value), 'screenshot': _summary(shots), 'base64_bytes': sizes.first})}',
     );
     debugPrint(
       'DESKTOP_PANEL_PERF ${jsonEncode({'patch': '128x128', 'update': delivery.map((k, v) => MapEntry(k, _summary(v))), 'with_pump': painted.map((k, v) => MapEntry(k, _summary(v)))})}',
+    );
+    debugPrint(
+      'DESKTOP_OBSERVATION_BASE64_BYTES ${jsonEncode(observationBytes)}',
     );
   });
 }

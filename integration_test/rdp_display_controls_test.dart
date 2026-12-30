@@ -364,21 +364,25 @@ void main() {
         findsOneWidget,
       );
       final target = sessions.sessionById('desktop-vnc')!;
+      final observer = (mcp: true, identity: 42);
       final pending = tools.call(
         DesktopTool.screenshot,
         {'session_id': target.id, 'purpose': 'Verify VNC view'},
         target: target,
-        caller: caller,
+        caller: observer,
         canControl: false,
         valid: () => true,
       );
       await tester.pumpAndSettle();
       final observe = find.byKey(const ValueKey('desktop-control-observe'));
       expect(View.of(tester.element(observe)).viewId, vncId);
+      expect(find.byKey(const ValueKey('desktop-control-ask')), findsNothing);
       expect(find.byKey(const ValueKey('desktop-control-allow')), findsNothing);
       await tester.tap(observe);
       final shot = await pending;
       expect(shot.isError, isFalse, reason: shot.data.toString());
+      expect(shot.image, startsWith('iVBORw0KGgo'));
+      expect(shot.data['access'], 'observe');
       expect(shot.data['desktop_width'], 1024);
       expect(shot.data['desktop_height'], 768);
       final token = shot.data['frame_id']! as String;
@@ -390,7 +394,8 @@ void main() {
         ),
       );
       await tester.pump(const Duration(milliseconds: 850));
-      expect(tools.mayShare(caller, target, token), isTrue);
+      expect(tools.mayShare(observer, target, token), isTrue);
+      expect(tools.mayShare(caller, target, token), isFalse);
       final stop = find.byKey(const ValueKey('desktop-tab-stop'));
       expect(
         View.of(tester.element(stop)).viewId,
@@ -399,7 +404,7 @@ void main() {
       await _capture(tester, 'shared-fullscreen');
       await tester.tap(stop);
       await tester.pumpAndSettle();
-      expect(tools.mayShare(caller, target, token), isFalse);
+      expect(tools.mayShare(observer, target, token), isFalse);
       expect(find.byKey(const ValueKey('desktop-control-stop')), findsNothing);
       expect(await action(vncId, 'isFullscreen'), isTrue);
       expect(await action(vncId, 'activate'), isTrue);

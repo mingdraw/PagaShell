@@ -1,6 +1,6 @@
 mcp: >-
-  PagaShell local MCP server for SSH server inspection and operations. Start by calling list_sessions
-  to find already-connected SSH sessions, or list_hosts (pass include_all: true to include Mosh/RDP/VNC/Telnet)
+  PagaShell local MCP server for SSH operations and RDP/VNC inspection. Start with list_sessions
+  to find connected sessions, or list_hosts (pass include_all: true to include Mosh/RDP/VNC/Telnet)
   and open_service/connect_host to open a saved service. Use connect_host for a trusted SSH host. SSH
   commands always use background channels without opening tabs or accessing the terminal screen. For saved
   RDP/VNC targets use list_hosts with include_all:true and open_service with kind remoteDesktop. Wait

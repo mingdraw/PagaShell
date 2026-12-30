@@ -13,6 +13,7 @@ import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/rdp/rdp_network_stats.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
+import 'package:pagashell/presentation/rdp/desktop_capture.dart';
 import 'package:pagashell/presentation/rdp/rdp_desktop_panel.dart';
 import 'package:pagashell/presentation/rdp/rdp_surface.dart';
 import 'package:pagashell/presentation/shell/workspace_visibility.dart';
@@ -130,6 +131,75 @@ void main() {
 
   bool hasDesktopImage(WidgetTester tester) =>
       desktopImage.evaluate().isNotEmpty && current(tester).hasImage;
+
+  test('4K 桌面拒绝落点被小浮层遮挡的点击，远处变化不拦截', () async {
+    const area = (x: 0, y: 0, width: 3840, height: 2160);
+    const edge = 1024;
+    const click = {'action': 'click', 'x': 512, 'y': 288};
+    final surface = RdpSurface();
+    final capture = DesktopCapture(surface);
+    final sessions = SessionController(engine: _NoSsh());
+    final tools = DesktopTools(true.obs, sessions)..onInit();
+    final app = DesktopFixture(sessions, tools, capture: capture.capture)
+      ..size = (width: area.width, height: area.height);
+    addTearDown(() {
+      tools.onClose();
+      sessions.onClose();
+      surface.dispose();
+    });
+    await surface.apply(
+      RdpFrame(
+        width: area.width,
+        height: area.height,
+        rgba: Uint8List(area.width * area.height * 4),
+      ),
+    );
+    final readOnly = await capture.capture(area, edge, forInput: false);
+    expect(readOnly.sample, isEmpty);
+    expect(readOnly.digest, isNotEmpty);
+    Future<void> overlay(int x, int y) async {
+      await surface.apply(
+        RdpFrame(
+          width: area.width,
+          height: area.height,
+          x: x,
+          y: y,
+          patchWidth: 10,
+          patchHeight: 10,
+          rgba: Uint8List(400)..fillRange(0, 400, 255),
+        ),
+      );
+      app.sample = await capture.sample(area, edge);
+      app.revision++;
+    }
+
+    final first = await app.call(
+      DesktopTool.screenshot,
+      values: const {'max_edge': edge},
+      grant: DesktopGrant.control,
+    );
+    expect(first.data['width'], edge);
+    await overlay(95, 95);
+    expect(
+      (await app.call(DesktopTool.mouse, values: click)).data['input_sent'],
+      true,
+    );
+    await app.call(DesktopTool.screenshot, values: const {'max_edge': edge});
+    await overlay(1915, 1075);
+    expect(
+      (await app.call(DesktopTool.mouse, values: click)).data['error'],
+      'screen_changed_take_screenshot',
+    );
+    // Also cover an obstruction centred on a single comparison pixel.
+    await app.call(DesktopTool.screenshot, values: const {'max_edge': edge});
+    await overlay(959, 539);
+    final blocked = await app.call(
+      DesktopTool.mouse,
+      values: const {'action': 'click', 'x': 257, 'y': 145},
+    );
+    expect(blocked.data['error'], 'screen_changed_take_screenshot');
+    expect(app.sent, hasLength(1));
+  });
 
   for (final vnc in [false, true]) {
     testWidgets('desktop ${vnc ? "VNC" : "RDP"} 连续控制仅接受工具输入，停止控制后恢复本机键鼠', (
@@ -289,17 +359,55 @@ void main() {
         ),
       );
       await waitForUpdate(tester, () => original.generation > generation);
-      DesktopResult? background;
-      unawaited(
-        call(DesktopTool.screenshot).then((value) {
-          background = value;
-        }),
-      );
-      await waitForUpdate(tester, () => background != null);
-      expect(background!.image, isNotNull);
-      expect(background!.image, isNot(shot!.image));
+      Future<DesktopResult> readBackground() async {
+        DesktopResult? background;
+        unawaited(
+          call(DesktopTool.screenshot).then((value) {
+            background = value;
+          }),
+        );
+        await waitForUpdate(tester, () => background != null);
+        expect(background!.image, isNotNull);
+        expect(background!.image, isNot(shot!.image));
+        return background!;
+      }
+
+      int keyCount() =>
+          engine is FakeVncSession ? engine.symbols.length : engine.keys.length;
+      final frame = await readBackground();
+      final beforeChord = keyCount();
+      final chord = call(DesktopTool.keyboard, {
+        'frame_id': frame.data['frame_id'],
+        'keys': ['Ctrl', 'Shift', 'Esc'],
+        'observe': 'none',
+      });
+      await tester.pump();
+      final receipt = await chord;
+      expect(receipt.data['input_sent'], true);
+      expect(receipt.data['completion_known'], false);
+      expect(receipt.image, isNull);
+      if (engine is FakeVncSession) {
+        expect(engine.symbols.skip(beforeChord), [
+          (0xffe3, true),
+          (0xffe1, true),
+          (0xff1b, true),
+          (0xff1b, false),
+          (0xffe1, false),
+          (0xffe3, false),
+        ]);
+      } else {
+        expect(engine.keys.skip(beforeChord), [
+          (29, true, false),
+          (42, true, false),
+          (1, true, false),
+          (1, false, false),
+          (42, false, false),
+          (29, false, false),
+        ]);
+      }
+      final afterChord = keyCount();
       final click = call(DesktopTool.mouse, {
-        'frame_id': background!.data['frame_id'],
+        'frame_id': (await readBackground()).data['frame_id'],
         'x': 2,
         'y': 1,
         'action': 'click',
@@ -332,10 +440,7 @@ void main() {
       expect(toolPointer, findsOneWidget);
       expect(engine.pointers, hasLength(3));
       expect(engine.texts, isEmpty);
-      expect(
-        engine is FakeVncSession ? engine.symbols.length : engine.keys.length,
-        4,
-      );
+      expect(keyCount(), afterChord);
       await tester.tap(stop);
       await tester.pump();
       expect(stop, findsNothing);
@@ -345,10 +450,7 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
       await tester.pump();
       expect(engine.pointers, hasLength(5));
-      expect(
-        engine is FakeVncSession ? engine.symbols.length : engine.keys.length,
-        6,
-      );
+      expect(keyCount(), afterChord + 2);
       final count = engine.pointers.length;
       expect(
         (await call(DesktopTool.mouse, {
@@ -393,10 +495,7 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
       await tester.pump();
       expect(engine.pointers, hasLength(count + 2));
-      expect(
-        engine is FakeVncSession ? engine.symbols.length : engine.keys.length,
-        8,
-      );
+      expect(keyCount(), afterChord + 4);
       expect(stop, findsOneWidget);
       expect(tools.attachedView(engine)!.grant.value, DesktopGrant.observe);
       expect(

@@ -216,7 +216,12 @@ class AgentContextWindow {
 
   /// Even a single turn may overflow after several tools. Keep the current
   /// question and newest batch intact, including provider signatures and IDs.
-  bool bound(List<AgentTurn> turns, {bool force = false, int? usedTokens}) {
+  bool bound(
+    List<AgentTurn> turns, {
+    bool force = false,
+    int? usedTokens,
+    Iterable<AgentTurn> observations = const [],
+  }) {
     var total = size(turns);
     if (total == 0 ||
         (!force && !shouldCompact(usedTokens ?? overhead + total))) {
@@ -262,6 +267,9 @@ class AgentContextWindow {
         // further if the request would otherwise exceed the input limit.
         if (length == 260 && i > latest && canKeepLatest()) break;
         final turn = turns[i];
+        // Pending images and one-shot desktop reports are keyed by this
+        // exact result object. Replacing it would drop the attachment.
+        if (i > latest && observations.contains(turn)) continue;
         if (turn.role == 'tool' && turn.text.length > length) {
           replace(
             i,
@@ -288,7 +296,9 @@ class AgentContextWindow {
       if (end <= start + 1) continue;
       // The newest batch is the only evidence the model has for its last
       // command. Keep it when it still fits, even if we missed the target.
-      if (end == turns.length && canKeepLatest()) return changed;
+      if (end == turns.length && (observations.isNotEmpty || canKeepLatest())) {
+        return changed;
+      }
       final note = summarize([
         ...turns.take(start),
         ...turns.getRange(start + 1, end),
@@ -298,7 +308,7 @@ class AgentContextWindow {
       if (cost >= total) continue;
       if (cost <= limit ||
           end == turns.length ||
-          (!force && fitsInput(candidate))) {
+          ((!force || observations.isNotEmpty) && fitsInput(candidate))) {
         turns.replaceRange(0, turns.length, candidate);
         return true;
       }

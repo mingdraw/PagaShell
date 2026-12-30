@@ -141,6 +141,7 @@ class MainFlutterWindow: NSWindow {
   private var systemProxyChannel: FlutterMethodChannel?
   private var trayChannel: FlutterMethodChannel?
   private var rdpTextures: MacRdpTextureRegistry?
+  private var desktopText: DesktopTextRecognition?
   private var desktops: DesktopWindows?
   private let systemProxy = MacSystemProxy()
   private var systemTray: MacSystemTray?
@@ -169,6 +170,7 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     rdpTextures = MacRdpTextureRegistry(controller: flutterViewController)
+    desktopText = DesktopTextRecognition(controller: flutterViewController)
     desktops = DesktopWindows(main: self, controller: flutterViewController)
 
     super.awakeFromNib()

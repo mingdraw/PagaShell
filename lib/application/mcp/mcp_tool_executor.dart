@@ -129,8 +129,8 @@ class McpToolExecutor implements McpServerDelegate {
   List<McpResourceDefinition> listResources() => [
     const McpResourceDefinition(
       uri: 'pagashell://sessions',
-      name: 'Open SSH Sessions',
-      description: 'Current open sessions in PagaShell with session_id and capabilities (no credentials).',
+      name: 'Open PagaShell Sessions',
+      description: 'Open sessions with session_id and capabilities. For RDP/VNC screenshots look for supportsDesktop. No credentials.',
       mimeType: 'application/json',
     ),
     const McpResourceDefinition(
@@ -312,10 +312,14 @@ class McpToolExecutor implements McpServerDelegate {
           verifyRequest: verifyDesktopRequest,
           callbackId: desktopCallbackId,
         );
+        final data = {
+          ...response.data,
+          if (response.image != null) ...response.text.fields,
+        };
         return finish(
           McpToolResult(
-            text: jsonEncode(response.data),
-            structuredContent: response.data,
+            text: jsonEncode(data),
+            structuredContent: data,
             imagePng: response.image,
             isError: response.isError,
           ),

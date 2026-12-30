@@ -201,7 +201,15 @@ mod tests {
             );
             assert_eq!(
                 spec.image,
-                matches!(name, "desktop_screenshot" | "desktop_wait" | "desktop_zoom")
+                matches!(
+                    name,
+                    "desktop_screenshot"
+                        | "desktop_wait"
+                        | "desktop_zoom"
+                        | "desktop_keyboard"
+                        | "desktop_mouse"
+                        | "desktop_type"
+                )
             );
             assert_eq!(
                 !spec.allowed(true),

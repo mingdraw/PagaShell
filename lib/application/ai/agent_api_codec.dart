@@ -79,8 +79,9 @@ class AgentTurn {
   String maskDesktopText(String value) {
     if (value.isEmpty) return value;
     for (final call in calls) {
-      if (call.name != DesktopTool.type.id) continue;
-      final input = call.arguments['text'];
+      if (DesktopTool.named(call.name) == null) continue;
+      final input =
+          call.arguments[call.name == DesktopTool.type.id ? 'text' : 'finding'];
       if (input is String && input.isNotEmpty) {
         value = value.replaceAll(input, '[redacted]');
       }
@@ -88,13 +89,59 @@ class AgentTurn {
     return value;
   }
 
-  /// Keep call identities for result pairing, never persist or replay raw
-  /// desktop input through the protocol-specific copies of the same call.
-  AgentTurn withoutDesktopInput() {
-    bool sensitive(Object? name) =>
-        name is String && DesktopTool.named(name)?.input == true;
+  /// All persisted copies keep pairing IDs but omit the input payload.
+  AgentTurn withoutDesktopInput() => _maskInputs(const {'redacted': true});
+
+  /// Rebuild a single validated gesture or annotated observation for the
+  /// active grant. Never replay arbitrary fields, raw JSON, keys or prose.
+  AgentTurn? desktopExample(String finding) {
+    if (calls.length != 1) return null;
+    final tool = DesktopTool.named(calls.single.name);
+    final args = calls.single.arguments;
+    if (tool == DesktopTool.mouse) {
+      if (args.containsKey('modifiers')) return null;
+    } else if ((tool != DesktopTool.wait && tool != DesktopTool.zoom) ||
+        !args.containsKey('finding')) {
+      return null;
+    }
+    return _maskInputs({
+      'finding': finding,
+      'purpose': tool == DesktopTool.mouse ? 'Navigate' : 'Inspect',
+      for (final key in const [
+        'session_id',
+        'frame_id',
+        'action',
+        'x',
+        'y',
+        'button',
+        'end_x',
+        'end_y',
+        'ticks',
+        'horizontal',
+        'observe',
+        'width',
+        'height',
+        'max_edge',
+        'wait_for',
+        'timeout_ms',
+        'settle_ms',
+      ])
+        if (args.containsKey(key)) key: args[key],
+    });
+  }
+
+  AgentTurn _maskInputs(Map<String, dynamic> replacement) {
+    bool sensitive(Object? name) {
+      if (name is! String) return false;
+      final tool = DesktopTool.named(name);
+      return tool != null &&
+          (tool.input ||
+              calls.any(
+                (c) => c.name == name && c.arguments.containsKey('finding'),
+              ));
+    }
+
     if (!calls.any((call) => sensitive(call.name))) return this;
-    const redacted = <String, dynamic>{'redacted': true};
     Map<String, dynamic> maskedText(Map<String, dynamic> item) {
       if (item['text'] case final String value) {
         return {...item, 'text': maskDesktopText(value)};
@@ -122,7 +169,7 @@ class AgentTurn {
       calls: [
         for (final call in calls)
           if (sensitive(call.name))
-            AgentToolCall(id: call.id, name: call.name, arguments: redacted)
+            AgentToolCall(id: call.id, name: call.name, arguments: replacement)
           else
             call,
       ],
@@ -134,7 +181,7 @@ class AgentTurn {
       responsesOutput: [
         for (final item in responsesOutput)
           if (item['type'] == 'function_call' && sensitive(item['name']))
-            {...item, 'arguments': jsonEncode(redacted)}
+            {...item, 'arguments': jsonEncode(replacement)}
           else
             responseItem(item),
       ],
@@ -142,7 +189,7 @@ class AgentTurn {
       anthropicContent: [
         for (final block in anthropicContent)
           if (block['type'] == 'tool_use' && sensitive(block['name']))
-            {...block, 'input': redacted}
+            {...block, 'input': replacement}
           else
             maskedText(block),
       ],
@@ -153,7 +200,7 @@ class AgentTurn {
               when sensitive(call['name']))
             {
               ...part,
-              'functionCall': {...call, 'args': redacted},
+              'functionCall': {...call, 'args': replacement},
             }
           else
             maskedText(part),
@@ -240,8 +287,78 @@ abstract final class AgentApiCodec {
     for (final tool in RemoteCodeTool.values) tool.declaration,
   ]);
 
-  // Cache the six possible operation catalogs, never project-specific grants.
-  static final _operations = <(bool, bool, bool), _Declarations>{};
+  // A desktop task can discover/open another service. Once SSH is attached,
+  // the next request gets the complete operations catalog again.
+  static const desktopOps = [
+    OpsTool.workspace,
+    OpsTool.listHosts,
+    OpsTool.openService,
+    OpsTool.skill,
+  ];
+  static final _desktopBase = _toolList([
+    for (final tool in desktopOps)
+      {
+        'name': tool.id,
+        'description': switch (tool) {
+          OpsTool.skill =>
+            'Diagnose a failed connection. Skip for desktop operation.',
+          OpsTool.workspace => 'Refresh referenced sessions.',
+          OpsTool.listHosts =>
+            'Filter saved services by name, address, user, protocol or tag.',
+          OpsTool.openService => 'Open exact name directly or use host_id. RDP/VNC kind remoteDesktop. Reuses sessions.',
+          _ => tool.declaration['description']!,
+        },
+        // These short tool descriptions already cover the discovery fields.
+        // Keep the canonical constraints and leave mixed tasks and MCP alone.
+        'parameters': {
+          ...tool.spec.parameters,
+          'properties': {
+            for (final field
+                in (tool.spec.parameters['properties']! as Map<String, Object>)
+                    .entries)
+              field.key: Map.of(field.value as Map<String, Object>)
+                ..remove('description'),
+          },
+        },
+      },
+  ]);
+
+  // Project the canonical schema only for one bound desktop. The execution
+  // path still checks the actual target, frame, permissions and all ranges.
+  static Map<String, Object> _singleDesktopTool(DesktopTool tool) {
+    final schema = tool.spec.parameters;
+    final properties = schema['properties']! as Map<String, Object>;
+    return {
+      'name': tool.id,
+      'description': switch (tool) {
+        DesktopTool.status => 'Telemetry without pixels.',
+        DesktopTool.screenshot => 'Approved overview and frame_id. Omit max_edge. Zoom locally for small text.',
+        DesktopTool.zoom => 'Enlarge a rectangle in current image pixels.',
+        DesktopTool.mouse => 'Always send action,x,y in image pixels. Drag needs end_x,end_y. Scroll ticks: +8 toward bottom/right, -8 toward top/left. Observe result.',
+        DesktopTool.wait => 'Wait for change or stability.',
+        DesktopTool.release => 'Release early for manual handover.',
+        _ => tool.description,
+      },
+      'parameters': {
+        ...schema,
+        'properties': {
+          for (final entry in properties.entries)
+            if (entry.key != 'session_id')
+              entry.key: entry.key == 'finding'
+                  ? (Map.of(entry.value as Map<String, Object>)
+                      ..remove('description'))
+                  : entry.value,
+        },
+        'required': [
+          for (final key in schema['required']! as List<String>)
+            if (key != 'session_id') key,
+        ],
+      },
+    };
+  }
+
+  // Only cache static operation catalogs, never project-specific grants.
+  static final _operations = <(bool, bool, bool, bool, bool), _Declarations>{};
 
   static _Declarations _declarations(
     List<Map<String, Object>> source, {
@@ -289,6 +406,8 @@ abstract final class AgentApiCodec {
     bool stream = false,
     bool remoteCode = false,
     bool desktop = false,
+    bool desktopOnly = false,
+    bool singleDesktop = false,
     Map<AgentTurn, String> desktopImages = const {},
     String? terminalSnapshot,
     bool includeChatReasoning = true,
@@ -317,15 +436,23 @@ abstract final class AgentApiCodec {
       }
     }
     final visual = desktop && info.supportsVision != false;
+    // Before a saved RDP/VNC service is attached, offer discovery only.
+    final focused = desktopOnly && !remoteCode;
+    final single = focused && desktop && singleDesktop;
     final declarations = projectTools != null
         ? _declarations(projectTools, project: true)
         : _operations.putIfAbsent(
-            (remoteCode, desktop, visual),
+            (remoteCode, desktop, visual, focused, single),
             () => _declarations([
-              ...(remoteCode ? _withCode : tools),
+              ...(focused
+                  ? _desktopBase
+                  : remoteCode
+                  ? _withCode
+                  : tools),
               if (desktop)
                 for (final tool in DesktopTool.values)
-                  if (visual || !tool.needsVision) tool.declaration,
+                  if (visual || !tool.needsVision)
+                    single ? _singleDesktopTool(tool) : tool.declaration,
             ]),
           );
     if (model.format == AiApiFormat.gemini) {

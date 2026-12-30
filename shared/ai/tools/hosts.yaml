@@ -12,8 +12,8 @@ list_sessions:
   mcp: 1
   access: localRead
   description: >-
-    List currently open sessions in PagaShell with session_id, host metadata, connection phase, and supported
-    capabilities. Never returns credentials.
+    List open PagaShell sessions with session_id and capabilities. For RDP/VNC use supportsDesktop to find
+    screenshot targets, including in read-only MCP. supportsOps refers to SSH. Never returns credentials.
   properties: {}
 
 list_hosts:

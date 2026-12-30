@@ -29,6 +29,7 @@ import '../identities/identity_controller.dart';
 import '../network/app_connect.dart';
 import '../projects/code_projects_controller.dart';
 import '../projects/project_client.dart';
+import '../rdp/desktop_text.dart';
 import '../rdp/desktop_tools.dart';
 import '../session/session.dart';
 import '../session/session_controller.dart';
@@ -53,6 +54,7 @@ export '../../domain/ai/command_classifier.dart' show AgentCommandRisk;
 part 'agent_history.dart';
 part 'agent_conversation_title.dart';
 part 'agent_api.dart';
+part 'agent_desktop.dart';
 part 'agent_compaction.dart';
 part 'agent_command_review.dart';
 part 'agent_tools.dart';
@@ -137,12 +139,18 @@ class AgentEntry {
 }
 
 typedef _ModelCall = ({Stopwatch timer, AgentCallTrace trace});
-typedef _DesktopImage = ({String data, DesktopCheck allowed});
+typedef _DesktopImage = ({
+  String data,
+  String frame,
+  DesktopText text,
+  DesktopCheck allowed,
+});
 
 enum DesktopVisionWarning {
   unsupported('模型「@model」不支持图像输入，无法识别远程桌面。请切换到支持识图的多模态模型。'),
   unknown('未能确认模型「@model」是否支持图像输入。操作远程桌面建议使用支持识图的多模态模型。'),
-  rejected('模型「@model」或网关拒绝了桌面截图。请检查图像输入和工具调用支持。');
+  rejected('模型「@model」或网关拒绝了桌面截图。请检查图像输入和工具调用支持。'),
+  mismatch('模型「@model」的读数与桌面局部识别结果不一致，请核对原画面。');
 
   const DesktopVisionWarning(this.message);
   final String message;
@@ -203,6 +211,15 @@ class AgentController extends GetxController {
   bool get _desktopEnabled =>
       project == null && _desktop?.enabled.value == true;
   bool get _desktopAvailable => _desktopEnabled && _hasDesktop;
+  bool get _desktopOnly {
+    if (!_desktopEnabled) return false;
+    if (_tools.activeTargets.isEmpty) {
+      return _queue.active?.desktopDiscovery == true;
+    }
+    return _hasDesktop &&
+        _tools.activeTargets.every((s) => s.kind == SessionKind.remoteDesktop);
+  }
+
   final CodeProjectsController? projects;
   final HostController? _hosts;
   final GatewayController? _gateways;
@@ -553,6 +570,7 @@ class AgentController extends GetxController {
       _api.models.clear();
       _api.unsupportedCompaction.clear();
       _api.unsupportedOptions.clear();
+      _api.acceptedDesktopImages.clear();
       _api.modelsFetch = null;
       _api.loadingModels.value = false;
     }
@@ -869,12 +887,14 @@ class AgentController extends GetxController {
         if (_hasDesktop) {
           _desktop?.resetObservations(request.desktopCaller);
           observations.clear();
+          request.desktop.clear();
         }
         final batch = List<_AgentQueuedRequest>.of(request.pendingSteered);
         request.pendingSteered.clear();
         request.currentEntry._turnTimer?.stop();
         request.currentEntry._steeredPending.value = false;
         request.currentEntry.requestState.value = AgentRequestState.completed;
+        final previousFocus = _desktopOnly;
         var targetsChanged = false;
         for (var i = 0; i < batch.length; i++) {
           final steered = batch[i];
@@ -905,7 +925,10 @@ class AgentController extends GetxController {
           turns.add(AgentTurn('user', steered.entry.text));
           request.consumedSteered.add(steered);
         }
-        if (targetsChanged && client == null) request.context = buildContext();
+        if (client == null &&
+            (targetsChanged || previousFocus != _desktopOnly)) {
+          request.context = buildContext();
+        }
         _saveConversation(deferred: true);
       }
 
@@ -945,6 +968,11 @@ class AgentController extends GetxController {
           limit,
           projectTools,
           force: forceCompression,
+          // Both attachments belong to exact tool receipts. Preserve their
+          // call/result batch even if the provider requests compaction.
+          observations: observations.keys.followedBy(
+            request.desktop.reports.keys,
+          ),
         );
         if (!_live(generation)) return;
         forceCompression = false;
@@ -978,6 +1006,7 @@ class AgentController extends GetxController {
             capabilities: capabilities,
             anthropicScope: request.context!.scope,
             terminalSnapshot: request.context!.terminalSnapshot,
+            desktopTask: _desktopAvailable ? request.desktop : null,
             // A steered turn may clear or replace the queue while a previous
             // request is encoding its image. Its guards must stay attached.
             observations: observations.isEmpty
@@ -1025,7 +1054,22 @@ class AgentController extends GetxController {
           steerCount++;
           continue;
         }
+        if (observations.isNotEmpty &&
+            _sameDesktopModel(model) &&
+            observations.entries.any(
+              (e) => turns.contains(e.key) && e.value.allowed(),
+            )) {
+          _api.acceptedDesktopImages.add(_capabilityScope(model));
+        }
+        final checks = _DesktopTask.checkReadings(reply.turn, observations);
+        if (reply.turn.calls.isEmpty &&
+            _desktopOnly &&
+            request.activeTargets.length == 1 &&
+            request.desktop.disputedAnswer(reply.turn.text, observations)) {
+          _warnVision(request, DesktopVisionWarning.mismatch);
+        }
         observations.clear();
+        request.desktop.reports.clear();
         if (reply.turn.usesDesktop) {
           trace?.omitContent();
         }
@@ -1043,7 +1087,8 @@ class AgentController extends GetxController {
         if (reply.truncated && turn.calls.isNotEmpty) {
           throw const AgentApiException('AI 回复达到服务商长度上限，请缩小问题或继续提问');
         }
-        turns.add(turn.withoutDesktopInput());
+        final savedTurn = turn.withoutDesktopInput();
+        turns.add(savedTurn);
         final sample = _sampleReply(reply);
         if (turn.calls.isEmpty) {
           if (request.pendingSteered.isNotEmpty) {
@@ -1063,6 +1108,12 @@ class AgentController extends GetxController {
         request.inFlightTurns = turns;
         request.inFlightResults = 0;
         _activeSample.value = sample;
+        // A preceding open_service in this batch cannot silently select a
+        // newly connected desktop for a call without an explicit session.
+        final implicitDesktop =
+            _desktopOnly && request.activeTargets.length == 1
+            ? request.activeTargets.single
+            : null;
         for (final call in turn.calls) {
           if (!_live(generation)) return;
           final tool = DesktopTool.named(call.name);
@@ -1072,12 +1123,14 @@ class AgentController extends GetxController {
               _warnVision(request, DesktopVisionWarning.unsupported);
               throw const AgentApiException('当前模型不支持图像输入，请切换到支持识图的多模态模型');
             }
-            if (support == null) {
+            if (support == null &&
+                !_api.acceptedDesktopImages.contains(_capabilityScope(model))) {
               _warnVision(request, DesktopVisionWarning.unknown);
             }
           }
           final beforeCount = request.activeTargets.length;
           _DesktopImage? image;
+          _DesktopStep? desktopStep;
           final result = await _tool(
             call,
             request.activeTargets,
@@ -1086,6 +1139,8 @@ class AgentController extends GetxController {
             request.activeLabels,
             checkCommand,
             (value) => image = value,
+            (value) => desktopStep = value,
+            implicitDesktop,
           );
           if (!_live(generation)) return;
           if (request.activeTargets.length != beforeCount && client == null) {
@@ -1097,6 +1152,9 @@ class AgentController extends GetxController {
             toolCallId: call.id,
           );
           turns.add(output);
+          if (desktopStep case final step?) {
+            request.desktop.record(step, turn, savedTurn, turns, checks[call]);
+          }
           if (image case final observation?) observations[output] = observation;
           request.inFlightResults++;
         }
@@ -1126,6 +1184,7 @@ class AgentController extends GetxController {
     } on AgentApiException catch (e) {
       if (_live(generation)) {
         if (identical(e, _imageRejected)) {
+          _api.acceptedDesktopImages.remove(_capabilityScope(request.model!));
           _warnVision(request, DesktopVisionWarning.rejected);
         }
         error.value = e.message;
@@ -1141,6 +1200,7 @@ class AgentController extends GetxController {
         _desktop?.resetObservations(request.desktopCaller);
       } else {
         _desktop?.revoke(request.desktopCaller);
+        request.desktop.clear();
       }
       if (_live(generation)) {
         _activeSample.value = null;

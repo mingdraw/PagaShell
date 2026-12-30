@@ -2,6 +2,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:drift/native.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
@@ -26,11 +28,14 @@ import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
 import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
+import 'package:pagashell/domain/rdp/rdp_engine.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/infrastructure/daemon/rust_daemon_client.dart';
 import 'package:pagashell/infrastructure/db/app_database.dart';
 import 'package:pagashell/infrastructure/db/drift_known_host_repository.dart';
 import 'package:pagashell/infrastructure/storage/rust_agent_call_log.dart';
+import 'package:pagashell/presentation/rdp/desktop_capture.dart';
+import 'package:pagashell/presentation/rdp/rdp_surface.dart';
 import 'package:pagashell/src/rust/frb_generated.dart';
 
 import '../support/agent_ssh_fixture.dart';
@@ -55,6 +60,123 @@ Future<Set<String>> _checkTools(
     expect(byName[tool.name], tool.toJson(), reason: tool.name);
   }
   return byName.keys.toSet();
+}
+
+// Exercise the real PNG encoder and both transports with different pixel
+// contents. A textual result, placeholder image or stale frame must fail.
+Future<void> _readOnlyDesktop(
+  StdioProbe client,
+  SessionController tabs,
+  DaemonSyncService sync, {
+  Session? rdp,
+}) async {
+  final surface = RdpSurface();
+  final desktop = DesktopFixture(
+    tabs,
+    Get.find<DesktopTools>(),
+    existing: rdp,
+    vnc: rdp == null,
+    id: 'readonly-vnc',
+    capture: DesktopCapture(surface).capture,
+  )..size = (width: 4, height: 3);
+  final id = desktop.session.id;
+  final protocol = rdp == null ? 'vnc' : 'rdp';
+  Future<ProjectJson> call(String name, [ProjectJson args = const {}]) =>
+      client.call('tools/call', {
+        'name': name,
+        'arguments': {'session_id': id, ...args},
+      });
+  try {
+    await sync.syncUiSessionsNow();
+    final status =
+        (await call('desktop_status'))['structuredContent'] as ProjectJson;
+    expect(status['protocol'], protocol);
+    expect(status['can_request_screenshot'], true);
+    expect(status['can_request_input'], false);
+    String? lastFrame;
+    for (var index = 0; index < 2; index++) {
+      final pixels = Uint8List.fromList([
+        for (var n = 0; n < 12; n++) ...[
+          n,
+          rdp == null ? 40 : 90,
+          index * 130,
+          255,
+        ],
+      ]);
+      await surface.apply(RdpFrame(width: 4, height: 3, rgba: pixels));
+      desktop.revision = surface.generation;
+      final pending = call(index == 0 ? 'desktop_screenshot' : 'desktop_wait', {
+        'purpose': 'Inspect $protocol',
+        if (lastFrame != null) ...{
+          'observe': 'changes',
+          'frame_id': lastFrame,
+          'timeout_ms': 100,
+        },
+      });
+      if (index == 0) {
+        final request = await desktop.prompt();
+        expect(request.canControl, false);
+        expect(request.autoMouse, false);
+        expect(desktop.captures, isEmpty);
+        desktop.view.decide(request, DesktopGrant.observe);
+      }
+      final reply = await pending;
+      expect(reply['isError'], isNot(true), reason: '$reply');
+      final metadata = reply['structuredContent'] as ProjectJson;
+      expect(metadata['access'], 'observe');
+      expect(metadata['frame_id'], startsWith('frame-'));
+      lastFrame = metadata['frame_id'] as String;
+      expect((metadata['width'], metadata['height']), (4, 3));
+      final image = (reply['content'] as List).cast<ProjectJson>().singleWhere(
+        (item) => item['type'] == 'image',
+      );
+      expect(image['mimeType'], 'image/png');
+      final png = base64Decode(image['data'] as String);
+      final codec = await ui.instantiateImageCodec(png);
+      final frame = await codec.getNextFrame();
+      try {
+        expect(
+          Uint8List.sublistView((await frame.image.toByteData())!),
+          pixels,
+        );
+      } finally {
+        frame.image.dispose();
+        codec.dispose();
+      }
+      desktop
+        ..backgroundReady = true
+        ..visible = false;
+    }
+    expect(desktop.captures, hasLength(2));
+    for (final redraw in [false, true]) {
+      if (redraw) desktop.revision++;
+      final quiet = await call('desktop_wait', {
+        'purpose': 'Monitor $protocol',
+        'frame_id': lastFrame,
+        'observe': 'changes',
+        'timeout_ms': 100,
+      });
+      expect(quiet['isError'], isNot(true), reason: '$quiet');
+      expect(
+        (quiet['content'] as List).cast<ProjectJson>().map(
+          (block) => block['type'],
+        ),
+        ['text'],
+      );
+      final metadata = quiet['structuredContent'] as ProjectJson;
+      expect(metadata['unchanged'], true);
+      expect(metadata['frame_id'], isNot(lastFrame));
+      lastFrame = metadata['frame_id'] as String;
+      expect(desktop.captures, hasLength(redraw ? 3 : 2));
+    }
+    expect(desktop.sent, isEmpty);
+    expect((await call('desktop_release'))['isError'], isNot(true));
+    expect(desktop.view.active, false);
+  } finally {
+    desktop.dispose();
+    surface.dispose();
+    await tabs.close(id);
+  }
 }
 
 void main() {
@@ -283,6 +405,8 @@ void main() {
       final opsTools = await checkOps(readOnly: true);
       expect(opsTools, contains('list_hosts'));
       expect(opsTools, contains('desktop_screenshot'));
+      expect(opsTools, isNot(contains('desktop_mouse')));
+      expect(opsTools, isNot(contains('desktop_keyboard')));
       expect(opsTools, isNot(contains('desktop_type')));
       expect(opsTools, isNot(contains('edit_remote_file')));
       expect(opsTools, isNot(contains('project_status')));
@@ -389,9 +513,6 @@ void main() {
         field(record(logs('mcp').last), 'details.request.arguments.query'),
         'round-1',
       );
-      await controller.setAccessMode(McpAccessMode.fullAccess);
-      expect(await checkOps(readOnly: false), contains('edit_remote_file'));
-      expect(ops.notifications, contains('notifications/tools/list_changed'));
       final tabs = Get.find<SessionController>();
       const pc = Host(
         id: 'desktop-test',
@@ -447,7 +568,16 @@ void main() {
       });
       expect(live['isError'], isNot(true), reason: '$live');
       expect(jsonEncode(live), contains('rdp'));
-      await tabs.close(pending.id);
+      await _readOnlyDesktop(
+        ops,
+        tabs,
+        sync,
+        rdp: tabs.sessionById(pending.id)!,
+      );
+      await _readOnlyDesktop(ops, tabs, sync);
+      await controller.setAccessMode(McpAccessMode.fullAccess);
+      expect(await checkOps(readOnly: false), contains('edit_remote_file'));
+      expect(ops.notifications, contains('notifications/tools/list_changed'));
       final desktop = DesktopFixture(tabs, Get.find<DesktopTools>(), vnc: true);
       await sync.syncUiSessionsNow();
       final desktops = await ops.call('tools/call', {'name': 'list_sessions'});
@@ -485,9 +615,16 @@ void main() {
           'frame_id':
               (observed['structuredContent'] as ProjectJson)['frame_id'],
           'text': typed,
+          'observe': 'same',
         },
       });
       expect(response['isError'], isNot(true), reason: '$response');
+      expect(response['structuredContent'], containsPair('input_sent', true));
+      expect(
+        (response['structuredContent'] as ProjectJson)['frame_id'],
+        isNot((observed['structuredContent'] as ProjectJson)['frame_id']),
+      );
+      expect((response['content'] as List).last, containsPair('type', 'image'));
       expect(desktop.sent.single.text, typed);
       await daemon.request('mcp.status');
       final desktopLogs = logs('mcp')
@@ -499,6 +636,25 @@ void main() {
       expect(desktopLogs, isNot(contains(typed)));
       expect(desktopLogs, isNot(contains(DesktopFixture.image)));
       expect(desktop.view.blocksLocalInput, isTrue);
+      final beforeClick = desktop.captures.length;
+      final click = await controlling.call('tools/call', {
+        'name': 'desktop_mouse',
+        'arguments': {
+          'session_id': desktop.session.id,
+          'purpose': 'test receipt only',
+          'frame_id':
+              (response['structuredContent'] as ProjectJson)['frame_id'],
+          'action': 'click',
+          'x': 10,
+          'y': 20,
+          'observe': 'none',
+        },
+      });
+      expect(click['isError'], isNot(true), reason: '$click');
+      expect(click['structuredContent'], containsPair('input_sent', true));
+      expect((click['content'] as List).single, containsPair('type', 'text'));
+      expect(desktop.captures, hasLength(beforeClick));
+      expect(desktop.sent, hasLength(2));
       // Aborting one screenshot must not release the live client's grant.
       final owner = desktop.view.caller!;
       final cancelled = daemon.events.firstWhere(

@@ -168,7 +168,7 @@ void main() {
             if (!prefetched.isCompleted) prefetched.complete();
           } else {
             inputs.add([kind, ...body]);
-            if (inputs.length == 35 && !inputReceived.isCompleted) {
+            if (inputs.length == 46 && !inputReceived.isCompleted) {
               inputReceived.complete(inputs.toList());
             }
           }
@@ -490,9 +490,20 @@ void main() {
           [5, 1, 0, 1, 0, 0],
         ],
         [5, 0, 0, 1, 0, 0],
-        // The shared tool chain maps the last pixel of a 640x400 screenshot
-        // to (1279,799), and releases the right button and both keys.
+        // Agent's approved background click under per-input review. No
+        // keyboard event may escape the subsequent cancelled approval.
+        for (final mask in [0, 1, 0]) [5, mask, 0, 41, 0, 41],
+        // Ctrl + right-click maps the last pixel of the 640x400 view to
+        // (1279,799). The modifier is released after the mouse button.
+        [4, 1, 0, 0, 0, 0, 255, 227],
         for (final mask in [0, 4, 0]) [5, mask, 4, 255, 3, 31],
+        [4, 0, 0, 0, 0, 0, 255, 227],
+        [4, 1, 0, 0, 0, 0, 255, 225],
+        for (var i = 0; i < 2; i++) ...[
+          [4, 1, 0, 0, 0, 0, 255, 83],
+          [4, 0, 0, 0, 0, 0, 255, 83],
+        ],
+        [4, 0, 0, 0, 0, 0, 255, 225],
         [4, 1, 0, 0, 0, 0, 255, 227],
         [4, 1, 0, 0, 0, 0, 255, 27],
         [4, 0, 0, 0, 0, 0, 255, 27],
@@ -538,7 +549,8 @@ Future<void> _exerciseDesktopTools(
     revision: () => surface.generation,
     capture: capture.capture,
     sample: capture.sample,
-    send: (input, valid) async {
+    send: (input, valid, verify) async {
+      if (verify != null) await verify();
       if (!valid()) return false;
       if (input.text case final text?) {
         await engine.text(text);
@@ -550,48 +562,105 @@ Future<void> _exerciseDesktopTools(
   );
   tools.attach(engine, view);
   try {
-    Future<DesktopResult> call(DesktopTool tool, Map<String, Object?> args) =>
-        tools.call(
-          tool,
-          {'session_id': target.id, 'purpose': 'Check desktop', ...args},
-          target: target,
-          caller: DesktopFixture.mcp,
-          canControl: true,
-          valid: () => true,
-        );
-    // Real VNC pixels remain available in the background. Neither passive
-    // observation nor an interrupted input review should send a mouse event.
-    for (final mode in [DesktopGrant.observe, DesktopGrant.ask]) {
-      final start = call(DesktopTool.screenshot, {'max_edge': 640});
-      view.decide(view.prompt.value!, mode);
+    Future<DesktopResult> call(
+      DesktopTool tool,
+      Map<String, Object?> args, {
+      DesktopCaller caller = DesktopFixture.mcp,
+      bool canControl = true,
+    }) => tools.call(
+      tool,
+      {'session_id': target.id, 'purpose': 'Check desktop', ...args},
+      target: target,
+      caller: caller,
+      canControl: canControl,
+      autoMouse: !caller.mcp,
+      valid: () => true,
+    );
+    // Use the native VNC frames for all three cases. Only the Agent with
+    // mouse access can click without another prompt.
+    for (final (caller, mode) in [
+      (DesktopFixture.mcp, DesktopGrant.observe),
+      (DesktopFixture.mcp, DesktopGrant.ask),
+      (DesktopFixture.agent, DesktopGrant.ask),
+    ]) {
+      Future<DesktopResult> invoke(
+        DesktopTool tool,
+        Map<String, Object?> args,
+      ) => call(tool, args, caller: caller, canControl: mode.controlsInput);
+      final start = invoke(DesktopTool.screenshot, {'max_edge': 640});
+      final request = view.prompt.value!;
+      expect(request.canControl, mode.controlsInput);
+      expect(request.autoMouse, !caller.mcp);
+      view.decide(request, mode);
       final first = await start;
       expect(first.image, isNotNull);
       visible = false;
-      final input = call(DesktopTool.mouse, {
-        'frame_id': first.data['frame_id'],
+      var token = first.data['frame_id'];
+      if (mode == DesktopGrant.observe) {
+        final wait = await invoke(DesktopTool.wait, {
+          'frame_id': token,
+          'observe': 'changes',
+          'timeout_ms': 100,
+        });
+        expect(wait.image, isNull);
+        expect(wait.data['unchanged'], true);
+        token = wait.data['frame_id'];
+      }
+      final input = invoke(DesktopTool.mouse, {
+        'frame_id': token,
+        if (!caller.mcp) 'observe': 'same',
         'action': 'click',
         'button': 'left',
         'x': 20,
         'y': 20,
       });
-      if (mode == DesktopGrant.ask) {
+      if (!caller.mcp) {
+        expect(view.prompt.value, isNull);
+        final followUp = await input;
+        expect(followUp.data['input_sent'], true);
+        expect(followUp.data['frame_id'], isNot(token));
+        expect(followUp.image, startsWith('iVBORw0KGgo'));
+        expect((followUp.data['width'], followUp.data['height']), (640, 400));
+      } else if (mode == DesktopGrant.ask) {
         expect(view.prompt.value?.tool, DesktopTool.mouse);
         view.cancelPendingApproval();
       }
-      expect((await input).denied, isTrue);
-      final next = await call(DesktopTool.screenshot, {'max_edge': 640});
+      if (caller.mcp) expect((await input).denied, isTrue);
+      final next = await invoke(DesktopTool.screenshot, {'max_edge': 640});
       expect(next.image, isNotNull, reason: next.data.toString());
+      if (!caller.mcp) {
+        final keyboard = invoke(DesktopTool.keyboard, {
+          'frame_id': next.data['frame_id'],
+          'keys': ['Enter'],
+        });
+        expect(view.prompt.value?.tool, DesktopTool.keyboard);
+        view.cancelPendingApproval();
+        expect((await keyboard).denied, true);
+      }
       expect(view.grant.value, mode);
       expect(view.blocksLocalInput, mode == DesktopGrant.ask);
       expect(view.prompt.value, isNull);
-      tools.revoke(DesktopFixture.mcp);
+      tools.revoke(caller);
       expect(view.active, isFalse);
       visible = true;
     }
     for (final (tool, args) in <(DesktopTool, Map<String, Object>)>[
       (
         DesktopTool.mouse,
-        {'action': 'click', 'button': 'right', 'x': 639, 'y': 399},
+        {
+          'action': 'click',
+          'button': 'right',
+          'x': 639,
+          'y': 399,
+          'modifiers': ['Ctrl'],
+        },
+      ),
+      (
+        DesktopTool.keyboard,
+        {
+          'keys': ['Shift', 'ArrowRight'],
+          'repeat': 2,
+        },
       ),
       (
         DesktopTool.keyboard,

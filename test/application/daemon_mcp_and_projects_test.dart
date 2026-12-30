@@ -258,7 +258,10 @@ void main() {
       );
       addTearDown(daemon.dispose);
       await daemon.connect();
-      final tools = Get.find<DesktopTools>();
+      final reader = FakeDesktopText();
+      final tools = DesktopTools(true.obs, sessions, textRecognizer: reader)
+        ..onInit();
+      addTearDown(tools.onClose);
       final desktop = DesktopFixture(sessions, tools, vnc: true);
       final controller = McpServerController(
         aiSettings: aiSettings,
@@ -313,6 +316,11 @@ void main() {
       final shot = await result(11);
       expect(shot['imagePng'], DesktopFixture.image);
       expect(shot['text'], isNot(contains(DesktopFixture.image)));
+      expect((shot['structuredContent'] as Map)['untrusted_ocr'], [
+        'UNIT1234-XY',
+      ]);
+      expect(shot['text'], contains('UNIT1234-XY'));
+      expect(reader.calls, [false]);
       desktop.token = (shot['structuredContent'] as Map)['frame_id'] as String;
       await send(12, DesktopTool.type, values: {'text': 'check'});
       expect((await result(12))['auditStatus'], 'denied');
@@ -351,6 +359,7 @@ void main() {
       expect((await result(22))['auditStatus'], 'denied');
       await send(25, DesktopTool.screenshot);
       expect((await result(25))['auditStatus'], 'denied');
+      expect((await result(25)).toString(), isNot(contains('UNIT1234-XY')));
       expect(desktop.view.continuous, isTrue);
       await send(23, DesktopTool.screenshot);
       desktop.token =
@@ -362,6 +371,7 @@ void main() {
       final input = await result(15);
       expect(input['isError'], isFalse);
       expect(input.containsKey('imagePng'), isFalse);
+      expect(input.toString(), isNot(contains('UNIT1234-XY')));
       expect(desktop.sent.single.text, 'check');
       daemon.emitEvent('mcp.desktop_revoked', {'clientId': 7});
       await Future<void>.delayed(Duration.zero);

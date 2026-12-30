@@ -20,8 +20,8 @@ pub(crate) fn ops_list_resources() -> Vec<McpResourceDefinition> {
     let mut resources = vec![
         McpResourceDefinition {
             uri: "pagashell://sessions".into(),
-            name: "Open SSH Sessions".into(),
-            description: "Current open sessions in PagaShell with session_id and capabilities (no credentials).".into(),
+            name: "Open PagaShell Sessions".into(),
+            description: "Open sessions with session_id and capabilities. For RDP/VNC screenshots look for supportsDesktop. No credentials.".into(),
             mime_type: "application/json".into(),
         },
         McpResourceDefinition {

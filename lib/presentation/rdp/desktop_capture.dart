@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/widgets.dart' show Matrix4;
 
 import '../../application/rdp/desktop_tools.dart';
@@ -95,8 +96,8 @@ class DesktopCapture(final RdpSurface surface) {
     }
   }
 
-  static Future<Uint8List> _sample(ui.Image image) async {
-    final thumbnail = await _scaled(image, desktopSampleEdge);
+  static Future<Uint8List> _sample(ui.Image image, DesktopArea area) async {
+    final thumbnail = await _scaled(image, desktopSampleEdgeFor(area));
     try {
       final data = await thumbnail.toByteData();
       if (data == null) throw StateError('Desktop sample unavailable');
@@ -109,45 +110,58 @@ class DesktopCapture(final RdpSurface surface) {
   Future<Uint8List> sample(DesktopArea area, int edge) => _exclusive(() async {
     final image = await _raster(area, edge);
     try {
-      return await _sample(image);
+      return await _sample(image, area);
     } finally {
       image.dispose();
     }
   });
 
-  Future<DesktopPixels> capture(DesktopArea area, int maxEdge) =>
-      _exclusive(() async {
-        // PNG encoding runs in the native engine. Keep base64 out of the UI
-        // isolate and leave room in the MCP message for metadata and JSON.
-        final source = await _raster(area, maxEdge);
-        var image = source;
-        try {
-          while (true) {
-            final data = await image.toByteData(format: ui.ImageByteFormat.png);
-            if (data == null) break;
-            if (data.lengthInBytes > 2 * 1024 * 1024) {
-              final edge = max(image.width, image.height);
-              if (edge <= 320) break;
-              final next = await _scaled(source, max(320, edge * 3 ~/ 4));
-              if (!identical(image, source)) image.dispose();
-              image = next;
-              continue;
-            }
-            final bytes = Uint8List.sublistView(data);
-            return DesktopPixels(
-              width: image.width,
-              height: image.height,
-              sample: await _sample(image),
-              pngBase64: await _encode(bytes),
-            );
-          }
-        } finally {
+  Future<DesktopPixels> capture(
+    DesktopArea area,
+    int maxEdge, {
+    bool forInput = true,
+  }) => _exclusive(() async {
+    // PNG encoding runs in the native engine. Keep base64 out of the UI
+    // isolate and leave room in the MCP message for metadata and JSON.
+    final source = await _raster(area, maxEdge);
+    var image = source;
+    try {
+      while (true) {
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        if (data == null) break;
+        if (data.lengthInBytes > 2 * 1024 * 1024) {
+          final edge = max(image.width, image.height);
+          if (edge <= 320) break;
+          final next = await _scaled(source, max(320, edge * 3 ~/ 4));
           if (!identical(image, source)) image.dispose();
-          source.dispose();
+          image = next;
+          continue;
         }
-        throw StateError('Desktop PNG unavailable');
-      });
+        final bytes = Uint8List.sublistView(data);
+        final encoded = await _encode(bytes);
+        return DesktopPixels(
+          width: image.width,
+          height: image.height,
+          sample: forInput ? await _sample(image, area) : Uint8List(0),
+          pngBase64: encoded.data,
+          pngBytes: bytes,
+          digest: encoded.digest,
+        );
+      }
+    } finally {
+      if (!identical(image, source)) image.dispose();
+      source.dispose();
+    }
+    throw StateError('Desktop PNG unavailable');
+  });
 
-  static Future<String> _encode(Uint8List bytes) =>
-      Isolate.run(() => base64Encode(bytes));
+  // Only hash explicitly requested PNGs. Never retain the image or use the
+  // lossy safety thumbnail to decide whether two observations are identical.
+  static Future<({String data, String digest})> _encode(Uint8List bytes) =>
+      Isolate.run(
+        () => (
+          data: base64Encode(bytes),
+          digest: sha256.convert(bytes).toString(),
+        ),
+      );
 }

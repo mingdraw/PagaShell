@@ -32,7 +32,7 @@ class _RequestContext {
 enum AgentCompactResult { local, remote, tooShort, busy, cancelled }
 
 extension AgentContextOperations on AgentController {
-  static final _toolCosts = <(AiApiFormat, bool, bool), int>{};
+  static final _toolCosts = <(AiApiFormat, bool, bool, bool, bool), int>{};
 
   String _sampleScope(AiModelConfig model) => sha256
       .convert(utf8.encode('${_providerScope(model)}#${model.model}'))
@@ -56,6 +56,9 @@ extension AgentContextOperations on AgentController {
   ) {
     final code = _codeAvailable;
     final desktop = _desktopAvailable;
+    final focused = _desktopOnly;
+    final capabilities = _modelCapabilities(model);
+    final visual = desktop && capabilities.supportsVision != false;
     int toolCost() {
       final body = AgentApiCodec.request(
         model,
@@ -63,6 +66,8 @@ extension AgentContextOperations on AgentController {
         const [],
         remoteCode: code,
         desktop: desktop,
+        desktopOnly: focused,
+        capabilities: capabilities,
         projectTools: projectTools,
       );
       return estimateAgentTokens(jsonEncode(body['tools']));
@@ -70,7 +75,13 @@ extension AgentContextOperations on AgentController {
 
     return projectTools != null
         ? toolCost()
-        : _toolCosts.putIfAbsent((model.format, code, desktop), toolCost);
+        : _toolCosts.putIfAbsent((
+            model.format,
+            code,
+            desktop,
+            focused,
+            visual,
+          ), toolCost);
   }
 
   String get _baseSystem => project == null
@@ -374,6 +385,7 @@ extension AgentContextOperations on AgentController {
     int? limit,
     List<Map<String, Object>>? projectTools, {
     bool force = false,
+    Iterable<AgentTurn> observations = const [],
   }) async {
     final context = request.context!;
     final scope = _sampleScope(model);
@@ -471,6 +483,7 @@ extension AgentContextOperations on AgentController {
         turns,
         force: force && !compressed,
         usedTokens: compressed ? null : used,
+        observations: observations,
       )) {
         compressed = true;
       }
@@ -532,6 +545,7 @@ extension AgentContextOperations on AgentController {
         anthropicScope: context.scope,
         remoteCode: _codeAvailable,
         desktop: _desktopAvailable,
+        desktopOnly: _desktopOnly,
         projectTools: projectTools,
       );
       if (anthropic) {

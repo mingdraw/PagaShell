@@ -41,7 +41,8 @@ class const DesktopAccessStatus(
         ? '请在全屏窗口中确认桌面请求'.tr
         : switch (grant!) {
             DesktopGrant.observe => '正在观察'.tr,
-            DesktopGrant.ask => '正在观察，输入需批准'.tr,
+            DesktopGrant.ask =>
+              (view.autoMouse ? '鼠标控制，键盘需批准' : '正在观察，输入需批准').tr,
             DesktopGrant.control => '正在控制'.tr,
           };
     return Padding(
@@ -73,6 +74,9 @@ class const DesktopAccessOverlay(final DesktopView view, {super.key})
   Widget build(BuildContext context) => Obx(() {
     final request = view.prompt.value;
     if (request == null) return const SizedBox.shrink();
+    if (view.pendingMcpShare && view.size() == null) {
+      return const SizedBox.shrink();
+    }
     final access = view.grant.value;
     final colors = shadcn.Theme.of(context).colorScheme;
     return SafeArea(
@@ -118,6 +122,11 @@ class const DesktopAccessOverlay(final DesktopView view, {super.key})
                   ),
                   if (request.canControl)
                     Text('控制期间，本机鼠标和键盘无法操作此桌面。请先点击「停止控制」再手动操作。'.tr),
+                  if (request.autoMouse)
+                    Text(
+                      '「只读自动」下选择「逐次批准输入」后，普通鼠标操作无需再确认。按键、文字和按住 Ctrl 等键的鼠标操作仍需逐次批准。'
+                          .tr,
+                    ),
                   Text(
                     '切换窗口或最小化后仍会共享。输入密码或验证码前请先停止共享。'.tr,
                     style: TextStyle(color: colors.mutedForeground),
@@ -262,7 +271,7 @@ class _ToolPointerPainter(
       old.point != point || old.mcp != mcp || old.viewport != viewport;
 }
 
-/// Visible from any workspace while an approved desktop runs offstage.
+/// Locate a pending sharing request or stop a desktop running offstage.
 class const DesktopBackgroundShares(
   final DesktopTools tools, {
   required final ValueChanged<String> onShow,
@@ -284,11 +293,13 @@ class _DesktopBackgroundSharesState extends State<DesktopBackgroundShares> {
     builder: (_, _) {
       final target = view.target;
       if (target == null) return const SizedBox.shrink();
-      final message = view.prompt.value != null
-          ? '等待批准输入'
-          : view.grant.value == DesktopGrant.control
-          ? '后台控制'
-          : '后台观察';
+      final message = switch (view.grant.value) {
+        null => '查看共享请求',
+        _ when view.prompt.value != null => '等待批准输入',
+        DesktopGrant.ask when view.autoMouse => '鼠标控制，键盘需批准',
+        DesktopGrant.control => '后台控制',
+        DesktopGrant.observe || DesktopGrant.ask => '后台观察',
+      };
       return Row(
         children: [
           Expanded(

@@ -8,6 +8,8 @@ class _AgentApiState {
   AgentStreamReader? activeStream;
   final unsupportedCompaction = <(String, String)>{};
   final unsupportedOptions = <(String, String), Set<String>>{};
+  // Transport acceptance only. It must never override a text-only catalog.
+  final acceptedDesktopImages = <(String, String)>{};
 }
 
 extension _AgentApiOperations on AgentController {
@@ -23,9 +25,15 @@ extension _AgentApiOperations on AgentController {
     String? anthropicScope,
     String? terminalSnapshot,
     Map<AgentTurn, _DesktopImage> observations = const {},
+    _DesktopTask? desktopTask,
     List<Map<String, Object>>? projectTools,
     void Function(String text, bool reasoning)? onDelta,
   }) async {
+    final guards = <DesktopCheck>[];
+    if (desktopTask != null) {
+      turns = desktopTask.forModel(turns, observations, guards);
+      turns = desktopTask.withReadings(turns, observations);
+    }
     final scope = _capabilityScope(model);
     final disabled = _api.unsupportedOptions[scope] ?? <String>{};
     var sendReasoning =
@@ -66,9 +74,10 @@ extension _AgentApiOperations on AgentController {
     }
     hints.removeWhere((name, _) => disabled.contains(name));
     void checkSharing() {
-      if (observations.isNotEmpty &&
+      if ((observations.isNotEmpty || guards.isNotEmpty) &&
           (!_desktopAvailable ||
               !_sameDesktopModel(model) ||
+              guards.any((check) => !check()) ||
               observations.values.any((o) => !o.allowed()))) {
         throw const AgentApiException('桌面共享已停止，请重新查看目标会话');
       }
@@ -87,6 +96,8 @@ extension _AgentApiOperations on AgentController {
         stream: stream,
         remoteCode: _codeAvailable,
         desktop: _desktopAvailable && onDelta != null,
+        desktopOnly: _desktopOnly && onDelta != null,
+        singleDesktop: _tools.activeTargets.length == 1,
         desktopImages: observations.map(
           (turn, observation) => MapEntry(turn, observation.data),
         ),
@@ -239,7 +250,12 @@ extension _AgentApiOperations on AgentController {
         }
       }
       if (observations.isNotEmpty &&
-          const {400, 415, 422}.contains(response.statusCode)) {
+          (response.statusCode == 415 ||
+              (const {400, 422}.contains(response.statusCode) &&
+                  RegExp(
+                    r'image|vision|multimodal|inline[_ ]?data|图片|图像|多模态',
+                    caseSensitive: false,
+                  ).hasMatch(jsonEncode(response.body))))) {
         throw AgentController._imageRejected;
       }
       _checkReplyStatus(model, response, anthropicMaxTokens, effort);

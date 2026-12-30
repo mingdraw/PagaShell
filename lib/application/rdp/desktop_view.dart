@@ -15,9 +15,14 @@ class const DesktopPrompt({
   required final String purpose,
   required final String? preview,
   required final bool canControl,
+  final bool autoMouse = false,
 });
 
-class _Access(final DesktopCaller caller, final Session target) {
+class _Access(
+  final DesktopCaller caller,
+  final Session target, {
+  required final bool autoMouse,
+}) {
   DesktopGrant? mode;
   bool busy = false;
   _Snapshot? frame;
@@ -31,11 +36,17 @@ class DesktopView({
   required final DesktopCheck visible,
   final DesktopCheck? backgroundReady,
   final DesktopCheck? preparing,
+  final DesktopCheck? offstage,
   required final DesktopSize? Function() size,
   required final int Function() revision,
   required final Future<DesktopPixels> Function(DesktopArea, int) capture,
   required final Future<Uint8List> Function(DesktopArea, int) sample,
-  required final Future<bool> Function(DesktopInput, DesktopCheck) send,
+  required final Future<bool> Function(
+    DesktopInput,
+    DesktopCheck,
+    Future<void> Function()? verify,
+  )
+  send,
   final void Function(DesktopView?)? onAccessChanged,
   final void Function()? onGranted,
 }) {
@@ -55,6 +66,17 @@ class DesktopView({
   bool get authorized => _access?.mode != null;
   bool get continuous => _access?.mode == DesktopGrant.control;
   bool get blocksLocalInput => _access?.mode?.controlsInput == true;
+  bool get pendingMcpShare => !authorized && caller?.mcp == true;
+  // Bind the Agent mode to the first local approval. Later tool calls cannot
+  // upgrade a grant made with ordinary per-input review.
+  bool get autoMouse =>
+      _access?.mode == DesktopGrant.ask && _access?.autoMouse == true;
+  bool needsApproval(DesktopTool tool, {bool modified = false}) =>
+      tool.needsVision &&
+      (!authorized ||
+          (_access?.mode == DesktopGrant.ask &&
+              tool.input &&
+              !(tool == DesktopTool.mouse && autoMouse && !modified)));
   bool _tabVisible = false;
   Session? get target => _access?.target;
 
@@ -81,13 +103,14 @@ class DesktopView({
     }
     _decision = null;
     prompt.value = null;
+    final first = access.mode == null;
     if (result == null ||
+        (first && (!visible() || size() == null)) ||
         (request.tool.input && result == DesktopGrant.observe) ||
         (!request.canControl && result != DesktopGrant.observe)) {
       stop();
       return false;
     }
-    final first = access.mode == null;
     access.mode = result;
     grant.value = result;
     if (first) onGranted?.call();
@@ -124,6 +147,7 @@ class DesktopView({
 
   void stop() {
     if (_access == null) return;
+    _access!.frame = null;
     _access = null;
     onAccessChanged?.call(null);
     _cancelPrompt();
@@ -147,8 +171,13 @@ class _Snapshot(
   final int revision,
   final Uint8List sample,
   final Duration at,
+  final String? digest,
 ) {
   bool used = false;
+
+  _Snapshot renew(String token, int revision, Duration now) =>
+      _Snapshot(token, size, area, width, height, revision, sample, now, digest)
+        ..used = used;
 
   (int, int) point(int x, int y) {
     if (x >= width || y >= height) throw const FormatException();
@@ -181,43 +210,140 @@ class _Snapshot(
         sample.length % 4 != 0) {
       return true;
     }
-    bool differs(int i) =>
+    int difference(int i) =>
         (sample[i] - latest[i]).abs() +
-            (sample[i + 1] - latest[i + 1]).abs() +
-            (sample[i + 2] - latest[i + 2]).abs() >
-        75;
-    final scale = min(1.0, desktopSampleEdge / max(width, height));
-    final w = max(1, (width * scale).round());
-    final h = max(1, (height * scale).round());
-    final pointer = input.events.firstOrNull is RdpPointerInput;
-    if (w * h * 4 == latest.length && pointer) {
-      for (final point in [
-        input.events.first,
-        input.events.last,
-      ].cast<RdpPointerInput>()) {
+        (sample[i + 1] - latest[i + 1]).abs() +
+        (sample[i + 2] - latest[i + 2]).abs();
+    final longest = max(width, height);
+    final edge = min(longest, desktopSampleEdgeFor(area));
+    final w = max(1, (width * edge / longest).round());
+    final h = max(1, (height * edge / longest).round());
+    if (w * h * 4 != latest.length) return true;
+    final points = input.events.whereType<RdpPointerInput>();
+    final pointer = points.isNotEmpty;
+    if (pointer) {
+      for (final point in [points.first, points.last]) {
         final cx = (point.x - area.x) * w ~/ area.width;
         final cy = (point.y - area.y) * h ~/ area.height;
         var nearby = 0;
         for (var y = max(0, cy - 2); y <= min(h - 1, cy + 2); y++) {
           for (var x = max(0, cx - 2); x <= min(w - 1, cx + 2); x++) {
-            if (differs((y * w + x) * 4) && ++nearby >= 3) return true;
+            final delta = difference((y * w + x) * 4);
+            // A high-contrast obstruction can occupy just one sample when
+            // aligned with the grid. Ignore low-level noise and distant motion.
+            if (delta > 300 && (x - cx).abs() <= 1 && (y - cy).abs() <= 1) {
+              return true;
+            }
+            if (delta > 75 && ++nearby >= 3) return true;
           }
         }
       }
     }
+    // Only the target needs fine detail. Bound the global comparison to
+    // 128 x 128 points even for the largest sample, and stop on a mismatch.
+    final step = (edge + _overviewSampleEdge - 1) ~/ _overviewSampleEdge;
+    final count = ((w + step - 1) ~/ step) * ((h + step - 1) ~/ step);
+    final sceneChange = count * 3 ~/ 100 + 1;
+    // Sparse changes in counters or graph lines are common while navigating
+    // a live monitor. Keep the strict whole-image budget for typing and
+    // focus-sensitive keys. A compact new surface still blocks navigation.
+    final navigation = input._navigation;
+    final threshold = pointer || navigation ? sceneChange : min(6, sceneChange);
     var different = 0;
-    for (var i = 0; i < latest.length; i += 4) {
-      if (differs(i)) {
-        // A small prompt can redirect typing anywhere. Allow minor noise
-        // such as a blinking caret but require a new observation for changes.
-        if (++different >= 6 && !pointer) return true;
+    for (var y = 0; y < h; y += step) {
+      var run = 0;
+      for (var x = 0; x < w; x += step) {
+        final delta = difference((y * w + x) * 4);
+        if (delta <= 75) {
+          run = 0;
+          continue;
+        }
+        if (++different >= threshold) return true;
+        // Small high-contrast fields can redirect typing without moving six
+        // samples. Reject compact changes, but not isolated blinking pixels.
+        if (!pointer && delta > 300 && x >= step && y >= step) {
+          final above = (y - step) * w + x;
+          final dense =
+              (difference((above - step) * 4) > 300 ? 1 : 0) +
+              (difference(above * 4) > 300 ? 1 : 0) +
+              (difference((y * w + x - step) * 4) > 300 ? 1 : 0);
+          if (dense >= (navigation ? 3 : 2)) return true;
+        }
+        if (navigation) {
+          if (++run >= 6) return true;
+          if (y >= 5 * step) {
+            var vertical = 1;
+            while (vertical < 6 &&
+                difference(((y - step * vertical) * w + x) * 4) > 75) {
+              vertical++;
+            }
+            if (vertical == 6) return true;
+          }
+          var nearby = 0;
+          for (var dy = -step; dy <= step; dy += step) {
+            final row = y + dy;
+            if (row < 0 || row >= h) continue;
+            for (var dx = -step; dx <= step; dx += step) {
+              final col = x + dx;
+              if (col < 0 || col >= w) continue;
+              if (difference((row * w + col) * 4) > 75 && ++nearby >= 6) {
+                return true;
+              }
+            }
+          }
+        }
       }
     }
-    return different * 4 * 100 > latest.length * 3;
+    return false;
   }
 }
 
-class const _Wait(final bool stable, final int timeout, final int settle) {
+/// A follow-up can reuse a zoomed area without having to rediscover it on
+/// the full screen. Omitting observe on an input keeps the receipt-only API.
+class const _Observation(
+  final DesktopArea? area,
+  final int edge,
+  final bool changesOnly,
+  final _Wait? wait,
+) {
+  static _Observation? parse(
+    DesktopTool tool,
+    _Arguments args,
+    _Snapshot? previous,
+    int overviewEdge,
+  ) {
+    final mode = args.optional('observe', tool.input ? '' : 'screen');
+    if (mode.isEmpty || mode == 'none') return null;
+    final keep = mode == 'same' || mode == 'changes';
+    final area = tool == DesktopTool.zoom
+        ? previous!.crop(args)
+        : keep
+        ? previous!.area
+        : null;
+    final fallback = keep
+        ? max(previous!.width, previous.height)
+        : tool == DesktopTool.zoom
+        ? 1600
+        : overviewEdge;
+    final edge = args.integer('max_edge', fallback: fallback);
+    final wait = tool == DesktopTool.wait
+        ? _Wait.parse(args)
+        : tool.input
+        ? _Wait.afterInput
+        : null;
+    return _Observation(area, edge, mode == 'changes', wait);
+  }
+}
+
+class const _Wait(
+  final bool stable,
+  final int timeout,
+  final int settle, {
+  final bool requireChange = false,
+}) {
+  // Give a just-submitted gesture time to arrive before judging stability.
+  static const afterInput = _Wait(true, 750, 125, requireChange: true);
+
   factory _Wait.parse(_Arguments args) {
     final mode = args.optional('wait_for', 'change');
     if (mode != 'change' && mode != 'stable') throw const FormatException();
@@ -230,20 +356,31 @@ class const _Wait(final bool stable, final int timeout, final int settle) {
   Future<bool> until(
     DesktopView view,
     int previous,
-    void Function() check,
-  ) async {
+    void Function() check, {
+    Future<bool> Function()? pixelsChanged,
+  }) async {
     final clock = Stopwatch()..start();
     var last = 0;
+    var sampleAfter = 0;
+    var ready = !requireChange;
     while (true) {
       check();
       final now = clock.elapsedMilliseconds;
       final current = view.revision();
-      if (current != previous) {
-        if (!stable) return true;
-        last = now;
+      if (current != previous && now >= sampleAfter) {
         previous = current;
+        if (!stable) {
+          if (pixelsChanged == null || await pixelsChanged()) return true;
+          // A clock or animation outside a watched crop can continually
+          // produce new frames. Coalesce redraws locally until the deadline.
+          if (clock.elapsedMilliseconds >= timeout) return false;
+          sampleAfter = min(timeout, clock.elapsedMilliseconds + 1000);
+          continue;
+        }
+        ready = true;
+        last = now;
       }
-      if (stable && now - last >= settle) return true;
+      if (stable && ready && now - last >= settle) return true;
       if (now >= timeout) return false;
       // Only poll the local delivery counter during an explicit wait.
       await Future<void>.delayed(

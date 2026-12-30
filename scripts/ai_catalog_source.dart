@@ -251,7 +251,11 @@ class CatalogSource {
         'agentRequired',
       },
       if (kind == ToolGroup.project) ...{'order', 'requires'},
-      if (kind == ToolGroup.desktop) 'image',
+      if (kind == ToolGroup.desktop) ...{
+        'image',
+        'agentRequired',
+        'agentDescription',
+      },
     }, id);
     _check(
       _id.hasMatch(id) && !_tools.containsKey(id),
@@ -310,12 +314,31 @@ class CatalogSource {
       );
     } else if (kind == ToolGroup.desktop) {
       final required = _strings(data['required'], id);
+      if (data.containsKey('agentRequired')) {
+        final fields = _strings(data['agentRequired'], id);
+        final extra = fields.where((key) => !required.contains(key));
+        _check(
+          required.every(fields.contains) &&
+              extra.every(
+                (key) =>
+                    key == 'finding' || access == 'write' && key == 'observe',
+              ),
+          'Desktop annotations must preserve execution fields in $id',
+        );
+      }
       final image = data['image'] == true;
+      final input = const {
+        'desktop_mouse',
+        'desktop_keyboard',
+        'desktop_type',
+      }.contains(id);
       _check(
         required.contains('session_id') &&
             (access == 'release') == (id == 'desktop_release') &&
-            (access == 'remoteRead' && id != 'desktop_status') == image &&
-            (access == 'write' || image) == required.contains('purpose'),
+            (access == 'write') == input &&
+            (input || (access == 'remoteRead' && id != 'desktop_status')) ==
+                image &&
+            image == required.contains('purpose'),
         'Invalid desktop policy for $id',
       );
       _check(
