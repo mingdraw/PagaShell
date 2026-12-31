@@ -14,46 +14,41 @@ import 'app_radio_card_field.dart';
 import 'app_selectable_region.dart';
 
 enum _McpFormat {
-  codex('Codex', '已复制 Codex 配置，可粘贴到 ~/.codex/config.toml', [
-    '~/.codex/config.toml',
-  ]),
-  antigravity('Antigravity', '已复制 Antigravity 配置，可粘贴到 mcp_config.json', [
-    '~/.gemini/config/mcp_config.json',
-  ]),
-  claude('Claude', '已复制 Claude 配置，可用于 Claude Code 和 Claude Desktop', [
-    'Claude Code  ·  .mcp.json',
-    'Claude Desktop  ·  claude_desktop_config.json',
-  ]),
-  json('MCP JSON', '已复制通用 MCP JSON 配置', ['mcpServers']),
-  prompt('安装提示词', '已复制 MCP 安装提示词', ['复制后粘贴到支持本机 MCP 的 AI 工具对话中。']);
+  json('MCP JSON', AppIcons.code, 'mcpServers', '已复制通用 MCP JSON 配置'),
+  prompt('安装提示词', AppIcons.chat, '复制后粘贴到支持本机 MCP 的 AI 工具对话中。', '已复制 MCP 安装提示词');
 
-  const _McpFormat(this.label, this.success, this.destinations);
-
-  static const operations = [json, prompt];
-  static const projects = [codex, antigravity, claude, json];
+  const _McpFormat(this.label, this.icon, this.hint, this.success);
 
   final String label;
+  final AppIcons icon;
+  final String hint;
   final String success;
-  final List<String> destinations;
 
-  String config(McpCommand command) => switch (this) {
-    codex => command.codexToml,
-    antigravity || claude => command.stdioJson,
-    json => command.clientJson,
-    prompt => [
-      '请在当前客户端安装并配置 PagaShell MCP。PagaShell 已安装在本机，无需下载。'.tr,
+  String config(McpCommand command) {
+    if (this == json) return command.clientJson;
+    final isProject = command.projectId != null;
+    return [
+      if (isProject)
+        '请在当前客户端安装并配置 PagaShell 项目 MCP。PagaShell 已安装在本机，无需下载。'.tr
+      else
+        '请在当前客户端安装并配置 PagaShell MCP。PagaShell 已安装在本机，无需下载。'.tr,
       '1. 检查现有 MCP 配置，按客户端支持的格式合并下方 JSON。只添加或更新 @name，保留其他服务和设置。'.trParams({
         'name': command.name,
       }),
-      '2. 使用本机 stdio，保留原始路径和参数，分别传递 command 和 args。不要更改 PagaShell 的访问权限。'.tr,
-      '3. 重新加载配置，检查 @name 的工具列表是否包含 list_hosts，不调用远程工具。'.trParams({
+      if (isProject)
+        '2. 使用本机 stdio，分别传递 command 和 args，保留原始路径和 --mcp-stdio 后的完整项目 ID。不要改用运维 MCP，也不要更改项目权限或审批设置。'
+            .tr
+      else
+        '2. 使用本机 stdio，保留原始路径和参数，分别传递 command 和 args。不要更改 PagaShell 的访问权限。'.tr,
+      '3. 重新加载配置，检查 @name 的工具列表是否包含 @tool，不调用远程工具。'.trParams({
         'name': command.name,
+        'tool': isProject ? 'project_status' : 'list_hosts',
       }),
       '若需我打开并解锁 PagaShell、重启客户端或手动配置，请给出具体步骤。'.tr,
       '',
       command.clientJson,
-    ].join('\n'),
-  };
+    ].join('\n');
+  }
 }
 
 class const McpCommandConfig({final CodeProject? project, super.key})
@@ -63,15 +58,7 @@ class const McpCommandConfig({final CodeProject? project, super.key})
 }
 
 class _McpCommandConfigState extends State<McpCommandConfig> {
-  List<_McpFormat> get _formats =>
-      widget.project == null ? _McpFormat.operations : _McpFormat.projects;
-  late _McpFormat _format = _formats.first;
-
-  @override
-  void didUpdateWidget(McpCommandConfig oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!_formats.contains(_format)) _format = _formats.first;
-  }
+  _McpFormat _format = _McpFormat.json;
 
   Future<void> _copy(String config) async {
     final format = _format;
@@ -100,14 +87,10 @@ class _McpCommandConfigState extends State<McpCommandConfig> {
           initialValue: _format,
           onChanged: (format) => setState(() => _format = format),
           items: [
-            for (final format in _formats)
+            for (final format in _McpFormat.values)
               AppRadioCardOption(
                 value: format,
-                icon: switch (format) {
-                  _McpFormat.json when widget.project == null => AppIcons.code,
-                  _McpFormat.prompt => AppIcons.chat,
-                  _ => null,
-                },
+                icon: format.icon,
                 child: Text(
                   format.label.tr,
                   key: ValueKey('mcp-client-${format.name}'),
@@ -130,19 +113,12 @@ class _McpCommandConfigState extends State<McpCommandConfig> {
                 spacing: 8,
                 children: [
                   Expanded(
-                    child: Wrap(
-                      spacing: 20,
-                      runSpacing: 4,
-                      children: [
-                        for (final target in _format.destinations)
-                          Text(
-                            target.tr,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: theme.colorScheme.mutedForeground,
-                            ),
-                          ),
-                      ],
+                    child: Text(
+                      _format.hint.tr,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: theme.colorScheme.mutedForeground,
+                      ),
                     ),
                   ),
                   shadcn.GhostButton(
@@ -156,7 +132,7 @@ class _McpCommandConfigState extends State<McpCommandConfig> {
               ),
               AppSelectableRegion(
                 child: Text(
-                  config.trimRight(),
+                  config,
                   key: ValueKey('mcp-${_format.name}-preview'),
                   style: (isPrompt ? const TextStyle() : theme.typography.mono)
                       .copyWith(

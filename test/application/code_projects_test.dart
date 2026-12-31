@@ -477,36 +477,26 @@ void main() {
     expect(jsonEncode(connect.requests.last.body), isNot(contains('fn hello')));
   });
 
-  test('project command exposes only the id and preserves the executable path', () async {
-    final project = fx.project(selector: '/private/project');
-    await fx.workspace.save(project);
-    const path = r'C:\Program Files\PagaShell\pagashell.exe';
-    final command = McpCommand.project(path, project);
-    expect(
-      command.codexToml,
-      '[mcp_servers.${project.clientName}]\n'
-      'command = ${jsonEncode(path)}\nargs = ["--mcp-stdio","${project.id}"]\n',
-    );
-    expect(jsonDecode(command.clientJson), {
-      'mcpServers': {
-        project.clientName: {
-          'type': 'stdio',
-          'command': path,
-          'args': ['--mcp-stdio', project.id],
+  test(
+    'project command exposes only the id and preserves the executable path',
+    () async {
+      final project = fx.project(selector: '/private/project');
+      await fx.workspace.save(project);
+      const path = r'C:\Program Files\PagaShell\pagashell.exe';
+      final command = McpCommand.project(path, project);
+      expect(jsonDecode(command.clientJson), {
+        'mcpServers': {
+          project.clientName: {
+            'type': 'stdio',
+            'command': path,
+            'args': ['--mcp-stdio', project.id],
+          },
         },
-      },
-    });
-    expect(jsonDecode(command.stdioJson), {
-      'mcpServers': {
-        project.clientName: {
-          'command': path,
-          'args': ['--mcp-stdio', project.id],
-        },
-      },
-    });
-    expect(fx.opens, 0);
-    expect(fx.workspace.clients, isEmpty);
-  });
+      });
+      expect(fx.opens, 0);
+      expect(fx.workspace.clients, isEmpty);
+    },
+  );
 
   test('Agent attaches an unconnected project, narrows tools on demand, and reconnects after connection_lost', () async {
     final p = fx.project();

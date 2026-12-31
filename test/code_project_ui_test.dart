@@ -22,6 +22,7 @@ import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/presentation/ai/agent_panel.dart';
 import 'package:pagashell/presentation/components/app_dialog.dart';
 import 'package:pagashell/presentation/components/app_text_form_field.dart';
+import 'package:pagashell/presentation/localization/app_translations.dart';
 import 'package:pagashell/presentation/projects/project_center.dart';
 import 'package:pagashell/presentation/projects/project_review.dart';
 import 'package:pagashell/presentation/shell/widgets/workspace_header_actions.dart';
@@ -81,6 +82,7 @@ void main() {
   Future<ProjectFixture> pump(
     WidgetTester tester, {
     Size size = const Size(740, 560),
+    Locale? locale,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
@@ -92,7 +94,7 @@ void main() {
     await tester.pumpWidget(
       RepaintBoundary(
         key: captureKey,
-        child: ShadcnTestApp(home: ProjectCenter(fx.workspace)),
+        child: ShadcnTestApp(locale: locale, home: ProjectCenter(fx.workspace)),
       ),
     );
     await tester.pumpAndSettle();
@@ -313,7 +315,9 @@ void main() {
       for (final id in ['project-name', 'project-selector']) {
         await tester.ensureVisible(key(id));
         final field = tester.widget<AppTextFormField>(key(id));
-        field.controller.text = 'demo';
+        field.controller.text = id == 'project-name'
+            ? 'demo'
+            : '/srv/demo-project';
         await tester.pumpAndSettle();
       }
       await tap(tester, 'project-save');
@@ -326,16 +330,18 @@ void main() {
       expect(fx.opens, 0);
       expect(find.byType(AppDialog), findsNothing);
       expect(key('project-mcp-toggle'), findsNothing);
-      expect(key('mcp-client-prompt'), findsNothing);
+      expect(key('mcp-client-json'), findsOneWidget);
+      expect(key('mcp-client-prompt'), findsOneWidget);
+      for (final client in ['codex', 'antigravity', 'claude']) {
+        expect(key('mcp-client-$client'), findsNothing);
+      }
       expect(key('mcp-copy-config'), findsOneWidget);
+      final command = McpCommand.project(Platform.resolvedExecutable, project);
       expect(
-        find.textContaining('[mcp_servers.${project.clientName}]'),
-        findsOneWidget,
+        tester.widget<Text>(key('mcp-json-preview')).data,
+        command.clientJson,
       );
-      expect(
-        find.textContaining('args = ["--mcp-stdio","${project.id}"]'),
-        findsOneWidget,
-      );
+      expect(find.text('复制配置'), findsOneWidget);
       expect(find.textContaining('bearer_token_env_var'), findsNothing);
       expect(find.textContaining('令牌'), findsNothing);
       await capture(tester, 'mcp');
@@ -352,24 +358,35 @@ void main() {
       addTearDown(
         () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
       );
-      final command = McpCommand.project(Platform.resolvedExecutable, project);
-      for (final client in ['antigravity', 'claude', 'json']) {
-        await tap(tester, 'mcp-client-$client');
+      for (final format in ['prompt', 'json']) {
+        await tap(tester, 'mcp-client-$format');
         expect(clipboard, isEmpty);
-        final preview = tester.widget<Text>(key('mcp-$client-preview'));
-        expect(
-          preview.data,
-          client == 'json' ? command.clientJson : command.stdioJson,
-        );
-        await capture(tester, 'mcp-$client');
+        final content = tester.widget<Text>(key('mcp-$format-preview')).data!;
+        if (format == 'prompt') {
+          expect(find.text('复制提示词'), findsOneWidget);
+          expect(content, contains('只添加或更新 ${project.clientName}'));
+          expect(content, contains('不要更改项目权限或审批设置'));
+          expect(
+            content,
+            contains('${project.clientName} 的工具列表是否包含 project_status'),
+          );
+          expect(content, isNot(contains('list_hosts')));
+          expect(content, endsWith('\n\n${command.clientJson}'));
+        } else {
+          expect(content, command.clientJson);
+        }
+        expect(content, isNot(contains(project.address)));
+        expect(content, isNot(contains(project.selector)));
+        await capture(tester, 'mcp-$format');
         await tap(tester, 'mcp-copy-config');
-        expect(preview.data, clipboard.single);
+        expect(clipboard.single, content);
         clipboard.clear();
         await tester.pump(const Duration(seconds: 6));
         await tester.pumpAndSettle();
       }
       expect(fx.opens, 0);
       expect(fx.workspace.clients, isEmpty);
+      expect(fx.repo.list.single.toJson(), project.toJson());
       await tap(tester, 'project-back');
       await tap(tester, 'project-edit-${project.id}');
       expect(key('project-editor-dialog'), findsOneWidget);
@@ -385,6 +402,46 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final (locale, access, hint) in [
+    (AppTranslations.englishLocale, ProjectAccess.code, 'full project ID'),
+    (AppTranslations.traditionalChineseLocale, ProjectAccess.view, '完整專案 ID'),
+  ]) {
+    testWidgets('项目 MCP 提示词仅包含当前项目的启动配置，保留已有权限 $locale', (tester) async {
+      final fx = await pump(tester, locale: locale);
+      final project = fx.project(access: access, selector: '/private/checkout');
+      final other = fx.project(selector: '/private/other');
+      await fx.workspace.save(project);
+      await fx.workspace.save(other);
+      await tester.pumpAndSettle();
+      final before = [for (final p in fx.repo.list) p.toJson()];
+      await tap(tester, 'project-mcp-${project.id}');
+      await tap(tester, 'mcp-client-prompt');
+      final prompt = tester.widget<Text>(key('mcp-prompt-preview')).data!;
+      expect(prompt, contains(hint));
+      expect(prompt, contains(project.clientName));
+      expect(prompt, contains('project_status'));
+      expect(
+        prompt,
+        endsWith(
+          McpCommand.project(Platform.resolvedExecutable, project).clientJson,
+        ),
+      );
+      for (final value in [
+        other.id,
+        other.clientName,
+        project.address,
+        project.selector,
+        'list_hosts',
+      ]) {
+        expect(prompt, isNot(contains(value)));
+      }
+      expect([for (final p in fx.repo.list) p.toJson()], before);
+      expect(fx.opens, 0);
+      expect(fx.workspace.clients, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets(
     'project inspector searches on a live channel and stops displaying results on disconnect',

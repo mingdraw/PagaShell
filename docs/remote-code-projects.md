@@ -61,17 +61,26 @@ pagacode.exe register demo "C:\src\demo"
 
 确认后会新建临时对话。用 `@` 选择项目且没有绑定会话时，保留查询以外的草稿文字。其他入口或已绑定会话的草稿会在确认后清空。取消则保留原草稿。项目模式只向模型声明当前项目的工具，不能引用其他 SSH 终端。可以先问「查找订单服务的测试入口，先列路径和符号，再读取必要片段」。退出项目、切换模型服务或连接失效会清空临时上下文。PagaShell 不将这段对话保存到本机历史。退出对话会保留仍然有效的项目连接。
 
-**外部客户端**　打开并解锁 PagaShell。在项目卡片点击「项目 MCP」，选择 Codex、Antigravity、Claude 或 MCP JSON 预览配置。点击「复制配置」，粘贴到[对应的配置文件](ai-agent.md#接入运维工具)并重连。升级时替换该项目的旧条目，删除旧 URL 和令牌环境变量配置。客户端按需启动命令，通过标准输入输出交换消息，无需监听端口或配置 MCP 令牌。
+**外部客户端**　打开并解锁 PagaShell，在项目卡片点击「项目 MCP」。选择一种接入方式，预览后点击复制。预览和复制都不会建立 SSH 连接或改变项目权限。
 
-以下是 macOS 的 [Codex 配置](https://developers.openai.com/codex/config-reference/)示例。请使用应用生成的实际路径和本机项目 ID。第二个参数用于选择已保存的项目，不要填写远端路径或 SSH 凭据。
+- **MCP JSON（默认）**　点击「复制配置」，将当前项目的条目合并到客户端的 `mcpServers` 中。升级时只替换该项目的旧条目，移除其中的旧 URL 和令牌环境变量配置。
+- **安装提示词**　点击「复制提示词」，粘贴到支持本机 MCP 的 AI 工具对话中。提示词附带同一份 JSON，要求客户端只配置当前项目，保留其他服务、项目权限和审批设置。
 
-```toml
-[mcp_servers.pagacode_abcd1234]
-command = "/Applications/pagashell.app/Contents/MacOS/pagashell"
-args = ["--mcp-stdio","abcd1234EFGH5678IJKL90"]
+以下是 macOS 上的示例。请使用预览中的服务名、应用路径和完整参数。`--mcp-stdio` 后的本机项目 ID 用于选择已保存的项目，省略它会进入运维 MCP。无需填写远端路径或 SSH 凭据。
+
+```json
+{
+  "mcpServers": {
+    "pagacode_abcd1234": {
+      "type": "stdio",
+      "command": "/Applications/PagaShell.app/Contents/MacOS/pagashell",
+      "args": ["--mcp-stdio", "abcd1234EFGH5678IJKL90"]
+    }
+  }
+}
 ```
 
-客户端通过 `tools/list` 查看工具。首次调用时按需建立独立 SSH 通道，首次信任主机指纹请在项目卡片点击「连接项目」。远端助手返回实际能力后，已初始化的客户端会收到工具列表变更通知。写入、回滚、启动或取消任务和语言查询仍需在 PagaShell 中逐次批准。
+重新加载客户端配置后，通过 `tools/list` 确认该项目的工具列表中有 `project_status` 即可，无需调用它。首次调用项目工具时按需建立独立 SSH 通道，首次信任主机指纹请在项目卡片点击「连接项目」。远端助手返回实际能力后，已初始化的客户端会收到工具列表变更通知。写入、回滚、启动或取消任务和语言查询仍需在 PagaShell 中逐次批准。
 
 每个命令进程对应一个客户端连接。结束进程或关闭标准输入会取消这个连接尚在排队和待审批的操作。客户端也可用 `notifications/cancelled` 取消单次请求。其他客户端可以继续工作。对已经发往远端的操作，请核对实际执行结果。
 

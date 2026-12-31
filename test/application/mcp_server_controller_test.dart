@@ -213,22 +213,10 @@ void main() {
   test('运维命令仅包含应用路径和 stdio 参数，保留空格、引号和非 ASCII 路径', () {
     const path = '/Applications/部署 "测试"/PagaShell.app/Contents/MacOS/pagashell';
     const command = McpCommand.operations(path);
-    expect(
-      command.codexToml,
-      '[mcp_servers.pagashell]\ncommand = ${jsonEncode(path)}\nargs = ["--mcp-stdio"]\n',
-    );
     expect(jsonDecode(command.clientJson), {
       'mcpServers': {
         'pagashell': {
           'type': 'stdio',
-          'command': path,
-          'args': ['--mcp-stdio'],
-        },
-      },
-    });
-    expect(jsonDecode(command.stdioJson), {
-      'mcpServers': {
-        'pagashell': {
           'command': path,
           'args': ['--mcp-stdio'],
         },
