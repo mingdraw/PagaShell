@@ -326,6 +326,7 @@ void main() {
       expect(fx.opens, 0);
       expect(find.byType(AppDialog), findsNothing);
       expect(key('project-mcp-toggle'), findsNothing);
+      expect(key('mcp-client-prompt'), findsNothing);
       expect(key('mcp-copy-config'), findsOneWidget);
       expect(
         find.textContaining('[mcp_servers.${project.clientName}]'),
@@ -352,11 +353,14 @@ void main() {
         () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
       );
       final command = McpCommand.project(Platform.resolvedExecutable, project);
-      for (final client in ['antigravity', 'claude']) {
+      for (final client in ['antigravity', 'claude', 'json']) {
         await tap(tester, 'mcp-client-$client');
         expect(clipboard, isEmpty);
         final preview = tester.widget<Text>(key('mcp-$client-preview'));
-        expect(preview.data, command.stdioJson);
+        expect(
+          preview.data,
+          client == 'json' ? command.clientJson : command.stdioJson,
+        );
         await capture(tester, 'mcp-$client');
         await tap(tester, 'mcp-copy-config');
         expect(preview.data, clipboard.single);

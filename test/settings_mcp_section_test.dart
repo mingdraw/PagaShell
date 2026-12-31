@@ -147,7 +147,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('MCP 切换客户端只更新预览，点击独立复制按钮才写入当前配置', (tester) async {
+  testWidgets('MCP 设置只提供 JSON 和安装提示词，切换仅预览，点击复制才写入剪贴板', (tester) async {
     await openAiSettingsTab(tester);
     final section = find.byKey(const ValueKey('mcp-settings-section'));
     expect(section, findsOneWidget);
@@ -158,12 +158,24 @@ void main() {
     final copy = find.byKey(const ValueKey('mcp-copy-config'));
     expect(copy, findsOneWidget);
     expect(find.text('复制配置'), findsOneWidget);
+    expect(find.text('MCP JSON'), findsOneWidget);
+    expect(find.text('安装提示词'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: section,
+        matching: find.bySubtype<shadcn.RadioCard<Object>>(),
+      ),
+      findsNWidgets(2),
+    );
     expect(find.textContaining('同一系统账号下的程序'), findsOneWidget);
     for (final id in [
       'mcp-enabled-switch',
       'mcp-port-input',
       'mcp-token-generate',
       'mcp-token-rotate',
+      'mcp-client-codex',
+      'mcp-client-antigravity',
+      'mcp-client-claude',
     ]) {
       expect(find.byKey(ValueKey(id)), findsNothing);
     }
@@ -174,20 +186,10 @@ void main() {
       );
     }
     final command = McpCommand.operations(Platform.resolvedExecutable);
-    final preview = tester.widget<Text>(
-      find.byKey(const ValueKey('mcp-codex-preview')),
-    );
-    expect(preview.data, command.codexToml.trimRight());
-    for (final (format, expected, destination) in [
-      ('antigravity', command.stdioJson, '~/.gemini/config/mcp_config.json'),
-      (
-        'claude',
-        command.stdioJson,
-        'Claude Desktop  ·  claude_desktop_config.json',
-      ),
-      ('json', command.clientJson, 'mcpServers'),
-      ('codex', command.codexToml, '~/.codex/config.toml'),
-    ]) {
+    final jsonPreview = find.byKey(const ValueKey('mcp-json-preview'));
+    expect(tester.widget<Text>(jsonPreview).data, command.clientJson);
+    expect(clipboardText, isNull);
+    for (final format in ['prompt', 'json']) {
       clipboardText = '已有剪贴板内容';
       final button = find.byKey(ValueKey('mcp-client-$format'));
       await tester.ensureVisible(button);
@@ -197,19 +199,32 @@ void main() {
       expect(clipboardText, '已有剪贴板内容', reason: format);
       expect(find.textContaining('已复制'), findsNothing);
       final preview = find.byKey(ValueKey('mcp-$format-preview'));
-      expect(tester.widget<Text>(preview).data, expected.trimRight());
-      expect(
-        find.descendant(of: section, matching: find.text(destination)),
-        findsOneWidget,
-      );
-      if (format == 'claude') {
-        expect(find.textContaining('.mcp.json'), findsOneWidget);
+      final content = tester.widget<Text>(preview).data!;
+      if (format == 'prompt') {
+        expect(find.text('复制提示词'), findsOneWidget);
+        expect(find.text('复制后粘贴到支持本机 MCP 的 AI 工具对话中。'), findsOneWidget);
+        expect(content, contains('只添加或更新 pagashell，保留其他服务和设置'));
+        expect(content, contains('不要更改 PagaShell 的访问权限'));
+        expect(content, contains('pagashell 的工具列表是否包含 list_hosts，不调用远程工具'));
+        expect(content, endsWith('\n\n${command.clientJson}'));
+      } else {
+        expect(find.text('复制配置'), findsOneWidget);
+        expect(find.text('mcpServers'), findsOneWidget);
+        expect(content, command.clientJson);
       }
       await tester.ensureVisible(copy);
       await tester.pumpAndSettle();
       await tester.tap(copy);
       await tester.pumpAndSettle();
-      expect(clipboardText, expected, reason: format);
+      expect(clipboardText, content, reason: format);
+      expect(
+        find.text(format == 'prompt' ? '已复制 MCP 安装提示词' : '已复制通用 MCP JSON 配置'),
+        findsOneWidget,
+      );
+      expect(
+        Get.find<McpServerController>().config.accessMode,
+        McpAccessMode.readOnly,
+      );
       expect(preview, findsOneWidget);
       await tester.pump(const Duration(seconds: 6));
       await tester.pumpAndSettle();
@@ -268,35 +283,35 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('深色窄窗口可切换和复制 Claude 配置，繁体中文内容完整', (tester) async {
+  testWidgets('深色窄窗口可切换和复制 MCP 安装提示词，繁体中文内容完整', (tester) async {
     tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
     addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
     Get.locale = AppTranslations.traditionalChineseLocale;
     await openAiSettingsTab(tester, size: const Size(800, 600));
-    expect(find.text('Antigravity'), findsOneWidget);
-    final claude = find.text('Claude');
-    await tester.ensureVisible(claude);
+    expect(find.text('MCP JSON'), findsOneWidget);
+    final prompt = find.text('安裝提示詞');
+    await tester.ensureVisible(prompt);
     await tester.pumpAndSettle();
-    await tester.tap(claude);
+    await tester.tap(prompt);
     await tester.pumpAndSettle();
     expect(clipboardText, isNull);
-    expect(find.byKey(const ValueKey('mcp-claude-preview')), findsOneWidget);
-    final copy = find.text('複製設定');
+    final preview = find.byKey(const ValueKey('mcp-prompt-preview'));
+    expect(preview, findsOneWidget);
+    final copy = find.text('複製提示詞');
     await tester.ensureVisible(copy);
     await tester.pumpAndSettle();
     await tester.tap(copy);
     await tester.pumpAndSettle();
+    expect(clipboardText, tester.widget<Text>(preview).data);
+    expect(clipboardText, contains('只新增或更新 pagashell'));
+    expect(clipboardText, contains('請勿變更 PagaShell 的存取權限'));
     expect(
       clipboardText,
-      McpCommand.operations(Platform.resolvedExecutable).stdioJson,
+      endsWith(McpCommand.operations(Platform.resolvedExecutable).clientJson),
     );
-    expect(
-      find.text('已複製 Claude 設定，可用於 Claude Code 和 Claude Desktop'),
-      findsOneWidget,
-    );
+    expect(find.text('已複製 MCP 安裝提示詞'), findsOneWidget);
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
-    final preview = find.byKey(const ValueKey('mcp-claude-preview'));
     await Scrollable.ensureVisible(tester.element(preview), alignment: 1);
     await tester.pumpAndSettle();
     await captureWidget(tester, captureKey, 'settings-mcp-compact');
@@ -313,9 +328,9 @@ void main() {
       find.textContaining('Any program running under your OS account'),
       findsOneWidget,
     );
-    for (final label in ['Codex', 'Antigravity', 'Claude', 'MCP JSON']) {
-      expect(find.text(label), findsOneWidget);
-    }
+    expect(find.text('MCP JSON'), findsOneWidget);
+    final prompt = find.text('Setup Prompt');
+    expect(prompt, findsOneWidget);
     final copy = find.text('Copy Config');
     expect(copy, findsOneWidget);
     expect(find.text('Recent Tool Calls'), findsNothing);
@@ -327,10 +342,24 @@ void main() {
     expect(clipboardText, isNull);
     await tester.tap(copy);
     await tester.pumpAndSettle();
-    expect(
-      clipboardText,
-      McpCommand.operations(Platform.resolvedExecutable).codexToml,
-    );
+    final command = McpCommand.operations(Platform.resolvedExecutable);
+    expect(clipboardText, command.clientJson);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(prompt);
+    await tester.pumpAndSettle();
+    await tester.tap(prompt);
+    await tester.pumpAndSettle();
+    expect(clipboardText, command.clientJson);
+    final copyPrompt = find.text('Copy Prompt');
+    await tester.ensureVisible(copyPrompt);
+    await tester.pumpAndSettle();
+    await tester.tap(copyPrompt);
+    await tester.pumpAndSettle();
+    expect(clipboardText, contains('Add or update only pagashell'));
+    expect(clipboardText, contains('Do not call remote tools'));
+    expect(clipboardText, endsWith(command.clientJson));
+    expect(find.text('MCP setup prompt copied'), findsOneWidget);
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);

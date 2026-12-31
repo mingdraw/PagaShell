@@ -60,14 +60,14 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SS
 ### 5. 内置 AI 运维助手与原生本机 MCP
 
 - **内置 AI 运维助手**：支持 **OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini API** 四种协议，流式输出并支持切换模型与思考强度。通过 `@` 引用一个或多个已打开会话、单个远端项目（或终端右键「引用选区到 Agent」），可后台读取指标与文件、执行命令，修改远程配置前展示精确 **Diff**、自动备份并支持一键**回滚**；默认「请求批准」，亦可切换「只读自动」（配备小模型辅助只读审查）或「完全访问」。
-- **原生本机 stdio MCP（免端口免令牌）**：在「设置 → AI → MCP」直接选择 **Codex、Antigravity、Claude 或 MCP JSON**，预览后点击「复制配置」。打开并解锁 PagaShell 后，外部客户端按需拉起本机 `--mcp-stdio` 进程通过标准输入输出通信，**无需开放本地端口或配置认证令牌**；访问权限默认只读，可按需切至请求批准或完全访问，并保留调用审计与首页 50 次调用统计。详见 [AI 与 MCP 专题](docs/ai-agent.md)。
+- **原生本机 stdio MCP（免端口免令牌）**　在「设置 → AI → MCP」复制 **MCP JSON** 手动配置，或复制**安装提示词**，粘贴到支持本机 MCP 的 AI 工具对话中，让它按自身格式完成接入。打开并解锁 PagaShell 后，客户端按需启动本机 `--mcp-stdio` 进程。访问权限默认只读，可按需切换为完全放行，由外部工具审批。保留调用审计与首页 50 次调用统计。详见 [AI 与 MCP 专题](docs/ai-agent.md)。
 
 <p align="center">
   <img src="docs/images/ai-agent-workspace.png" alt="PagaShell AI 运维助手对话与配置 Diff 审阅" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/images/mcp-stdio-config.png" alt="PagaShell 原生 stdio MCP 设置与客户端配置预览" width="100%" />
+  <img src="docs/images/mcp-stdio-config.png" alt="PagaShell 的 MCP JSON 和安装提示词预览" width="100%" />
 </p>
 
 ### 6. 多级跳板网关、端口转发（`-L` / `-R`）、X11 转发与全局动态代理

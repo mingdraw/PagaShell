@@ -108,22 +108,26 @@ Agent 可以查找并打开已保存的服务，也可以从资源栏拖入服�
 ### 接入运维工具
 
 1. 打开并解锁 PagaShell，进入「设置 → AI → MCP」。无需预先填写模型 API Key。只需要项目工具时，直接从[项目卡片](remote-code-projects.md)复制配置。
-2. 选择客户端，查看下方的配置预览和目标文件。切换客户端不会改动剪贴板。确认后点击预览框右上角的「复制配置」。如果 JSON 中已有其他服务，请将新条目合并到现有的 `mcpServers` 中。升级时只替换旧的 PagaShell 条目，移除旧 URL、认证头或令牌环境变量配置。
+2. 在「外部工具接入配置」选择下表中的一种方式。切换选项只更新预览，点击复制按钮才会写入剪贴板。升级时只替换旧的 PagaShell 条目，移除其中的旧 URL、认证头或令牌环境变量配置。
 3. 保存后在客户端重新连接。PagaShell 会根据当前安装位置生成 `command`，路径和参数分开填写。移动应用后请重新复制配置。
 
-| 预览选项 | 配置位置 |
+| 接入方式 | 使用方法 |
 |---|---|
-| Codex | [Codex](https://developers.openai.com/codex/config-reference/) 的 `~/.codex/config.toml` |
-| Antigravity | [Antigravity](https://antigravity.google/docs/mcp/) 的 `~/.gemini/config/mcp_config.json` 或工作区内的 `.agents/mcp_config.json` |
-| Claude | [Claude Code](https://code.claude.com/docs/en/mcp) 项目根目录下的 `.mcp.json`，或 [Claude Desktop](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-local-servers) 的 `claude_desktop_config.json` |
-| MCP JSON | 其他支持 `mcpServers` 和本机 stdio 命令的客户端 |
+| MCP JSON（默认） | 点击「复制配置」，将 `pagashell` 合并到客户端的 `mcpServers` 中，保留已有服务。 |
+| 安装提示词 | 点击「复制提示词」，粘贴到支持本机 MCP 的 AI 工具对话中。提示词附带同一份 JSON，要求工具按自身格式配置 `pagashell`，保留其他服务、设置和访问权限，并通过工具列表验证接入。若无法直接配置，提示词会要求工具给出手动操作步骤。 |
 
-以下是 macOS 上的 Codex 配置示例。
+以下是 macOS 上的 MCP JSON 示例，实际路径以设置中的预览为准。
 
-```toml
-[mcp_servers.pagashell]
-command = "/Applications/pagashell.app/Contents/MacOS/pagashell"
-args = ["--mcp-stdio"]
+```json
+{
+  "mcpServers": {
+    "pagashell": {
+      "type": "stdio",
+      "command": "/Applications/PagaShell.app/Contents/MacOS/pagashell",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
 ```
 
 每个客户端独立连接。最后一个运维客户端退出时，PagaShell 释放为运维工具建立的后台 SSH 连接，保留用户打开的终端。完全退出 PagaShell 会结束所有命令进程的连接。若提示工作区不可用，请先打开并解锁更新后的 PagaShell，再重新连接客户端。
