@@ -10,12 +10,33 @@ class _ProjectEditor extends StatefulWidget {
 
 class _ProjectEditorState extends State<_ProjectEditor> {
   final _form = GlobalKey<FormState>();
+  late final _id = widget.project?.id ?? CodeProject.randomId();
   late final _name = TextEditingController(text: widget.project?.name);
   late final _selector = TextEditingController(text: widget.project?.selector);
+  late CodeProjectBackend _backend =
+      widget.project?.backend ??
+      (widget.workspace.nodes.isEmpty && widget.workspace.services.isNotEmpty
+          ? CodeProjectBackend.ssh
+          : CodeProjectBackend.node);
+  late String? _nodeId = widget.project?.usesNode == true
+      ? widget.project!.nodeId
+      : widget.workspace.nodes.length == 1
+      ? widget.workspace.nodes.single.id
+      : null;
+  bool get _useNode => _backend == CodeProjectBackend.node;
+  CodeNode? get _node => widget.workspace.nodeById(_nodeId ?? '');
+
+  Future<void> _addNode() async {
+    final node = await AppNavigation.dialog<CodeNode>(
+      _NodeEditor(widget.workspace),
+    );
+    if (mounted && node != null) setState(() => _nodeId = node.id);
+  }
+
   late (String, String)? _selected = _initialService();
   (String, String)? _initialService() {
     final p = widget.project;
-    if (p != null) return (p.hostId, p.address);
+    if (p != null && !p.usesNode) return (p.hostId, p.address);
     final saved = widget.workspace.services;
     return saved.length == 1 ? (saved.single.id, saved.single.address) : null;
   }
@@ -58,13 +79,17 @@ class _ProjectEditorState extends State<_ProjectEditor> {
 
   Future<void> _save() async {
     if (_saving || !_form.currentState!.validate()) return;
-    final previous = widget.project;
-    final service = _service();
-    if (service == null) return;
+    final service = _useNode ? null : _service();
+    final node = _useNode ? _node : null;
+    if (service == null && node == null) return;
     final project = CodeProject(
-      id: previous?.id ?? CodeProject.randomId(),
-      hostId: service.id,
-      address: service.address,
+      id: _id,
+      backend: _backend,
+      hostId: service?.id ?? '',
+      nodeId: node?.id ?? '',
+      address: node == null
+          ? service!.address
+          : node.address(widget.workspace.gatewayOf(node)),
       name: _name.text.trim(),
       selector: _selector.text.trim(),
       access: _access,
@@ -114,45 +139,106 @@ class _ProjectEditorState extends State<_ProjectEditor> {
               validator: (s) =>
                   CodeProject.validText(s ?? '', 80) ? null : '请输入有效的项目名称'.tr,
             ),
-            Obx(() {
-              final saved = widget.workspace.services;
-              final current = _service();
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: 6,
-                children: [
-                  AppSelectField<(String, String)>(
-                    key: const ValueKey('project-ssh'),
-                    label: 'SSH 服务'.tr,
-                    initialValue: current == null
-                        ? null
-                        : (current.id, current.address),
-                    items: [
-                      for (final s in saved)
-                        AppSelectOption(
-                          value: (s.id, s.address),
-                          child: Text('${s.name}  ·  ${s.address}'),
+            AppSelectField<CodeProjectBackend>(
+              key: const ValueKey('project-backend'),
+              label: '接入类型'.tr,
+              initialValue: _backend,
+              items: [
+                AppSelectOption(
+                  value: CodeProjectBackend.node,
+                  child: Text('PagaCode 节点（推荐，三端免 SSH）'.tr),
+                ),
+                AppSelectOption(
+                  value: CodeProjectBackend.ssh,
+                  child: Text('SSH 服务（无需常驻进程）'.tr),
+                ),
+              ],
+              onChanged: _saving
+                  ? null
+                  : (value) {
+                      if (value != null) setState(() => _backend = value);
+                    },
+            ),
+            if (_useNode)
+              Obx(() {
+                final nodes = widget.workspace.nodes;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 6,
+                  children: [
+                    AppSelectField<String>(
+                      key: const ValueKey('project-node'),
+                      label: 'PagaCode 节点'.tr,
+                      initialValue: _node?.id,
+                      items: [
+                        for (final n in nodes)
+                          AppSelectOption(
+                            value: n.id,
+                            child: Text(
+                              n.address(widget.workspace.gatewayOf(n)),
+                            ),
+                          ),
+                      ],
+                      onChanged: _saving || nodes.isEmpty
+                          ? null
+                          : (id) => setState(() => _nodeId = id),
+                      validator: (_) =>
+                          _node == null ? '请选择已保存的 PagaCode 节点'.tr : null,
+                    ),
+                    Row(
+                      children: [
+                        Expanded(child: _Hint('同一开发机上的多个项目可以共用一个节点。'.tr)),
+                        shadcn.GhostButton(
+                          key: const ValueKey('project-new-node'),
+                          size: shadcn.ButtonSize.small,
+                          onPressed: _saving ? null : _addNode,
+                          child: Text('新建节点'.tr),
                         ),
-                    ],
-                    onChanged: saved.isEmpty
-                        ? null
-                        : (s) => setState(() => _selected = s),
-                    validator: (_) =>
-                        _service() == null ? '请选择已保存的 SSH 服务'.tr : null,
-                  ),
-                  Row(
-                    children: [
-                      Expanded(child: _Hint('使用时独立连接，无需打开 SSH 终端。'.tr)),
-                      shadcn.GhostButton(
-                        size: shadcn.ButtonSize.small,
-                        onPressed: _saving ? null : _addService,
-                        child: Text('新建服务'.tr),
-                      ),
-                    ],
-                  ),
-                ],
-              );
-            }),
+                      ],
+                    ),
+                  ],
+                );
+              })
+            else
+              Obx(() {
+                final saved = widget.workspace.services;
+                final current = _service();
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 6,
+                  children: [
+                    AppSelectField<(String, String)>(
+                      key: const ValueKey('project-ssh'),
+                      label: 'SSH 服务'.tr,
+                      initialValue: current == null
+                          ? null
+                          : (current.id, current.address),
+                      items: [
+                        for (final s in saved)
+                          AppSelectOption(
+                            value: (s.id, s.address),
+                            child: Text('${s.name}  ·  ${s.address}'),
+                          ),
+                      ],
+                      onChanged: saved.isEmpty
+                          ? null
+                          : (s) => setState(() => _selected = s),
+                      validator: (_) =>
+                          _service() == null ? '请选择已保存的 SSH 服务'.tr : null,
+                    ),
+                    Row(
+                      children: [
+                        Expanded(child: _Hint('使用时独立连接，无需打开 SSH 终端。'.tr)),
+                        shadcn.GhostButton(
+                          size: shadcn.ButtonSize.small,
+                          onPressed: _saving ? null : _addService,
+                          child: Text('新建服务'.tr),
+                        ),
+                      ],
+                    ),
+                  ],
+                );
+              }),
             AppTextFormField(
               key: const ValueKey('project-selector'),
               controller: _selector,

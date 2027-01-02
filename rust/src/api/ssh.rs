@@ -3866,7 +3866,7 @@ mod transfer_tests;
 mod ssh_x11_tests;
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use russh::client::Handler as _;
     use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
@@ -5354,7 +5354,7 @@ Private-MAC: 52fd00d4ef47ebc506e4e709486c0c6bc0606e24fe2c6cb1b3d168f4da238a66\n"
         }
     }
 
-    async fn gateway_server_for(
+    pub(crate) async fn gateway_server_for(
         target_port: u16,
         allow_forward: bool,
         key_seed: u8,

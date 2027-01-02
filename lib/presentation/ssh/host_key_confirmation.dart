@@ -37,7 +37,12 @@ class const HostKeyConfirmation({
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  (changed ? '主机指纹已变更，连接已阻止' : '首次连接：确认主机指纹').tr,
+                  (key.isPagaCode
+                          ? (changed
+                                ? 'PagaCode 证书已变更，连接已阻止'
+                                : '核对 PagaCode 证书指纹')
+                          : (changed ? '主机指纹已变更，连接已阻止' : '首次连接：确认主机指纹'))
+                      .tr,
                   style: shadcn.Theme.of(context).typography.large
                       .copyWith(fontWeight: FontWeight.w600),
                 ),

@@ -233,7 +233,7 @@ Agent 会合并同一授权下连续成功的单步看图和普通鼠标回看�
 
 ### 引用 PagaCode 项目
 
-在 Windows、macOS 或 Linux 远端安装 [PagaCode](https://github.com/mingdraw/PagaCode) 并登记目录。Windows 可使用 OpenSSH Server 与 `pagacode.exe`，项目工具无需 Bash 或 Python。通过顶栏代码图标或 Agent 输入框的「+ → 管理项目」打开「远端代码开发」标签。保存后，点击项目卡片的「在 Agent 中引用」，或在 Agent 输入框输入 `@` 或点击「+」，从「远端项目」中选择项目。工具和返回内容仅限当前项目的授权范围。项目对话临时保存在内存中，退出项目时清空。
+在 Windows、macOS 或 Linux 的开发机安装 [PagaCode](https://github.com/mingdraw/PagaCode) 并登记目录。可使用独立节点直连或经 PagaGateway 中转，也可沿用 SSH 服务。通过顶栏代码图标或 Agent 输入框的「+ → 管理项目」打开「远端代码开发」。首次接入请点击「连接项目」核对指纹。然后在项目卡片点击「在 Agent 中引用」，或在 Agent 输入框输入 `@` 或点击「+」，从「远端项目」中选择项目。工具和返回内容仅限当前项目的授权范围。项目对话临时保存在内存中，退出项目时清空。
 
 从项目卡片的「项目 MCP」复制 MCP JSON 或安装提示词。两种方式都保留该项目的本机 ID，接入后可在工具列表中检查 `project_status`。这个命令只提供目标项目的工具，运维权限不会扩大项目权限。请参阅[部署、授权与调用示例](remote-code-projects.md)。
 

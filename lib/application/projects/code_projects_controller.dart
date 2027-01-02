@@ -4,10 +4,13 @@ import 'package:get/get.dart';
 
 import '../../domain/daemon/daemon_client.dart';
 import '../../domain/entities/host.dart';
+import '../../domain/projects/code_node.dart';
 import '../../domain/projects/code_project.dart';
 import '../../domain/repositories/known_host_repository.dart';
 import '../../domain/ssh/host_key.dart';
+import '../../domain/vault/secret_store.dart';
 import '../daemon/daemon_host_key.dart';
+import '../gateways/gateway_controller.dart';
 import '../session/session_controller.dart';
 import 'project_client.dart';
 import 'project_connector.dart';
@@ -18,11 +21,17 @@ class CodeProjectsController({
   required final SessionController _sessions,
   required final ProjectConnector _connector,
   required final CodeProjectRepository _repository,
+  final CodeNodeRepository? _nodeRepository,
+  final SecretStore? _secretStore,
+  final GatewayController? gateways,
+  final Future<void> Function(Future<void> Function() action)? _saveTransaction,
   final DaemonClient? _daemon,
   final KnownHostRepository? _knownHosts,
   final Future<void> Function(String hostId)? _syncHostSecrets,
+  final Future<void> Function(String nodeId)? _syncCodeNodeSecrets,
 }) extends GetxController {
   final projects = <CodeProject>[].obs;
+  final nodes = <CodeNode>[].obs;
   final clients = <String, ProjectClient>{}.obs;
   final _workers = <Worker>[];
   final _activeDaemonReviews = <String, ProjectReview>{};
@@ -72,7 +81,9 @@ class CodeProjectsController({
         final saved = {for (final s in services) s.id: s.address};
         for (final client in clients.values.toList()) {
           final p = client.target;
-          if (saved[p.hostId] != p.address) unawaited(disconnect(p.id));
+          if (!p.usesNode && saved[p.hostId] != p.address) {
+            unawaited(disconnect(p.id));
+          }
         }
       }),
     );
@@ -82,6 +93,8 @@ class CodeProjectsController({
     try {
       final list = await _repository.read();
       if (!isClosed) projects.assignAll(list);
+      final savedNodes = await _nodeRepository?.read();
+      if (!isClosed && savedNodes != null) nodes.assignAll(savedNodes);
     } on Object {
       if (!isClosed) loadFailed.value = true;
     } finally {
@@ -98,6 +111,14 @@ class CodeProjectsController({
   }
 
   List<Host> get services => _connector.services;
+
+  CodeNode? nodeById(String id) => nodes.where((n) => n.id == id).firstOrNull;
+
+  Host? gatewayOf(CodeNode node) =>
+      gateways?.hosts.where((host) => host.id == node.gatewayId).firstOrNull;
+
+  Iterable<CodeProject> boundProjects(String id) =>
+      projects.where((p) => p.usesNode && p.nodeId == id);
 
   Future<T> _exclusive<T>(Future<T> Function() action) async {
     await ready;
@@ -122,6 +143,9 @@ class CodeProjectsController({
 
   Future<void> save(CodeProject project) => _exclusive(() async {
     project.validate();
+    if (project.usesNode && nodeById(project.nodeId) == null) {
+      throw const ProjectException('code_node_unavailable');
+    }
     final all = projects.toList();
     final index = all.indexWhere((p) => p.id == project.id);
     if (index >= 0) {
@@ -142,10 +166,139 @@ class CodeProjectsController({
   Future<void> _saveProjects(List<CodeProject> list) async {
     await _repository.save(list);
     projects.assignAll(list);
+    await _publishProjects();
+  }
+
+  Future<void> _publishProjects() async {
     if (_daemon != null) {
       final snap = await _syncProjectsToDaemon();
       if (!isClosed && snap != null) _applyDaemonState(snap);
     }
+  }
+
+  Future<void> saveNode(CodeNode node, {String? newToken}) => _exclusive(
+    () async {
+      node.validate();
+      final existing = nodeById(node.id);
+      final replaceToken = newToken != null && newToken.isNotEmpty;
+      if ((!replaceToken && existing == null) ||
+          (replaceToken && !CodeNode.validToken(newToken))) {
+        throw const ProjectException('code_node_token_unavailable');
+      }
+      final gateway = node.gatewayId == null
+          ? null
+          : await gateways?.findSaved(node.gatewayId!);
+      if (!node.acceptsGateway(gateway)) {
+        throw ProjectException(
+          node.viaPage ? 'page_gateway_unavailable' : 'ssh_gateway_unavailable',
+        );
+      }
+      final nextNodes = nodes.toList();
+      if (existing == null) {
+        nextNodes.add(node);
+      } else {
+        nextNodes[nextNodes.indexOf(existing)] = node;
+      }
+      final address = node.address(gateway);
+      final nextProjects = projects.toList();
+      var changed = false;
+      for (final p in boundProjects(node.id).toList()) {
+        await disconnect(p.id);
+        if (p.address != address) {
+          nextProjects[nextProjects.indexOf(p)] = p.withAddress(address);
+          changed = true;
+        }
+      }
+      await _persistNodeChange(
+        node,
+        nextNodes,
+        projectsToSave: changed ? nextProjects : null,
+        replaceToken: replaceToken,
+        token: newToken,
+      );
+    },
+  );
+
+  Future<void> testNode(CodeNode node, {required ProjectTrust trust}) =>
+      _exclusive(() async {
+        final daemon = _daemon;
+        if (daemon == null || !nodes.contains(node)) {
+          throw const ProjectException('code_node_unavailable');
+        }
+        final key = 'node:${node.id}';
+        _pendingTrust[key] = trust;
+        try {
+          await _syncProjectsToDaemon();
+          await _syncCodeNodeSecrets?.call(node.id);
+          final reply = await daemon.request('projects.verify_node', {
+            'nodeId': node.id,
+          });
+          if (reply['verified'] != true) {
+            throw const ProjectException('protocol_mismatch');
+          }
+          if (_stopping || isClosed || !enabled.value) {
+            throw const ProjectException('disconnected');
+          }
+        } on DaemonException catch (e) {
+          throw ProjectException(e.code);
+        } finally {
+          _pendingTrust.remove(key);
+        }
+      });
+
+  Future<void> removeNode(CodeNode node) => _exclusive(() async {
+    if (!nodes.contains(node)) {
+      throw const ProjectException('code_node_unavailable');
+    }
+    if (boundProjects(node.id).isNotEmpty) {
+      throw const ProjectException('code_node_in_use');
+    }
+    await _persistNodeChange(
+      node,
+      nodes.toList()..remove(node),
+      replaceToken: true,
+    );
+  });
+
+  /// Save both metadata lists in one database transaction. Compensate the
+  /// separate keychain operation if that transaction does not commit.
+  Future<void> _persistNodeChange(
+    CodeNode node,
+    List<CodeNode> nextNodes, {
+    List<CodeProject>? projectsToSave,
+    required bool replaceToken,
+    String? token,
+  }) async {
+    final repository = _nodeRepository;
+    final store = _secretStore;
+    if (repository == null || store == null) {
+      throw const ProjectException('code_node_unavailable');
+    }
+    Future<void> setToken(String? value) => value == null
+        ? store.delete(node.secretRef)
+        : store.put(node.secretRef, value);
+    Future<void> save() async {
+      await repository.save(nextNodes);
+      if (projectsToSave != null) await _repository.save(projectsToSave);
+    }
+
+    final before = replaceToken ? await store.read(node.secretRef) : null;
+    if (replaceToken) await setToken(token);
+    try {
+      final transaction = _saveTransaction;
+      if (transaction == null) {
+        await save();
+      } else {
+        await transaction(save);
+      }
+    } on Object {
+      if (replaceToken) await setToken(before);
+      throw const ProjectException('project_store_failed');
+    }
+    nodes.assignAll(nextNodes);
+    if (projectsToSave != null) projects.assignAll(projectsToSave);
+    await _publishProjects();
+    await _syncCodeNodeSecrets?.call(node.id);
   }
 
   Future<bool> _review(ProjectReview request) async {
@@ -213,7 +366,11 @@ class CodeProjectsController({
         _pendingTrust[project.id] = trust;
         try {
           if (_daemon != null) {
-            await _syncHostSecrets?.call(project.hostId);
+            if (project.usesNode) {
+              await _syncCodeNodeSecrets?.call(project.nodeId);
+            } else {
+              await _syncHostSecrets?.call(project.hostId);
+            }
           }
           await client.ensureConnected(trust: trust);
         } on Object {
@@ -306,6 +463,7 @@ class CodeProjectsController({
     return daemon.request('projects.sync', {
       'enabled': enabled.value,
       'projects': [for (final p in projects) p.toJson()],
+      'nodes': [for (final n in nodes) n.toDaemonJson()],
     });
   }
 
@@ -430,18 +588,39 @@ class CodeProjectsController({
         if (trust == null || repository == null) {
           return callback.replyApproval(daemon, false);
         }
-        final presented = decodeDaemonHostKey(callback.params);
+        final presented = decodeDaemonHostKey(callback.params, project: true);
         if (presented == null) return callback.replyApproval(daemon, false);
         final stored = await repository.find(
           presented.hostname,
           presented.port,
+          protocol: presented.protocol,
         );
-        if (stored != null && stored.matches(presented)) {
+        final changed = callback.params['changed'] == true;
+        if (!changed && stored != null && stored.matches(presented)) {
           return callback.replyApproval(daemon, true);
         }
-        final review = HostKeyReview(presented: presented, trusted: stored);
+        final previous = callback.params['previousFingerprint'];
+        final previousKey = changed && previous is String
+            ? SshHostKey(
+                hostname: presented.hostname,
+                port: presented.port,
+                keyType: presented.keyType,
+                fingerprint: previous,
+                protocol: presented.protocol,
+              )
+            : stored;
+        final review = HostKeyReview(
+          presented: presented,
+          trusted: previousKey,
+        );
         final accepted = await trust(review);
-        if (!accepted || review.hasChanged || isClosed || _stopping) {
+        if (!accepted ||
+            changed ||
+            review.hasChanged ||
+            isClosed ||
+            _stopping ||
+            !enabled.value ||
+            !identical(_pendingTrust[projectId], trust)) {
           return callback.replyApproval(daemon, false);
         }
         final recorded = await repository.trustIfAbsent(presented);

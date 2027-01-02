@@ -798,6 +798,7 @@ impl DaemonHub {
                     guard.secrets.apply_updates(entries);
                     guard.secrets.len()
                 };
+                self.projects.reconcile_nodes().await;
                 Ok(json!({ "count": count }))
             }
             _ => Err(IpcError::new("method_not_found", "未知同步方法")),
@@ -945,6 +946,10 @@ impl DaemonHub {
             "mcp.status" => Ok(self.ops_mcp.status_snapshot().await),
             "projects.sync" => {
                 let enabled = required_bool("enabled")?;
+                if let Some(nodes) = params.get("nodes") {
+                    self.sync_state(session).await?.settings.code_nodes =
+                        decode_param(nodes, "节点列表")?;
+                }
                 let projects = params
                     .get("projects")
                     .map(|v| decode_param(v, "项目列表"))
@@ -954,6 +959,13 @@ impl DaemonHub {
                 Ok(self.projects.status_snapshot().await)
             }
             "projects.status" => Ok(self.projects.status_snapshot().await),
+            "projects.verify_node" => {
+                self.projects
+                    .verify_node(required_str("nodeId")?)
+                    .await
+                    .map_err(|code| IpcError::new(code.clone(), code))?;
+                Ok(json!({"verified":true}))
+            }
             "projects.connect" => {
                 let project_id = required_str("projectId")?;
                 let allow_trust = params.get("allowTrustPrompt") == Some(&Value::Bool(true));
@@ -1842,6 +1854,7 @@ mod tests {
             access: "view".into(),
             writable: false,
             run: false,
+            ..Default::default()
         };
         let sync_res = client
             .request(

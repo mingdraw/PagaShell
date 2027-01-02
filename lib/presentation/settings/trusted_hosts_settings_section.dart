@@ -101,7 +101,7 @@ class _TrustedHostsState extends State<TrustedHostsSettingsSection> {
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       ...SettingsSectionCard.heading('可信主机'),
-      Text('这里记录已确认的 SSH 主机密钥和 RDP 证书。移除后，下次连接将重新核验。'.tr),
+      Text('这里记录已确认的 SSH 主机密钥、RDP 和 PagaCode 证书。移除后，下次连接将重新核验。'.tr),
       const SizedBox(height: 12),
       LayoutBuilder(
         builder: (context, constraints) {
@@ -136,7 +136,7 @@ class _TrustedHostsState extends State<TrustedHostsSettingsSection> {
                   spacing: 8,
                   children: [
                     Expanded(child: search),
-                    SizedBox(width: 110, child: filter),
+                    SizedBox(width: 138, child: filter),
                   ],
                 );
         },

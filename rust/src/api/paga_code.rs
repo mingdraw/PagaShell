@@ -78,7 +78,7 @@ pub async fn paga_code_open(session_id: u32) -> Result<u32> {
     result
 }
 
-fn append_frame(reply: &mut Vec<u8>, data: &[u8]) -> Result<bool> {
+pub(crate) fn append_frame(reply: &mut Vec<u8>, data: &[u8]) -> Result<bool> {
     ensure!(
         reply.len() + data.len() <= REPLY_LIMIT + 2,
         "PagaCode 响应过大"

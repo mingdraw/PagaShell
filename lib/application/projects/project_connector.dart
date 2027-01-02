@@ -95,6 +95,7 @@ class SavedProjectConnector({
     required Future<void> cancelled,
     ProjectTrust? trust,
   }) async {
+    if (project.usesNode) throw const ProjectException('code_node_unavailable');
     final stop = Completer<void>();
     void cancel() {
       if (!stop.isCompleted) stop.complete();

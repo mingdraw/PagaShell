@@ -116,6 +116,7 @@ class DaemonSyncService({
         _globalForward.config,
         _globalProxy.config,
         _codeProjects.projects,
+        _codeProjects.nodes,
       ], (_) => _scheduleSnapshotSync()),
       ever(_settings.experimentalDesktopControl, (_) {
         _retryDesktopConfig = true;
@@ -164,8 +165,22 @@ class DaemonSyncService({
   }
 
   Future<void> _handleDaemonCallback(DaemonCallback callback) async {
-    if (_disposed || callback.method != 'ui.resolve_host_secrets') return;
-    await replyHostSecrets(_daemon, callback, _secretSync.syncHostSecrets);
+    if (_disposed) return;
+    switch (callback.method) {
+      case 'ui.resolve_host_secrets':
+        await replyHostSecrets(_daemon, callback, _secretSync.syncHostSecrets);
+      case 'ui.resolve_code_node_secrets':
+        if (!_settings.experimentalRemoteCode.value) {
+          await _daemon.replyCallback(callback.id, result: const {'ok': false});
+          return;
+        }
+        await replyHostSecrets(
+          _daemon,
+          callback,
+          _secretSync.syncCodeNodeSecrets,
+          idField: 'nodeId',
+        );
+    }
   }
 
   Future<void> _initialize() async {
@@ -335,6 +350,7 @@ class DaemonSyncService({
     final ai = _aiSettings.state.value;
     final remoteCode = _settings.experimentalRemoteCode.value;
     final projectsJson = [for (final p in _codeProjects.projects) p.toJson()];
+    final nodes = _codeProjects.nodes.toList(growable: false);
     await _secretSync.syncConfigured(
       hosts: hosts,
       gateways: gateways,
@@ -344,8 +360,10 @@ class DaemonSyncService({
           for (final entry in forwardCfg.services) entry.hostId,
         ...x11Ids,
         if (remoteCode)
-          for (final p in _codeProjects.projects) p.hostId,
+          for (final p in _codeProjects.projects)
+            if (!p.usesNode) p.hostId,
       },
+      codeNodes: remoteCode ? nodes : const [],
       gatewayIds: [
         if (proxyCfg != null)
           for (final entry in proxyCfg.gateways) entry.gatewayId,
@@ -372,6 +390,7 @@ class DaemonSyncService({
                 : const <Map<String, Object?>>[],
           },
           'codeProjects': projectsJson,
+          'codeNodes': [for (final node in nodes) node.toDaemonJson()],
         },
         'hosts': [for (final host in hosts) _encodeHost(host)],
         'gateways': [for (final gw in gateways) _encodeHost(gw)],

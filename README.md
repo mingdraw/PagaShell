@@ -49,7 +49,7 @@ PagaShell 是一款面向 **macOS、Windows 和 Linux** 的开源本地桌面 SS
 
 ### 4. 远端代码开发（PagaCode 与 SSH 开发工具）
 
-- **跨平台独立项目连接**：在「远端代码开发」标签页统一管理 Linux、macOS 与 Windows（OpenSSH）主机上的代码项目，通过独立 SSH 通道按需连接远端 `pagacode` 辅助进程，关闭标签仍可按需保持连接，无需在远端暴露监听端口。
+- **跨平台项目连接**。在「远端代码开发」中管理 Windows、Linux 与 macOS 的 PagaCode 节点。可通过独立 TLS 端口直连、SSH 跳板、PagaGateway 单机反连或内网转发接入。单机反连无需开发机开放端口。已有 SSH 项目继续按需使用 `pagacode serve`。
 - **精细权限边界与完备工程能力**：支持按项目配置访问范围——默认仅暴露基础**状态**，按需开放**只读目录与符号**、**代码片段读取**、**补丁预览 / 应用 / 事务回滚**、**Git 状态与 Diff**、**语言查询（LSP）** 以及预设**构建 / 测试任务**运行。
 - **Agent 与外部 MCP 双通道接入**：项目卡片提供「在 Agent 中引用」与「项目 MCP」入口；「设置 → 实验性 → 远端代码开发」开关默认开启（沿用已保存设置），同时控制内置 Agent 与 MCP 对普通 POSIX SSH 终端使用 `find / grep / read / replace / bash` 等远端开发工具。详见 [远端代码开发专题](docs/remote-code-projects.md)。
 

@@ -4,14 +4,15 @@ import '../../domain/daemon/daemon_client.dart';
 Future<void> replyHostSecrets(
   DaemonClient daemon,
   DaemonCallback callback,
-  Future<void> Function(String hostId) sync,
-) async {
-  final hostId = callback.params['hostId'];
+  Future<void> Function(String hostId) sync, {
+  String idField = 'hostId',
+}) async {
+  final hostId = callback.params[idField];
   String? errorCode;
   String? errorMessage;
   if (hostId is! String || hostId.trim().isEmpty) {
     errorCode = 'invalid_params';
-    errorMessage = '缺少 hostId';
+    errorMessage = '缺少 $idField';
   } else {
     try {
       await sync(hostId);

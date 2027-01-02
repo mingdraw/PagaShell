@@ -14,6 +14,9 @@ List<Widget> hostKeyDetails(
 }) {
   final key = review.presented;
   final changed = review.hasChanged;
+  final hostname = key.hostname.contains(':')
+      ? '[${key.hostname}]'
+      : key.hostname;
   final prefix = rdp ? 'rdp-cert' : 'host-key';
   final gap = SizedBox(height: rdp ? 12 : 16);
   Widget codeBox(String text, String copyLabel, String name) => Container(
@@ -42,15 +45,15 @@ List<Widget> hostKeyDetails(
     ),
   );
   return [
-    codeBox(
-      '${key.hostname}:${key.port} · ${key.keyType}',
-      '复制主机信息'.tr,
-      'host',
-    ),
+    codeBox('$hostname:${key.port} · ${key.keyType}', '复制主机信息'.tr, 'host'),
     if (!rdp) ...[
       const SizedBox(height: 12),
       Text(
-        changed
+        key.isPagaCode
+            ? (changed
+                  ? '节点证书与已保存的指纹不同，未发送访问令牌。请先在开发机上核实变更，再到「设置 → 可信主机」移除旧记录。'.tr
+                  : '请与开发机上 pagacode daemon status 显示的指纹逐字核对。信任后才会发送访问令牌。'.tr)
+            : changed
             ? '服务器密钥与已保存记录不一致，可能存在中间人攻击或服务器重装。请联系管理员，通过可信渠道核验；本次连接不会发送密码。'.tr
             : '请通过可信渠道与服务器管理员核对下方 SHA-256 指纹。确认后保存可信记录，后续连接自动校验。'.tr,
       ),

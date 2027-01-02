@@ -3,6 +3,7 @@ import 'dart:async';
 import '../../domain/daemon/daemon_client.dart';
 import '../../domain/entities/host.dart';
 import '../../domain/entities/identity.dart';
+import '../../domain/projects/code_node.dart';
 import '../../domain/repositories/host_repository.dart';
 import '../../domain/repositories/identity_repository.dart';
 import '../../domain/vault/secret_store.dart';
@@ -15,10 +16,15 @@ class DaemonSecretSync({
   required final HostRepository _gatewayRepository,
   required final IdentityRepository _identityRepository,
   required final SecretStore _secretStore,
+  final CodeNodeRepository? _nodeRepository,
 }) {
   final _watched = <String>{};
+  final _configuredNodes = <String, CodeNode>{};
   bool get hasWatchedSecrets => _watched.isNotEmpty;
   final _changed = <String>{};
+  final _retryRefs = <String>{};
+  Timer? _retryTimer;
+  int _retryMs = 200;
   bool _queued = false;
   bool _closed = false;
   final _writes = SerialQueue();
@@ -31,7 +37,10 @@ class DaemonSecretSync({
   void dispose() {
     _closed = true;
     _watched.clear();
+    _configuredNodes.clear();
     _changed.clear();
+    _retryTimer?.cancel();
+    _retryRefs.clear();
   }
 
   Future<void> _enqueue(Future<void> Function() task) => _writes.run(() async {
@@ -60,9 +69,15 @@ class DaemonSecretSync({
     required List<Identity> identities,
     required Set<String> hostIds,
     required Iterable<String> gatewayIds,
+    Iterable<CodeNode> codeNodes = const [],
   }) => _enqueue(() async {
-    final refs = <String>{};
-    if (hostIds.isNotEmpty || gatewayIds.isNotEmpty) {
+    _configuredNodes
+      ..clear()
+      ..addEntries(codeNodes.map((node) => MapEntry(node.id, node)));
+    final refs = {for (final node in _configuredNodes.values) node.secretRef};
+    if (hostIds.isNotEmpty ||
+        gatewayIds.isNotEmpty ||
+        _configuredNodes.isNotEmpty) {
       final identityById = {
         for (final identity in identities) identity.id: identity,
       };
@@ -91,6 +106,9 @@ class DaemonSecretSync({
       for (final id in gatewayIds) {
         collectGateways(id);
       }
+      for (final node in _configuredNodes.values) {
+        collectGateways(node.gatewayId);
+      }
     }
     final removed = _watched.difference(refs);
     _watched
@@ -107,8 +125,25 @@ class DaemonSecretSync({
   Future<void> syncGatewaySecrets(String gatewayId) =>
       _enqueue(() => _syncEndpoint(null, gatewayId));
 
-  Future<void> _syncEndpoint(Host? host, String? gatewayId) async {
-    final refs = <String>{};
+  Future<void> syncCodeNodeSecrets(String nodeId) => _enqueue(() async {
+    final repository = _nodeRepository;
+    final node = repository == null
+        ? _configuredNodes[nodeId]
+        : (await repository.read()).where((n) => n.id == nodeId).firstOrNull;
+    if (node == null) {
+      final ref = codeNodeTokenSecretRef(nodeId);
+      if (_watched.remove(ref)) await _push({}, removed: {ref});
+      return;
+    }
+    await _syncEndpoint(null, node.gatewayId, node: node);
+  });
+
+  Future<void> _syncEndpoint(
+    Host? host,
+    String? gatewayId, {
+    CodeNode? node,
+  }) async {
+    final refs = <String>{if (node != null) node.secretRef};
     final visited = <String>{};
     Future<void> collect(Host endpoint) async {
       final id = endpoint.identityId;
@@ -143,6 +178,24 @@ class DaemonSecretSync({
     return host.sshAuth == null ? hostPasswordSecretRef(host.id) : null;
   }
 
+  void _scheduleRetry() {
+    if (_closed || _retryRefs.isEmpty || _retryTimer != null) return;
+    _retryTimer = Timer(Duration(milliseconds: _retryMs), () {
+      _retryTimer = null;
+      unawaited(
+        _enqueue(() async {
+          // 只保存失败的引用。重试时重新检查绑定和保险库，避免重放旧令牌。
+          final pending = _retryRefs.toSet();
+          await _push(
+            pending.intersection(_watched),
+            removed: pending.difference(_watched),
+          );
+        }),
+      );
+    });
+    if (_retryMs < 5000) _retryMs *= 2;
+  }
+
   Future<void> _push(Set<String> refs, {Set<String> removed = const {}}) async {
     if (_closed) return;
     final updates = <String, String?>{for (final ref in removed) ref: null};
@@ -164,12 +217,23 @@ class DaemonSecretSync({
         }
       }
     }
-    if (updates.isEmpty || _closed) return;
+    if (_closed) return;
+    if (updates.isEmpty) {
+      _scheduleRetry();
+      return;
+    }
     try {
       await _daemon.request('sync.secrets', {'entries': updates});
+      _retryRefs.removeAll(updates.keys);
+      if (_retryRefs.isEmpty) {
+        _retryTimer?.cancel();
+        _retryTimer = null;
+        _retryMs = 200;
+      }
     } on Object {
-      // 重连后由完整同步或按需请求恢复。
+      if (!_closed) _retryRefs.addAll(updates.keys);
     }
+    _scheduleRetry();
   }
 }
 

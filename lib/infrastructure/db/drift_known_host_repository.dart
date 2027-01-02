@@ -10,7 +10,16 @@ class DriftKnownHostRepository(final AppDatabase _db)
   Stream<void> get changes =>
       _db.tableUpdates(TableUpdateQuery.onTable(_db.knownHosts)).map((_) {});
 
-  static String _normalize(String hostname) => hostname.trim().toLowerCase();
+  static String _normalize(String hostname, ServerIdentityProtocol protocol) {
+    final value = hostname.trim();
+    // Node endpoints already normalize the DNS portion. Page Client IDs and
+    // SSH gateway IDs before the separator are case-sensitive.
+    if (protocol == ServerIdentityProtocol.pagacode &&
+        (value.contains('@') || value.contains('/'))) {
+      return value;
+    }
+    return value.toLowerCase();
+  }
 
   static SshHostKey _toEntity(KnownHostRow row) => SshHostKey(
     hostname: row.hostname,
@@ -41,7 +50,7 @@ class DriftKnownHostRepository(final AppDatabase _db)
     final row =
         await (_db.select(_db.knownHosts)..where(
               (h) =>
-                  h.hostname.equals(_normalize(hostname)) &
+                  h.hostname.equals(_normalize(hostname, protocol)) &
                   h.port.equals(port) &
                   h.protocol.equals(protocol.name),
             ))
@@ -55,7 +64,7 @@ class DriftKnownHostRepository(final AppDatabase _db)
         .into(_db.knownHosts)
         .insert(
           KnownHostsCompanion.insert(
-            hostname: _normalize(key.hostname),
+            hostname: _normalize(key.hostname, key.protocol),
             port: key.port,
             keyType: key.keyType,
             fingerprint: key.fingerprint,
@@ -74,7 +83,7 @@ class DriftKnownHostRepository(final AppDatabase _db)
   Future<bool> removeIfMatches(SshHostKey key) async =>
       await (_db.delete(_db.knownHosts)..where(
             (h) =>
-                h.hostname.equals(_normalize(key.hostname)) &
+                h.hostname.equals(_normalize(key.hostname, key.protocol)) &
                 h.port.equals(key.port) &
                 h.protocol.equals(key.protocol.name) &
                 h.keyType.equals(key.keyType) &

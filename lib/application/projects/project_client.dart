@@ -134,6 +134,9 @@ class ProjectClient {
     } on ProjectException {
       rethrow;
     } on Object {
+      if (target.usesNode) {
+        throw const ProjectException('pagacode_connect_failed');
+      }
       throw const ProjectException('helper_unavailable');
     }
   }

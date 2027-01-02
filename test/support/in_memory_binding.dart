@@ -62,7 +62,7 @@ import 'package:pagashell/infrastructure/db/in_memory_identity_repository.dart';
 import 'package:pagashell/infrastructure/db/in_memory_identity_tree_repository.dart';
 import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 
-import 'code_project_fixture.dart' show MemoryProjects;
+import 'code_project_fixture.dart' show MemoryNodes, MemoryProjects;
 import 'fake_app_window.dart';
 import 'fake_system_tray.dart';
 import 'in_memory_agent_conversation_repository.dart';
@@ -147,6 +147,7 @@ class InMemoryBinding extends Bindings {
     if (daemonClient != null) {
       Get.put<DaemonClient>(daemonClient);
     }
+    final nodeRepo = MemoryNodes();
     final secretSync = daemonClient == null
         ? null
         : DaemonSecretSync(
@@ -155,6 +156,7 @@ class InMemoryBinding extends Bindings {
             gatewayRepository: gatewayRepository,
             identityRepository: identityRepository,
             secretStore: this.secretStore,
+            nodeRepository: nodeRepo,
           );
     final secretStore = secretSync?.observedStore ?? this.secretStore;
     final gatewayFolders = InMemoryFolderRepository();
@@ -422,9 +424,13 @@ class InMemoryBinding extends Bindings {
         ),
         sessions: sessions,
         repository: MemoryProjects(),
+        nodeRepository: nodeRepo,
+        secretStore: secretStore,
+        gateways: gateways,
         daemon: daemonClient,
         knownHosts: knownHosts,
         syncHostSecrets: secretSync?.syncHostSecrets,
+        syncCodeNodeSecrets: secretSync?.syncCodeNodeSecrets,
       ),
     );
     Get.put<SystemTray>(systemTray);

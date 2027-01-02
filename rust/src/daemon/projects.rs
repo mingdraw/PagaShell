@@ -25,9 +25,10 @@ use super::{
         McpResourceDefinition, McpScope, McpSessionHandle, McpToolDefinition, McpToolResult,
     },
     mcp_ops::McpInvocation,
+    native_pagacode::NativePagaCodeTransport,
     project_protocol::{validate_project_response, ProjectCapabilities, ProjectTool},
     ssh_connect::connect_chain,
-    state::SyncedCodeProject,
+    state::{DaemonState, ProjectBackend, SyncedCodeProject},
 };
 
 const MAX_PENDING_CALLS: usize = 8;
@@ -45,6 +46,10 @@ struct ProjectRequest<'a> {
 pub(crate) trait ProjectChannel: Send + Sync {
     fn exchange(&self, frame: String) -> BoxFuture<'static, Result<String, String>>;
     fn close(&self) -> BoxFuture<'static, ()>;
+    fn start_keepalive(&self, _owner: Weak<DaemonProjectClient>) {}
+    fn is_current(&self, _state: &DaemonState) -> bool {
+        true
+    }
 }
 
 pub(crate) trait ProjectTransport: Send + Sync + 'static {
@@ -55,6 +60,27 @@ pub(crate) trait ProjectTransport: Send + Sync + 'static {
         allow_trust_prompt: bool,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<Box<dyn ProjectChannel>, String>>;
+}
+
+struct RoutingProjectTransport;
+
+impl ProjectTransport for RoutingProjectTransport {
+    fn open(
+        &self,
+        hub: Option<Arc<DaemonHub>>,
+        project: SyncedCodeProject,
+        allow_trust_prompt: bool,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, Result<Box<dyn ProjectChannel>, String>> {
+        match project.backend {
+            ProjectBackend::Ssh => {
+                SshPagaCodeTransport.open(hub, project, allow_trust_prompt, cancel)
+            }
+            ProjectBackend::Node => {
+                NativePagaCodeTransport.open(hub, project, allow_trust_prompt, cancel)
+            }
+        }
+    }
 }
 
 pub(crate) struct SshPagaCodeTransport;
@@ -249,7 +275,10 @@ impl DaemonProjectClient {
         }
     }
 
-    pub(crate) async fn ensure_connected(&self, allow_trust_prompt: bool) -> Result<(), String> {
+    pub(crate) async fn ensure_connected(
+        self: &Arc<Self>,
+        allow_trust_prompt: bool,
+    ) -> Result<(), String> {
         self.check(&self.cancelled).await?;
         let _open = self.open_lock.lock().await;
         self.check(&self.cancelled).await?;
@@ -260,7 +289,7 @@ impl DaemonProjectClient {
         self.check(&self.cancelled).await
     }
 
-    async fn open_channel(&self, allow_trust_prompt: bool) -> Result<(), String> {
+    async fn open_channel(self: &Arc<Self>, allow_trust_prompt: bool) -> Result<(), String> {
         self.target.validate().map_err(str::to_owned)?;
         let ch = self
             .transport
@@ -315,6 +344,9 @@ impl DaemonProjectClient {
             let mut guard = self.caps.write().await;
             *guard = next_caps;
         }
+        if let Some(channel) = self.channel.lock().await.as_ref() {
+            channel.start_keepalive(Arc::downgrade(self));
+        }
         self.notify_caps_changed().await;
         Ok(())
     }
@@ -367,19 +399,15 @@ impl DaemonProjectClient {
         // leaves. Other clients share the same ordered PagaCode channel.
         let raw = match exchange_fut.await {
             Ok(r) => r,
-            Err(_) => {
+            Err(code) => {
                 self.check(&self.cancelled).await?;
                 if op == "hello" {
+                    if self.target.backend == ProjectBackend::Node {
+                        return Err(code);
+                    }
                     return Err("helper_unavailable".into());
                 }
-                self.connection_generation.fetch_add(1, Ordering::AcqRel);
-                self.cache.lock().await.clear();
-                {
-                    let mut guard = self.caps.write().await;
-                    *guard = ProjectCapabilities::pending(&self.target);
-                }
-                self.notify_caps_changed().await;
-                self.close_channel().await;
+                self.transport_lost().await;
                 return Err("connection_lost".into());
             }
         };
@@ -437,6 +465,33 @@ impl DaemonProjectClient {
         Ok(result_obj)
     }
 
+    // Hold exec_lock before resetting the channel so an in-flight approval
+    // can never be applied on a newly authenticated connection.
+    async fn transport_lost(&self) {
+        let _open = self.open_lock.lock().await;
+        self.connection_generation.fetch_add(1, Ordering::AcqRel);
+        self.cache.lock().await.clear();
+        self.close_channel().await;
+        *self.caps.write().await = ProjectCapabilities::pending(&self.target);
+        self.notify_caps_changed().await;
+    }
+
+    pub(super) async fn keepalive_failed(&self, channel: &CancellationToken, malformed: bool) {
+        let _exec = self.exec_lock.lock().await;
+        // A completed request may have already closed this channel while we
+        // were queued. Its keepalive must not cancel a replacement.
+        if channel.is_cancelled() || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if malformed {
+            self.disconnect_invalid_session().await;
+        } else {
+            // Keep the MCP scope alive and reconnect with strict trust on
+            // the next request, exactly as for a foreground transport error.
+            self.transport_lost().await;
+        }
+    }
+
     async fn disconnect_invalid_session(&self) {
         if let Some(mgr) = self.manager.upgrade() {
             mgr.disconnect_matching(&self.target.id, Some(self)).await;
@@ -445,7 +500,7 @@ impl DaemonProjectClient {
     }
 
     pub(crate) async fn call(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         mut args: Map<String, Value>,
         caller: &str,
@@ -953,7 +1008,7 @@ pub(crate) struct ProjectsManager {
 
 impl ProjectsManager {
     pub(crate) fn new(hub: Weak<DaemonHub>) -> Arc<Self> {
-        Self::with_transport(hub, Arc::new(SshPagaCodeTransport))
+        Self::with_transport(hub, Arc::new(RoutingProjectTransport))
     }
 
     pub(crate) fn with_transport(
@@ -1058,6 +1113,44 @@ impl ProjectsManager {
         let _ = self.reconcile_hosts_inner().await;
     }
 
+    pub(super) async fn reconcile_nodes(&self) -> bool {
+        let Some(hub) = self.hub.upgrade() else {
+            return false;
+        };
+        let clients: Vec<_> = self
+            .inner
+            .read()
+            .await
+            .clients
+            .values()
+            .filter(|client| client.target.backend == ProjectBackend::Node)
+            .cloned()
+            .collect();
+        let mut disconnected = false;
+        for client in clients {
+            let stale = {
+                let state = hub.state.read().await;
+                !state
+                    .settings
+                    .code_nodes
+                    .iter()
+                    .any(|node| node.id == client.target.node_id && node.valid())
+                    || client
+                        .channel
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_some_and(|ch| !ch.is_current(&state))
+            };
+            if stale {
+                self.disconnect_matching(&client.target.id, Some(&client))
+                    .await;
+                disconnected = true;
+            }
+        }
+        disconnected
+    }
+
     async fn reconcile_hosts_inner(&self) -> bool {
         if self.inner.read().await.clients.is_empty() {
             return false;
@@ -1065,6 +1158,7 @@ impl ProjectsManager {
         let Some(hub) = self.hub.upgrade() else {
             return false;
         };
+        let nodes_changed = self.reconcile_nodes().await;
         let to_disconnect: Vec<String> = {
             let state = hub.state.read().await;
             let guard = self.inner.read().await;
@@ -1073,6 +1167,9 @@ impl ProjectsManager {
                 .iter()
                 .filter_map(|(id, client)| {
                     let target = &client.target;
+                    if target.backend == ProjectBackend::Node {
+                        return None;
+                    }
                     let matches = state.hosts.get(&target.host_id).is_some_and(|host| {
                         let effective_user = host
                             .identity_id
@@ -1092,7 +1189,7 @@ impl ProjectsManager {
         for id in to_disconnect {
             self.disconnect(&id).await;
         }
-        disconnected
+        disconnected || nodes_changed
     }
 
     async fn get_or_create_client(
@@ -1121,6 +1218,26 @@ impl ProjectsManager {
         );
         guard.clients.insert(project_id.to_owned(), client.clone());
         Ok((client, false))
+    }
+
+    /// Verify a saved route and its TLS peer without opening a project, sending
+    /// its access token, or creating an MCP scope. The callback key is outside
+    /// the namespace of base64url project IDs.
+    pub(crate) async fn verify_node(&self, node_id: &str) -> Result<(), String> {
+        if !self.inner.read().await.enabled {
+            return Err("disconnected".into());
+        }
+        let target = SyncedCodeProject {
+            id: format!("node:{node_id}"),
+            backend: ProjectBackend::Node,
+            node_id: node_id.to_owned(),
+            ..Default::default()
+        };
+        let channel = NativePagaCodeTransport
+            .open(self.hub.upgrade(), target, true, CancellationToken::new())
+            .await?;
+        channel.close().await;
+        Ok(())
     }
 
     pub(crate) async fn connect(
@@ -1262,6 +1379,7 @@ mod tests {
             access: "code".into(),
             writable: true,
             run: true,
+            ..Default::default()
         }
     }
 

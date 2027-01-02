@@ -1,9 +1,15 @@
 import '../../domain/daemon/daemon_client.dart';
 import '../../domain/ssh/host_key.dart';
 
-/// 只解码本地服务的 SSH 身份。确认、取消和落库策略由发起连接的控制器决定。
-SshHostKey? decodeDaemonHostKey(Object? raw) {
+/// 普通转发回调始终属于 SSH。只有项目连接还会发出节点的 TLS 核验。
+SshHostKey? decodeDaemonHostKey(Object? raw, {bool project = false}) {
   if (raw is! Map<String, dynamic>) return null;
+  final protocol = switch ((project, raw['protocol'])) {
+    (false, _) || (true, null || 'ssh') => ServerIdentityProtocol.ssh,
+    (true, 'pagacode') => ServerIdentityProtocol.pagacode,
+    _ => null,
+  };
+  if (protocol == null) return null;
   return switch (raw) {
     {
       'hostname': String hostname,
@@ -12,6 +18,7 @@ SshHostKey? decodeDaemonHostKey(Object? raw) {
       'fingerprint': String fingerprint,
     } =>
       SshHostKey(
+        protocol: protocol,
         hostname: hostname,
         port: port.toInt(),
         keyType: keyType,

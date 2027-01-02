@@ -488,6 +488,15 @@ Host fail-inner
           protocol: ServerIdentityProtocol.rdp,
         ),
       );
+      await repository.trustIfAbsent(
+        const SshHostKey(
+          hostname: 'office@relay.test',
+          port: 7443,
+          keyType: 'PagaCode TLS',
+          fingerprint: 'SHA256:node',
+          protocol: ServerIdentityProtocol.pagacode,
+        ),
+      );
     });
     await tester.pumpWidget(
       PagaShellApp(
@@ -498,6 +507,25 @@ Host fail-inner
     await tester.pumpAndSettle();
     openSettingsPage(tab: SettingsTab.security);
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('trusted-host-protocol')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('PAGACODE').hitTestable().last);
+    await tester.pumpAndSettle();
+    expect(find.text('office@relay.test:7443'), findsOneWidget);
+    expect(find.text('rdp.test:3389'), findsNothing);
+    expect(find.text('ssh.test:22'), findsNothing);
+    await tester.tap(find.bySemanticsLabel('移除信任').hitTestable().first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('trusted-host-confirm-remove')));
+    await tester.pumpAndSettle();
+    expect(
+      await repository.find(
+        'office@relay.test',
+        7443,
+        protocol: ServerIdentityProtocol.pagacode,
+      ),
+      isNull,
+    );
     await tester.tap(find.byKey(const ValueKey('trusted-host-protocol')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('RDP').hitTestable().last);

@@ -22,6 +22,7 @@ fn intern_known_str(raw: String) -> Cow<'static, str> {
     match raw.as_str() {
         "ssh" => Cow::Borrowed("ssh"),
         "page" => Cow::Borrowed("page"),
+        "pagacode" => Cow::Borrowed("pagacode"),
         "rdp" => Cow::Borrowed("rdp"),
         "vnc" => Cow::Borrowed("vnc"),
         "telnet" => Cow::Borrowed("telnet"),
@@ -204,11 +205,70 @@ pub(crate) struct SyncedUiSession {
     pub supports_desktop: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ProjectBackend {
+    #[default]
+    Ssh,
+    Node,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CodeNodeMode {
+    Direct,
+    PageReverse,
+    PageForward,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SyncedCodeNode {
+    pub id: String,
+    pub name: String,
+    pub mode: CodeNodeMode,
+    #[serde(default)]
+    pub hostname: String,
+    pub port: u16,
+    pub gateway_id: Option<String>,
+    pub secret_ref: String,
+}
+
+impl SyncedCodeNode {
+    pub(super) fn valid(&self) -> bool {
+        let direct = self.mode == CodeNodeMode::Direct;
+        let target_ok = if self.mode == CodeNodeMode::PageReverse {
+            self.hostname.is_empty() && self.port == 9443
+        } else {
+            self.port != 0 && Self::valid_hostname(&self.hostname)
+        };
+        super::mcp::valid_project_id(&self.id)
+            && SyncedCodeProject::valid_text(&self.name, 80)
+            && self.secret_ref == format!("pagacode.node.{}", self.id)
+            && target_ok
+            && self.gateway_id.as_ref().map_or(direct, |id| {
+                SyncedCodeProject::valid_text(id, 256) && !id.contains(['/', '@', ':'])
+            })
+    }
+
+    pub(super) fn valid_hostname(value: &str) -> bool {
+        SyncedCodeProject::valid_text(value, 253)
+            && !value.chars().any(char::is_whitespace)
+            && !value.contains(['/', '\\', '@', '[', ']', '#', '?'])
+            && (!value.contains(':') || value.parse::<std::net::Ipv6Addr>().is_ok())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SyncedCodeProject {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub backend: ProjectBackend,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
     pub host_id: String,
     pub address: String,
     pub selector: String,
@@ -255,15 +315,17 @@ impl SyncedCodeProject {
     }
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        let id_ok = self.id.len() == 22
-            && self
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let id_ok = super::mcp::valid_project_id(&self.id);
+        let binding_ok = match self.backend {
+            ProjectBackend::Ssh => self.node_id.is_empty() && Self::valid_text(&self.host_id, 256),
+            ProjectBackend::Node => {
+                self.host_id.is_empty() && super::mcp::valid_project_id(&self.node_id)
+            }
+        };
         let access_ok = matches!(self.access.as_str(), "status" | "view" | "code");
         if !id_ok
             || !Self::valid_text(&self.name, 80)
-            || !Self::valid_text(&self.host_id, 256)
+            || !binding_ok
             || !Self::valid_text(&self.address, 1024)
             || !Self::valid_selector(&self.selector)
             || !access_ok
@@ -326,6 +388,7 @@ pub(crate) struct SyncedSettings {
     pub x11_service_ids: Vec<String>,
     pub mcp_config: Option<Value>,
     pub code_projects: Option<Value>,
+    pub code_nodes: Vec<SyncedCodeNode>,
 }
 
 /// UI-only preferences. Applying these must not reset service configuration.
@@ -350,6 +413,7 @@ impl Default for SyncedSettings {
             x11_service_ids: Vec::new(),
             mcp_config: None,
             code_projects: None,
+            code_nodes: Vec::new(),
         }
     }
 }
@@ -463,15 +527,25 @@ impl RunningServiceSummary {
 
 #[derive(Default)]
 pub(crate) struct SecretVault {
-    entries: HashMap<String, Zeroizing<String>>,
+    entries: HashMap<String, (Zeroizing<String>, u64)>,
     membership_revision: u64,
+    value_revision: u64,
 }
 
 impl SecretVault {
     pub(crate) fn apply_updates(&mut self, updates: HashMap<String, Option<String>>) {
         for (key, value) in updates {
             let changed = match value {
-                Some(secret) => self.entries.insert(key, Zeroizing::new(secret)).is_none(),
+                Some(secret) => {
+                    let secret = Zeroizing::new(secret);
+                    if self.get(&key) == Some(secret.as_str()) {
+                        continue;
+                    }
+                    self.value_revision = self.value_revision.wrapping_add(1);
+                    self.entries
+                        .insert(key, (secret, self.value_revision))
+                        .is_none()
+                }
                 None => self.entries.remove(&key).is_some(),
             };
             if changed {
@@ -481,7 +555,11 @@ impl SecretVault {
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&str> {
-        self.entries.get(key).map(|v| v.as_str())
+        self.entries.get(key).map(|v| v.0.as_str())
+    }
+
+    pub(super) fn revision(&self, key: &str) -> Option<u64> {
+        self.entries.get(key).map(|v| v.1)
     }
 
     pub(crate) fn contains(&self, key: &str) -> bool {
@@ -568,13 +646,22 @@ pub(crate) struct KnownHosts {
 }
 
 impl KnownHosts {
-    fn endpoint(protocol: Cow<'static, str>, hostname: &str, port: u16) -> EndpointKey {
+    fn normalized<'a>(protocol: &str, hostname: &'a str) -> Cow<'a, str> {
         let trimmed = hostname.trim();
-        let normalized = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-            trimmed.to_ascii_lowercase()
+        // Synthetic endpoint prefixes are opaque, case-sensitive IDs. Their
+        // DNS component was already normalized by the route builder.
+        if protocol == "pagacode" && trimmed.contains(['@', '/']) {
+            return Cow::Borrowed(trimmed);
+        }
+        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(trimmed.to_ascii_lowercase())
         } else {
-            trimmed.to_owned()
-        };
+            Cow::Borrowed(trimmed)
+        }
+    }
+
+    fn endpoint(protocol: Cow<'static, str>, hostname: &str, port: u16) -> EndpointKey {
+        let normalized = Self::normalized(&protocol, hostname).into_owned();
         EndpointKey {
             protocol,
             port,
@@ -583,23 +670,13 @@ impl KnownHosts {
     }
 
     fn lookup(&self, protocol: &str, hostname: &str, port: u16) -> Option<usize> {
-        let trimmed = hostname.trim();
-        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-            let lower = trimmed.to_ascii_lowercase();
-            let key = EndpointKeyRef {
-                protocol,
-                port,
-                hostname: &lower,
-            };
-            self.first.get(&key as &dyn EndpointLookupKey).copied()
-        } else {
-            let key = EndpointKeyRef {
-                protocol,
-                port,
-                hostname: trimmed,
-            };
-            self.first.get(&key as &dyn EndpointLookupKey).copied()
-        }
+        let normalized = Self::normalized(protocol, hostname);
+        let key = EndpointKeyRef {
+            protocol,
+            port,
+            hostname: &normalized,
+        };
+        self.first.get(&key as &dyn EndpointLookupKey).copied()
     }
 
     fn reindex(&mut self) {
@@ -721,10 +798,11 @@ impl DaemonState {
         fingerprint: &str,
     ) -> bool {
         let before = self.known_hosts.len();
+        let normalized = KnownHosts::normalized(protocol, hostname);
         self.known_hosts.records.retain(|entry| {
             !(entry.protocol == protocol
                 && entry.port == port
-                && entry.hostname.trim().eq_ignore_ascii_case(hostname.trim())
+                && KnownHosts::normalized(protocol, &entry.hostname) == normalized
                 && entry.key_type == key_type
                 && entry.fingerprint == fingerprint)
         });

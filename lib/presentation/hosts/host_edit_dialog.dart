@@ -147,6 +147,7 @@ class HostEditDialog extends StatefulWidget {
     this.host,
     this.copyFrom,
     this.initialFolderId,
+    this.initialPage,
     this.gateway = false,
     this.allowConnectOnEdit = false,
     this.pickRdpDriveFolder = getDirectoryPath,
@@ -155,6 +156,9 @@ class HostEditDialog extends StatefulWidget {
   final Host? host;
   final Host? copyFrom;
   final String? initialFolderId;
+
+  /// Public endpoint defaults for creating a Page gateway from a node editor.
+  final ({String hostname, int port, String clientId})? initialPage;
   final bool gateway;
   final bool allowConnectOnEdit;
   final Future<String?> Function() pickRdpDriveFolder;
@@ -233,7 +237,9 @@ class _HostEditDialogState extends State<HostEditDialog> with LoginForm {
       });
     }
     final h = widget.host ?? widget.copyFrom;
-    _gatewayType = h?.gatewayType ?? GatewayType.ssh;
+    final page = widget.initialPage;
+    _gatewayType =
+        h?.gatewayType ?? (page == null ? GatewayType.ssh : GatewayType.page);
     serviceType = widget.gateway
         ? ServiceType.ssh
         : h?.serviceType ?? ServiceType.ssh;
@@ -249,14 +255,16 @@ class _HostEditDialogState extends State<HostEditDialog> with LoginForm {
                   _controller.isNameTaken(name, folderId: h.folderId),
             ),
     );
-    _hostname = TextEditingController(text: h?.hostname);
-    _port = TextEditingController(text: '${h?.port ?? 22}');
+    _hostname = TextEditingController(text: h?.hostname ?? page?.hostname);
+    _port = TextEditingController(text: '${h?.port ?? page?.port ?? 22}');
     _moshEnabled = h?.moshEnabled ?? false;
     _moshUdpPorts = TextEditingController(text: h?.moshUdpPorts);
     usernameInput = TextEditingController(
       text: h?.username ?? serviceType.defaultUsername,
     );
-    _pageClientId = TextEditingController(text: h?.pageClientId);
+    _pageClientId = TextEditingController(
+      text: h?.pageClientId ?? page?.clientId,
+    );
     _pageFingerprint = TextEditingController(text: h?.pageServerFingerprint);
     _rdpDomain = TextEditingController(text: h?.rdpDomain);
     _note = TextEditingController(text: h?.note);
@@ -422,7 +430,9 @@ class _HostEditDialogState extends State<HostEditDialog> with LoginForm {
             .catchError((Object _) {});
       }
       if (mounted) {
-        AppNavigation.closeDialog<Host>(result: connect ? host : null);
+        AppNavigation.closeDialog<Host>(
+          result: connect || widget.initialPage != null ? host : null,
+        );
       }
     });
   }
@@ -519,7 +529,9 @@ class _HostEditDialogState extends State<HostEditDialog> with LoginForm {
   Widget build(BuildContext context) {
     final colors = shadcn.Theme.of(context).colorScheme;
     return loginDialog<Host>(
-      title: widget.gateway
+      title: widget.initialPage != null
+          ? '新建 Page 网关'
+          : widget.gateway
           ? (_isEdit ? '编辑网关' : '新建网关')
           : (_isEdit ? '编辑服务' : '新建服务'),
       onSave: _pickingRdpDrive ? null : _save,
@@ -554,7 +566,7 @@ class _HostEditDialogState extends State<HostEditDialog> with LoginForm {
                 child: Text('Page'),
               ),
             ],
-            onChanged: saving
+            onChanged: saving || widget.initialPage != null
                 ? null
                 : (type) {
                     if (type == _gatewayType) return;

@@ -16,6 +16,7 @@ import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/application/settings/settings_controller.dart';
 import 'package:pagashell/domain/entities/settings_tab.dart';
 import 'package:pagashell/domain/mcp/mcp_models.dart';
+import 'package:pagashell/domain/projects/code_node.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/repositories/known_host_repository.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
@@ -83,12 +84,13 @@ void main() {
     WidgetTester tester, {
     Size size = const Size(740, 560),
     Locale? locale,
+    ProjectFixture? fixture,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
-    final fx = ProjectFixture();
+    final fx = fixture ?? ProjectFixture();
     await fx.workspace.ready;
     addTearDown(fx.dispose);
     await tester.pumpWidget(
@@ -144,8 +146,18 @@ void main() {
     expect(sessions.canSplitTerminal(id), false);
     expect(find.byType(AppDialog), findsNothing);
     expect(find.textContaining('pagacode.exe register'), findsOneWidget);
-    expect(find.textContaining('pagacode.exe ssh enable'), findsOneWidget);
+    expect(find.textContaining('pagacode.exe daemon init'), findsOneWidget);
+    expect(find.textContaining('pagacode.exe daemon start'), findsOneWidget);
+    expect(find.textContaining('pagacode.exe ssh enable'), findsNothing);
     await capture(tester, 'workspace');
+    await tap(tester, 'project-mode-ssh');
+    expect(find.textContaining('pagacode.exe ssh enable'), findsOneWidget);
+    await tap(tester, 'project-mode-page');
+    expect(
+      find.textContaining('pagacode.exe daemon init --relay'),
+      findsOneWidget,
+    );
+    await tap(tester, 'project-mode-direct');
     await tap(tester, 'project-platform-mac');
     expect(find.textContaining('/Users/dev/src/demo'), findsOneWidget);
     await tap(tester, 'project-platform-linux');
@@ -278,6 +290,199 @@ void main() {
     expect(key('open-code-projects'), findsNothing);
     expect(live.connected, false);
     expect(engine.authenticated.single.closed, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('节点落库后同步失败，在原弹窗重试不会创建重复节点或凭据', (tester) async {
+    final attempts = <String>[];
+    final fx = await pump(
+      tester,
+      fixture: ProjectFixture(
+        syncCodeNodeSecrets: (id) async {
+          attempts.add(id);
+          if (attempts.length == 1) {
+            throw const ProjectException('disconnected');
+          }
+        },
+      ),
+    );
+    await tap(tester, 'node-add');
+    void field(String id, String value) =>
+        tester.widget<AppTextFormField>(key(id)).controller.text = value;
+    field('node-name', 'Office');
+    field('node-hostname', '192.168.1.50');
+    field('node-token', 'pc_first');
+    await tap(tester, 'node-save');
+    expect(key('node-editor-dialog'), findsOneWidget);
+    final first = fx.nodeRepo.list.single;
+    field('node-token', 'pc_retry');
+    await tap(tester, 'node-save');
+    expect(key('node-editor-dialog'), findsNothing);
+    expect(attempts, [first.id, first.id]);
+    expect(fx.nodeRepo.list.single.id, first.id);
+    expect(await fx.secrets.read(first.secretRef), 'pc_retry');
+  });
+
+  for (final locale in AppTranslations.supportedLocales) {
+    testWidgets('节点弹窗在 800×600 可滚动，粘贴初始化输出并返回项目 $locale', (tester) async {
+      await tester.runAsync(AppTranslations.load);
+      final fx = await pump(tester, size: const Size(800, 600), locale: locale);
+      fx.services.clear();
+      await tester.pumpAndSettle();
+      final token = 'pc_${'a' * 64}';
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method != 'Clipboard.getData') return null;
+        return {
+          'text':
+              'PagaCode Daemon initialized\r\n  Listen      : 0.0.0.0:9432\r\n  Fingerprint : SHA256:never-auto-trust\r\n  Access Token: $token (shown once)',
+        };
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      void field(String name, String text) {
+        tester.widget<AppTextFormField>(key(name)).controller.text = text;
+      }
+
+      await capture(tester, 'guide-$locale');
+      await tap(tester, 'project-add');
+      expect(key('project-node'), findsOneWidget);
+      field('project-name', 'Mobile');
+      await tap(tester, 'project-new-node');
+      expect(key('node-save').hitTestable(), findsOneWidget);
+      await tap(tester, 'node-paste-init');
+      expect(
+        tester.widget<AppTextFormField>(key('node-hostname')).controller.text,
+        isEmpty,
+      );
+      expect(
+        tester.widget<AppTextFormField>(key('node-port')).controller.text,
+        '9432',
+      );
+      field('node-name', 'Studio');
+      field('node-hostname', '192.168.1.50');
+      await tester.ensureVisible(key('node-token'));
+      await tester.pumpAndSettle();
+      expect(key('node-token').hitTestable(), findsOneWidget);
+      expect(key('node-save').hitTestable(), findsOneWidget);
+      expect(
+        tester
+            .widget<EditableText>(
+              find.descendant(
+                of: key('node-token'),
+                matching: find.byType(EditableText),
+              ),
+            )
+            .obscureText,
+        isTrue,
+      );
+      await capture(tester, 'node-$locale');
+      await tap(tester, 'node-save');
+      expect(key('node-editor-dialog'), findsNothing);
+      final node = fx.workspace.nodes.single;
+      expect(await fx.secrets.read(node.secretRef), token);
+      expect(node.toJson().toString(), isNot(contains(token)));
+      expect(node.toJson().toString(), isNot(contains('never-auto-trust')));
+      expect(key('project-save').hitTestable(), findsOneWidget);
+      await tester.ensureVisible(key('project-selector'));
+      field('project-selector', 'demo');
+      await tester.pumpAndSettle();
+      await capture(tester, 'node-project-$locale');
+      await tap(tester, 'project-save');
+      final project = fx.workspace.projects.single;
+      expect(project.nodeId, node.id);
+      expect(project.name, 'Mobile');
+      expect(project.hostId, isEmpty);
+      expect(project.backend, CodeProjectBackend.node);
+      await tap(tester, 'view-nodes');
+      await capture(tester, 'nodes-$locale');
+      await tap(tester, 'node-edit-${node.id}');
+      expect(
+        tester.widget<AppTextFormField>(key('node-token')).controller.text,
+        isEmpty,
+      );
+      field('node-hostname', '192.168.1.52');
+      await tap(tester, 'node-save');
+      expect(
+        fx.workspace.projects.single.address,
+        contains('192.168.1.52:9432'),
+      );
+      expect(await fx.secrets.read(node.secretRef), token);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('单机反连粘贴后直接新建 Page 网关，保存并切换成内网跳板', (tester) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final binding = InMemoryBinding();
+    binding.dependencies();
+    final workspace = Get.find<CodeProjectsController>();
+    await workspace.ready;
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: captureKey,
+        child: ShadcnTestApp(home: ProjectCenter(workspace)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final token = 'pc_${'b' * 64}';
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method != 'Clipboard.getData') return null;
+      return {
+        'text':
+            'PagaCode Daemon initialized\n  Relay       : relay.test:7443 (client_id: office)\n  Access Token: $token (shown once)',
+      };
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tap(tester, 'node-add');
+    await tap(tester, 'node-paste-init');
+    expect(key('node-hostname'), findsNothing);
+    expect(key('node-topology'), findsOneWidget);
+    await capture(tester, 'reverse');
+    await tap(tester, 'node-new-gateway');
+    expect(
+      tester.widget<AppTextFormField>(key('host-address')).controller.text,
+      'relay.test',
+    );
+    expect(
+      tester.widget<AppTextFormField>(key('page-client-id')).controller.text,
+      'office',
+    );
+    expect(
+      tester.widget<AppTextFormField>(key('host-password')).controller.text,
+      isEmpty,
+    );
+    await tester.enterText(key('page-fingerprint'), 'ab' * 32);
+    await tester.enterText(key('host-password'), 'page-access');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存').hitTestable().last);
+    await tester.pumpAndSettle();
+    await tap(tester, 'node-save');
+    final node = workspace.nodes.single;
+    expect(node.reverse, isTrue);
+    final gw = workspace.gateways!.hosts.single;
+    expect(node.gatewayId, gw.id);
+    expect(await workspace.gateways!.passwordOf(gw.id), 'page-access');
+    expect(await binding.secretStore.read(node.secretRef), token);
+    await tap(tester, 'node-edit-${node.id}');
+    await tap(tester, 'node-topology');
+    await tester.tap(find.text('经内网跳板转发').hitTestable().last);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(key('node-hostname'));
+    await tester.enterText(key('node-hostname'), '10.0.0.50');
+    await tester.ensureVisible(key('node-token'));
+    await tester.pumpAndSettle();
+    await capture(tester, 'forward');
+    await tap(tester, 'node-save');
+    expect(workspace.nodes.single.mode, CodeNodeMode.pageForward);
+    expect(workspace.nodes.single.hostname, '10.0.0.50');
     expect(tester.takeException(), isNull);
   });
 

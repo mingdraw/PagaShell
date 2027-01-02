@@ -10,17 +10,51 @@ enum ProjectAccess {
   final String label;
 }
 
+enum CodeProjectBackend { node, ssh }
+
 /// A saved target contains no credentials, live session IDs, grants or source.
-class const CodeProject({
-  required final String id,
-  required final String name,
-  required final String hostId,
-  required final String address,
-  required final String selector,
-  final ProjectAccess access = ProjectAccess.status,
-  final bool writable = false,
-  final bool run = false,
-}) {
+class CodeProject {
+  const CodeProject({
+    required this.id,
+    required this.name,
+    CodeProjectBackend? backend,
+    this.hostId = '',
+    this.nodeId = '',
+    required this.address,
+    required this.selector,
+    this.access = ProjectAccess.status,
+    this.writable = false,
+    this.run = false,
+  }) : backend =
+           backend ??
+           (hostId == '' ? CodeProjectBackend.node : CodeProjectBackend.ssh);
+
+  final String id;
+  final String name;
+  final CodeProjectBackend backend;
+  final String hostId;
+  final String nodeId;
+  final String address;
+  final String selector;
+  final ProjectAccess access;
+  final bool writable;
+  final bool run;
+
+  bool get usesNode => backend == CodeProjectBackend.node;
+
+  CodeProject withAddress(String next) => CodeProject(
+    id: id,
+    name: name,
+    backend: backend,
+    hostId: hostId,
+    nodeId: nodeId,
+    address: next,
+    selector: selector,
+    access: access,
+    writable: writable,
+    run: run,
+  );
+
   static String randomId([int bytes = 16]) {
     final random = Random.secure();
     return base64Url
@@ -46,10 +80,15 @@ class const CodeProject({
           (RegExp(r'^(?:/|[A-Za-z]:[\\/]|\\\\)').hasMatch(value) &&
               !value.split(RegExp(r'[\\/]')).contains('..')));
 
+  static bool validId(String id) => RegExp(r'^[a-zA-Z0-9_-]{22}$').hasMatch(id);
+
   void validate() {
-    if (!RegExp(r'^[a-zA-Z0-9_-]{22}$').hasMatch(id) ||
+    final bindingValid = usesNode
+        ? hostId.isEmpty && validId(nodeId)
+        : nodeId.isEmpty && validText(hostId, 256);
+    if (!validId(id) ||
         !validText(name, 80) ||
-        !validText(hostId, 256) ||
+        !bindingValid ||
         !validText(address, 1024) ||
         !validSelector(selector) ||
         (writable && access != ProjectAccess.code)) {
@@ -60,7 +99,8 @@ class const CodeProject({
   Map<String, Object?> toJson() => {
     'id': id,
     'name': name,
-    'hostId': hostId,
+    'backend': backend.name,
+    if (usesNode) 'nodeId': nodeId else 'hostId': hostId,
     'address': address,
     'selector': selector,
     'access': access.name,
@@ -72,7 +112,11 @@ class const CodeProject({
     final value = CodeProject(
       id: data['id'] as String,
       name: data['name'] as String,
-      hostId: data['hostId'] as String,
+      backend: CodeProjectBackend.values.byName(
+        data['backend'] as String? ?? 'ssh',
+      ),
+      hostId: data['hostId'] as String? ?? '',
+      nodeId: data['nodeId'] as String? ?? '',
       address: data['address'] as String,
       selector: data['selector'] as String,
       access: ProjectAccess.values.byName(data['access'] as String),

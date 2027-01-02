@@ -24,6 +24,23 @@ void main() {
     expect(decodeDaemonHostKey([presented]), isNull);
   });
 
+  test('only project callbacks can select PagaCode TLS', () {
+    final node = {...presented, 'protocol': 'pagacode'};
+    expect(decodeDaemonHostKey(node)!.protocol, ServerIdentityProtocol.ssh);
+    expect(
+      decodeDaemonHostKey(node, project: true)!.protocol,
+      ServerIdentityProtocol.pagacode,
+    );
+    expect(
+      decodeDaemonHostKey(presented, project: true)!.protocol,
+      ServerIdentityProtocol.ssh,
+    );
+    expect(
+      decodeDaemonHostKey({...presented, 'protocol': 'rdp'}, project: true),
+      isNull,
+    );
+  });
+
   test(
     'a review requires the presented key and compares valid trusted keys',
     () {

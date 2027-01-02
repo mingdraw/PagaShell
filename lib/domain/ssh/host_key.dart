@@ -1,6 +1,6 @@
-enum ServerIdentityProtocol { ssh, rdp }
+enum ServerIdentityProtocol { ssh, rdp, pagacode }
 
-/// 服务器身份摘要；历史名称保留，协议用于隔离 SSH 密钥与 RDP 证书。
+/// 协议独立区分同一地址上的 SSH 密钥、RDP 和 PagaCode 证书。
 class SshHostKey {
   const SshHostKey({
     required this.hostname,
@@ -20,6 +20,7 @@ class SshHostKey {
   /// RDP PKI verification failure code; never persisted as a trust decision.
   final String? certificateError;
   bool get isRdp => protocol == ServerIdentityProtocol.rdp;
+  bool get isPagaCode => protocol == ServerIdentityProtocol.pagacode;
 
   bool matches(SshHostKey other) =>
       protocol == other.protocol &&

@@ -10,6 +10,7 @@ import 'package:pagashell/application/session/session.dart';
 import 'package:pagashell/application/session/session_controller.dart';
 import 'package:pagashell/domain/entities/host.dart';
 import 'package:pagashell/domain/mcp/mcp_server_transport.dart';
+import 'package:pagashell/domain/projects/code_node.dart';
 import 'package:pagashell/domain/projects/code_project.dart';
 import 'package:pagashell/domain/ssh/host_key.dart';
 import 'package:pagashell/domain/ssh/ssh_engine.dart';
@@ -18,6 +19,18 @@ import 'package:pagashell/infrastructure/vault/in_memory_secret_store.dart';
 import 'fixture_terminal.dart';
 
 class _Engine extends Fake implements SshEngine {}
+
+class MemoryNodes implements CodeNodeRepository {
+  List<CodeNode> list = [];
+  bool failSave = false;
+  @override
+  Future<List<CodeNode>> read() async => list;
+  @override
+  Future<void> save(List<CodeNode> nodes) async {
+    if (failSave) throw StateError('test write failed');
+    list = List.of(nodes);
+  }
+}
 
 class MemoryProjects implements CodeProjectRepository {
   List<CodeProject> list = [];
@@ -29,13 +42,20 @@ class MemoryProjects implements CodeProjectRepository {
 }
 
 class ProjectFixture implements ProjectConnector {
-  ProjectFixture({this.channel, this.dial, Host? host})
-    : assert(dial == null || channel == null) {
+  ProjectFixture({
+    this.channel,
+    this.dial,
+    Host? host,
+    Future<void> Function(String)? syncCodeNodeSecrets,
+  }) : assert(dial == null || channel == null) {
     workspace = CodeProjectsController(
       enabled: true.obs,
       sessions: sessions,
       connector: this,
       repository: repo,
+      nodeRepository: nodeRepo,
+      secretStore: secrets,
+      syncCodeNodeSecrets: syncCodeNodeSecrets,
     )..onStart();
     session = terminal(ProjectStub(), host: host);
     services.add(session.host);
@@ -66,6 +86,7 @@ class ProjectFixture implements ProjectConnector {
 
   final sessions = SessionController(engine: _Engine());
   final repo = MemoryProjects();
+  final nodeRepo = MemoryNodes();
   final secrets = InMemorySecretStore();
   final stub = ProjectStub();
   late final CodeProjectsController workspace;

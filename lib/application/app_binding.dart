@@ -24,6 +24,7 @@ import '../infrastructure/daemon/daemon_system_tray.dart';
 import '../infrastructure/db/app_database.dart';
 import '../infrastructure/db/drift_agent_conversation_repository.dart';
 import '../infrastructure/db/drift_ai_settings_repository.dart';
+import '../infrastructure/db/drift_code_node_repository.dart';
 import '../infrastructure/db/drift_code_project_repository.dart';
 import '../infrastructure/db/drift_configuration_repository.dart';
 import '../infrastructure/db/drift_folder_repository.dart';
@@ -145,6 +146,7 @@ class AppBinding({
     final vault = createSecretStore();
     final daemon = daemonClient;
     final gatewayRepository = DriftHostRepository(db, gateways: true);
+    final nodeRepository = DriftCodeNodeRepository(db);
     final secretSync = daemon == null
         ? null
         : DaemonSecretSync(
@@ -153,6 +155,7 @@ class AppBinding({
             gatewayRepository: gatewayRepository,
             identityRepository: identityRepository,
             secretStore: vault,
+            nodeRepository: nodeRepository,
           );
     final secretStore = secretSync?.observedStore ?? vault;
     // Register SettingsController before IdentityController so its initial
@@ -255,7 +258,6 @@ class AppBinding({
       ),
       permanent: true,
     );
-    gateways.checkRemoval = globalProxy.checkGatewayRemoval;
     macHelper?.onInstallationChanged = (state) {
       sessions.networkHelperChanged(state);
       if (daemon == null) globalProxy.tunInstallation.value = state;
@@ -483,12 +485,23 @@ class AppBinding({
         ),
         sessions: sessions,
         repository: DriftCodeProjectRepository(db),
+        nodeRepository: nodeRepository,
+        secretStore: secretStore,
+        gateways: gateways,
+        saveTransaction: (action) => db.transaction(action),
         daemon: daemon,
         knownHosts: knownHosts,
         syncHostSecrets: secretSync?.syncHostSecrets,
+        syncCodeNodeSecrets: secretSync?.syncCodeNodeSecrets,
       ),
       permanent: true,
     );
+    gateways.checkRemoval = (id) {
+      globalProxy.checkGatewayRemoval(id);
+      if (codeProjects.nodes.any((node) => node.gatewayId == id)) {
+        throw const SshEngineException('网关正在被 PagaCode 节点使用，请先修改节点配置');
+      }
+    };
     Get.lazyPut<AgentController>(
       () => AgentController(
         shouldNameConversations: () => settings.isAiMode,

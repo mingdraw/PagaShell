@@ -1,17 +1,21 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart' show Clipboard;
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 import 'package:shadcn_flutter/shadcn_flutter.dart' as shadcn;
 
 import '../../application/ai/agent_controller.dart';
 import '../../application/ai/ai_settings_controller.dart';
+import '../../application/projects/code_node_init.dart';
 import '../../application/projects/code_projects_controller.dart';
 import '../../application/projects/project_client.dart';
 import '../../application/projects/project_tools.dart';
 import '../../application/session/session_controller.dart';
 import '../../domain/entities/host.dart';
+import '../../domain/projects/code_node.dart';
 import '../../domain/projects/code_project.dart';
+import '../../domain/ssh/host_key.dart';
 import '../ai/agent_action_cards.dart';
 import '../components/app_copy_button.dart';
 import '../components/app_dialog.dart';
@@ -19,6 +23,7 @@ import '../components/app_icon.dart';
 import '../components/app_icon_button.dart';
 import '../components/app_select_field.dart';
 import '../components/app_selectable_region.dart';
+import '../components/app_text_badge.dart';
 import '../components/app_text_form_field.dart';
 import '../components/mcp_command_config.dart';
 import '../hosts/host_edit_dialog.dart';
@@ -29,6 +34,7 @@ import '../shell/agent_sidebar_scope.dart';
 import '../ssh/host_key_confirmation.dart';
 import '../theme/app_theme.dart';
 
+part 'node_editor.dart';
 part 'project_editor.dart';
 part 'project_inspector.dart';
 part 'project_mcp.dart';
@@ -92,6 +98,23 @@ String _error(Object error) {
     'unsafe_state' ||
     'unsafe_root' => '请在远端检查 PagaCode 配置和目录权限'.tr,
     'disconnected' => '项目连接已断开'.tr,
+    'code_node_unavailable' ||
+    'code_node_token_unavailable' => 'PagaCode 节点配置或访问令牌缺失，请编辑节点重新保存。'.tr,
+    'code_node_in_use' => '该节点还有关联项目，请先移除或改绑项目。'.tr,
+    'pagacode_cert_untrusted' => '尚未信任该节点的证书，请点击「连接项目」并核验指纹。'.tr,
+    'pagacode_cert_changed' =>
+      'PagaCode 证书已变更，已阻止连接。请在开发机核实后到「设置 → 可信主机」移除旧记录。'.tr,
+    'unauthorized' => 'PagaCode 访问令牌校验失败，请核对远端令牌。'.tr,
+    'page_gateway_unavailable' => '关联的 Page 网关不可用，请检查网关地址与访问令牌。'.tr,
+    'page_unauthorized' => 'Page 网关鉴权失败，请检查 Client ID 和网关访问令牌。'.tr,
+    'page_client_offline' =>
+      'Page 客户端离线，请检查开发机的 PagaCode 或内网跳板的 PagaGateway Client。'.tr,
+    'page_target_denied' => '网关拒绝了目标，请核对反连模式或跳板的 allowed_targets。'.tr,
+    'page_connect_failed' => 'Page 中转连接失败，请核对网关地址、证书指纹和目标端口。'.tr,
+    'page_busy' => 'Page 隧道已满，请稍后重试。'.tr,
+    'pagacode_connect_failed' ||
+    'pagacode_timeout' => '无法连接 PagaCode 节点，请检查网络、端口或网关状态。'.tr,
+    'project_store_failed' => '项目配置保存失败，请检查本地数据库和保险库。'.tr,
     'ssh_service_unavailable' ||
     'ssh_service_changed' => 'SSH 服务已移除或登录地址有变，请编辑项目并重新选择服务。'.tr,
     'ssh_credentials_unavailable' => '请为 SSH 服务保存登录凭据或绑定凭证。'.tr,
@@ -148,7 +171,24 @@ class const _Hint(final String text) extends StatelessWidget {
   );
 }
 
-enum _ProjectView { projects, inspect, mcp }
+enum _ProjectView { projects, nodes, inspect, mcp }
+
+Widget _choice(
+  String id,
+  String label,
+  bool selected,
+  VoidCallback onPressed,
+) => Semantics(
+  selected: selected,
+  child: shadcn.Button(
+    key: ValueKey(id),
+    style: selected
+        ? const shadcn.ButtonStyle.secondary(size: shadcn.ButtonSize.small)
+        : const shadcn.ButtonStyle.ghost(size: shadcn.ButtonSize.small),
+    onPressed: onPressed,
+    child: Text(label),
+  ),
+);
 
 String _helperSummary(ProjectCapabilities caps, {bool includeId = false}) {
   final system = switch (caps.os) {
@@ -185,7 +225,7 @@ class _ProjectCenterState extends State<ProjectCenter> {
   CodeProjectsController get workspace => widget.workspace;
   _ProjectView _view = _ProjectView.projects;
   CodeProject? _target;
-  bool _showGuide = false;
+  bool? _showGuide;
   final _listScroll = ScrollController();
 
   @override
@@ -209,21 +249,46 @@ class _ProjectCenterState extends State<ProjectCenter> {
     );
   }
 
-  Future<void> _connect(CodeProject p) => _guard(
-    () => workspace.connect(
-      p,
-      trust: (review) async {
-        if (!mounted) return false;
-        return await AppNavigation.dialog<bool>(
-              HostKeyConfirmation(
-                review: review,
-                onDecision: (ok) => AppNavigation.closeDialog(result: ok),
-              ),
-            ) ??
-            false;
-      },
-    ),
-  );
+  Future<void> _editNode([CodeNode? node]) async {
+    final saved = await AppNavigation.dialog<CodeNode>(
+      _NodeEditor(workspace, node: node),
+    );
+    if (mounted && saved != null) _open(_ProjectView.nodes);
+  }
+
+  Future<void> _removeNode(CodeNode node) async {
+    final count = workspace.boundProjects(node.id).length;
+    if (count > 0) {
+      AppNotice.error('请先移除或改绑该节点下的 @count 个项目'.trParams({'count': '$count'}));
+      return;
+    }
+    if (await _confirm(
+      '移除 PagaCode 节点',
+      '将移除本地节点并擦除保险库中的访问令牌。远端服务会继续运行。'.tr,
+      '移除',
+    )) {
+      await _guard(() => workspace.removeNode(node));
+    }
+  }
+
+  Future<bool> _trust(HostKeyReview review) async {
+    if (!mounted) return false;
+    return await AppNavigation.dialog<bool>(
+          HostKeyConfirmation(
+            review: review,
+            onDecision: (ok) => AppNavigation.closeDialog(result: ok),
+          ),
+        ) ??
+        false;
+  }
+
+  Future<void> _testNode(CodeNode node) => _guard(() async {
+    await workspace.testNode(node, trust: _trust);
+    if (mounted) AppNotice.success('节点可达，证书已核验。连接项目时将验证访问令牌。');
+  });
+
+  Future<void> _connect(CodeProject p) =>
+      _guard(() => workspace.connect(p, trust: _trust));
 
   Future<void> _remove(CodeProject p) async {
     if (await _confirm('移除远端项目', '将断开项目并移除本地配置。远端文件、索引和后台任务保持不变。'.tr, '移除')) {
@@ -249,6 +314,9 @@ class _ProjectCenterState extends State<ProjectCenter> {
     }
     final busy = workspace.busy.value;
     final list = workspace.projects.toList();
+    final nodes = workspace.nodes.toList();
+    final showNodes = _view == _ProjectView.nodes;
+    final guide = _showGuide ?? (list.isEmpty && nodes.isEmpty);
     final target = _target;
     if (target == null || list.contains(target)) {
       switch (_view) {
@@ -269,6 +337,7 @@ class _ProjectCenterState extends State<ProjectCenter> {
         case _ProjectView.mcp:
           return _ProjectMcp(target!, onBack: _back);
         case _ProjectView.projects:
+        case _ProjectView.nodes:
           break;
       }
     }
@@ -277,20 +346,38 @@ class _ProjectCenterState extends State<ProjectCenter> {
       title: '远端代码开发'.tr,
       controller: _listScroll,
       toolbar: [
-        if (list.isNotEmpty)
-          AppIconButton(
-            key: const ValueKey('project-guide-toggle'),
-            icon: const AppIcon(AppIcons.circleHelp, size: 14),
-            semanticLabel: '接入远端主机'.tr,
-            tooltip: '接入远端主机'.tr,
-            onPressed: () => setState(() => _showGuide = !_showGuide),
+        _choice(
+          'view-projects',
+          '远端项目 (@count)'.trParams({'count': '${list.length}'}),
+          !showNodes,
+          _back,
+        ),
+        _choice(
+          'view-nodes',
+          'PagaCode 节点 (@count)'.trParams({'count': '${nodes.length}'}),
+          showNodes,
+          () => _open(_ProjectView.nodes),
+        ),
+        AppIconButton(
+          key: const ValueKey('project-guide-toggle'),
+          icon: const AppIcon(AppIcons.circleHelp, size: 14),
+          semanticLabel: '接入远端主机'.tr,
+          tooltip: '接入远端主机'.tr,
+          onPressed: () => setState(() => _showGuide = !guide),
+        ),
+        if (!showNodes)
+          shadcn.OutlineButton(
+            key: const ValueKey('node-add'),
+            size: shadcn.ButtonSize.small,
+            onPressed: busy ? null : () => _editNode(),
+            child: Text('添加节点'.tr),
           ),
         shadcn.PrimaryButton(
-          key: const ValueKey('project-add'),
+          key: ValueKey(showNodes ? 'node-add' : 'project-add'),
           size: shadcn.ButtonSize.small,
           leading: const AppIcon(AppIcons.plus, size: 14),
-          onPressed: busy ? null : () => _edit(),
-          child: Text('添加项目'.tr),
+          onPressed: busy ? null : () => showNodes ? _editNode() : _edit(),
+          child: Text(showNodes ? '添加节点'.tr : '添加项目'.tr),
         ),
       ],
       content: Column(
@@ -298,13 +385,100 @@ class _ProjectCenterState extends State<ProjectCenter> {
         mainAxisSize: MainAxisSize.min,
         spacing: 14,
         children: [
-          _Hint('项目按需建立独立 SSH 连接。关闭此标签会保留连接。'.tr),
-          if (list.isEmpty || _showGuide) const _SetupGuide(),
-          for (final project in list) _card(context, project, busy),
+          _Hint(
+            showNodes
+                ? '每台开发机只需一个节点。修改连接方式或轮换令牌会同时更新所有关联项目。'.tr
+                : list.isEmpty
+                ? '先添加开发机节点，再绑定已登记的项目。也可以使用已有 SSH 服务。'.tr
+                : '项目按需连接。关闭此标签会保留连接。'.tr,
+          ),
+          if (guide) const _SetupGuide(),
+          if (showNodes)
+            for (final node in nodes) _nodeCard(context, node, busy)
+          else
+            for (final project in list) _card(context, project, busy),
         ],
       ),
     );
   });
+
+  Widget _nodeCard(BuildContext context, CodeNode node, bool busy) {
+    final gw = workspace.gatewayOf(node);
+    final count = workspace.boundProjects(node.id).length;
+    final mode = switch (node.mode) {
+      CodeNodeMode.direct => gw == null ? '直连'.tr : 'SSH 跳板'.tr,
+      CodeNodeMode.pageReverse => 'Page 反连'.tr,
+      CodeNodeMode.pageForward => 'Page 跳板转发'.tr,
+    };
+    final detail = !node.acceptsGateway(gw)
+        ? '关联网关不可用，请编辑节点。'.tr
+        : [
+            if (gw != null) gw.name,
+            if (gw != null && node.viaPage) gw.pageClientId,
+            if (node.reverse) '免端口反连'.tr else node.targetAddress,
+          ].join('  ·  ');
+    return Container(
+      key: ValueKey('node-${node.id}'),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        gradient: AppTheme.glassHighlight(context, panel: true),
+        border: Border.all(color: AppTheme.border(context)),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          Row(
+            spacing: 8,
+            children: [
+              AppIcon(
+                node.viaPage ? AppIcons.network : AppIcons.server,
+                size: 16,
+              ),
+              Expanded(
+                child: Text(
+                  node.name,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ),
+              AppIconButton(
+                key: ValueKey('node-test-${node.id}'),
+                tooltip: '测试连接并核验证书'.tr,
+                semanticLabel: '测试连接并核验证书'.tr,
+                icon: const AppIcon(AppIcons.shieldCheck, size: 15),
+                onPressed: busy ? null : () => _testNode(node),
+              ),
+              AppIconButton(
+                key: ValueKey('node-edit-${node.id}'),
+                tooltip: '编辑'.tr,
+                semanticLabel: '编辑'.tr,
+                icon: const AppIcon(AppIcons.pencil, size: 15),
+                onPressed: busy ? null : () => _editNode(node),
+              ),
+              AppIconButton(
+                key: ValueKey('node-remove-${node.id}'),
+                tooltip: '移除'.tr,
+                semanticLabel: '移除'.tr,
+                icon: const AppIcon(AppIcons.trash2, size: 15),
+                onPressed: busy ? null : () => _removeNode(node),
+              ),
+            ],
+          ),
+          Text(detail, style: const TextStyle(fontSize: 13)),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              AppTextBadge.secondary(mode),
+              _Hint('已绑定 @count 个项目'.trParams({'count': '$count'})),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _card(BuildContext context, CodeProject p, bool busy) {
     final client = workspace.clients[p.id];
@@ -361,7 +535,7 @@ class _ProjectCenterState extends State<ProjectCenter> {
             ],
           ),
           Text(
-            '${p.address}  ·  ${p.selector}',
+            '${p.usesNode ? '节点'.tr : 'SSH'}  ·  ${p.address}  ·  ${p.selector}',
             style: const TextStyle(fontSize: 13),
           ),
           _Hint(subtitle),

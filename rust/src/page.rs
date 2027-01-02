@@ -88,6 +88,21 @@ struct Reply {
     error: String,
 }
 
+/// Preserve a stable code for service APIs without exposing untrusted Page text.
+#[derive(Debug)]
+pub(crate) struct PageRejection {
+    pub code: &'static str,
+    message: &'static str,
+}
+
+impl std::fmt::Display for PageRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl std::error::Error for PageRejection {}
+
 #[derive(Debug)]
 struct PinVerifier {
     fingerprint: Vec<u8>,
@@ -347,10 +362,10 @@ async fn open_target(
         .as_millis();
     // Leave time for the Server's outcome to reach the caller.
     let timeout_ms = remaining.saturating_sub(50).clamp(1, u32::MAX.into()) as u32;
-    let mut frame = Vec::with_capacity(256);
+    let mut frame = zeroize::Zeroizing::new(Vec::with_capacity(256));
     frame.extend_from_slice(&[0; 4]);
     serde_json::to_writer(
-        &mut frame,
+        &mut *frame,
         &Open {
             version: 1,
             kind,
@@ -379,19 +394,24 @@ async fn open_target(
         bail!("Page Server 协议版本不支持");
     }
     if reply.kind != ready {
-        bail!(match reply.error.as_str() {
-            "unauthorized" => "Page 访问令牌或 Client ID 无效",
-            "clientOffline" => "Page Client 未连接中转 Server",
-            "gatewayBusy" => "Page Server 连接额度已满，请稍后重试",
-            "clientBusy" => "Page Client 隧道额度已满，请稍后重试",
-            "udpUnavailable" | "invalidKind" if protocol == TargetProtocol::Udp =>
-                "Page 网关未启用 UDP 转发",
-            "workUnavailable" => "Page Client 无法建立到 Server 的工作连接",
-            "targetDenied" => "Page Client 未允许此目标地址和端口",
-            "targetUnavailable" => "Page Client 无法连接目标服务",
-            "targetTimeout" => "Page 目标连接超时",
-            _ => "Page Server 拒绝连接",
-        });
+        let (code, message) = match reply.error.as_str() {
+            "unauthorized" => ("page_unauthorized", "Page 访问令牌或 Client ID 无效"),
+            "clientOffline" => ("page_client_offline", "Page Client 未连接中转 Server"),
+            "gatewayBusy" => ("page_busy", "Page Server 连接额度已满，请稍后重试"),
+            "clientBusy" => ("page_busy", "Page Client 隧道额度已满，请稍后重试"),
+            "udpUnavailable" | "invalidKind" if protocol == TargetProtocol::Udp => {
+                ("page_udp_unavailable", "Page 网关未启用 UDP 转发")
+            }
+            "workUnavailable" => (
+                "page_connect_failed",
+                "Page Client 无法建立到 Server 的工作连接",
+            ),
+            "targetDenied" => ("page_target_denied", "Page Client 未允许此目标地址和端口"),
+            "targetUnavailable" => ("page_connect_failed", "Page Client 无法连接目标服务"),
+            "targetTimeout" => ("page_connect_failed", "Page 目标连接超时"),
+            _ => ("page_connect_failed", "Page Server 拒绝连接"),
+        };
+        bail!(PageRejection { code, message });
     }
     Ok(stream)
 }
